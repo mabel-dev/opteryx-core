@@ -175,9 +175,13 @@ class _QueryTelemetry:
 
         # Remove connector-level stats that should only appear in operation/sensor stats.
         # ``billing_bytes`` is deliberately NOT in this list: it is a query-wide total
-        # (the dense LOGICAL bytes the plan reads, measured at plan time — see
+        # (what the plan is CHARGED: the dense LOGICAL bytes it reads with the
+        # per-dataset minimum applied, measured at plan time — see
         # planner/data_processed.py) rather than a per-node reading, and it is what the
-        # DATA_PROCESSED_BYTES billing event charges on. Named to be unambiguous
+        # DATA_PROCESSED_BYTES billing event charges on. ``read_bytes`` beside it is
+        # the same measurement BEFORE the per-dataset minimum (opteryx.app#588), for
+        # diagnostics only - nothing that decides or shows a charge reads it.
+        # ``billing_bytes`` is named to be unambiguous
         # against the two quantities it is not: the per-node ``bytes_processed``
         # sensor readings (materialised morsel bytes), and ``io_bytes_fetched``,
         # the COMPRESSED volume the IO pipeline measured.

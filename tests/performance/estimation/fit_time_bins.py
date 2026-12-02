@@ -72,7 +72,8 @@ def _rows(path, te):
             continue
         features = te.plan_features(
             time_planning_s=t.get("time_planning") or 0,
-            billing_bytes=t.get("billing_bytes") or 0,
+            # read_bytes since opteryx.app#588; older jobs carry only billing_bytes, which was the read figure then.
+            billing_bytes=t.get("read_bytes", t.get("billing_bytes")) or 0,
             estimated_row_counts=t.get("estimated_row_counts"),
             join_estimates=t.get("join_estimates"),
             sql=job.get("sql_text") or "",

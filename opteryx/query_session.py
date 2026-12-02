@@ -308,6 +308,10 @@ class Session(DataFrame):
                 "query": operation,
                 "origin": self.context.origin,
                 "billing_bytes": self._telemetry.billing_bytes,
+                # What was actually read, before the per-dataset minimum. Carried
+                # for analysis (how much of the bill is the floor); `billing_bytes`
+                # is the one figure anything charges on.
+                "read_bytes": self._telemetry.read_bytes,
                 # The relations that figure was measured over. Emitted here as
                 # well as on QUERY_EXECUTION deliberately: this is the event
                 # carrying the volume, so a consumer attributing bytes to

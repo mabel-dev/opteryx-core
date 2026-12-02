@@ -52,16 +52,16 @@ query REFERENCES — the projection plus any column a pushed predicate reads.
 Nothing else in the plan contributes: bytes materialised by a join, an
 aggregate or a sort are work the engine does, not data entering the system.
 
-NOT COUNTED, and deliberately:
-  * EXPLAIN — plans but never reads. Bills zero.
+
+NOT READ, and deliberately:
   * FunctionDataset (VALUES, FAKE, GENERATE_SERIES, UNNEST) — generated
-    in-process, nothing enters from storage. Bills zero. This is a change:
-    these operators used to add their materialised in-memory size to the same
-    counter, mixing a second quantity into it.
+    in-process, nothing enters from storage. Reads zero (it is still BILLED —
+    see below). These operators used to add their materialised in-memory size
+    to the same counter, mixing a second quantity into it.
   * `$one_row` — the one-row stand-in the planner substitutes for a statement
     with no FROM clause (`SELECT 1`) and for a statistics-only answer
-    (`SELECT COUNT(*)` served from the manifest). It is a planner artifact, not
-    a relation the user named, and nothing is read to produce it.
+    (`SELECT COUNT(*)` served from the manifest). Nothing is read to produce
+    it, so it reads zero; it is a dataset the plan scans, so it is BILLED.
   * a column with no size signal at all (variable-width, no ANALYZE, no
     manifest size). It contributes nothing rather than a fabricated width; the
     scan's other columns still count.
@@ -70,6 +70,36 @@ Virtual datasets that ARE relations the user named ($planets, $satellites,
 $missions) DO count. They are datasets with rows and columns that the query
 reads, and the fact that the bytes come from process memory rather than a
 bucket is an implementation detail of where we keep them.
+
+TWO FIGURES: READ AND BILLED (opteryx.app#588, 2026-12-02)
+-----------------------------------------------------------
+The per-query fee was retired on 2026-12-01; this floor replaces it. Every
+query costs the platform something to run even when it reads nothing, so:
+
+  * `read_bytes`    — the measurement above. What entered the system.
+  * `billing_bytes` — what is CHARGED, and what every enforcement and
+                      invoicing consumer reads. Kept under its existing name so
+                      each of them (the billing event, the jobs estimate and
+                      allowance check, usage settlement, the billing views)
+                      receives the billed figure without a change.
+
+The billed figure, per statement:
+
+  * EXPLAIN, SHOW (every Show* statement) and SET bill ZERO. They plan or
+    report; they do not run work on anyone's data. SHOW COLUMNS scans the
+    relation it describes, and SHOW VARIABLES scans `$variables`, so this is
+    decided by the STATEMENT TYPE, not by what the plan contains.
+  * Otherwise each Scan bills max(MINIMUM_BILLED_BYTES, its read bytes) and
+    each FunctionDataset bills MINIMUM_BILLED_BYTES — the minimum is per
+    DATASET, not per query, so a five-way join bills at least five minimums.
+    `$one_row` is a dataset like any other here, which is what makes
+    `SELECT 1` and a manifest-answered `COUNT(*)` cost the minimum.
+  * The statement as a whole bills at least MINIMUM_BILLED_BYTES. A SELECT
+    always has a scan or a generator, so this only moves DDL and DML whose
+    plan has neither (CREATE VIEW, GRANT, DROP TABLE, ...).
+
+The per-node billed figures sum to the node part of the statement's bill, so
+EXPLAIN's per-scan `billed_bytes` still adds up to the query's.
 """
 
 from typing import Optional
@@ -78,16 +108,47 @@ from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner import LogicalPlanStepType
 
 __all__ = [
+    "MINIMUM_BILLED_BYTES",
     "data_processed_by_scan",
+    "is_unbilled_statement",
     "iter_scan_nodes",
     "measure_data_processed",
     "plan_relations",
+    "record_data_processed",
 ]
 
 
+# The least any billed dataset (and any billed statement) is charged: 10 MB,
+# decimal like the GB the rate card prices in. In line with other platforms'
+# per-query and per-table minimums.
+MINIMUM_BILLED_BYTES = 10_000_000
+
 # The planner's one-row stand-in for a statement with no FROM clause, and for a
-# statistics-only answer. Not a relation, and nothing is read to produce it.
+# statistics-only answer. Nothing is read to produce it.
 _ONE_ROW = "$one_row"
+
+# Statements that bill nothing. Matched on the parsed statement's type (the
+# AST's top-level key), plus every type starting "Show".
+_UNBILLED_STATEMENTS = frozenset({"Explain", "ExplainTable", "Set", "Use"})
+
+_METERED_NODE_TYPES = frozenset({LogicalPlanStepType.Scan, LogicalPlanStepType.FunctionDataset})
+
+
+def is_unbilled_statement(statement_type: Optional[str]) -> bool:
+    """True for a statement that bills zero: EXPLAIN, any SHOW, SET.
+
+    `None` (a caller-supplied logical plan with no SQL, e.g. OData) is a query
+    and is billed.
+    """
+    if not statement_type:
+        return False
+    return statement_type in _UNBILLED_STATEMENTS or statement_type.startswith("Show")
+
+
+def _is_explain(plan: LogicalPlan) -> bool:
+    """An EXPLAIN plan, for a caller that has no statement type (a logical plan
+    submitted without SQL) — EXPLAIN bills nothing either way."""
+    return any(node.node_type == LogicalPlanStepType.Explain for _, node in plan.nodes(True))
 
 
 def _scan_bytes(node, plan_context) -> int:
@@ -96,22 +157,20 @@ def _scan_bytes(node, plan_context) -> int:
     with a known size. A column with no signal contributes nothing — see the
     module docstring; it is not an excuse to abandon the whole scan, and it is
     not a licence to invent a width."""
-    if node.relation == _ONE_ROW:
+    if node.node_type != LogicalPlanStepType.Scan or node.relation == _ONE_ROW:
         return 0
     return plan_context.statistics.scan_read_bytes(node)
 
 
-def iter_scan_nodes(plan: LogicalPlan, shared_ctes: Optional[dict] = None):
-    """Every Scan node this plan reads, once each.
+def _billed_bytes(node, read: int) -> int:
+    """What one metered node bills: the larger of its read bytes and the minimum."""
+    return max(MINIMUM_BILLED_BYTES, read)
 
-    The one traversal both the meter and `plan_relations` run on. They MUST see
-    the same scans: a bill that counts a CTE body and a relation list that does
-    not (or the reverse) describes two different queries, and whichever
-    consumer joins them later has no way to tell which is wrong. Sharing the
-    walk makes that class of disagreement unrepresentable rather than merely
-    unlikely.
 
-    `shared_ctes` is the plan's materialized-CTE bodies. Their scans are NOT in
+def _iter_nodes(plan: LogicalPlan, shared_ctes: Optional[dict], node_types):
+    """Every node of `node_types` this plan runs, once each.
+
+    `shared_ctes` is the plan's materialized-CTE bodies. Their nodes are NOT in
     the main graph — the body executes once off to the side — so they must be
     walked explicitly or a CTE over a large table bills nothing. Yielded once
     each, which is also how often they run, however many refs point at them.
@@ -139,13 +198,27 @@ def iter_scan_nodes(plan: LogicalPlan, shared_ctes: Optional[dict] = None):
                 continue
             seen_plans.add(id(sub_plan))
             for _, node in sub_plan.nodes(True):
-                if node.node_type == LogicalPlanStepType.Scan:
+                if node.node_type in node_types:
                     yield node
 
     yield from _walk(plan)
     for body in (shared_ctes or {}).values():
         if isinstance(body, LogicalPlan):
             yield from _walk(body)
+
+
+def iter_scan_nodes(plan: LogicalPlan, shared_ctes: Optional[dict] = None):
+    """Every Scan node this plan reads, once each.
+
+    The traversal both the meter and `plan_relations` run on (the meter also
+    walks FunctionDataset nodes, which name no relation). They MUST see the
+    same scans: a bill that counts a CTE body and a relation list that does
+    not (or the reverse) describes two different queries, and whichever
+    consumer joins them later has no way to tell which is wrong. Sharing the
+    walk makes that class of disagreement unrepresentable rather than merely
+    unlikely.
+    """
+    yield from _iter_nodes(plan, shared_ctes, (LogicalPlanStepType.Scan,))
 
 
 def _scan_relation(node) -> Optional[str]:
@@ -164,8 +237,7 @@ def _scan_relation(node) -> Optional[str]:
     then, not an identifier, so it is deliberately not used.
 
     `$one_row` yields None. It is the planner's one-row stand-in for a
-    statement with no FROM clause, not a relation anyone named — the same
-    reason the meter bills it zero.
+    statement with no FROM clause, not a relation anyone named.
     """
     relation = node.relation
     if not relation or relation == _ONE_ROW:
@@ -204,38 +276,40 @@ def plan_relations(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> lis
     )
 
 
-def data_processed_by_scan(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> dict:
-    """Dense logical bytes this plan will read, per Scan node.
+def _meter_nodes(plan: LogicalPlan, shared_ctes: Optional[dict]):
+    """(node, read, billed) for every metered node: each Scan and FunctionDataset."""
+    for node in _iter_nodes(plan, shared_ctes, _METERED_NODE_TYPES):
+        read = _scan_bytes(node, plan.plan_context)
+        yield node, read, _billed_bytes(node, read)
 
-    Same walk and same per-scan figure `measure_data_processed` sums into the
-    DATA_PROCESSED_BYTES meter — keyed by `node.uuid`, which
-    `create_physical_plan` copies from the logical node onto the compiled
-    operator. That shared key is what lets a consumer keyed by the
-    physical plan (e.g. `plan_telemetry.py`) look up the SAME number the bill
-    was computed from, rather than a second, disagreeing estimate.
+
+def data_processed_by_scan(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> dict:
+    """`{node.uuid: (read_bytes, billed_bytes)}` for every metered node.
+
+    Same walk and same per-node figures `measure_data_processed` sums — keyed
+    by `node.uuid`, which `create_physical_plan` copies from the logical node
+    onto the compiled operator. That shared key is what lets a consumer keyed
+    by the physical plan (e.g. `plan_telemetry.py`) look up the SAME number the
+    bill was computed from, rather than a second, disagreeing estimate.
 
     NOT `node.identity`: an identity is minted by the OPERATOR's constructor,
     so a logical node has none, and this walk runs on the final LOGICAL plan —
-    before physical planning. Keyed by identity every scan in every query
-    landed under the single key `None`: the per-scan breakdown collapsed to one
-    entry, the EXPLAIN lookup (by the operator's minted identity) could never
-    hit it, and a `None` map key is rejected outright by consumers that write
-    the telemetry to a document store. `uuid` is the identity's opposite: it is
-    minted with the logical node and carried forward, so it exists at both ends
-    of the join.
+    before physical planning. `uuid` is minted with the logical node and
+    carried forward, so it exists at both ends of the join.
 
-    One entry per Scan NODE, so two scans of the same relation (the legs of a
+    One entry per NODE, so two scans of the same relation (the legs of a
     self-UNION) keep their own entries — each is a separate node, and each is
     what EXPLAIN draws.
     """
-    return {
-        node.uuid: _scan_bytes(node, plan.plan_context)
-        for node in iter_scan_nodes(plan, shared_ctes)
-    }
+    return {node.uuid: (read, billed) for node, read, billed in _meter_nodes(plan, shared_ctes)}
 
 
-def measure_data_processed(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> int:
-    """Dense logical bytes this plan will read — the DATA_PROCESSED_BYTES meter.
+def measure_data_processed(
+    plan: LogicalPlan,
+    shared_ctes: Optional[dict] = None,
+    statement_type: Optional[str] = None,
+) -> tuple:
+    """`(read_bytes, billed_bytes)` for one planned statement.
 
     Call on the FINAL optimized logical plan: manifest pruning, projection
     pushdown and predicate pushdown all change the answer, and all of them run
@@ -245,10 +319,46 @@ def measure_data_processed(plan: LogicalPlan, shared_ctes: Optional[dict] = None
     (`PlanContext.statistics`), so this walk is effectively free when the
     optimizer has already costed the same scans.
 
-    Summed over every Scan node `iter_scan_nodes` yields, NOT over
-    `data_processed_by_scan`'s dict — two Scan nodes can legitimately share
-    one `identity` (e.g. each leg of `UNION ALL SELECT ... FROM t UNION ALL
-    SELECT ... FROM t` reads the same relation twice and must be billed
-    twice), and a dict keyed by identity collapses that pair into one entry.
+    Summed over every node the walk yields, NOT over a dict keyed by node — two
+    Scan nodes can legitimately read the same relation (each leg of a
+    self-UNION) and must be billed twice.
     """
-    return int(sum(_scan_bytes(node, plan.plan_context) for node in iter_scan_nodes(plan, shared_ctes)))
+    read = 0
+    billed = 0
+    for _, node_read, node_billed in _meter_nodes(plan, shared_ctes):
+        read += node_read
+        billed += node_billed
+    if is_unbilled_statement(statement_type) or _is_explain(plan):
+        return int(read), 0
+    return int(read), int(max(MINIMUM_BILLED_BYTES, billed))
+
+
+def record_data_processed(
+    telemetry,
+    plan: LogicalPlan,
+    shared_ctes: Optional[dict] = None,
+    statement_type: Optional[str] = None,
+) -> None:
+    """Record one planned statement's meter readings on `telemetry`.
+
+    The planner calls this once per statement, on the final logical plan. Kept
+    here rather than in the (compiled) planner so a change to what is billed is
+    a change to this file alone.
+
+    `billing_bytes` and `read_bytes` are INCREASED, not assigned: a
+    semicolon-separated batch plans each statement through here and the session
+    emits one DATA_PROCESSED_BYTES event for the batch. The per-node maps and
+    the relation list describe the plan, and follow the existing conventions
+    (per-node maps are the last statement's; relations are unioned).
+    """
+    read, billed = measure_data_processed(plan, shared_ctes, statement_type)
+    telemetry.increase("read_bytes", read)
+    telemetry.increase("billing_bytes", billed)
+
+    by_node = data_processed_by_scan(plan, shared_ctes)
+    unbilled = is_unbilled_statement(statement_type) or _is_explain(plan)
+    telemetry._reading["read_bytes_by_scan"] = {uuid: r for uuid, (r, _) in by_node.items()}
+    telemetry._reading["billing_bytes_by_scan"] = {
+        uuid: (0 if unbilled else b) for uuid, (_, b) in by_node.items()
+    }
+    telemetry.add_relations(plan_relations(plan, shared_ctes))

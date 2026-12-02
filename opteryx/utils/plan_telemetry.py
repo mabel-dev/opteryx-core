@@ -671,7 +671,7 @@ def collect_plan_telemetry(plan: PhysicalPlan) -> dict:
             # is unset (a scan is a source: records_in/bytes_in are 0, so they take
             # the scanned rows/bytes) — then drop the deprecated names.
             #   rows_read       → records_in   (unless parquet_rows_before_filter says better)
-            #   bytes_processed → bytes_in     (unless billing_bytes_by_scan says better)
+            #   bytes_processed → bytes_in     (unless read_bytes_by_scan says better)
             #   files_read      → blobs_read
             #
             # A scan node's "in" side is a SOURCE — it has no upstream — so
@@ -685,8 +685,8 @@ def collect_plan_telemetry(plan: PhysicalPlan) -> dict:
             #   records_in ← parquet_rows_before_filter (rows of the row groups
             #     the scan actually read, pre reader-side-filter — run time for
             #     the native parquet scans; 0/absent when nothing was read)
-            #   bytes_in   ← billing_bytes_by_scan[node.uuid] (the SAME
-            #     dense-logical bytes the DATA_PROCESSED_BYTES meter bills for
+            #   bytes_in   ← read_bytes_by_scan[node.uuid] (the SAME
+            #     dense-logical bytes the DATA_PROCESSED_BYTES meter measures for
             #     this scan, plan-time — not the generic rows*columns*8
             #     estimate every other operator's bytes_in/out use)
             _pre_filter_rows = node_stat.get("parquet_rows_before_filter")
@@ -696,12 +696,21 @@ def collect_plan_telemetry(plan: PhysicalPlan) -> dict:
                 if not node_stat.get("records_in"):
                     node_stat["records_in"] = node_stat["rows_read"]
                 node_stat.pop("rows_read", None)
+            # bytes_in is what the scan READ; billed_bytes beside it is what it is
+            # CHARGED (read bytes with the per-dataset minimum applied - see
+            # planner/data_processed.py). Both from the same plan-time walk.
+            _read_bytes_by_scan = node.telemetry._reading.get("read_bytes_by_scan")
+            _scan_read_bytes = (
+                _read_bytes_by_scan.get(node.uuid) if _read_bytes_by_scan else None
+            )
+            if _scan_read_bytes is not None:
+                node_stat["bytes_in"] = _scan_read_bytes
             _billing_bytes_by_scan = node.telemetry._reading.get("billing_bytes_by_scan")
-            _scan_billing_bytes = (
+            _scan_billed_bytes = (
                 _billing_bytes_by_scan.get(node.uuid) if _billing_bytes_by_scan else None
             )
-            if _scan_billing_bytes is not None:
-                node_stat["bytes_in"] = _scan_billing_bytes
+            if _scan_billed_bytes is not None:
+                node_stat["billed_bytes"] = _scan_billed_bytes
             if "bytes_processed" in node_stat:
                 if not node_stat.get("bytes_in"):
                     node_stat["bytes_in"] = node_stat["bytes_processed"]

@@ -134,9 +134,9 @@ def test_bytes_and_relations_never_disagree(sql):
     has no way to tell which half is wrong.
     """
     telemetry = _run(sql)
-    assert bool(telemetry.relations) == bool(telemetry.billing_bytes), (
+    assert bool(telemetry.relations) == bool(telemetry.read_bytes), (
         f"relations={sorted(telemetry.relations)} but "
-        f"billing_bytes={telemetry.billing_bytes} for: {sql}"
+        f"read_bytes={telemetry.read_bytes} for: {sql}"
     )
 
 

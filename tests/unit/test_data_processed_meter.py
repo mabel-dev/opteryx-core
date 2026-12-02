@@ -25,6 +25,7 @@ import pytest
 import opteryx
 from opteryx.compiled.structures.memory_pool import flush_chunk_cache
 from opteryx.managers.billing import BillingEventType
+from opteryx.planner.data_processed import MINIMUM_BILLED_BYTES
 
 
 def _run(sql: str):
@@ -47,7 +48,7 @@ def test_meter_is_not_the_compressed_fetch_volume():
     flush_chunk_cache()
     telemetry = _run("SELECT * FROM testdata.astronauts")
 
-    logical = telemetry.billing_bytes
+    logical = telemetry.read_bytes
     fetched = telemetry._reading.get("io_bytes_fetched", 0)
 
     assert fetched > 0, "no IO measured — the scan did not read the file"
@@ -68,13 +69,13 @@ def test_meter_is_dense_for_a_fixed_width_column():
     session = opteryx.session()
     for _ in session.execute_to_morsels("SELECT id FROM $planets"):
         pass
-    assert session._telemetry.billing_bytes == 9 * 1
+    assert session._telemetry.read_bytes == 9 * 1
 
 
 def test_projection_narrows_the_meter():
     """Only the columns the query REFERENCES are billed."""
-    wide = _run("SELECT * FROM testdata.astronauts").billing_bytes
-    narrow = _run("SELECT name FROM testdata.astronauts").billing_bytes
+    wide = _run("SELECT * FROM testdata.astronauts").read_bytes
+    narrow = _run("SELECT name FROM testdata.astronauts").read_bytes
 
     assert 0 < narrow < wide
 
@@ -85,18 +86,18 @@ def test_a_predicate_does_not_reduce_the_meter():
     predicate selectivity on the way up the plan, which is exactly why the
     meter reads `scan_base_statistics` rather than `node.statistics`.
     """
-    unfiltered = _run("SELECT id FROM $planets").billing_bytes
-    filtered = _run("SELECT id FROM $planets WHERE id > 6").billing_bytes
+    unfiltered = _run("SELECT id FROM $planets").read_bytes
+    filtered = _run("SELECT id FROM $planets WHERE id > 6").read_bytes
 
     assert filtered == unfiltered
 
 
 def test_a_filter_only_column_is_billed():
     """A column read solely to evaluate a predicate still enters the system."""
-    projection_only = _run("SELECT id FROM $planets").billing_bytes
+    projection_only = _run("SELECT id FROM $planets").read_bytes
     plus_predicate = _run(
         "SELECT id FROM $planets WHERE mean_temperature > 0"
-    ).billing_bytes
+    ).read_bytes
 
     assert plus_predicate > projection_only
 
@@ -110,11 +111,11 @@ def test_a_zero_projection_scan_bills_its_predicate_column_only():
     column in the schema was costed. A filtered `COUNT(*)` billed exactly what
     `SELECT *` billed, for a read of one column.
     """
-    whole = _run("SELECT * FROM testdata.astronauts").billing_bytes
-    one_column = _run("SELECT name FROM testdata.astronauts").billing_bytes
+    whole = _run("SELECT * FROM testdata.astronauts").read_bytes
+    one_column = _run("SELECT name FROM testdata.astronauts").read_bytes
     count_star = _run(
         "SELECT COUNT(*) FROM testdata.astronauts WHERE name = 'x'"
-    ).billing_bytes
+    ).read_bytes
 
     assert count_star == one_column, (
         f"filtered COUNT(*) billed {count_star:,}; the one column its predicate "
@@ -123,15 +124,114 @@ def test_a_zero_projection_scan_bills_its_predicate_column_only():
 
 
 def test_explain_bills_nothing():
-    """EXPLAIN plans the query and describes it. Nothing is read."""
-    assert _run("EXPLAIN SELECT * FROM testdata.astronauts").billing_bytes == 0
+    """EXPLAIN plans the query and describes it. Nothing is read or billed."""
+    telemetry = _run("EXPLAIN SELECT * FROM testdata.astronauts")
+    assert telemetry.read_bytes == 0
+    assert telemetry.billing_bytes == 0
 
 
-def test_one_row_bills_nothing():
+def test_one_row_reads_nothing_and_bills_the_minimum():
     """`$one_row` is the planner's stand-in for a statement with no FROM, and
-    for a statistics-only answer. It is not a relation the user named."""
-    assert _run("SELECT 1").billing_bytes == 0
-    assert _run("SELECT COUNT(*) FROM testdata.astronauts").billing_bytes == 0
+    for a statistics-only answer. Nothing is read to produce it — but it is a
+    dataset the plan scans, so it bills the per-dataset minimum."""
+    for sql in ("SELECT 1", "SELECT COUNT(*) FROM testdata.astronauts"):
+        telemetry = _run(sql)
+        assert telemetry.read_bytes == 0, sql
+        assert telemetry.billing_bytes == MINIMUM_BILLED_BYTES, sql
+
+
+def test_a_small_scan_bills_the_minimum():
+    """Under the minimum, a dataset bills the minimum; read_bytes stays honest."""
+    telemetry = _run("SELECT id FROM $planets")
+    assert telemetry.read_bytes == 9
+    assert telemetry.billing_bytes == MINIMUM_BILLED_BYTES
+
+
+def test_the_minimum_is_per_dataset_not_per_query():
+    """Each scan bills at least the minimum, so a join of two small datasets
+    bills two minimums — and so does a self-UNION, which reads twice."""
+    joined = _run("SELECT * FROM testdata.astronauts CROSS JOIN $planets")
+    assert joined.billing_bytes == 2 * MINIMUM_BILLED_BYTES
+    union = _run("SELECT id FROM $planets UNION ALL SELECT id FROM $planets")
+    assert union.billing_bytes == 2 * MINIMUM_BILLED_BYTES
+
+
+def test_a_generator_bills_the_minimum():
+    """GENERATE_SERIES / VALUES / FAKE read nothing from storage, but they are
+    work the platform runs, so each bills the minimum."""
+    telemetry = _run("SELECT * FROM GENERATE_SERIES(1, 10)")
+    assert telemetry.read_bytes == 0
+    assert telemetry.billing_bytes == MINIMUM_BILLED_BYTES
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SHOW COLUMNS FROM $planets", "SHOW VARIABLES", "SHOW FUNCTIONS"],
+)
+def test_show_bills_nothing(sql):
+    """SHOW reports; it bills zero even where it scans (SHOW COLUMNS reads the
+    relation it describes, SHOW VARIABLES scans `$variables`)."""
+    assert _run(sql).billing_bytes == 0
+
+
+def test_a_batch_bills_each_statement():
+    """The minimum applies per statement; a batch bills the sum."""
+    assert _run("SELECT 1; SELECT 2").billing_bytes == 2 * MINIMUM_BILLED_BYTES
+
+
+def test_a_large_scan_bills_what_it_reads():
+    """Above the minimum, billed and read are the same number."""
+    import opteryx.planner.data_processed as data_processed
+
+    original = data_processed.MINIMUM_BILLED_BYTES
+    data_processed.MINIMUM_BILLED_BYTES = 1
+    try:
+        telemetry = _run("SELECT * FROM testdata.astronauts")
+    finally:
+        data_processed.MINIMUM_BILLED_BYTES = original
+    assert telemetry.billing_bytes == telemetry.read_bytes > 0
+
+
+@pytest.mark.parametrize(
+    "statement_type, billed",
+    [
+        ("Query", MINIMUM_BILLED_BYTES),
+        ("Analyze", MINIMUM_BILLED_BYTES),
+        ("CreateView", MINIMUM_BILLED_BYTES),
+        ("GrantAccess", MINIMUM_BILLED_BYTES),
+        ("Explain", 0),
+        ("Set", 0),
+        ("ShowColumns", 0),
+        ("ShowGrantsOn", 0),
+    ],
+)
+def test_statement_type_decides_whether_a_statement_bills(statement_type, billed):
+    """DDL bills at least the minimum even with no scan in its plan; EXPLAIN,
+    SHOW and SET bill nothing. Exercised on a scan-free plan so only the
+    statement floor is in play."""
+    from opteryx.planner.data_processed import measure_data_processed
+
+    captured = {}
+    import opteryx.planner.data_processed as data_processed
+
+    original = data_processed.record_data_processed
+
+    def capture(telemetry, plan, shared_ctes=None, statement_type=None):
+        captured["plan"] = plan
+        return original(telemetry, plan, shared_ctes, statement_type)
+
+    data_processed.record_data_processed = capture
+    try:
+        # ANALYZE plans to a lone Analyze node (no scan) before it is refused
+        # for this storage backend - the plan is what is needed here.
+        try:
+            _run("ANALYZE TABLE $planets")
+        except Exception:
+            pass
+    finally:
+        data_processed.record_data_processed = original
+
+    assert measure_data_processed(captured["plan"], None, statement_type) == (0, billed)
 
 
 def test_a_shared_cte_is_billed_once():
@@ -143,11 +243,11 @@ def test_a_shared_cte_is_billed_once():
     # The body's projection is narrowed to the column the outer query and the
     # join key actually need, so the comparison scan is that same one column —
     # NOT `SELECT name, year`, which the body no longer reads.
-    direct = _run("SELECT name FROM testdata.astronauts").billing_bytes
+    direct = _run("SELECT name FROM testdata.astronauts").read_bytes
     shared = _run(
         "WITH c AS (SELECT name, year FROM testdata.astronauts) "
         "SELECT a.name FROM c a INNER JOIN c b ON a.name = b.name"
-    ).billing_bytes
+    ).read_bytes
 
     assert shared == direct, (
         f"shared CTE billed {shared:,}, one scan of the same columns is "
@@ -163,11 +263,11 @@ def test_each_leg_of_a_union_is_billed():
     each UNION leg, so each leg reads (and is billed for) only the column it
     selects. The meter reports what the engine reads.
     """
-    one_column = _run("SELECT name FROM testdata.astronauts").billing_bytes
+    one_column = _run("SELECT name FROM testdata.astronauts").read_bytes
     two_legs = _run(
         "SELECT name FROM testdata.astronauts "
         "UNION ALL SELECT name FROM testdata.astronauts"
-    ).billing_bytes
+    ).read_bytes
 
     assert two_legs == 2 * one_column
 
@@ -198,7 +298,8 @@ def test_billing_event_is_emitted_without_draining_the_result(monkeypatch):
         if e["billing_event"] == BillingEventType.DATA_PROCESSED_BYTES
     ]
     assert len(processed) == 1, "expected exactly one DATA_PROCESSED_BYTES event"
-    assert processed[0]["event_details"]["billing_bytes"] > 0
+    assert processed[0]["event_details"]["billing_bytes"] >= MINIMUM_BILLED_BYTES
+    assert 0 < processed[0]["event_details"]["read_bytes"] < MINIMUM_BILLED_BYTES
 
 
 @pytest.mark.parametrize("origin", [None, "trigger", "task"])

@@ -723,32 +723,20 @@ def query_planner(
         # `increase`, not assign: a semicolon-separated batch plans each statement
         # through here and bills the sum, matching the one DATA_PROCESSED_BYTES event
         # per execute() call that the session emits.
-        from opteryx.planner.data_processed import data_processed_by_scan
-        from opteryx.planner.data_processed import measure_data_processed
-        from opteryx.planner.data_processed import plan_relations
+        #
+        # Two readings: `read_bytes` (what entered the system) and `billing_bytes`
+        # (what is charged - read bytes with the per-dataset minimum applied, zero
+        # for EXPLAIN/SHOW/SET). Both, the per-scan breakdowns plan telemetry reads,
+        # and the relation list come from ONE walk in data_processed.py, which is
+        # where the billing rule lives so changing it needs no planner rebuild.
+        from opteryx.planner.data_processed import record_data_processed
 
-        telemetry.increase(
-            "billing_bytes",
-            measure_data_processed(optimized_plan, plan_context.shared_ctes),
+        record_data_processed(
+            telemetry,
+            optimized_plan,
+            plan_context.shared_ctes,
+            statement_type=next(iter(_ast), None) if isinstance(_ast, dict) else None,
         )
-        # Per-scan breakdown of that same figure, keyed by the `uuid` the physical
-        # planner carries from the logical node onto the compiled scan node —
-        # plan telemetry (plan_telemetry.py) reads this so a TABLE SCAN's reported
-        # bytes are the SAME number the bill was computed from, not a second,
-        # disagreeing estimate. One entry per Scan node, so a self-UNION's two legs
-        # are two entries, matching the two scan nodes in the physical plan and the
-        # two `billing_bytes` above counts.
-        telemetry._reading["billing_bytes_by_scan"] = data_processed_by_scan(
-            optimized_plan, plan_context.shared_ctes
-        )
-        # The relations that figure was measured over, recorded from the SAME plan
-        # and the same scan walk. Downstream this is what attributes a query to the
-        # things it read; nothing else records it, and re-deriving it from the SQL
-        # text later would need the binder and could disagree with the number
-        # billed here. Unioned, not assigned, for the same reason `billing_bytes`
-        # is increased: a semicolon-separated batch plans each statement through
-        # here and the session emits one event for the batch.
-        telemetry.add_relations(plan_relations(optimized_plan, plan_context.shared_ctes))
 
         # Default: build traditional physical plan
         # before we write the new optimizer and execution engine, convert to a V1 plan
@@ -866,13 +854,9 @@ def execute_logical_plan(
     # answering without setting the meter is exactly how "what is reported
     # differs based on what is answering". Externally-supplied plans carry no
     # shared CTEs (a CTE only exists in SQL text).
-    from opteryx.planner.data_processed import data_processed_by_scan
-    from opteryx.planner.data_processed import measure_data_processed
-    from opteryx.planner.data_processed import plan_relations
+    from opteryx.planner.data_processed import record_data_processed
 
-    telemetry.increase("billing_bytes", measure_data_processed(optimized_plan))
-    telemetry._reading["billing_bytes_by_scan"] = data_processed_by_scan(optimized_plan)
-    telemetry.add_relations(plan_relations(optimized_plan))
+    record_data_processed(telemetry, optimized_plan)
 
     # Default: build physical plan
     start = time.monotonic_ns()

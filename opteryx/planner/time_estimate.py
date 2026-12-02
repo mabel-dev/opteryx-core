@@ -137,7 +137,9 @@ def record_time_estimate(telemetry, sql: str) -> None:
     readings = telemetry._reading
     features = plan_features(
         time_planning_s=readings["time_planning"] / 1e9,
-        billing_bytes=readings["billing_bytes"],
+        # READ bytes, not billed: the model was trained on what the plan reads,
+        # and the per-dataset billing minimum says nothing about execution time.
+        billing_bytes=readings["read_bytes"],
         estimated_row_counts=readings.get("estimated_row_counts"),
         join_estimates=readings.get("join_estimates"),
         sql=sql,
