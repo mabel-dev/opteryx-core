@@ -12,6 +12,7 @@ cdef extern from "simd_env.h":
     void opteryx_check_simd_env_or_abort()
     int opteryx_cpu_supports_avx2()
     int opteryx_cpu_supports_neon()
+    int opteryx_cpu_features(const char** out, int cap)
 
 def check_env_or_abort():
     """Call into the native shim which will abort the process if
@@ -28,9 +29,9 @@ def cpu_supports_neon() -> bool:
 
 
 def cpu_architecture() -> list:
-    architecture = []
-    if cpu_supports_avx2():
-        architecture.append("AVX2")
-    if cpu_supports_neon():
-        architecture.append("NEON")
-    return architecture
+    """ISA extensions of the machine we are running on, e.g. NEON, SVE2, SVE_VL128, AVX2."""
+    cdef const char* names[32]
+    cdef int n = opteryx_cpu_features(names, 32)
+    if n > 32:
+        raise RuntimeError(f"CPU probe reported {n} features; cpu_architecture holds 32")
+    return [names[i].decode("ascii") for i in range(n)]
