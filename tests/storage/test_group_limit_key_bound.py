@@ -122,6 +122,18 @@ def test_integer_window_within_confines_the_search():
     assert _integer_window(units, 2, within=(100, 209))[:2] == (100, 109)
 
 
+def test_integer_window_anchor_holds_the_extreme_keys():
+    # the cheapest window is the middle one, but ORDER BY needs the K extreme keys
+    units = _units((0, 9, 0), (100, 109, 0), (101, 108, 0), (900, 909, 0))
+    assert _integer_window(units, 4)[:2] == (100, 109)
+    # witnesses 0 9 100 101 108 109 900 909
+    assert _integer_window(units, 4, anchor="low")[:2] == (0, 101)
+    assert _integer_window(units, 4, anchor="high")[:2] == (108, 909)
+    # a proven floor only qualifies when its unit sits at the anchored end
+    units = _units((0, 9, 0), (100, 199, 5), (500, 599, 0))
+    assert _integer_window(units, 5, anchor="low")[:2] == (0, 500)
+
+
 def test_string_bound_bumps_the_truncated_prefix():
     bounds = _str_bounds((b"a", b"z"), (b"b", b"z"), (b"c", b"z"), (b"d", b"z"))
     # K=2: witnesses a, b -> T = inc("b") = "c"; files with min <= "c": a, b, c
@@ -185,7 +197,8 @@ def _rows(session, sql):
 
 def _fired(sql):
     session = opteryx.session()
-    text = "".join(str(m) for m in session.execute_to_morsels("EXPLAIN " + sql))
+    # every row, not str(morsel): the printed table collapses rows past its height
+    text = str(_rows(session, "EXPLAIN " + sql))
     return "group-limit key bound" in text
 
 
@@ -230,11 +243,86 @@ def test_does_not_fire_when_no_file_could_be_dropped(dataset):
         "SELECT id, COUNT(*) AS c FROM {d} GROUP BY id HAVING COUNT(*) > 1 LIMIT 10",
         "SELECT id, COUNT(*) AS c FROM {d} GROUP BY id ORDER BY c DESC LIMIT 10",
         "SELECT id, COUNT(*) FROM {d} GROUP BY id",
-        "SELECT DISTINCT id FROM {d} LIMIT 10",
+        "SELECT DISTINCT id FROM {d}",
+        "SELECT DISTINCT id, payload FROM {d} ORDER BY payload LIMIT 10",
+        # a string's stored max may be truncated: DESC has no witnesses
+        "SELECT DISTINCT name FROM {d} ORDER BY name DESC LIMIT 10",
     ],
 )
 def test_abandons_shapes_that_remove_rows_or_groups(dataset, shape):
     assert not _fired(shape.format(d=dataset))
+
+
+# --------------------------------------------------------------------------
+# DISTINCT and ORDER BY k: the bound is anchored at the sorted end
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "SELECT DISTINCT {k} FROM {d} ORDER BY {k} LIMIT {n}",
+        "SELECT DISTINCT {k} FROM {d} ORDER BY {k} DESC LIMIT {n}",
+        "SELECT DISTINCT ON ({k}) {k} FROM {d} ORDER BY {k} LIMIT {n}",
+        "SELECT {k}, COUNT(*) AS c FROM {d} GROUP BY {k} ORDER BY {k} LIMIT {n}",
+        "SELECT {k}, COUNT(*) AS c FROM {d} GROUP BY {k} ORDER BY {k} DESC LIMIT {n}",
+        "SELECT {k}, COUNT(*) AS c FROM {d} GROUP BY {k} ORDER BY {k} LIMIT {n} OFFSET 5",
+    ],
+)
+@pytest.mark.parametrize("key", ["id", "name"])
+@pytest.mark.parametrize("limit", [1, 10])
+def test_ordered_answer_matches_unbounded(dataset, shape, key, limit):
+    if key == "name" and "DESC" in shape:
+        pytest.skip("strings are ASC only")
+    sql = shape.format(k=key, d=dataset, n=limit)
+    k = limit + (5 if "OFFSET" in shape else 0)
+    # string witnesses are file mins only: K of them, from fewer than every file
+    assert _fired(sql) == (key == "id" or k < FILES)
+    session = opteryx.session()
+    got = _rows(session, sql)
+    original = config.features.disable_group_limit_key_bound
+    try:
+        config.features.disable_group_limit_key_bound = True
+        truth = _rows(session, sql)
+    finally:
+        config.features.disable_group_limit_key_bound = original
+    assert got == truth and len(got) == limit
+
+
+def test_distinct_without_order_returns_real_distinct_rows(dataset):
+    sql = f"SELECT DISTINCT id FROM {dataset} LIMIT 10"
+    assert _fired(sql)
+    session = opteryx.session()
+    got = [r["id"] for r in _rows(session, sql)]
+    assert len(got) == len(set(got)) == 10
+    assert set(got) <= set(_full_counts(session, dataset, "id"))
+
+
+@pytest.fixture(scope="module")
+def nullable_dataset():
+    ds_dir = Path("testdata") / "group_limit_key_bound_nulls"
+    if ds_dir.exists():
+        shutil.rmtree(ds_dir)
+    ds_dir.mkdir(parents=True)
+    session = opteryx.session()
+    for i in range(4):
+        sql = (
+            f"SELECT CASE WHEN g = 0 THEN NULL ELSE ({i} * 1000) + g END AS id "
+            f"FROM GENERATE_SERIES(0, {KEYS_PER_FILE - 1}) AS g"
+        )
+        morsel = Morsel.combine(list(session.execute_to_morsels(sql)))
+        (ds_dir / f"part-{i}.parquet").write_bytes(write_parquet(morsel))
+    name = "testdata.group_limit_key_bound_nulls"
+    list(session.execute_to_morsels(f"ANALYZE TABLE {name}"))
+    yield name
+    shutil.rmtree(ds_dir, ignore_errors=True)
+
+
+def test_nulls_first_with_nulls_present_abandons(nullable_dataset):
+    # the NULL group sorts into the answer, and a key bound would drop it
+    assert not _fired(f"SELECT DISTINCT id FROM {nullable_dataset} ORDER BY id NULLS FIRST LIMIT 3")
+    # NULLs last: the NULL group is not in the top 3, the bound is sound
+    assert _fired(f"SELECT DISTINCT id FROM {nullable_dataset} ORDER BY id NULLS LAST LIMIT 3")
 
 
 # --------------------------------------------------------------------------

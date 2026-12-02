@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 
 static bool env_bool(const char* name) {
     const char* v = std::getenv(name);
@@ -45,7 +46,7 @@ struct FeatureList {
 
 // Vector-length token ("SVE_VL128", "RVV_VL256"). VL is a power of two in
 // [128, 65536] bits by the SVE and V specs; anything else is a probe bug.
-const char* vl_token(const char* prefix, unsigned bits) {
+[[maybe_unused]] const char* vl_token(const char* prefix, unsigned bits) {
     static const unsigned widths[] = {128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536};
     static const char* sve[] = {"SVE_VL128", "SVE_VL256", "SVE_VL512", "SVE_VL1024", "SVE_VL2048"};
     static const char* rvv[] = {"RVV_VL128", "RVV_VL256", "RVV_VL512", "RVV_VL1024", "RVV_VL2048",
@@ -257,6 +258,24 @@ void collect(FeatureList& out) {
 #endif
 
 void opteryx_check_simd_env_or_abort() {
+#if defined(OPTERYX_SVE2_VL128_BUILD)
+    // Built with -msve-vector-bits=128: SVE2 missing is SIGILL, any other VL is wrong answers.
+    FeatureList list;
+    collect(list);
+    bool sve2 = false, vl128 = false;
+    for (int i = 0; i < list.count; ++i) {
+        sve2  = sve2  || std::strcmp(list.names[i], "SVE2") == 0;
+        vl128 = vl128 || std::strcmp(list.names[i], "SVE_VL128") == 0;
+    }
+    if (!(sve2 && vl128)) {
+        std::fprintf(stderr,
+            "This opteryx_core wheel is the Artifact Registry fleet build: it requires "
+            "SVE2 with 128-bit vectors (e.g. Google Axion / Neoverse N2/N3). This CPU reports:");
+        for (int i = 0; i < list.count; ++i) std::fprintf(stderr, " %s", list.names[i]);
+        std::fprintf(stderr, "\nInstall the PyPI opteryx_core wheel on this machine instead.\n");
+        std::abort();
+    }
+#endif
     if (env_bool("OPTERYX_FAIL_IF_NOT_AVX2")) {
 #if defined(__x86_64__) || defined(_M_X64)
         const bool has_avx2 = x86().avx2;

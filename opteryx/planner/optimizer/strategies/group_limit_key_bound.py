@@ -4,7 +4,7 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
 """
-Optimization Rule - Key Bound for GROUP BY ... LIMIT (no ORDER BY)
+Optimization Rule - Key Bound for GROUP BY / DISTINCT ... [ORDER BY k] LIMIT
 
 Type: Heuristic (a PROOF from manifest min/max; an estimated count never qualifies)
 Goal: Read only the files that can hold the groups a LIMIT will return
@@ -36,6 +36,19 @@ distinct values holds K keys within [min, max], so T may be that file's max
 (the smaller proof wins; an estimated count never qualifies). The filter keeps EVERY row of each surviving key, so each group's
 aggregates are complete - this is a choice of groups, never a partial count.
 
+DISTINCT. A DISTINCT is a GROUP BY with no aggregates: >= K distinct values of one
+DISTINCT column are >= K distinct rows, so the same proof holds for any bare column
+it dedups on (its ON keys, else every column of the SELECT list below it).
+
+ORDER BY. When the first ORDER BY key is a bare grouping/DISTINCT key k, the K rows
+returned are no longer a choice: they are the K smallest (ASC) or largest (DESC)
+k. The window is then ANCHORED at that end of the key space - [global min, T] or
+[T, global max] - so it holds the K extreme keys, and since the filter keeps every
+row of every key in it, the top K (ties and later sort keys included) are inside.
+Strings take ASC only (a stored max may be truncated, so it is not a witness). If
+NULLs sort first the NULL group belongs in the answer but `k <= T` drops it, so the
+manifest must prove the key has no NULLs.
+
 Row groups. For an integer key on a reader that serves them
 (`supports_row_group_key_bounds`), the same proof is re-run with every surviving
 file's ROW GROUPS as the witnesses and the T it yields replaces the file-level T when
@@ -53,10 +66,12 @@ largest inc(p). Over-capturing is fine; the rule needs "at least K", never
 "exactly K".
 
 Abandoned - quickly, and silently (no behaviour changes) - unless ALL hold:
-- Limit -> Project* -> AggregateAndGroup -> Project* -> Scan, nothing else between;
-  a Filter, Join, Sort, Distinct or HAVING anywhere in that chain removes rows or
-  groups and voids "at least K exist".
+- Limit -> Project* -> [Order -> Project*] -> AggregateAndGroup | Distinct ->
+  Project* -> Scan, nothing else between; a Filter, Join, HAVING or a second
+  Distinct anywhere in that chain removes rows or groups and voids "at least K
+  exist".
 - The aggregate has plain GROUP BY keys (no grouping sets).
+- With an Order, its first key is a bare grouping/DISTINCT key.
 - The Scan has no predicate, limit or top-N spec, and its manifest is
   authoritative, has no deletes, and bounds the key for EVERY file with values.
 - The key is an INTEGER or string column (floats: NaN; temporals: unit encodings
@@ -64,8 +79,8 @@ Abandoned - quickly, and silently (no behaviour changes) - unless ALL hold:
 - At least K distinct provable witnesses exist, and the bound really prunes a
   file or a row group.
 
-NULL keys are irrelevant here: no ordering means the NULL group is simply not one
-of the groups chosen, and `k <= T` excludes it.
+With no ORDER BY, or NULLs sorting last, NULL keys are irrelevant: the NULL group
+is simply not one of the groups chosen, and the filter excludes it.
 """
 
 from bisect import bisect_left
@@ -108,7 +123,7 @@ def _increment(prefix: bytes):
 _FINALISTS = 16
 
 
-def _integer_window(units, k, within=None):
+def _integer_window(units, k, within=None, anchor=None):
     """The best proven window ``[lower, upper]`` of an integer key, or None.
 
     `units` are ``(lo, hi, proven_distinct, file)`` - a file or a row group, with the
@@ -124,7 +139,8 @@ def _integer_window(units, k, within=None):
     the K files a plain ``<= T`` reads. A unit is touched when its [lo, hi] overlaps
     the window. `within` ``(lower, upper)`` confines the search to a sub-window of an
     earlier answer (None = unbounded), which is what keeps the units seen a complete
-    account of what the window touches.
+    account of what the window touches. `anchor` "low"/"high" keeps only windows
+    starting at the smallest / ending at the largest key (ORDER BY ASC / DESC).
 
     Returns ``(lower, upper, kept_units, kept_files)``."""
     witnesses = sorted({v for lo, hi, _p, _f in units for v in (lo, hi)})
@@ -133,6 +149,10 @@ def _integer_window(units, k, within=None):
     if within is not None:
         floor, ceiling = within
         candidates = {(a, b) for a, b in candidates if a >= floor and b <= ceiling}
+    if anchor == "low":
+        candidates = {(a, b) for a, b in candidates if a == witnesses[0]}
+    elif anchor == "high":
+        candidates = {(a, b) for a, b in candidates if b == witnesses[-1]}
     if not candidates:
         return None
     los = sorted(lo for lo, _hi, _p, _f in units)
@@ -222,13 +242,13 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
             units.extend((lo, hi, proven, row) for lo, hi, proven in groups)
         return units
 
-    def _integer_candidate(self, scan, manifest, name, physical, bounds, k):
+    def _integer_candidate(self, scan, manifest, name, physical, bounds, k, anchor):
         """(lower, upper, description, kept_files) for an integer key, or None.
-        `lower` is None when no file or row group sits wholly below it, so no filter
-        is needed."""
+        `lower` / `upper` is None when no file or row group sits wholly beyond it, so
+        no filter is needed on that side."""
         floors = manifest.file_distinct_floors(name)
         units = [(lo[1], hi[1], 0 if floors is None else floors[row], row) for row, (lo, hi) in enumerate(bounds)]
-        found = _integer_window(units, k)
+        found = _integer_window(units, k, anchor=anchor)
         window = None if found is None else found[:2]
         text = None if found is None else f"{found[3]} of {len(bounds)} files"
         if physical != DrakenType.UINT64:
@@ -236,7 +256,7 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
             # row groups are the witnesses
             row_groups = self._row_group_units(scan, manifest, name, bounds, floors, window)
             if row_groups is not None:
-                refined = _integer_window(row_groups, k, within=window)
+                refined = _integer_window(row_groups, k, within=window, anchor=anchor)
                 if refined is not None and refined[:2] != window:
                     found, units = refined, row_groups
                     text = f"{refined[3]} of {len(bounds)} files, {refined[2]} of {len(row_groups)} row groups"
@@ -250,7 +270,7 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
         pruning_above = any(lo > upper for lo, _hi, _p, _f in units) or any(lo[1] > upper for lo, _hi in bounds)
         if not pruning_below and not pruning_above:
             return None
-        return (lower if pruning_below else None), upper, text, kept_files
+        return (lower if pruning_below else None), (upper if pruning_above else None), text, kept_files
 
     def visit(self, node: PlanStep, context: OptimizerContext) -> OptimizerContext:
         if node.node_type != LogicalPlanStepType.Limit:
@@ -262,10 +282,36 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
 
         plan = context.optimized_plan
         agg_nid, agg = self._skip_projects(plan, self._producer(plan, context.node_id))
-        if agg is None or agg.node_type != LogicalPlanStepType.AggregateAndGroup:
+        order = None
+        if agg is not None and agg.node_type == LogicalPlanStepType.Order:
+            order = agg
+            agg_nid, agg = self._skip_projects(plan, self._producer(plan, agg_nid))
+        if agg is None:
             return context
-        if agg.having_condition is not None or agg.grouping_sets is not None or not agg.groups:
+        if agg.node_type == LogicalPlanStepType.AggregateAndGroup:
+            if agg.having_condition is not None or agg.grouping_sets is not None or not agg.groups:
+                return context
+            keys = agg.groups
+        elif agg.node_type == LogicalPlanStepType.Distinct:
+            if agg.on:
+                keys = agg.on
+            else:
+                # no ON: it dedups on every column of the SELECT list directly below
+                below = plan[self._producer(plan, agg_nid)]
+                if below is None or below.node_type != LogicalPlanStepType.Project:
+                    return context
+                keys = below.columns
+        else:
             return context
+
+        anchor = None
+        if order is not None:
+            first, ascending, nulls_first = order.order_by[0]
+            if first.node_type != NodeType.IDENTIFIER or first.schema_column is None:
+                return context
+            identity = first.schema_column.identity
+            keys = [key for key in keys if key.schema_column is not None and key.schema_column.identity == identity]
+            anchor = "low" if ascending else "high"
 
         scan_nid, scan = self._skip_projects(plan, self._producer(plan, agg_nid))
         if scan is None or scan.node_type != LogicalPlanStepType.Scan:
@@ -278,7 +324,7 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
 
         scan_identities = {c.identity for c in scan.schema.columns}
         best = None  # (kept files, key, lower, upper, description)
-        for key in agg.groups:
+        for key in keys:
             if key.node_type != NodeType.IDENTIFIER or key.schema_column is None:
                 continue
             if key.schema_column.identity not in scan_identities:
@@ -286,14 +332,18 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
             column_type = key.schema_column.column_type
             category = column_type.category
             name = key.schema_column.name
+            # NULLs first: the NULL group is in the answer and the filter would drop it
+            if order is not None and nulls_first and manifest.get_total_null_count(name) != 0:
+                continue
             bounds = manifest.file_value_bounds(name)
             if bounds is None:
                 continue
             if category == LogicalCategory.INTEGER:
                 if any(lo[0] != "int" or hi[0] != "int" for lo, hi in bounds):
                     continue
-                found = self._integer_candidate(scan, manifest, name, column_type.physical, bounds, k)
-            elif category in _STRING_CATEGORIES:
+                found = self._integer_candidate(scan, manifest, name, column_type.physical, bounds, k, anchor)
+            elif category in _STRING_CATEGORIES and anchor != "high":
+                # _string_bound's `<= T` from the K smallest mins IS the low anchor
                 strings = _string_bound(bounds, k)
                 if strings is None or strings[1] >= len(bounds):
                     continue
@@ -327,7 +377,7 @@ class GroupLimitKeyBoundStrategy(OptimizationStrategy):
             )
             plan.insert_node_after(filter_node, scan_nid)
         self.telemetry.increase("optimization_group_limit_key_bound")
-        window = f"<= {upper}" if lower is None else f"in [{lower}, {upper}]"
+        window = f"<= {upper}" if lower is None else f">= {lower}" if upper is None else f"in [{lower}, {upper}]"
         self.record_decision(
             "group-limit key bound",
             f"{key.schema_column.name} {window} keeps {kept_text} for {k} group(s)",

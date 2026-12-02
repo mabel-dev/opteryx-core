@@ -257,6 +257,11 @@ class build_ext(build_ext_orig):
                 # C++-runtime hiding below. Dedupe, preserving order.
                 _existing = list(getattr(ext, "extra_link_args", []))
                 ext.extra_link_args = _existing + [a for a in LD_EXTRA if a not in _existing]
+            # Every extension, every platform: many macOS extensions carry no
+            # extra_link_args, and an instrumented object linked without the
+            # profile runtime fails to import.
+            if OPTERYX_ENABLE_COVERAGE and not is_win():
+                ext.extra_link_args = list(ext.extra_link_args or []) + ["-fprofile-instr-generate"]
             super().build_extension(ext)
         finally:
             _build_temp_local.value = prev
@@ -272,6 +277,9 @@ C_FLAGS = ["-O3", "-std=c11"]  # C11 required for xxhash _Alignas support
 OPTERYX_ENABLE_LTO = os.environ.get("OPTERYX_ENABLE_LTO", "0").lower() in ("1", "true", "yes")
 OPTERYX_ENABLE_PGO = os.environ.get("OPTERYX_ENABLE_PGO", "0").lower() in ("1", "true", "yes")
 OPTERYX_PGO_PHASE = os.environ.get("OPTERYX_PGO_PHASE", "generate").lower()  # 'generate' or 'use'
+# The Artifact Registry (GAR) aarch64 wheel targets the n4a fleet (Axion / Neoverse N3,
+# SVE2 at 128 bits); the PyPI aarch64 wheel stays at the armv8-a+crc+aes floor.
+OPTERYX_TARGET_SVE2 = os.environ.get("OPTERYX_TARGET_SVE2", "0").lower() in ("1", "true", "yes")
 INCLUDE_DEBUG_SYMBOLS_IN_COMPILED_CODE = (
     os.environ.get("INCLUDE_DEBUG_SYMBOLS_IN_COMPILED_CODE", "NO").upper() == "YES"
 )
@@ -409,13 +417,24 @@ if OPTERYX_ENABLE_TSAN and not OPTERYX_ENABLE_ASAN and not is_win():
     C_FLAGS.extend(_tsan_flags)
     LD_EXTRA.append("-fsanitize=thread")
 
+# Source-based coverage (opt-in, dev only, clang only). Instruments every region
+# with a counter, so an instrumented tree runs ~1.5-3x slower: never time it,
+# never enabled for wheels. Driven by `make native-coverage`, which rebuilds
+# normally afterwards. Link flag is added per extension in build_extension.
+OPTERYX_ENABLE_COVERAGE = os.environ.get("OPTERYX_ENABLE_COVERAGE", "0").lower() in ("1", "true", "yes")
+if OPTERYX_ENABLE_COVERAGE and not is_win():
+    _coverage_flags = ["-fprofile-instr-generate", "-fcoverage-mapping"]
+    CPP_FLAGS.extend(_coverage_flags)
+    C_FLAGS.extend(_coverage_flags)
+
 # MSVC LTO linker flag when requested
 if is_win() and OPTERYX_ENABLE_LTO:
     # '/LTCG' enables link-time code generation on MSVC
     LD_EXTRA.append("/LTCG")
 
 if (not INCLUDE_DEBUG_SYMBOLS_IN_COMPILED_CODE and not is_win()
-        and not OPTERYX_ENABLE_ASAN and not OPTERYX_ENABLE_TSAN):
+        and not OPTERYX_ENABLE_ASAN and not OPTERYX_ENABLE_TSAN
+        and not OPTERYX_ENABLE_COVERAGE):
     # Strip at LINK time. extra_compile_args never reaches the linker, so a `-s`
     # on CPP_FLAGS/C_FLAGS is inert — the manylinux wheel shipped ~85% DWARF
     # (`-g` arrives for free via CPython's sysconfig CFLAGS). Stripping here
@@ -442,8 +461,20 @@ elif arch == "aarch64" and not is_mac():
     # (src/cpp/gcs_grpc/crc32c.hpp); CRC32 is mandatory from ARMv8.1 and present
     # on every ARMv8.0 core that also has AES. Apple clang's default target
     # already includes both.
-    CPP_FLAGS.extend(["-march=armv8-a+crc+aes", "-mtune=generic"])
-    C_FLAGS.extend(["-march=armv8-a+crc+aes", "-mtune=generic"])
+    #
+    # OPTERYX_TARGET_SVE2 swaps the floor for the fleet target. armv9-a implies
+    # SVE2, LSE atomics (inlined, not -moutline-atomics calls) and CRC; +aes keeps
+    # PMULL, which -mcpu=neoverse-n2 alone would drop (GCC's N2 entry has no
+    # crypto). N2, not N3: the ubuntu-24.04-arm CI runners are Cobalt 100 (N2) and
+    # must run the wheel's tests natively. -msve-vector-bits=128 makes SVE code
+    # correct ONLY at VL=128, so simd_probe refuses any other CPU at import.
+    _arm_target = (
+        ["-march=armv9-a+aes", "-mtune=neoverse-n2", "-msve-vector-bits=128"]
+        if OPTERYX_TARGET_SVE2
+        else ["-march=armv8-a+crc+aes", "-mtune=generic"]
+    )
+    CPP_FLAGS.extend(_arm_target)
+    C_FLAGS.extend(_arm_target)
 elif arch == "arm" and not is_mac():
     # 32-bit ARM needs explicit NEON; AArch64 already guarantees it.
     CPP_FLAGS.append("-mfpu=neon")
@@ -462,6 +493,20 @@ WARNING_FLAGS = [
 ]
 CPP_FLAGS.extend(WARNING_FLAGS)
 C_FLAGS.extend(WARNING_FLAGS)
+
+if OPTERYX_TARGET_SVE2 and not (arch == "aarch64" and is_linux()):
+    raise RuntimeError(
+        f"OPTERYX_TARGET_SVE2 is only valid for Linux aarch64 builds (this build: {arch}, {platform.system()})"
+    )
+
+# opteryx.compiled.simd_probe holds the import-time ISA guard, so an SVE2 build compiles
+# it at the floor: on a CPU without SVE2 the guard must print why, not die of SIGILL.
+PROBE_CPP_FLAGS = (
+    [f for f in CPP_FLAGS if f not in _arm_target]
+    + ["-march=armv8-a+crc+aes", "-mtune=generic", "-DOPTERYX_SVE2_VL128_BUILD"]
+    if OPTERYX_TARGET_SVE2
+    else CPP_FLAGS
+)
 
 # Include directories
 include_dirs = [

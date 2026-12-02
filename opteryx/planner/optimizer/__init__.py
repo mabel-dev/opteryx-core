@@ -292,7 +292,7 @@ class OptimizerVisitor:
             # sees the WHERE filters through the cross joins (inner joins are opaque to it).
             ExplicitJoinChainLoweringStrategy(telemetry),
             JoinPlanningStrategy(telemetry),  # Cost-based DPccp; no-op when flag off
-            # `GROUP BY k LIMIT n` with no ORDER BY: derive `k <= T` from manifest min/max so
+            # `GROUP BY k` / `DISTINCT k` [ORDER BY k] LIMIT n: derive a key bound from manifest min/max so
             # the pushdown below turns it into file/row-group pruning. Before pushdown, and
             # quick to abandon - see its docstring.
             GroupLimitKeyBoundStrategy(telemetry),

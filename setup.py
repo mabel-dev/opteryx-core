@@ -24,6 +24,7 @@ from build_common import (
     ESTIMATOR_FP_FLAGS,
     FREE_THREADED_BUILD,
     LD_EXTRA,
+    PROBE_CPP_FLAGS,
     WARNING_FLAGS,
     arch,
     build_ext,
@@ -740,7 +741,7 @@ extensions = [
         ],
         include_dirs=include_dirs,
         language="c++",
-        extra_compile_args=CPP_FLAGS,
+        extra_compile_args=PROBE_CPP_FLAGS,
         extra_link_args=LD_EXTRA,
     ),
     Extension(

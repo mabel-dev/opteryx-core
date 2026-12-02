@@ -73,6 +73,14 @@ if _env_path.exists():
         pass
 
 
+# Refuse a CPU this wheel's ISA target can't run (the GAR aarch64 wheel is SVE2 at
+# 128 bits) before any engine code executes. shortcut: opteryx.compiled/__init__.py
+# loads thread_pool first, so SVE code in its static init would SIGILL ahead of this
+# message; move simd_probe out of opteryx.compiled if that ever happens.
+from opteryx.compiled.simd_probe import check_env_or_abort
+
+check_env_or_abort()
+
 # opteryx_core, rugo and libskene each bundle draken to the same path, so the
 # last install wins. Verify the winner is the draken this build was compiled
 # against BEFORE importing anything that resolves draken_* symbols — otherwise

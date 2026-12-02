@@ -81,6 +81,68 @@ def test_probe_reports_machine():
     check_env_or_abort()
 
 
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+
+GUARD_DRIVER = """
+#include "simd_env.h"
+int main() { opteryx_check_simd_env_or_abort(); return 0; }
+"""
+
+
+def test_sve2_build_guard(tmp_path):
+    """An OPTERYX_TARGET_SVE2 build's guard admits only SVE2 at VL=128 and aborts, saying why, elsewhere."""
+    import shutil
+
+    import pytest
+
+    from opteryx.compiled.simd_probe import cpu_architecture
+
+    if shutil.which("clang++") is None:
+        pytest.skip("clang++ not available")
+    driver = tmp_path / "guard.cpp"
+    driver.write_text(GUARD_DRIVER)
+    exe = tmp_path / "guard"
+    simd = os.path.join(REPO_ROOT, "draken", "simd")
+    build = subprocess.run(
+        ["clang++", "-std=c++20", "-O1", "-DOPTERYX_SVE2_VL128_BUILD", f"-I{simd}",
+         str(driver), os.path.join(simd, "simd_env.cpp"), "-o", str(exe)],
+        capture_output=True, text=True,
+    )
+    assert build.returncode == 0, build.stderr
+
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    caps = cpu_architecture()
+    if "SVE2" in caps and "SVE_VL128" in caps:
+        assert run.returncode == 0, run.stderr
+    else:
+        assert run.returncode != 0, run.stderr
+        assert "requires SVE2 with 128-bit vectors" in run.stderr, run.stderr
+        assert "Install the PyPI opteryx_core wheel" in run.stderr, run.stderr
+
+
+def test_sve2_switch_only_on_linux_aarch64():
+    """OPTERYX_TARGET_SVE2 is refused at build configuration anywhere but Linux aarch64."""
+    env = dict(os.environ, OPTERYX_TARGET_SVE2="1")
+    out = subprocess.run(
+        [sys.executable, "-c", "import build_common as b; print(' '.join(b.PROBE_CPP_FLAGS)); print(' '.join(b.CPP_FLAGS))"],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+    )
+    if platform.system() == "Linux" and platform.machine().lower() in ("aarch64", "arm64"):
+        assert out.returncode == 0, out.stderr
+        probe, engine = out.stdout.splitlines()
+        assert "-msve-vector-bits=128" in engine and "-march=armv9-a+aes" in engine, engine
+        assert "-DOPTERYX_SVE2_VL128_BUILD" in probe and "-march=armv9-a+aes" not in probe, probe
+    else:
+        assert out.returncode != 0, out.stdout
+        assert "OPTERYX_TARGET_SVE2 is only valid for Linux aarch64 builds" in out.stderr, out.stderr
+
+
 if __name__ == "__main__":
+    import tempfile
+    from pathlib import Path
+
     test_probe_reports_machine()
+    with tempfile.TemporaryDirectory() as d:
+        test_sve2_build_guard(Path(d))
+    test_sve2_switch_only_on_linux_aarch64()
     print("✅ okay")
