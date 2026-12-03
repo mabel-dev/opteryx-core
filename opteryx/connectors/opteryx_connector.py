@@ -4264,9 +4264,9 @@ class _DataFileWriterHandle:
 
     @property
     def location(self) -> Optional[str]:
-        """The dataset location the catalog put this file under, or None from a
-        catalog that does not report one."""
-        return getattr(self._inner, "location", None)
+        """The dataset location the catalog put this file under (None when the
+        catalog's writer has none to report)."""
+        return self._inner.location
 
     @property
     def uncompressed_size_in_bytes(self) -> int:

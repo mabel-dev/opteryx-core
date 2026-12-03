@@ -9,8 +9,8 @@ on:
       # it too; tag-prefix triggers make the two release decisions independent.
       - 'opteryx-*'   # full wheel set → Artifact Registry + PyPI
       - 'all-*'       # opteryx-* + rugo together
-      - 'ci-*'        # CI / dry-run builds
-      - 'gar-*'       # SaaS-only: linux cp314 x86_64 + aarch64 → Artifact Registry, NOT PyPI
+      - 'ci-*'        # dry run: the full opteryx-* build + every gate, published NOWHERE
+      - 'gar-*'       # SaaS-only: linux cp314 x86_64 + aarch64 (SVE2) → Artifact Registry, NOT PyPI
 
 env:
   # The SaaS (worker, flight, jobs, odata) installs opteryx-core from here, never from PyPI.
@@ -20,11 +20,19 @@ env:
 
 jobs:
   # ── Channel. The tag prefix decides what is built and where it goes:
-  #   pypi (opteryx-*, all-*, ci-*) — the full matrix + sdist to PyPI; the two cp314 linux
-  #                                   wheels also to Artifact Registry.
+  #   pypi (opteryx-*, all-*, ci-*) — the full matrix + sdist to PyPI; cp314 linux x86_64 and
+  #                                   the SVE2 aarch64 build also to Artifact Registry.
   #   gar  (gar-*)                  — only what production runs: cp314 on x86_64 (odata on
-  #                                   Cloud Run) and aarch64 (the n4a fleet), Artifact Registry only.
+  #                                   Cloud Run) and SVE2 aarch64 (the n4a fleet), Artifact Registry only.
   # PyPI releases are deliberately rarer than SaaS releases; PyPI version numbers have gaps.
+  # `publish` is false only for ci-*: it builds and gates exactly as opteryx-* does, then
+  # `upload` stops after verifying the staged set — no registry is authenticated to.
+  #
+  # `isa` (ruled 2026-12-02): every aarch64 wheel that goes to Artifact Registry is the
+  # OPTERYX_TARGET_SVE2 build (Axion / Neoverse N3, SVE2 at VL128) — a compile-time
+  # target, refused at import on any other CPU. PyPI keeps the `base` aarch64 wheel. On
+  # the pypi channel both are built: same filename, different bytes, so they travel in
+  # differently named artifacts (`dist-*` vs `gar-sve2-*`) and are never staged together.
   #
   # aarch64 ships **3.14 only** in both channels; x86_64 keeps 3.11-3.14 on PyPI.
   # Each wheel is ~35 MB and the PyPI project storage quota was exhausted
@@ -37,18 +45,23 @@ jobs:
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
       linux: ${{ steps.plan.outputs.linux }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - id: plan
         run: |
           set -euo pipefail
           case "${GITHUB_REF_NAME}" in
+            ci-*) echo 'publish=false' >> "$GITHUB_OUTPUT" ;;
+            *)    echo 'publish=true' >> "$GITHUB_OUTPUT" ;;
+          esac
+          case "${GITHUB_REF_NAME}" in
             gar-*)
               echo 'channel=gar' >> "$GITHUB_OUTPUT"
-              echo 'linux=[{"arch":"x86_64","pybuild":"3.14"},{"arch":"aarch64","pybuild":"3.14"}]' >> "$GITHUB_OUTPUT"
+              echo 'linux=[{"arch":"x86_64","pybuild":"3.14","isa":"base"},{"arch":"aarch64","pybuild":"3.14","isa":"sve2"}]' >> "$GITHUB_OUTPUT"
               ;;
             opteryx-*|all-*|ci-*)
               echo 'channel=pypi' >> "$GITHUB_OUTPUT"
-              echo 'linux=[{"arch":"x86_64","pybuild":"3.11"},{"arch":"x86_64","pybuild":"3.12"},{"arch":"x86_64","pybuild":"3.13"},{"arch":"x86_64","pybuild":"3.14"},{"arch":"aarch64","pybuild":"3.14"}]' >> "$GITHUB_OUTPUT"
+              echo 'linux=[{"arch":"x86_64","pybuild":"3.11","isa":"base"},{"arch":"x86_64","pybuild":"3.12","isa":"base"},{"arch":"x86_64","pybuild":"3.13","isa":"base"},{"arch":"x86_64","pybuild":"3.14","isa":"base"},{"arch":"aarch64","pybuild":"3.14","isa":"base"},{"arch":"aarch64","pybuild":"3.14","isa":"sve2"}]' >> "$GITHUB_OUTPUT"
               ;;
             *)
               echo "ERROR: tag '${GITHUB_REF_NAME}' has no release channel" >&2
@@ -82,7 +95,7 @@ jobs:
   #
   #   compile ──→ test-python (q, rt, dt, st in parallel) ─┐
   #                                                        │
-  #   build-manylinux (×8) ────────────────────────────────┼─→ upload → PyPI
+  #   build-manylinux (×8) ──→ test-gar-sve2 (q, rt, dt, slt) ┼─→ upload → GAR, PyPI
   #   build-macos ─────────────────────────────────────────┘
   #
   # `compile` builds the tree once and publishes it; all four suites consume
@@ -308,7 +321,7 @@ jobs:
       max-parallel: 8
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.linux) }}
-    name: linux ${{ matrix.arch }} py${{ matrix.pybuild }}
+    name: linux ${{ matrix.arch }} py${{ matrix.pybuild }} ${{ matrix.isa }}
     # aarch64 builds on a NATIVE ARM runner, no QEMU: emulating a manylinux
     # Rust + C++ + LTO build costs hours and risks the job time limit.
     # release-rugo.yaml builds aarch64 on ubuntu-24.04-arm natively too.
@@ -392,6 +405,7 @@ jobs:
             -e PYTHON_VERSION=${{ matrix.pybuild }} \
             -e OPTERYX_ENABLE_LTO=1 \
             -e OPTERYX_ENABLE_PGO=0 \
+            -e OPTERYX_TARGET_SVE2=${{ matrix.isa == 'sve2' && '1' || '0' }} \
             -e OPTERYX_VENDOR_CURL=1 \
             -v `pwd`:/io \
             --workdir /io \
@@ -488,6 +502,39 @@ jobs:
           # production down) still gates hard. Setting this to 0 is the goal.
           OPTERYX_ALLOW_KNOWN_GRPC_ABORT: "1"
 
+      # Proves OPTERYX_TARGET_SVE2 reached the compiler, both ways: the sve2 wheel must
+      # carry SVE instructions and the base (PyPI) wheel none — base SVE would SIGILL on
+      # Graviton2 / Ampere. Only opteryx's own extensions count: the libcrypto auditwheel
+      # bundles into opteryx_core.libs/ has runtime-dispatched SVE (1,221 in 0.10.5).
+      # On the sve2 leg the import gate above has already run simd_probe's guard on this
+      # Cobalt runner.
+      - name: Verify the wheel's ISA target (aarch64)
+        if: matrix.arch == 'aarch64'
+        run: |
+          set -euo pipefail
+          WHEELS=(io/dist/*manylinux_2_34_aarch64*.whl)
+          if [ "${#WHEELS[@]}" -ne 1 ] || [ ! -f "${WHEELS[0]}" ]; then
+            echo "ERROR: expected exactly one aarch64 wheel, found: ${WHEELS[*]}" >&2
+            exit 1
+          fi
+          X="$(mktemp -d)"
+          unzip -q "${WHEELS[0]}" -d "${X}/whl"
+          SVE=0
+          while IFS= read -r -d '' SO; do
+            objdump -d "${SO}" > "${X}/dis.txt"
+            N=$(awk -F'\t' 'NF>=3 && ($3" "$4) ~ /(^|[ ,{[])(z[0-9][0-9]?(\.[bhsdq])?|p[0-9][0-9]?(\.[bhsd]|\/[zm]))([] ,}]|$)/ {n++} END {print n+0}' "${X}/dis.txt")
+            SVE=$((SVE + N))
+          done < <(find "${X}/whl" -name '*.so' -not -path '*/opteryx_core.libs/*' -print0)
+          echo "${{ matrix.isa }} aarch64 wheel: ${SVE} SVE instructions in opteryx's own extensions"
+          if [ "${{ matrix.isa }}" = "sve2" ] && [ "${SVE}" -eq 0 ]; then
+            echo "ERROR: the OPTERYX_TARGET_SVE2 wheel carries no SVE code; the switch did not reach the compiler." >&2
+            exit 1
+          fi
+          if [ "${{ matrix.isa }}" = "base" ] && [ "${SVE}" -ne 0 ]; then
+            echo "ERROR: the baseline (PyPI) aarch64 wheel carries SVE code; it would SIGILL on CPUs without SVE." >&2
+            exit 1
+          fi
+
       - name: Archive Wheels
         uses: actions/upload-artifact@v6
         with:
@@ -495,7 +542,9 @@ jobs:
           # both x86_64 and aarch64 in one matrix, `dist-linux-3.14` alone is
           # ambiguous and the second job to upload it would fail (or clobber).
           # Every "Stage linux" step in the `upload` job matches this exactly.
-          name: dist-linux-${{ matrix.arch }}-${{ matrix.pybuild }}
+          # The sve2 wheel has the SAME filename as the base aarch64 wheel, so it is
+          # named outside `dist-*`: the PyPI staging glob can never pick it up.
+          name: ${{ matrix.isa == 'sve2' && 'gar-sve2' || 'dist' }}-linux-${{ matrix.arch }}-${{ matrix.pybuild }}
           # auditwheel emits ...-manylinux_2_34_<arch>.whl for PLAT=manylinux_2_34_<arch>
           # (a PEP 600 tag, with none of the legacy dual-tagging manylinux2014
           # carried), so this glob must track BOTH the matrix arch and PLAT — the
@@ -504,6 +553,98 @@ jobs:
           # `if-no-files-found: error` below is the backstop for that class.
           path: io/dist/*manylinux_2_34_${{ matrix.arch }}*.whl
           if-no-files-found: error
+
+  # The floor suites against the SVE2 wheel itself, on a native ARM runner. test-python
+  # runs on x86_64 only, and -msve-vector-bits=128 code exists in no other build, so
+  # without this the fleet wheel ships having only been imported. The ubuntu-24.04-arm
+  # runners are Azure Cobalt 100 (Neoverse N2, SVE2 at VL128): the wheel's guard must
+  # pass here, and a runner without SVE2/VL128 fails red at import — never skipped.
+  # The wheel is unzipped over the checkout (its .so + generated modules land at their
+  # package paths, auditwheel's opteryx_core.libs/ beside them) so the Makefile targets
+  # run unchanged. shortcut: q, rt, dt, slt only — st rebuilds skene from source (not
+  # the wheel) and wide/ft test widths and fork statements, not ISA; add them if an
+  # SVE2-only failure ever shows up there.
+  test-gar-sve2:
+    needs: build-manylinux
+    name: sve2 wheel — make ${{ matrix.target }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [q, rt, dt, slt]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      # MUST be the wheel's interpreter (cp314); the Makefile runs `python3.14` by name.
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+
+      # Same sqllogictest runner as test-python, but the cache key carries the arch:
+      # test-python's `sqllogictest-Linux-v1` holds an x86_64 binary.
+      - name: Install Rust toolchain (slt)
+        if: matrix.target == 'slt'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache sqllogictest build (slt)
+        if: matrix.target == 'slt'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/sqllogictest
+          key: sqllogictest-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build sqllogictest binary (slt)
+        if: matrix.target == 'slt'
+        run: |
+          if ! command -v sqllogictest &>/dev/null; then
+            cargo install sqllogictest-bin \
+              --git https://github.com/mabel-dev/sqllogictest \
+              --locked
+          fi
+
+      - name: Install requirements
+        run: |
+          python -m pip install --upgrade pip uv
+          python -m uv pip install --upgrade numpy
+          python -m uv pip install --upgrade -r $GITHUB_WORKSPACE/tests/requirements.txt
+          python -m uv pip install --upgrade -r $GITHUB_WORKSPACE/pyproject.toml
+
+      - name: Fetch the SVE2 wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: gar-sve2-linux-aarch64-3.14
+          path: ${{ runner.temp }}/gar-sve2
+
+      - name: Unpack the SVE2 wheel over the checkout
+        run: |
+          set -euo pipefail
+          WHEELS=("${RUNNER_TEMP}"/gar-sve2/*manylinux_2_34_aarch64*.whl)
+          if [ "${#WHEELS[@]}" -ne 1 ] || [ ! -f "${WHEELS[0]}" ]; then
+            echo "ERROR: expected exactly one SVE2 wheel, found: ${WHEELS[*]}" >&2
+            exit 1
+          fi
+          unzip -qo "${WHEELS[0]}" -d "${GITHUB_WORKSPACE}"
+
+      # Which CPU this runner is, so a guard failure below names the machine it met.
+      - name: Runner CPU
+        run: lscpu
+
+      # `import opteryx` runs simd_probe's guard first: it aborts unless SVE2 + SVE_VL128.
+      - name: Verify the SVE2 wheel imports
+        run: python -c "import draken, rugo, skene, opteryx; from opteryx.compiled.simd_probe import cpu_architecture; print(opteryx.__version__, cpu_architecture())"
+
+      - name: Verify opteryx_catalog is installed
+        run: |
+          python -c "import opteryx_catalog, importlib.metadata as m; print('opteryx-catalog', m.version('opteryx-catalog'))"
+
+      - name: make ${{ matrix.target }} (SVE2 wheel)
+        run: make ${{ matrix.target }}
 
   # PyPI channel only — nothing in the SaaS runs macOS. `upload` is the gate.
   build-macos:
@@ -561,7 +702,7 @@ jobs:
     # `!cancelled() && !failure()` instead of the implicit `success()` only
     # because build-macos is SKIPPED on the gar channel, and a skipped need
     # would otherwise skip this job. Any failed need still blocks it.
-    needs: [plan, test-python, build-manylinux, build-macos]
+    needs: [plan, test-python, build-manylinux, test-gar-sve2, build-macos]
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     permissions:
@@ -569,6 +710,7 @@ jobs:
       id-token: write   # Workload Identity Federation → Artifact Registry
     env:
       CHANNEL: ${{ needs.plan.outputs.channel }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
     steps:
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -596,6 +738,14 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # The SVE2 aarch64 wheel, kept OUT of dist/: it shares its filename with the base
+      # aarch64 wheel, and dist/ is what PyPI publishes.
+      - name: Stage the Artifact Registry SVE2 wheel
+        uses: actions/download-artifact@v7
+        with:
+          name: gar-sve2-linux-aarch64-3.14
+          path: gar
+
       # Last gate before any registry. If any leg silently produced nothing the
       # publish would still succeed and ship an incomplete set, which is only
       # discoverable by a user hitting a missing wheel. Assert the exact
@@ -604,6 +754,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "=== ${CHANNEL} channel, staged dist/ ===" && ls -1 dist/
+          echo "=== staged gar/ ===" && ls -1 gar/
 
           MISSING=0
           need() {
@@ -612,6 +763,11 @@ jobs:
               MISSING=1
             fi
           }
+          GAR_AARCH64=(gar/*cp314-cp314-*manylinux_2_34_aarch64*.whl)
+          if [ "$(ls -1 gar/ | wc -l)" -ne 1 ] || [ ! -f "${GAR_AARCH64[0]}" ]; then
+            echo "MISSING: exactly one SVE2 linux aarch64 cp314 wheel in gar/"
+            MISSING=1
+          fi
           if [ "${CHANNEL}" = "pypi" ]; then
             for PY in 311 312 313 314; do
               need "*cp${PY}-cp${PY}-*manylinux_2_34_x86_64*.whl" "linux x86_64 cp${PY} wheel"
@@ -621,9 +777,18 @@ jobs:
               need "*cp${PY}-cp${PY}-*macosx*arm64*.whl" "macos arm64 cp${PY} wheel"
             done
             need "*.tar.gz" "sdist"
+            # Same filename, different bytes — identical bytes mean one build reached both.
+            BASE_AARCH64="dist/$(basename "${GAR_AARCH64[0]}")"
+            if [ -f "${BASE_AARCH64}" ] && cmp -s "${BASE_AARCH64}" "${GAR_AARCH64[0]}"; then
+              echo "ERROR: the PyPI and Artifact Registry aarch64 wheels are byte-identical." >&2
+              MISSING=1
+            fi
           else
             need "*cp314-cp314-*manylinux_2_34_x86_64*.whl" "linux x86_64 cp314 wheel"
-            need "*cp314-cp314-*manylinux_2_34_aarch64*.whl" "linux aarch64 cp314 wheel"
+            if ls dist/*aarch64*.whl >/dev/null 2>&1; then
+              echo "ERROR: a base aarch64 wheel is staged on the gar channel; Artifact Registry takes only the SVE2 build." >&2
+              MISSING=1
+            fi
           fi
 
           if [ "${MISSING}" -ne 0 ]; then
@@ -632,7 +797,14 @@ jobs:
           fi
           echo "Complete ${CHANNEL} artifact set present."
 
+      # Visible, not silent: a ci-* run shows why nothing below ran.
+      - name: Dry run (ci-*) — publishing nothing
+        if: env.PUBLISH != 'true'
+        run: |
+          echo "ci-* tag ${GITHUB_REF_NAME}: full set built and verified; no registry is published to."
+
       - name: Authenticate to Google Cloud
+        if: env.PUBLISH == 'true'
         id: auth
         uses: google-github-actions/auth@v3
         with:
@@ -644,15 +816,17 @@ jobs:
       # touched. A version can be published once — promoting a gar-* build to
       # PyPI means a new version and an opteryx-* tag.
       # Only the two prod wheels go to Artifact Registry, on every channel; the
-      # rest of the pypi set (macOS, older x86_64, sdist) is PyPI-only.
+      # rest of the pypi set (macOS, older x86_64, base aarch64, sdist) is PyPI-only.
+      # aarch64 comes from gar/ (the SVE2 build), never from dist/.
       - name: Publish distribution 📦 to Artifact Registry
+        if: env.PUBLISH == 'true'
         env:
           TWINE_USERNAME: oauth2accesstoken
           TWINE_PASSWORD: ${{ steps.auth.outputs.access_token }}
-        run: python -m twine upload --non-interactive --repository-url "${GAR_REPOSITORY_URL}" dist/*cp314-cp314-*manylinux_2_34_x86_64*.whl dist/*cp314-cp314-*manylinux_2_34_aarch64*.whl
+        run: python -m twine upload --non-interactive --repository-url "${GAR_REPOSITORY_URL}" dist/*cp314-cp314-*manylinux_2_34_x86_64*.whl gar/*cp314-cp314-*manylinux_2_34_aarch64*.whl
 
       - name: Publish distribution 📦 to PyPI
-        if: env.CHANNEL == 'pypi'
+        if: env.CHANNEL == 'pypi' && env.PUBLISH == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}

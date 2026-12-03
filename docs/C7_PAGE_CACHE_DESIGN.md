@@ -1247,3 +1247,28 @@ rather than move the probation:MAIN split off 10:90 — keys cost no MAIN space.
 Built; `make q` and `make slt` pass. Not measured: the ClickBench shape cannot
 show it (the cache barely fills); prod telemetry `chunk_cache_remembered_hits`
 against `promotions` is the read.
+
+## 31. Scan admission at fill time, by capacity — RULED and BUILT 2026-12-03
+
+**Found (opteryx.app#594, fleet n4a, 14.5 GiB container → 4.7 GiB budget).** Warm repeats of
+`SELECT * FROM common_crawl_one_crawl WHERE url LIKE … LIMIT 50` (R4, ~8 GB fetched per run) and
+`SELECT * FROM pypi_large WHERE project = 'rugo'` (R5, 925 MB per run) got 0 cache hits, while
+narrow scans of the same tables (R2, R6) were served from the cache. Cause: the plan-time
+scan-resistant gate (`_chunk_cache_admission`) admitted a scan only when its `cache_fill_bytes`
+fit the cache's HEADROOM.
+- `cache_fill_bytes` was every projected chunk of every row group surviving min/max — before
+  remote bloom probes, page pruning, late materialisation and LIMIT. A `SELECT *` filter is the
+  whole table, far over the budget, so it was declined on every run whatever it really read.
+- Headroom is free space (limit − bytes held), not capacity: once the cache was full every scan
+  needing a fill was declined, so S3-FIFO eviction never ran and a long-lived process's cache
+  froze on whatever entered first (code reading; not observed on prod).
+
+**Ruled 2026-12-03:** admission moves to fill time, native, against capacity. Each scan's pipeline
+counts the bytes it has put in the cache (`ChunkCacheRequest::filled`); a fill is admitted while
+that total fits `draken_mem_cache_limit()` and evicts through S3-FIFO as ruled (§27); past it the
+scan stops filling (its later fills would only evict its own earlier chunks). A fill the cache
+refuses gives its claim back. A swap (§30) replaces an entry already admitted and is not counted.
+The plan-time estimate (`NativeScanPlan.cache_fill_bytes`), `_chunk_cache_admission`,
+`chunk_cache_headroom()` and the telemetry `chunk_cache_scans_declined` / `_declined_bytes` are
+deleted. Trade-off accepted: a scan bigger than the cache now fills up to the limit once, where
+the old gate (built for SF100 Q18's local images) filled nothing.

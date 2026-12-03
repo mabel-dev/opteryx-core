@@ -207,7 +207,29 @@ static void mem_charge_gives_way_and_balances() {
           (long long)(draken_mem_charged() - before));
 }
 
+// §31: a scan claims each fill against its own running total; claims are granted while
+// the total fits the cache's limit, a refused claim counts nothing, an unclaim gives back.
+// A FULL cache still grants a new scan's claims (capacity, not free space) — the inserts
+// then evict through S3-FIFO.
+static void scan_fill_cap_is_capacity_not_headroom() {
+    reset(10);   // limit = 1000 bytes
+    for (int i = 0; i < 10; ++i) insert(path_for("full", i), kCheapNs);
+    CHECK(draken_cc_stats().bytes == 10 * kChunk, "cache not full");
+    int64_t scan = 0;
+    for (int i = 0; i < 10; ++i)
+        CHECK(draken_cc_claim(&scan, kChunk) == 1, "claim %d refused within the limit (full cache)", i);
+    CHECK(scan == 10 * kChunk, "scan total %lld, want %lld", (long long)scan, (long long)(10 * kChunk));
+    CHECK(draken_cc_claim(&scan, 1) == 0, "a claim past the limit was granted");
+    CHECK(scan == 10 * kChunk, "a refused claim was counted: %lld", (long long)scan);
+    draken_cc_unclaim(&scan, kChunk);
+    CHECK(scan == 9 * kChunk, "unclaim did not give back: %lld", (long long)scan);
+    CHECK(draken_cc_claim(&scan, kChunk) == 1, "room given back was not claimable");
+    int64_t other = 0;   // each scan has its own total
+    CHECK(draken_cc_claim(&other, kChunk) == 1, "another scan's total blocked this one");
+}
+
 int main() {
+    scan_fill_cap_is_capacity_not_headroom();
     empty_cache_fills_completely();
     one_hit_chunks_leave_first_and_are_remembered();
     expensive_chunks_outlive_cheap_ones();

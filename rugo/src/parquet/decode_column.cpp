@@ -623,13 +623,13 @@ class ChunkPageSource {
       // A remote COMPRESSED chunk's miss fills its bytes as fetched (§30): one
       // copy, no image, whatever this decode goes on to skip. Bytes absent
       // between page-pruned runs cannot be copied.
-      if (req->whole && size > 0) {
+      if (req->whole && size > 0 && claim(static_cast<int64_t>(size))) {
         uint8_t* copy = draken_cc_fill_alloc(static_cast<int64_t>(size));
         std::memcpy(copy, data, size);
-        draken_cc_insert_compressed(req->path, req->path_len, req->chunk_offset, copy,
-                                    static_cast<int64_t>(size),
-                                    kRemoteFetchFixedNs + static_cast<int64_t>(size) *
-                                                              1000000000LL / kRemoteFetchBytesPerSec);
+        kept_ = draken_cc_insert_compressed(req->path, req->path_len, req->chunk_offset, copy,
+                                            static_cast<int64_t>(size),
+                                            kRemoteFetchFixedNs + static_cast<int64_t>(size) *
+                                                                      1000000000LL / kRemoteFetchBytesPerSec) != 0;
       }
       return;
     }
@@ -639,13 +639,15 @@ class ChunkPageSource {
       // DecodeColumnFromChunk). It is already an image: commit copies the
       // fetched bytes as they are. Its whole cost is the re-fetch; there is no
       // decompression. Bytes absent between page-pruned runs cannot be copied.
-      if (!req->whole || col->total_compressed_size <= 0) return;
+      if (!req->whole || col->total_compressed_size <= 0 || !claim(col->total_compressed_size)) return;
       verbatim_ = true;
       cost_ns_.store(kRemoteFetchFixedNs +
                          col->total_compressed_size * 1000000000LL / kRemoteFetchBytesPerSec,
                      std::memory_order_relaxed);
       return;
     }
+    // A swap replaces an entry already admitted: only a new chunk counts.
+    if (swap_from == nullptr && !claim(col->total_uncompressed_size)) return;
     cap_ = static_cast<size_t>(col->total_uncompressed_size);
     fill_ = draken_cc_fill_alloc(static_cast<int64_t>(cap_));
     // A remote chunk's refill also pays a re-fetch. Modelled, not measured
@@ -663,6 +665,8 @@ class ChunkPageSource {
       draken_cc_fill_discard(fill_);
       mark_incomplete();
     }
+    // A claim whose fill never entered the cache gives its bytes back.
+    if (claimed_ != 0 && !kept_) draken_cc_unclaim(req_->filled, claimed_);
   }
   ChunkPageSource(const ChunkPageSource&) = delete;
   ChunkPageSource& operator=(const ChunkPageSource&) = delete;
@@ -810,10 +814,10 @@ class ChunkPageSource {
                         static_cast<int32_t>(img_index.size() / 3),
                         cost_ns_.load(std::memory_order_relaxed));
     else
-      draken_cc_insert(req_->path, req_->path_len, req_->chunk_offset, image,
-                       static_cast<int64_t>(total), img_index.data(),
-                       static_cast<int32_t>(img_index.size() / 3),
-                       cost_ns_.load(std::memory_order_relaxed));
+      kept_ = draken_cc_insert(req_->path, req_->path_len, req_->chunk_offset, image,
+                               static_cast<int64_t>(total), img_index.data(),
+                               static_cast<int32_t>(img_index.size() / 3),
+                               cost_ns_.load(std::memory_order_relaxed)) != 0;
   }
 
  private:
@@ -842,10 +846,19 @@ class ChunkPageSource {
     uint8_t* image = draken_cc_fill_alloc(static_cast<int64_t>(size));
     std::memcpy(image, data_, size);
     // Ownership of the image passes to the cache whether it admits it or not.
-    draken_cc_insert(req_->path, req_->path_len, req_->chunk_offset, image,
-                     static_cast<int64_t>(size), img_index.data(),
-                     static_cast<int32_t>(img_index.size() / 3),
-                     cost_ns_.load(std::memory_order_relaxed));
+    kept_ = draken_cc_insert(req_->path, req_->path_len, req_->chunk_offset, image,
+                             static_cast<int64_t>(size), img_index.data(),
+                             static_cast<int32_t>(img_index.size() / 3),
+                             cost_ns_.load(std::memory_order_relaxed)) != 0;
+  }
+
+  // Count `bytes` against the scan's fill total (draken_cc_claim); false when the
+  // scan is past the cache's limit and stops filling.
+  bool claim(int64_t bytes) {
+    if (req_->filled == nullptr) return true;
+    if (draken_cc_claim(req_->filled, bytes) == 0) return false;
+    claimed_ = bytes;
+    return true;
   }
 
   const ChunkCacheRequest* req_;
@@ -853,6 +866,8 @@ class ChunkPageSource {
   bool predicated_ = false;
   const DrakenChunkEntry* swap_from_ = nullptr;
   bool verbatim_ = false;   // a remote UNCOMPRESSED chunk: commit copies data_ whole
+  int64_t claimed_ = 0;     // bytes counted against the scan's fill total (claim)
+  bool kept_ = false;       // the fill entered the cache: the claim stands
   uint8_t* fill_ = nullptr;
   size_t cap_ = 0;
   size_t used_ = 0;

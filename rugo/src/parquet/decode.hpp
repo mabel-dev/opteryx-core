@@ -437,6 +437,9 @@ struct ChunkCacheRequest {
   // A hit the IO planner already pinned (it skipped the GET, so `data` may hold
   // no bytes for this chunk). Borrowed: the planner owns the pin and releases it.
   const DrakenChunkEntry* pinned = nullptr;
+  // The scan's running total of bytes it has filled (one per pipeline), for the
+  // per-scan fill cap (draken_cc_claim). nullptr = uncapped.
+  int64_t* filled = nullptr;
 };
 
 void DecodeColumnFromChunk(DecodedColumn& out, const uint8_t* data, size_t size,

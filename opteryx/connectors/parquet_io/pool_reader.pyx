@@ -3740,7 +3740,6 @@ cdef class NativeScanPlan:
         self.row_groups_pruned_bloom = -1
         self.remote_bloom_bytes = 0
         self.remote_bloom_files_over_budget = 0
-        self.cache_fill_bytes = 0
         self.scan_identity = None
         self._closed = False
         self._drained = False
@@ -3764,12 +3763,6 @@ cdef class NativeScanPlan:
         time (WP-02). 0 when no predicates are pushed. `row_group_count +
         pruned_row_group_count` == every row group in the projected files."""
         return self.pruned_items
-
-    @property
-    def cache_fill_bytes(self):
-        """C7: chunk-cache bytes this scan would add by filling every chunk it can
-        fill (see the pxd). Admission compares it with the cache's headroom."""
-        return self.cache_fill_bytes
 
     @property
     def bloom_pruned_row_groups(self):
@@ -4256,8 +4249,7 @@ cpdef NativeScanPlan open_native_scan_plan(
     cdef dict remote_probes
     cdef _PrunePredicates prune_preds = _prepare_prune_predicates(predicates or [])
     # ONE pass per file builds the C++ work list and everything sized from it — the
-    # largest projected row group (pool sizing), the chunk-cache fill bytes, whether
-    # anything is remote, the remote items the fetch-block count needs: the path is
+    # largest projected row group (pool sizing), whether anything is remote, the remote items the fetch-block count needs: the path is
     # encoded once, the footer looked up once, the projected chunk indices resolved
     # once, and the per-row-group loop touches C++ data only. It used to emit a
     # Python (path, rg) tuple per row group and walk that list three more times,
@@ -4269,20 +4261,13 @@ cpdef NativeScanPlan open_native_scan_plan(
     # per row group per column built a Python bytes object for every chunk in the
     # footer: at 64k row groups over 105 columns that was ~166k allocations and
     # ~20 ms of the plan time of EVERY query (measured 2026-09-24).
-    #
-    # The cache-fill walk sums what a full chunk-cache fill of this scan would hold
-    # (NativeScanPlan.cache_fill_bytes): the decoder fills a chunk only when it is
-    # compressed or remote (decode_column.cpp DecodeColumnFromChunk). A local fill is
-    # an image, the chunk's total_uncompressed_size; a remote fill is the chunk as
-    # fetched, its total_compressed_size (ChunkPageSource, §30).
     cdef vector[string] proj_names
     for name in column_names:
         proj_names.push_back(name.encode('utf-8'))
     cdef vector[size_t] proj_idx
     cdef size_t pk
     cdef const RowGroupStats* rg0
-    cdef int64_t fill_bytes = 0
-    cdef bint fill_remote, scan_remote
+    cdef bint scan_remote
     cdef bint _remote_scan = False
     cdef list remote_work_items = []
     for path in paths:
@@ -4340,10 +4325,8 @@ cpdef NativeScanPlan open_native_scan_plan(
                 if remote_probes is None:
                     remote_probes = {}
                 remote_probes.setdefault(rg_b, []).append((b_off, b_len, b_needles))
-        # Per file: the two remote tests exactly as their consumers made them — the
-        # chunk-cache fill counts a non-local path, the scan's remote flag (and the
-        # fetch-block count) a gs:// / http(s):// one.
-        fill_remote = not _is_local_path(fetch_url)
+        # Per file: the scan's remote flag (and the fetch-block count) is a
+        # gs:// / http(s):// path.
         scan_remote = _any_remote_path((fetch_url,))
         proj_idx.clear()
         if fsp.row_groups.size() > 0:
@@ -4379,10 +4362,6 @@ cpdef NativeScanPlan open_native_scan_plan(
             for ci in proj_idx:
                 if rgp.columns[ci].total_uncompressed_size > 0:
                     rg_bytes += rgp.columns[ci].total_uncompressed_size
-                    if fill_remote:   # a remote miss fills the chunk as fetched (§30)
-                        fill_bytes += rgp.columns[ci].total_compressed_size
-                    elif rgp.columns[ci].codec != 0:
-                        fill_bytes += rgp.columns[ci].total_uncompressed_size
             if rg_bytes > max_rg_bytes:
                 max_rg_bytes = rg_bytes
             if scan_remote:
@@ -4395,7 +4374,6 @@ cpdef NativeScanPlan open_native_scan_plan(
     plan.n_items = <int>plan.work_items.size()
     if plan.n_items == 0:
         return plan
-    plan.cache_fill_bytes = fill_bytes
 
     # No in-flight override reaches this path (see the parameter list); the
     # window is auto = workers + 2, widened to cover the fetch pool when

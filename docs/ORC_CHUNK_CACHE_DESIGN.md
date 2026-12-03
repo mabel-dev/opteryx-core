@@ -135,10 +135,9 @@ sink that keeps rows copies them), which is a separate engine-wide question.
   admit)`. Stripe footers, the Metadata section and ROW_INDEX streams stay uncached.
 - Engine/plan: `OrcScanSpec.chunk_cache_admit`, `OrcScanPlan.set_chunk_cache_admit`, set by the
   compiler from `chunk_cache_admit` beside the parquet scans.
-- **Not as parquet:** the scan-resistant headroom check (`_chunk_cache_admission`) does not apply
-  to ORC scans — their fill size needs every file's stripe footers, which planning does not read.
-  An ORC scan larger than the cache's headroom fills (and evicts) as it goes. Not covered by the
-  design above; raised here.
+- **Not as parquet:** the per-scan fill cap (C7 §31: a parquet scan fills while its own fills fit
+  the cache's limit) is not wired into the ORC reader. An ORC scan larger than the cache fills (and
+  evicts) as it goes. Raised here.
 - Tests: tests/unit/connectors/test_orc_chunk_cache.py (repeat scan hits with the same answer
   for zstd/zlib/snappy/lz4; a seek reads from a cached stream and never fills; admit=false
   flushes and never fills; uncompressed never cached; cache off never looked up).

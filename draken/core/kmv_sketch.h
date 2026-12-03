@@ -139,10 +139,20 @@ class KmvSketch {
     // seen so far; the kept values are sorted, de-duplicated and cut to K each
     // time 2K have collected, and the survivors become the sketch in one copy.
     // Cost: one compare per value plus O(K log K) per compaction.
+    //
+    // A sketch that never fills (fewer than K distinct values) has no cut, so
+    // every repeat used to be kept and sorted: 1M rows of 200 distinct values
+    // compacted ~500 times. `recent`, a direct-mapped cache of kept hashes,
+    // drops a repeat before it is kept. It only filters: a collision evicts and
+    // the repeat is kept, and compaction's unique() still de-duplicates, so the
+    // sketch is unchanged. 0 is the empty-slot marker, so a 0 hash is always kept.
     void add_many(const uint64_t* hashes, std::size_t n) {
         std::vector<uint64_t> kept;
         kept.reserve(2u * K + smallest_.size());
         kept.insert(kept.end(), smallest_.begin(), smallest_.end());
+        constexpr std::size_t kRecentMask = 4u * K - 1u;
+        static_assert((K & (K - 1u)) == 0, "the recent-hash cache needs a power-of-two K");
+        std::vector<uint64_t> recent(kRecentMask + 1u, 0);
         bool full = smallest_.size() >= K;
         uint64_t cut = full ? threshold_ : 0;   // a hash >= cut cannot enter once full
         auto compact = [&]() {
@@ -154,6 +164,9 @@ class KmvSketch {
         for (std::size_t i = 0; i < n; ++i) {
             const uint64_t h = hashes[i];
             if (full && h >= cut) continue;
+            uint64_t& slot = recent[(h >> 32) & kRecentMask];
+            if (slot == h && h != 0) continue;
+            slot = h;
             kept.push_back(h);
             if (kept.size() >= 2u * K) compact();
         }

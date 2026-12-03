@@ -160,11 +160,11 @@ def _foreign_key(edge: _Element, vertex: _Element, end: str, context: BindingCon
 
 def _endpoint(edge: _Element, parsed: Dict, end: str, vertices: Dict, context: BindingContext):
     vertex_name = parsed["vertex"]["value"]
-    vertex = vertices.get(vertex_name)
+    vertex = vertices.get(vertex_name.lower())
     if vertex is None:
         raise _graph_error(
             f"`{edge.name}` {end} references `{vertex_name}`, which is not a vertex table of "
-            f"this graph (its vertex tables: {', '.join(f'`{v}`' for v in vertices)})."
+            f"this graph (its vertex tables: {', '.join(f'`{v.name}`' for v in vertices.values())})."
         )
     if parsed["key"] is None:
         key, references = _foreign_key(edge, vertex, end, context)
@@ -192,20 +192,21 @@ def visit_create_property_graph(self, node: PlanStep, context: BindingContext) -
     vertices = [_Element(parsed, context) for parsed in definition["vertex_tables"]]
     edges = [_Element(parsed, context) for parsed in definition["edge_tables"]]
 
+    # element names and labels are SQL names: they match whatever their case
     names, labels = set(), set()
     for element in (*vertices, *edges):
-        if element.name in names:
+        if element.name.lower() in names:
             raise _graph_error(
                 f"two element tables are both named `{element.name}`; give one a different **AS** name."
             )
-        names.add(element.name)
-        if element.label in labels:
+        names.add(element.name.lower())
+        if element.label.lower() in labels:
             raise _graph_error(
                 f"the label `{element.label}` is on more than one element table, which is not supported."
             )
-        labels.add(element.label)
+        labels.add(element.label.lower())
 
-    by_name = {vertex.name: vertex for vertex in vertices}
+    by_name = {vertex.name.lower(): vertex for vertex in vertices}
     for edge, parsed in zip(edges, definition["edge_tables"]):
         edge.endpoints = {
             "source": _endpoint(edge, parsed["source"], "SOURCE", by_name, context),

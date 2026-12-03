@@ -7868,20 +7868,6 @@ def compile_to_native(plan, pool=None):
             compiler.footer_fetch_ns, compiler.runtime_bounds_wired)
 
 
-def _chunk_cache_admission(fill_bytes, headroom):
-    """Which scans may fill the chunk cache (C7), in scan order: a scan is admitted
-    when its full fill (NativeScanPlan.cache_fill_bytes) fits in the headroom left
-    by the scans admitted before it. A declined scan still uses hits; it takes no
-    headroom, so a later smaller scan can still be admitted."""
-    admit = []
-    for size in fill_bytes:
-        fits = size <= headroom
-        if fits:
-            headroom -= size
-        admit.append(fits)
-    return admit
-
-
 def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=True,
                    measure_operator_cpu=False, *, cancel):
     """THE data executor: compile to the native pipeline graph and run it. Returns the
@@ -7925,8 +7911,6 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
     from opteryx.compiled.structures.memory_pool import flush_chunk_cache
     from opteryx.compiled.structures.memory_pool import chunk_cache_stats
     from opteryx.compiled.structures.memory_pool import slab_pool_stats
-    from opteryx.compiled.structures.memory_pool import chunk_cache_budget_bytes
-    from opteryx.compiled.structures.memory_pool import chunk_cache_headroom
     from opteryx.operators._operators import native_trace_drain
     from opteryx.operators._operators import native_trace_drain_file_symbols
     from opteryx.operators._operators import native_trace_host_info
@@ -8057,26 +8041,12 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
         )
         if not _chunk_cache_admit:
             flush_chunk_cache()
-        # Scan-resistant admission: a scan whose full fill would not fit in the
-        # cache's remaining headroom uses hits but does not fill — one pass over a
-        # table bigger than the cache would decompress every chunk into an image it
-        # can never reuse (SF100 Q18). Skipped when the cache is off: nothing fills.
-        _cc_scan_admit = [_chunk_cache_admit] * len(nplan.scan_plans)
-        if _chunk_cache_admit and chunk_cache_budget_bytes() > 0:
-            _cc_scan_admit = _chunk_cache_admission(
-                [_sp.cache_fill_bytes for _sp in nplan.scan_plans], chunk_cache_headroom()
-            )
-        _cc_scans_declined = 0
-        _cc_declined_bytes = 0
-        for _sp, _admit in zip(nplan.scan_plans, _cc_scan_admit):
-            if _chunk_cache_admit and not _admit:
-                _cc_scans_declined += 1
-                _cc_declined_bytes += _sp.cache_fill_bytes
-            _sp.set_chunk_cache_admit(_admit)
-        # ORC scans cache whole decompressed streams (docs/ORC_CHUNK_CACHE_DESIGN.md). Their
-        # fill size is not known at plan time (it needs every file's stripe footers), so the
-        # scan-resistant headroom check above does not apply to them: they admit unless
-        # `chunk_cache_admit` is off.
+        # Scan resistance is native, at fill time: a scan fills while the bytes it
+        # has put in the cache fit the cache's limit (decode_column.cpp claim).
+        for _sp in nplan.scan_plans:
+            _sp.set_chunk_cache_admit(_chunk_cache_admit)
+        # ORC scans cache whole decompressed streams (docs/ORC_CHUNK_CACHE_DESIGN.md); they
+        # admit unless `chunk_cache_admit` is off, with no per-scan fill cap.
         for _op in nplan.orc_scan_plans:
             _op.set_chunk_cache_admit(_chunk_cache_admit)
         # Process memory account: the peak is per query from here.
@@ -8294,10 +8264,6 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
                            "remembered_hits", "compressed_bytes", "compressed_hits", "swaps",
                            "limit", "compress_rate_max", "pressure_samples"):
                     telemetry._reading[f"chunk_cache_{_k}"] = _cc[_k]
-                # This query's admission decision: scans kept from filling because
-                # their fill would not fit the cache's headroom, and what they held back.
-                telemetry._reading["chunk_cache_scans_declined"] = _cc_scans_declined
-                telemetry._reading["chunk_cache_declined_bytes"] = _cc_declined_bytes
                 # Slab pool (draken/core/slab_pool.h), process-lifetime counters as of
                 # this query's end: what is faulted (charged), how much of it idles in
                 # the free runs, and the fault / give-back traffic so far.

@@ -194,6 +194,13 @@ def test_show_create_of_a_missing_graph(session):
 # --- validation at CREATE ---------------------------------------------------------
 
 
+def test_an_endpoint_finds_its_vertex_table_whatever_its_case(session):
+    run(session, "CREATE PROPERTY GRAPH ws.g VERTEX TABLES (ws.people KEY (id)) EDGE TABLES (ws.employment "
+        "KEY (person_id) SOURCE KEY (person_id) REFERENCES PEOPLE (id) "
+        "DESTINATION KEY (person_id) REFERENCES People (id))")  # fmt: skip
+    assert show_create(session, "ws.g").count("REFERENCES people (id)") == 2
+
+
 @pytest.mark.parametrize(
     "statement, message",
     [
@@ -207,6 +214,10 @@ def test_show_create_of_a_missing_graph(session):
          "both named `people`"),
         ("CREATE PROPERTY GRAPH ws.g VERTEX TABLES (ws.people KEY (id) LABEL X, ws.companies KEY (id) LABEL X)",
          "the label `X` is on more than one element table"),
+        ("CREATE PROPERTY GRAPH ws.g VERTEX TABLES (ws.people KEY (id) LABEL Xy, ws.companies KEY (id) LABEL xY)",
+         "the label `xY` is on more than one element table"),
+        ("CREATE PROPERTY GRAPH ws.g VERTEX TABLES (ws.people AS p KEY (id) LABEL A, ws.companies AS P KEY (id) LABEL B)",
+         "both named `P`"),
         ("CREATE PROPERTY GRAPH ws.g VERTEX TABLES (ws.people KEY (id)) EDGE TABLES (ws.employment KEY (person_id) "
          "SOURCE KEY (person_id) REFERENCES nope (id) DESTINATION KEY (company_id) REFERENCES people (id))",
          "references `nope`, which is not a vertex table"),

@@ -65,16 +65,30 @@ inline bool is_string_type(DrakenType t) {
 // `v` must be a string vector (is_string_type).
 inline void char_class_stats(const DrakenVector& v, CharClassStats& s) {
     const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
+    // Byte-value counts in four interleaved tables, folded into the 8 classes
+    // once: incrementing the 8 class counters per byte serialises on the same
+    // few counters (store-to-load chain), ~2.2x slower.
+    uint64_t byte_counts[4][256] = {};
     for (uint32_t i = 0; i < v.length; ++i) {
         if (v.validity != nullptr && !((v.validity[i >> 3] >> (i & 7u)) & 1u)) continue;
         const DrakenStringSlot* slot = &sa->slots[v.selection[i]];
         const uint8_t* p = str_data(slot, sa->arena);
         const uint32_t len = str_length(slot);
-        for (uint32_t j = 0; j < len; ++j) s.counts[kByteClass[p[j]]] += 1;
+        uint32_t j = 0;
+        for (; j + 4 <= len; j += 4) {
+            byte_counts[0][p[j]] += 1;
+            byte_counts[1][p[j + 1]] += 1;
+            byte_counts[2][p[j + 2]] += 1;
+            byte_counts[3][p[j + 3]] += 1;
+        }
+        for (; j < len; ++j) byte_counts[0][p[j]] += 1;
         s.total_bytes += len;
         if (len < s.min_len) s.min_len = len;
         if (len > s.max_len) s.max_len = len;
         s.any = true;
+    }
+    for (int b = 0; b < 256; ++b) {
+        s.counts[kByteClass[b]] += byte_counts[0][b] + byte_counts[1][b] + byte_counts[2][b] + byte_counts[3][b];
     }
 }
 

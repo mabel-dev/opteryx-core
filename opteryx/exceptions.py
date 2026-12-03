@@ -426,7 +426,13 @@ class ColumnReferencedBeforeEvaluationError(SqlError):
 class DatasetNotFoundError(SqlError):
     """Exception raised when a dataset is not found."""
 
-    def __init__(self, connector: str, dataset: str = None, suggestion: Optional[str] = None):
+    def __init__(
+        self,
+        connector: str,
+        dataset: str = None,
+        suggestion: Optional[str] = None,
+        message: Optional[str] = None,
+    ):
         """
         The advice used to open "Dataset names are case sensitive". They are not, and
         it sent readers off to audit the one thing that was not wrong - the same fault
@@ -443,7 +449,8 @@ class DatasetNotFoundError(SqlError):
         self.connector = connector
         self.suggestion = suggestion
         super().__init__(
-            compose(
+            message
+            or compose(
                 f"Dataset {md_table(dataset)} cannot be found",
                 did_you_mean(suggestion),
                 # Deliberately no "list them with ..." here: Opteryx has no

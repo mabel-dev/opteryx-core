@@ -176,48 +176,8 @@ for whl in dist/*.whl; do
     fi
 done
 
-# Generate symbol diagnostics for each wheel in parallel
-for whl in dist/*.whl; do
-    while [ "$(jobs -p | wc -l)" -ge "$max_jobs" ]; do
-        sleep 1
-    done
-    (
-        base="$(basename "$whl")"
-        out="dist/diagnostics/${base}.symbols.txt"
-        echo "Inspecting $whl" > "$out"
-        tmpdir=$(mktemp -d)
-        unzip -q "$whl" -d "$tmpdir"
-        find "$tmpdir" -name '*.so' -print0 | while IFS= read -r -d '' so; do
-            echo "=== $so ===" >> "$out"
-            # Look for specific blacklisted symbol names
-            if command -v readelf >/dev/null 2>&1; then
-                readelf -Ws "$so" | egrep -i "$BLACKLIST_RE|@@GLIBC_2.18|GLIBC_2.18" >> "$out" || true
-                readelf -V "$so" | egrep -i "GLIBC_2.18" >> "$out" || true
-            fi
-            # Check with objdump for versioned symbol names (e.g., symbol@@GLIBC_2.18)
-            if command -v objdump >/dev/null 2>&1; then
-                objdump -T "$so" | egrep -i "$BLACKLIST_RE|GLIBC_2.18|@@GLIBC_2.18" >> "$out" || true
-            fi
-            # Fallbacks
-            if command -v nm >/dev/null 2>&1; then
-                nm -D "$so" | egrep -i "$BLACKLIST_RE|GLIBC_2.18" >> "$out" || true
-            fi
-            # Last resort: search strings for the GLIBC version tag
-            if command -v strings >/dev/null 2>&1; then
-                strings "$so" | egrep -i "GLIBC_2.18|__cxa_thread_atexit_impl|__issignaling|pthread_getattr_default_np|pthread_setattr_default_np" >> "$out" || true
-            fi
-        done
-        # keep a copy of the (original) wheel for debugging
-        cp -v "$whl" "dist/diagnostics/${base}"
-        rm -rf "$tmpdir"
-    ) &
-done
-wait
-
 # Show what wheels we have after repair attempts
 echo "=== Wheels after auditwheel repair ==="
 ls -lh dist/*.whl || echo "No wheels found in dist/"
 echo "=== Manylinux wheels ==="
 ls -lh dist/*manylinux*.whl || echo "No manylinux wheels found"
-echo "=== Auditwheel failures ==="
-cat dist/diagnostics/auditwheel_failures.txt 2>/dev/null || echo "No auditwheel_failures.txt found"

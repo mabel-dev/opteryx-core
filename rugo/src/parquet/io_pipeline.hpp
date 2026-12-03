@@ -2282,6 +2282,9 @@ class ParquetIOPipeline {
     // never fill (a compaction scan reads every byte once — caching it would only
     // evict useful entries). Set before the first submit.
     bool chunk_cache_admit_ = true;
+    // Bytes this scan has put in the chunk cache: it fills while the total fits the
+    // cache's limit (draken_cc_claim, through ChunkCacheRequest::filled).
+    int64_t cc_filled_ = 0;
     // Object version per FETCH path, for files whose bytes can change under the
     // same path (a customer's bucket, read by READ_*). Empty for platform files,
     // which are write-once. See chunk_cache_key.
@@ -3991,7 +3994,8 @@ class ParquetIOPipeline {
                     !(pp.active && i < pp.extents.size() && !pp.extents[i].empty());
                 const ChunkCacheRequest cc_req{item.cc_key.data(), item.cc_key.size(),
                                                base_offset, chunk_cache_admit_,
-                                               !path_is_local(item.path), cc_whole, cc_pinned};
+                                               !path_is_local(item.path), cc_whole, cc_pinned,
+                                               &cc_filled_};
 
                 // prefer_dict: keep the dictionary (compressed/Dict shape) for
                 // plain int32/int64 dict columns when not masking. Masked (pass-2)

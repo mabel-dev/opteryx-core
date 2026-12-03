@@ -114,6 +114,14 @@ int draken_cc_replace(const char* path, size_t path_len, int64_t chunk_offset,
                       const DrakenChunkEntry* old, uint8_t* buffer, int64_t buffer_bytes,
                       const int64_t* page_index, int32_t npages, int64_t cost_ns);
 
+// Per-scan fill cap (docs/C7_PAGE_CACHE_DESIGN.md §31). `scan_filled` is one scan's
+// running total of bytes it has put in the cache. Claim: count `bytes` and return 1 while
+// the total stays within the cache's limit; past it return 0 and count nothing — the scan
+// stops filling (a scan bigger than the cache would only evict its own earlier chunks).
+// Unclaim gives back a claim whose fill the cache did not admit.
+int  draken_cc_claim(int64_t* scan_filled, int64_t bytes);
+void draken_cc_unclaim(int64_t* scan_filled, int64_t bytes);
+
 // Drop every unpinned entry (pinned ones go as soon as their readers finish).
 void draken_cc_flush(void);
 

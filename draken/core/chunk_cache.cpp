@@ -462,6 +462,17 @@ int draken_cc_replace(const char* path, size_t path_len, int64_t chunk_offset,
                         false, false, old) != nullptr ? 1 : 0;
 }
 
+int draken_cc_claim(int64_t* scan_filled, int64_t bytes) {
+    const int64_t total = __atomic_add_fetch(scan_filled, bytes, __ATOMIC_RELAXED);
+    if (total <= draken_mem_cache_limit()) return 1;
+    __atomic_sub_fetch(scan_filled, bytes, __ATOMIC_RELAXED);
+    return 0;
+}
+
+void draken_cc_unclaim(int64_t* scan_filled, int64_t bytes) {
+    __atomic_sub_fetch(scan_filled, bytes, __ATOMIC_RELAXED);
+}
+
 void draken_cc_flush(void) {
     make_room(0, Why::kFlush);
     for (Shard& sh : g_shards) {

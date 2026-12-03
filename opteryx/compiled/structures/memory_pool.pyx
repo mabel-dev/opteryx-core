@@ -445,14 +445,6 @@ def chunk_cache_stats() -> dict:
     }
 
 
-def chunk_cache_headroom() -> int:
-    """Bytes the chunk cache can still take before it must evict: its current
-    limit, min(budget, container - reserve - charged query memory), less the
-    bytes it already holds. 0 when the cache is off or full."""
-    cdef int64_t room = draken_mem_cache_limit() - draken_mem_cache_bytes()
-    return room if room > 0 else 0
-
-
 def flush_chunk_cache() -> None:
     """Drop every chunk cache entry (pinned ones go when their readers finish)."""
     draken_cc_flush()

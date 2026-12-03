@@ -407,6 +407,24 @@ def workspace_settings_connector(workspace_name: str, telemetry):
     return connector_factory(workspace_name, telemetry=telemetry)
 
 
+def _refuse_bare_information_schema(name: str) -> None:
+    """information_schema belongs to a workspace. Named bare, `information_schema` is
+    taken for the workspace and the lookup fails far from the mistake."""
+    if name.partition(".")[0] != "information_schema":
+        return
+    from opteryx.exceptions import DatasetNotFoundError, compose, md_code
+
+    example = f"<workspace>.{name}" if "." in name else "<workspace>.information_schema.<table>"
+    raise DatasetNotFoundError(
+        connector=None,
+        dataset=name,
+        message=compose(
+            f"{md_code(name)} does not name a workspace - information_schema belongs to one",
+            f"Name the workspace first, for example {md_code(f'SELECT * FROM {example}')}",
+        ),
+    )
+
+
 def view_store_connector(relation_name: str, telemetry):
     """The connector that stores `relation_name`'s VIEW definition.
 
@@ -438,6 +456,7 @@ def view_store_connector(relation_name: str, telemetry):
     VIEW`, and the resolver's view probe - must use this one accessor. A write
     and a read that disagree about where views live lose the view.
     """
+    _refuse_bare_information_schema(relation_name)
     workspace = relation_name.split(".", 1)[0]
     if not _IDENTIFIER.match(workspace):
         # Not a workspace-shaped name (a protocol path, a `$`-dataset). There
@@ -632,6 +651,7 @@ def connector_factory(dataset, telemetry, **config):
     # `triggers`) the failure would have been worse than an error: the source's
     # answer to a different question. A bound source's own information_schema
     # is therefore not reachable through Opteryx at all - by design.
+    _refuse_bare_information_schema(dataset)
     workspace_segment, _, relative_id = dataset.partition(".")
     if relative_id.partition(".")[0] == "information_schema" and _IDENTIFIER.match(
         workspace_segment
