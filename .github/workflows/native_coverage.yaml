@@ -1,0 +1,112 @@
+name: Native Coverage
+
+# Nightly native (C/C++) line + branch coverage of make q, slt, dt, rt and st on
+# main, measured on ARM (the production worker architecture) with clang
+# source-based coverage. `make native-coverage` does the work: instrumented build,
+# suites, report + per-component rows, then a normal rebuild. Coverage is per
+# architecture: NEON paths count here, AVX2 paths do not.
+on:
+  schedule:
+    - cron: "0 2 * * *"  # 0200 UTC nightly
+  workflow_dispatch:
+
+jobs:
+  native_coverage:
+    name: "Native coverage (aarch64)"
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.14 arm64
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+          architecture: arm64
+
+      # No `apt-get update` (the mirror flakes for hours; see regression_suite.yaml).
+      # clang and llvm come from the same Ubuntu release, so llvm-profdata/llvm-cov
+      # read the profiles clang writes.
+      - name: Install system packages
+        run: |
+          dpkg -s libssl-dev pkg-config > /dev/null
+          sudo apt-get install -y --no-install-recommends libnghttp2-dev clang llvm
+          pkg-config --exists openssl libnghttp2
+
+      - name: Verify clang and llvm tools agree
+        run: |
+          clang --version
+          llvm-profdata --version
+          llvm-cov --version
+          cc_major=$(clang -dumpversion | cut -d. -f1)
+          cov_major=$(llvm-cov --version | grep -oE 'version [0-9]+' | grep -oE '[0-9]+')
+          if [ "$cc_major" != "$cov_major" ]; then
+            echo "ERROR: clang $cc_major but llvm-cov $cov_major; profiles would not read" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and sqllogictest build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/sqllogictest
+          key: sqllogictest-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build sqllogictest binary
+        run: |
+          if ! command -v sqllogictest &>/dev/null; then
+            cargo install sqllogictest-bin \
+              --git https://github.com/mabel-dev/sqllogictest \
+              --locked
+          fi
+
+      - name: Install Requirements
+        run: |
+          python -m pip install --upgrade pip uv
+          python -m uv pip install --upgrade numpy cython setuptools-rust
+          python -m uv pip install --upgrade -r $GITHUB_WORKSPACE/tests/requirements.txt
+          python -m uv pip install --upgrade -r $GITHUB_WORKSPACE/pyproject.toml
+
+      - name: Report Tool Versions
+        run: |
+          python --version
+          rustc --version
+          python -m uv pip freeze
+
+      - name: Run native coverage
+        run: make native-coverage 2>&1 | tee native-coverage.log; exit ${PIPESTATUS[0]}
+
+      # `if: always()` so a red suite still reports what it covered.
+      - name: Report coverage
+        if: always()
+        run: |
+          {
+            echo "### Native coverage (aarch64, ${GITHUB_SHA::12})"
+            echo
+            echo '```'
+            sed -n '/== Native coverage by component ==/,/^Rows:/p' native-coverage.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-coverage-aarch64
+          path: |
+            .native-coverage/coverage_components.parquet
+            .native-coverage/report.txt
+            .native-coverage/html
+          if-no-files-found: ignore
+          retention-days: 30
