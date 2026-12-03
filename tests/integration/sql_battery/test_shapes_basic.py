@@ -321,6 +321,11 @@ STATEMENTS = [
         # its own `$union-` alias, so the aliases written here never meet.
         ("SELECT y.a FROM (SELECT p.id AS a FROM $planets p, $planets d WHERE d.id = p.id) y UNION ALL SELECT y.a FROM (SELECT p.id AS a FROM $planets p, $planets d WHERE d.id = p.id) y", 18, 1, None),
         ("SELECT a.id FROM $planets a INNER JOIN $planets b ON a.id = b.id UNION ALL SELECT a.id FROM $planets a INNER JOIN $planets b ON a.id = b.id", 18, 1, None),
+        # A derived table's alias reused INSIDE it, in a renamed copy (union leg, CTE
+        # referenced twice): each `f` must be remapped to the `f` in its own scope.
+        ("SELECT f.id FROM $planets AS p INNER JOIN (SELECT f.id FROM $planets AS f) AS f ON p.id = f.id UNION ALL SELECT f.id FROM $planets AS p INNER JOIN (SELECT f.id FROM $planets AS f) AS f ON p.id = f.id", 18, 1, None),
+        ("SELECT y.id FROM (SELECT y.id FROM $planets y) y UNION ALL SELECT y.id FROM (SELECT y.id FROM $planets y) y", 18, 1, None),
+        ("WITH c AS (SELECT f.id FROM $planets AS p INNER JOIN (SELECT f.id FROM $planets AS f) AS f ON p.id = f.id) SELECT a.id FROM c AS a INNER JOIN c AS b ON a.id = b.id", 9, 1, None),
         # A subquery in WHERE is its own scope as well - twice over, and reusing the
         # outer name.
         ("SELECT p.name FROM $planets p WHERE p.id IN (SELECT d.id FROM $planets d) AND p.id IN (SELECT d.id FROM $planets d WHERE d.id < 5)", 4, 1, None),

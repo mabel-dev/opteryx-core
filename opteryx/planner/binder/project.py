@@ -14,6 +14,7 @@ from opteryx.managers.virtual_datasets import derived
 from opteryx.models import LogicalColumn
 from opteryx.planner.binder.binder import inner_binder, merge_schemas
 from opteryx.planner.binder.binding_context import BindingContext
+from opteryx.planner.relation_resolver import SYNTHETIC_ALIAS_PREFIXES
 from opteryx.types.schema import RelationSchema
 from opteryx.models import current_name_of
 from opteryx.compiled.structures.plan_steps import steps_with
@@ -148,11 +149,20 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
         # Matched on the display name the builder wrote (`compound_identifier`): planner
         # rewrites also emit sourced identifiers (a window's `$win_` reference) whose
         # display name is something else and must stand.
+        # A set-op leg's (or view's) relations are re-aliased to a minted `$union-`/`$view-`
+        # name after the reader wrote them, so there the written qualifier no longer
+        # equals `source` - only the column part of the display name can be matched.
         if (
             new_col.node_type == NodeType.IDENTIFIER
             and not new_col.alias
             and new_col.source
-            and column_name == f"{new_col.source}.{new_col.source_column}"
+            and (
+                column_name == f"{new_col.source}.{new_col.source_column}"
+                or (
+                    new_col.source.startswith(SYNTHETIC_ALIAS_PREFIXES)
+                    and column_name.endswith(f".{new_col.source_column}")
+                )
+            )
         ):
             qualified_outputs[len(output_columns)] = column_name
             column_name = new_col.source_column

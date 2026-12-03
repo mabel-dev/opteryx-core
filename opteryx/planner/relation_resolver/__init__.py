@@ -173,11 +173,47 @@ def _names_relation(qualifier: str, names) -> bool:
     return any(name == qualifier or name.endswith(suffix) for name in names)
 
 
-def _rename_sources(plan: LogicalPlan, relations: dict, shadowed: frozenset = frozenset()) -> None:
+def _visible_relations(plan: LogicalPlan, nid: str, declared: dict) -> dict:
+    """The renamed relations a step's expressions can address (old alias, folded -> new
+    alias): those feeding it, stopping AT a Subquery boundary, whose alias is visible but
+    whose internals are not. Two visible relations of one name map to None (ambiguous).
+
+    One alias can name two relations in one plan — `(SELECT f.id FROM t AS f) AS f` —
+    so a plan-wide name map remaps the inner `f.id` onto the outer derived table."""
+    visible: dict = {}
+    seen: set = set()
+    stack = [child for child, _target, _relation in plan.ingoing_edges(nid)]
+    while stack:
+        child = stack.pop()
+        if child in seen:
+            continue
+        seen.add(child)
+        entry = declared.get(child)
+        if entry is not None:
+            old, new = entry
+            visible[old] = new if visible.get(old, new) == new else None
+        if plan[child].node_type == LogicalPlanStepType.Subquery:
+            continue
+        stack.extend(grand for grand, _target, _relation in plan.ingoing_edges(child))
+    return visible
+
+
+def _rename_sources(
+    plan: LogicalPlan,
+    relations: dict,
+    shadowed: frozenset = frozenset(),
+    declared: Optional[dict] = None,
+) -> None:
     """Remap every relation-name reference in `plan`'s expressions through `relations`
-    (old alias, folded -> new alias), in place, descending into subquery plans.
-    A qualifier naming one of `shadowed` (folded relation names a subquery declares
-    itself) is the subquery's own and is left alone."""
+    (old alias, folded -> new alias; None = ambiguous, left unmapped), in place,
+    descending into subquery plans. With `declared` (nid -> (old, new) for each renamed
+    relation step), each step first resolves against the relations in ITS scope
+    (`_visible_relations`), then `relations`. A qualifier naming one of `shadowed`
+    (folded relation names a subquery declares itself) is the subquery's own and is
+    left alone."""
+
+    active = relations
+    scope_key: frozenset = frozenset()
 
     def _mapped(qualifier: str):
         # The binder's matching rule (`_candidates`), so a reference that bound before
@@ -186,10 +222,9 @@ def _rename_sources(plan: LogicalPlan, relations: dict, shadowed: frozenset = fr
         folded = qualifier.lower()
         if _names_relation(folded, shadowed):
             return None
-        exact = relations.get(folded)
-        if exact is not None:
-            return exact
-        hits = [new for old, new in relations.items() if old.endswith(f".{folded}")]
+        if folded in active:
+            return active[folded]
+        hits = [new for old, new in active.items() if old.endswith(f".{folded}")]
         return hits[0] if len(hits) == 1 else None
 
     # One expression can be held by several steps at once: a derived table's Subquery
@@ -202,18 +237,21 @@ def _rename_sources(plan: LogicalPlan, relations: dict, shadowed: frozenset = fr
     # FROM t) AS s) ...` failed with an ambiguous TRUNC over an untyped argument). A
     # renamed expression is therefore memoised by the identity of the original, so
     # holders of one expression keep sharing one. `_kept` pins the originals so an id
-    # cannot be recycled while the memo is live.
+    # cannot be recycled while the memo is live. Keyed by scope too: the holders of one
+    # expression share a scope, and the same object read in another scope must not
+    # reuse a rename made against a different set of visible relations.
     _renamed = {}
     _kept = []
 
     def _prop(property):
         if is_expression(property):
-            memoised = _renamed.get(id(property))
+            key = (id(property), scope_key)
+            memoised = _renamed.get(key)
             if memoised is not None:
                 return memoised
             _kept.append(property)
             result = _prop_uncached(property)
-            _renamed[id(property)] = result
+            _renamed[key] = result
             return result
         return _prop_uncached(property)
 
@@ -227,12 +265,12 @@ def _rename_sources(plan: LogicalPlan, relations: dict, shadowed: frozenset = fr
         # The plan's own relations shadow the outer ones, so their names are not mapped.
         if is_expression(property) and property.node_type == NodeType.SUBQUERY:
             inner = copy_sub_plan(property.value)
-            declared = {
+            inner_declared = {
                 node.alias.lower()
                 for _nid, node in inner.nodes(True)
                 if node.node_type in RELATION_STEP_TYPES and node.alias
             }
-            _rename_sources(inner, relations, shadowed | declared)
+            _rename_sources(inner, active, shadowed | inner_declared)
             return property.with_fields(value=inner)
         if type(property) is LogicalColumn and property.source is not None:
             mapped = _mapped(property.source)
@@ -268,7 +306,11 @@ def _rename_sources(plan: LogicalPlan, relations: dict, shadowed: frozenset = fr
             return rewrite_children(property, _prop)
         return property
 
-    for _nid, node in plan.nodes(True):
+    for nid, node in plan.nodes(True):
+        if declared is not None:
+            visible = _visible_relations(plan, nid, declared)
+            active = {**relations, **visible}
+            scope_key = frozenset(visible.items())
         node.map_expressions(_prop)
 
 
@@ -277,7 +319,8 @@ def rename_relations(plan: LogicalPlan, prefix: str = VIEW_ALIAS_PREFIX, *, plan
     When we include VIEWs and CTEs in a plan, we randomize the name of the
     relations to avoid conflicts.
     """
-    relations = {}  # old_alias.lower() -> new_alias
+    relations = {}  # old_alias.lower() -> new_alias; None when two relations share it
+    declared = {}  # nid -> (old_alias.lower(), new_alias), resolved per step by scope
     uuid_remap = {}  # old_uuid -> new_uuid for updating join readers
 
     # first we collection the relations
@@ -308,7 +351,9 @@ def rename_relations(plan: LogicalPlan, prefix: str = VIEW_ALIAS_PREFIX, *, plan
         # same fold `locate_identifier` applies at bind time (binder.py's
         # `_candidates`), done here too because this runs BEFORE binding, on a
         # spliced CTE/view/set-op-leg copy the binder never sees pre-rename.
-        relations[node.alias.lower()] = alias
+        old = node.alias.lower()
+        relations[old] = None if old in relations else alias
+        declared[nid] = (old, alias)
         # Scan-like uuids are re-minted so each copy's readers are unique. A Subquery's
         # uuid is NOT re-minted, although it can sit in a join's reader list: `_splice`
         # hands the replaced Scan's uuid to its Subquery boundary (see
@@ -322,7 +367,7 @@ def rename_relations(plan: LogicalPlan, prefix: str = VIEW_ALIAS_PREFIX, *, plan
         node.alias = alias
         plan[nid] = node
 
-    _rename_sources(plan, relations)
+    _rename_sources(plan, relations, declared=declared)
 
     # Window and FramedWindow nodes carry a pre-minted output relation
     # (`$window-XXXXXX` / `$framedwindow-XXXXXX`) and pre-minted SchemaColumn
@@ -377,13 +422,14 @@ def rename_relations(plan: LogicalPlan, prefix: str = VIEW_ALIAS_PREFIX, *, plan
             LogicalPlanStepType.Intersect,
             LogicalPlanStepType.Except,
         ):
+            scope = {**relations, **_visible_relations(plan, nid, declared)}
             if node.left_relation_names:
                 node.left_relation_names = [
-                    relations.get(n.lower(), n) for n in node.left_relation_names
+                    scope.get(n.lower()) or n for n in node.left_relation_names
                 ]
             if node.right_relation_names:
                 node.right_relation_names = [
-                    relations.get(n.lower(), n) for n in node.right_relation_names
+                    scope.get(n.lower()) or n for n in node.right_relation_names
                 ]
             if node.node_type in steps_with("left_readers"):
                 if node.left_readers:

@@ -173,6 +173,21 @@ def test_match_agrees_with_cosine_similarity_over_a_real_column():
     assert seen_match and seen_miss
 
 
+def test_match_over_a_qualified_column():
+    """`p.name` used to bind the qualifier `p` as the column (ColumnNotFoundError)."""
+    rows = _rows("SELECT p.name FROM $planets AS p WHERE MATCH (p.name) AGAINST ('Earth')")
+    assert [r[0] for r in rows] == ["Earth"], rows
+
+
+def test_match_qualifier_disambiguates_a_join():
+    """Both sides have `name`; the qualifier picks which one MATCH reads."""
+    join = "SELECT p.name, q.name FROM $planets AS p INNER JOIN $planets AS q ON q.id = p.id + 1"
+    rows = _rows(f"{join} WHERE MATCH (p.name) AGAINST ('Earth')")
+    assert rows == [("Earth", "Mars")], rows
+    rows = _rows(f"{join} WHERE MATCH (q.name) AGAINST ('Earth')")
+    assert rows == [("Venus", "Earth")], rows
+
+
 def test_match_against_a_non_string_column_is_refused():
     from opteryx.exceptions import IncompatibleTypesError
 

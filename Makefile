@@ -1587,7 +1587,9 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 	COVERAGE_FILE=.coverage.slt $(COVERAGE) html --fail-under=0 --directory=htmlcov/slt --quiet || status=1; \
 	exit $$status
 
-# Native (C/C++) line + branch coverage of `make q` and `make slt`, clang source-based.
+# Native (C/C++) line + branch coverage of `make q`, `slt`, `dt`, `rt` and `st`, clang
+# source-based. Standalone C++ test binaries (skene's `make -C skene test`, the q-chain
+# native checks) build with their own flags and are not measured.
 # Builds the tree instrumented in place, runs the suites, reports, then ALWAYS rebuilds
 # normally so no instrumented (~1.5-3x slower) .so outlives the target. Reports
 # hand-written sources only: Cython-generated C does not map back to .pyx lines, and
@@ -1604,7 +1606,7 @@ LLVM_COV ?= llvm-cov
 endif
 
 .PHONY: native-coverage
-native-coverage: check-python ## Native C/C++ coverage of make q + slt (instrumented build, then normal rebuild)
+native-coverage: check-python ## Native C/C++ coverage of make q, slt, dt, rt, st (instrumented build, then normal rebuild)
 	@rm -rf $(NATIVE_COV_DIR) && mkdir -p $(NATIVE_COV_DIR)/profraw
 	@status=0; built=1; \
 	OPTERYX_ENABLE_COVERAGE=1 $(MAKE) --no-print-directory compile || { status=1; built=0; }; \
@@ -1612,6 +1614,9 @@ native-coverage: check-python ## Native C/C++ coverage of make q + slt (instrume
 	  export LLVM_PROFILE_FILE="$(CURDIR)/$(NATIVE_COV_DIR)/profraw/%p-%m.profraw"; \
 	  $(MAKE) --no-print-directory q || status=1; \
 	  $(MAKE) --no-print-directory slt || status=1; \
+	  $(MAKE) --no-print-directory dt || status=1; \
+	  $(MAKE) --no-print-directory rt || status=1; \
+	  $(MAKE) --no-print-directory st || status=1; \
 	  unset LLVM_PROFILE_FILE; \
 	  find $(NATIVE_COV_DIR)/profraw -name '*.profraw' > $(NATIVE_COV_DIR)/profraw.list; \
 	  $(LLVM_PROFDATA) merge -sparse -f $(NATIVE_COV_DIR)/profraw.list -o $(NATIVE_COV_DIR)/merged.profdata || status=1; \

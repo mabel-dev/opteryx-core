@@ -3102,13 +3102,19 @@ def match_against(branch, alias: Optional[List[str]] = None, key=None, *, plan_c
             f"MATCH does not support the `{branch['opt_search_modifier']}` search modifier; "
             "matching is by embedding cosine similarity. Tune it with `SET match_threshold`."
         )
-    columns = [identifier(col["Identifier"], plan_context=plan_context) for col in branch["columns"][0]]
+    # The one column is an ObjectName: its parts are the qualifier(s) then the column,
+    # `p.name` -> [p, name], so it is one compound identifier, not one column per part.
+    parts = [part["Identifier"] for part in branch["columns"][0]]
+    if len(parts) == 1:
+        column = identifier(parts[0], plan_context=plan_context)
+    else:
+        column = compound_identifier(parts, plan_context=plan_context)
     match_to = build(branch["match_value"], plan_context=plan_context)
 
     return Function(
         value="_MATCH_AGAINST",
-        parameters=[columns[0], match_to],
-        alias=alias or f"MATCH ({columns[0].value}) AGAINST ({match_to.text()})",
+        parameters=[column, match_to],
+        alias=alias or f"MATCH ({column.value}) AGAINST ({match_to.text()})",
         arena=plan_context.expressions,
     )
 

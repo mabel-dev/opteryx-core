@@ -316,15 +316,16 @@ if FREE_THREADED_BUILD:
 
 # PGO support (opt-in). The CI/release pipeline may run a profile-generate
 # build followed by exercising the binary and then a profile-use rebuild.
+# Cython writes the compile args into each generated file's header, so the use phase's flags
+# shift every line: a line-only mismatch (CFG checksum intact) must not be fatal.
+_pgo_use = ["-fprofile-use", "-fprofile-correction", "-Wno-error=coverage-mismatch"]
 if OPTERYX_ENABLE_PGO and not is_win():
     if OPTERYX_PGO_PHASE == "generate":
         CPP_FLAGS.append("-fprofile-generate")
         C_FLAGS.append("-fprofile-generate")
     elif OPTERYX_PGO_PHASE == "use":
-        CPP_FLAGS.append("-fprofile-use")
-        CPP_FLAGS.append("-fprofile-correction")
-        C_FLAGS.append("-fprofile-use")
-        C_FLAGS.append("-fprofile-correction")
+        CPP_FLAGS.extend(_pgo_use)
+        C_FLAGS.extend(_pgo_use)
 
 
 # Linux: the C++ runtime is linked DYNAMICALLY — one libstdc++ per process.
@@ -388,6 +389,11 @@ if OPTERYX_ENABLE_LTO and not is_win():
     C_FLAGS.append("-flto")
     # ensure linker uses LTO as well
     LD_EXTRA.append("-flto")
+
+# PGO must reach the link too: a generate-phase .so linked without libgcov fails to import
+# (undefined __gcov_*), and under LTO code generation (where the profile is used) runs at link.
+if OPTERYX_ENABLE_PGO and not is_win():
+    LD_EXTRA.extend({"generate": ["-fprofile-generate"], "use": _pgo_use}.get(OPTERYX_PGO_PHASE, []))
 
 # AddressSanitizer (opt-in, dev only). Build the C/C++ extensions with ASAN to
 # diagnose heap memory-safety bugs (overflow/use-after-free). draken_malloc uses

@@ -38,6 +38,10 @@ def _names(sql):
         # aliases and expressions are untouched
         ("SELECT p.id AS k FROM $planets AS p", ["k"]),
         ("SELECT p.id + 1 FROM $planets AS p", ["p.id + 1"]),
+        # set operations take the first leg's names, under the same rule
+        ("SELECT p.id FROM $planets AS p UNION ALL SELECT p.id FROM $planets AS p", ["id"]),
+        ("SELECT p.id FROM $planets AS p UNION SELECT q.id FROM $planets AS q", ["id"]),
+        (f"SELECT p.name, s.name {JOIN} UNION ALL SELECT p.name, s.name {JOIN}", ["p.name", "s.name"]),
     ],
 )
 def test_qualified_reference_output_name(sql, expected):
