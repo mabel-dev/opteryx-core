@@ -409,8 +409,9 @@ def workspace_settings_connector(workspace_name: str, telemetry):
 
 def _refuse_bare_information_schema(name: str) -> None:
     """information_schema belongs to a workspace. Named bare, `information_schema` is
-    taken for the workspace and the lookup fails far from the mistake."""
-    if name.partition(".")[0] != "information_schema":
+    taken for the workspace and the lookup fails far from the mistake. A workspace
+    explicitly registered under that name is still an ordinary workspace."""
+    if name.partition(".")[0] != "information_schema" or "information_schema" in _storage_prefixes:
         return
     from opteryx.exceptions import DatasetNotFoundError, compose, md_code
 
