@@ -293,6 +293,11 @@ jobs:
         with:
           name: compiled-tree
 
+      # The artifact keeps the compile job's mtimes, older than this job's checkout,
+      # so opteryx.planner's stale-build guard would refuse every .py. Same commit, so touch.
+      - name: Mark the restored build newer than the checkout
+        run: find . -name '*.so' -exec touch {} +
+
       # Imports EVERY package that carries a generated-at-build-time module, not
       # just opteryx: `import opteryx` alone does not pull in rugo (it arrives
       # later, via opteryx.compiled.structures.column_stats inside the operator

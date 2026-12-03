@@ -217,6 +217,11 @@ jobs:
         with:
           name: compiled-tree
 
+      # The artifact keeps the compile job's mtimes, older than this job's checkout,
+      # so opteryx.planner's stale-build guard would refuse every .py. Same commit, so touch.
+      - name: Mark the restored build newer than the checkout
+        run: find . -name '*.so' -exec touch {} +
+
       - name: Verify the compiled tree imports
         run: python -c "import draken, rugo, skene, opteryx; print(opteryx.__version__)"
 
@@ -365,6 +370,11 @@ jobs:
         with:
           name: compiled-tree
 
+      # The artifact keeps the compile job's mtimes, older than this job's checkout,
+      # so opteryx.planner's stale-build guard would refuse every .py. Same commit, so touch.
+      - name: Mark the restored build newer than the checkout
+        run: find . -name '*.so' -exec touch {} +
+
       - name: Verify the compiled tree imports
         run: python -c "import draken, rugo, skene, opteryx; print(opteryx.__version__)"
 
@@ -432,6 +442,11 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: compiled-tree
+
+      # The artifact keeps the compile job's mtimes, older than this job's checkout,
+      # so opteryx.planner's stale-build guard would refuse every .py. Same commit, so touch.
+      - name: Mark the restored build newer than the checkout
+        run: find . -name '*.so' -exec touch {} +
 
       - name: Verify the compiled tree imports
         run: python -c "import draken, rugo, skene, opteryx; print(opteryx.__version__)"
@@ -536,6 +551,11 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           name: compiled-tree
+
+      # The artifact keeps the compile job's mtimes, older than this job's checkout,
+      # so opteryx.planner's stale-build guard would refuse every .py. Same commit, so touch.
+      - name: Mark the restored build newer than the checkout
+        run: find . -name '*.so' -exec touch {} +
 
       - name: Verify the compiled tree imports
         run: python -c "import draken, rugo, skene, opteryx; print(opteryx.__version__)"

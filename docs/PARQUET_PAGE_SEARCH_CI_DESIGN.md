@@ -22,7 +22,7 @@
 - It serves both the page search and the per-value path. The `{lo, UP}` set is one 16-bit `svdup`, not a per-call store and reload.
 - On n4a (§8b) it is exact and faster per page and per value.
 
-**Not built:** Stage 4.
+**Stage 4 run 2026-12-03 (§8c).** The selective ILIKE queries win on both machines; the no-prune canary regresses (Mac 1.12×, n4a 1.65×). **Canary RULED 2026-12-03: accepted. ILIKE keeps the page search on the same terms as LIKE; the high-match cost (about +50% on n4a for both) is a page-search problem, not an ILIKE one.**
 
 **Found while building Stage 3:**
 - **Plain NVARCHAR columns are never pushed to the scan.** NVARCHAR is not in `PUSHABLE_TYPES`. The only NVARCHAR subject the page search can see is a VARIANT `->>` text path (bound NVARCHAR).
@@ -264,6 +264,58 @@ Setup:
 - **Per value:** MATCH now wins too, at 0.87–0.96. §8a's per-value loss came from building the sets per call, and the single `svdup` removes it.
 - **Kept** (2026-12-03): 1.25–1.7× per page and 1.05–1.15× per value, exact, compile-time GAR-only. The fleet ILIKE share is small (2 jobs in 11 days, §8a); that is a reason not to prioritise ILIKE work, not a reason to drop a finished win.
 - On n4a a 1 MiB case-insensitive page now runs at 13.5–16.2 GB/s, level with or above the case-sensitive LIKE search (13.7 GB/s).
+
+## 8c. Stage 4: interleaved ABBA (2026-12-03)
+
+**Setup:**
+- Arms: armed (Stage 3) vs unarmed. Unarmed means the extractor declines `IInStr`/`NotIInStr`, which is the Stage 2 plan. That is done in-process, so **no switch was added to the engine** and none needs deleting.
+- One process per (query, arm), warm-up + 5 runs, min ms; 3 rounds of A B B A per query.
+- Queries:
+  - Q21i, Q23i: the D6(i) ILIKE variants;
+  - Q22i: Q22 without its tied LIMIT;
+  - canary: `URL ILIKE '%http%'`, where nearly every row matches;
+  - control: string-free, `RegionID, COUNT(DISTINCT UserID)`.
+- Results compared across arms by a hash of the sorted rows: identical for every query on both machines.
+- **Mac:** M5, canon split, local build. Page search counters confirm armed searched and unarmed did not.
+- **n4a:** GAR SVE2 wheel (LTO), canon-single. The wheel's `draken_native`, `rugo_native` and `pool_reader` each carry 10 `match` instructions.
+  - The page-search counters read 0 in both arms here. `rugo_native` and `pool_reader` each export their own copy, so the getter likely cannot see `pool_reader`'s; that cause is unverified.
+  - The 2.6× timing gap shows the arms differ.
+
+| query | Mac armed / unarmed ms | Mac ratio (per round) | n4a armed / unarmed ms | n4a ratio (per round) |
+|---|---|---|---|---|
+| Q21i | 52.6 / 355.3 | 0.15 (0.147–0.156) | 770 / 2009 | 0.38 (0.384–0.394) |
+| Q22i | 75.4 / 416.4 | 0.18 (0.178–0.183) | 1027 / 2575 | 0.40 (0.397–0.410) |
+| Q23i | 133.1 / 702.8 | 0.19 (0.183–0.190) | 1912 / 5410 | 0.35 (0.346–0.360) |
+| canary | 404.1 / 360.9 | **1.12** (1.113–1.124) | 2800 / 1694 | **1.65** (1.624–1.669) |
+| control | 117.7 / 117.5 | 1.00 (0.993–1.006) | 601 / 584 | 1.03 (1.020–1.030) |
+
+- **Canary:** when nearly every value matches, the search prunes nothing. It does one search per value, then the filter re-checks every survivor.
+  - For comparison, LIKE's `'%http%'` canary was +6.4% on the Mac and was accepted on 2026-10-06 (PARQUET_PAGE_SEARCH_DESIGN.md).
+  - The n4a LIKE canary is measured in the next bullet: none of n4a's cost is specific to case-insensitive search.
+- **LIKE vs ILIKE canary, same session (2026-12-03).** Same protocol, 3× ABBA; unarmed declines `InStr`/`NotInStr` too, so the page search is off for both. Results are identical across arms.
+
+  | canary | Mac ratio (per round) | n4a ratio (per round) |
+  |---|---|---|
+  | `URL LIKE '%http%'` | 1.10 (1.062–1.145) | **1.53** (1.531–1.553) |
+  | `URL ILIKE '%http%'` | 1.11 (1.002–1.116) | 1.49 (1.483–1.515) |
+  | control | 1.01 | 1.00 |
+
+  - **The canary cost belongs to the page search, not to case-insensitive search:** ILIKE costs the same as LIKE on both machines.
+  - **n4a's high-match cost is large:** +50% on the production architecture, against the Mac's +10%.
+  - The 2026-10-06 LIKE ruling accepted +6.4%, measured on the Mac only. On the Mac that cost is now about +10%.
+  - n4a's ILIKE canary read 1.65 in the first Stage 4 run and 1.49 here, on a different VM.
+- **n4a vs Mac:** the gain is smaller on n4a (0.35–0.40 vs 0.15–0.19). The data layout also differs (canon-single, one file, vs the split) and the host has 4 vCPU; neither has been separated out.
+- **Canary anatomy, Mac, 2026-12-03** (page headers + one armed run per file on the local build; no timing). The two files are the same shape, so the data layout does NOT explain n4a's larger canary cost:
+
+  | | split (Mac's) | single (n4a's) |
+  |---|---|---|
+  | URL data pages PLAIN | 76% | 80.5% |
+  | rows failing `'%http%'` | 67,778 (67,763 are `''`) | same |
+  | pages searched / discarded / kept whole | 7,199 / 0 / 0 | 7,385 / 0 / 0 |
+  | pages holding ≥1 failing row (→ selective decode) | 31.2% | 31.5% |
+  | values on those pages | 47.5% | 46.7% |
+
+  What the armed canary pays over unarmed, from the code: one find call per value (100M; the search restarts after every hit), and on ~47% of values the selective PLAIN decode, which copies value by value instead of taking the whole-page arena append (`decode_column.cpp`, the zero-copy path requires `page_vsel == nullptr`). Which of the two dominates on n4a is unmeasured (needs a profile).
 
 ## 9. Not in this design
 
