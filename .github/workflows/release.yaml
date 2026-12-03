@@ -634,7 +634,9 @@ jobs:
             echo "ERROR: expected exactly one SVE2 wheel, found: ${WHEELS[*]}" >&2
             exit 1
           fi
-          unzip -qo "${WHEELS[0]}" -d "${GITHUB_WORKSPACE}"
+          # -DD: stamp extraction time, not the zip's build time — else every checked-out planner
+          # .py is newer than its .so and opteryx.planner's stale-build guard refuses to import.
+          unzip -qoDD "${WHEELS[0]}" -d "${GITHUB_WORKSPACE}"
 
       # Which CPU this runner is, so a guard failure below names the machine it met.
       - name: Runner CPU

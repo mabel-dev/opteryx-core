@@ -316,6 +316,21 @@ Setup:
   | values on those pages | 47.5% | 46.7% |
 
   What the armed canary pays over unarmed, from the code: one find call per value (100M; the search restarts after every hit), and on ~47% of values the selective PLAIN decode, which copies value by value instead of taking the whole-page arena append (`decode_column.cpp`, the zero-copy path requires `page_vsel == nullptr`). Which of the two dominates on n4a is unmeasured (needs a profile).
+- **n4a canary profile, 2026-12-03** (GAR SVE2 LTO wheel with debug info, canon-single, one process per arm, `perf record -F 999`; cycles = event count × share). Under perf: ILIKE canary 2572 vs 1691 ms (1.52×), LIKE 2408 vs 1530 ms (1.57×); results identical.
+
+  | Gcycles | armed | unarmed | Δ |
+  |---|---|---|---|
+  | total | 215.8 | 139.4 | **+76.4** |
+  | string interning (`InternByteArrayToDictionary` inlined, `memcmp`, `StringInternTable::resize_to`) | ≥82 | 0 | **≈ +82** |
+  | page search (`mark_values_containing<true>` + anchor pick) | 21 | 0 | +21 |
+  | filter (`fk_contains_hit` + `draken_contains`) | 14 | 35 | −21 |
+  | dense PLAIN offsets + `memcpy` | ~20 | ~34 | −14 |
+
+  **The cost is not the search; it is a decode-mode switch.** Arming the search turns on `sel_mode` (`decode_column.cpp`, `sel_mode = (row_mask != nullptr || search_on) && …`), and `sel_mode` turns off `rle_path`. In a foreign file's URL chunk that starts dictionary-encoded and falls back to PLAIN (every chunk here), the two paths then leave dictionary mode differently:
+  - unarmed (`rle_path`): Route C materialises the dictionary prefix to dense at the first PLAIN page, and the PLAIN pages take the zero-copy arena path;
+  - armed (`sel_mode`): dictionary mode survives to the PLAIN page, so the 2026-08-13 foreign-file re-derive runs and every PLAIN value of the chunk is hashed and interned into the unified dictionary.
+
+  The interning makes the filter cheaper (it runs per distinct value), but on N3 interning costs about four times what it saves. The same switch applies to any masked decode (`row_mask`), not only the page search. The 2026-08-13 re-derive was measured on the Mac only, where it was a win.
 
 ## 9. Not in this design
 
