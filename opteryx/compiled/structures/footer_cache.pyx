@@ -22,7 +22,7 @@ Files are immutable, so cached entries never go stale.
 """
 
 import threading
-from libc.stdint cimport int64_t, uint8_t
+from libc.stdint cimport int64_t, uint8_t, uint64_t
 from libcpp.memory cimport make_shared
 from libcpp.unordered_map cimport unordered_map
 from libcpp.utility cimport move
@@ -182,6 +182,17 @@ cdef class ParquetParsedFooterCache:
     `stats()["over_budget"]`. A footer pinned only by a running query is that
     query's memory, not the cache's.
 
+    Scan resistance: every `get`/`put` carries the EPOCH of the scan making it
+    (`new_epoch`, one per scan), and a `put` that needs more room than OTHER epochs
+    hold in total is refused. A scan whose footers outgrow the budget walks its
+    files in order, so under plain LRU each new footer evicted one this same scan
+    had just cached and the next run hit nothing (2026-12-03, n4a: 1161 pypi_large
+    footers vs 256 MB, every warm run re-parsed all of them - 2.4 s). Now, once the
+    budget holds only this scan's footers, the rest are refused
+    (`stats()["scan_refused"]`) — the caller still gets its reference for the
+    query — and the next scan hits the ones that stayed. Between scans, eviction is
+    LRU as before.
+
     Files are immutable; cached entries never go stale.
 
     Thread-safe. Process-global singleton (_PARSED_FOOTER_CACHE in pool_reader).
@@ -197,6 +208,8 @@ cdef class ParquetParsedFooterCache:
         self._budget_bytes = budget_bytes
         self._resident_bytes = 0
         self._over_budget = 0
+        self._scan_refused = 0
+        self._next_epoch = 0
         # Native std::mutex (not a Python threading.Lock): it guards C++ maps + the
         # C++ LRU2, and every critical section below runs nogil. A Python lock here
         # would force GIL-held access and give no protection once footer lookups
@@ -208,9 +221,20 @@ cdef class ParquetParsedFooterCache:
             del self._mutex
             self._mutex = NULL
 
-    cdef ParquetFooterRef get(self, str path):
+    cdef uint64_t new_epoch(self):
+        """A fresh scan epoch for `get`/`put` (never 0, never reused)."""
+        cdef uint64_t epoch
+        with nogil:
+            self._mutex.lock()
+            self._next_epoch += 1
+            epoch = self._next_epoch
+            self._mutex.unlock()
+        return epoch
+
+    cdef ParquetFooterRef get(self, str path, uint64_t epoch):
         """The cached footer for `path` (a shared reference, no copy), or an empty
-        reference on a miss. A hit marks the entry most-recently-used."""
+        reference on a miss. A hit marks the entry most-recently-used and moves it
+        to `epoch`, the scan now using it."""
         cdef string key = path.encode('utf-8')
         cdef unordered_map[string, ParquetFooterRef].iterator it
         cdef CppLRU2* lru_ptr = self.lru._lru
@@ -223,39 +247,66 @@ cdef class ParquetParsedFooterCache:
             if it != self._map.end():
                 result = deref(it).second
                 lru_ptr.get_into(key.data(), <int64_t>key.size(), &od, &ol)
+                self._restamp(key, epoch)
             self._mutex.unlock()
         return result
 
-    cdef ParquetFooterRef put(self, str path, FileStats fs):
+    cdef void _restamp(self, const string& key, uint64_t epoch) noexcept nogil:
+        """Move a resident entry's bytes from its epoch to `epoch` (mutex held)."""
+        cdef uint64_t old = self._entry_epoch[key]
+        cdef int64_t nbytes
+        if old == epoch:
+            return
+        nbytes = self._entry_bytes[key]
+        self._epoch_bytes[old] -= nbytes
+        if self._epoch_bytes[old] == 0:
+            self._epoch_bytes.erase(old)
+        self._epoch_bytes[epoch] += nbytes
+        self._entry_epoch[key] = epoch
+
+    cdef void _drop(self, const string& key) noexcept nogil:
+        """Forget a resident entry's bookkeeping (mutex held; the LRU is the caller's)."""
+        cdef uint64_t old = self._entry_epoch[key]
+        cdef int64_t nbytes = self._entry_bytes[key]
+        self._resident_bytes -= nbytes
+        self._epoch_bytes[old] -= nbytes
+        if self._epoch_bytes[old] == 0:
+            self._epoch_bytes.erase(old)
+        self._map.erase(key)
+        self._entry_bytes.erase(key)
+        self._entry_epoch.erase(key)
+
+    cdef ParquetFooterRef put(self, str path, FileStats fs, uint64_t epoch):
         """Take ownership of a freshly parsed footer, cache it under `path` within
-        the budget, and return the shared reference the caller uses."""
+        the budget, and return the shared reference the caller uses. Refused (not
+        cached, still returned) when fitting it would evict `epoch`'s own footers."""
         cdef string key = path.encode('utf-8')
         cdef int64_t nbytes = parquet_footer_bytes(fs)
         cdef ParquetFooterRef ref = <ParquetFooterRef>make_shared[FileStats](move(fs))
         cdef string ek
         cdef string ev
         cdef CppLRU2* lru_ptr = self.lru._lru
-        cdef const char* od = NULL
-        cdef int64_t ol = 0
+        cdef int64_t own
         with nogil:
             self._mutex.lock()
             if self._map.count(key):
                 # Already cached (a concurrent scan parsed it too): replace, same key.
-                self._resident_bytes -= self._entry_bytes[key]
-                self._map.erase(key)
-                self._entry_bytes.erase(key)
+                self._drop(key)
                 lru_ptr.erase(key.data(), <int64_t>key.size())
+            own = self._epoch_bytes[epoch] if self._epoch_bytes.count(epoch) else 0
             if nbytes > self._budget_bytes:
                 self._over_budget += 1
+            elif self._resident_bytes + nbytes - self._budget_bytes > self._resident_bytes - own:
+                self._scan_refused += 1
             else:
                 while self._resident_bytes + nbytes > self._budget_bytes:
                     if not lru_ptr.evict_one_into(False, ek, ev):
                         break
-                    self._resident_bytes -= self._entry_bytes[ek]
-                    self._map.erase(ek)
-                    self._entry_bytes.erase(ek)
+                    self._drop(ek)
                 self._map[key] = ref
                 self._entry_bytes[key] = nbytes
+                self._entry_epoch[key] = epoch
+                self._epoch_bytes[epoch] += nbytes
                 self._resident_bytes += nbytes
                 # Value is a dummy (the payload lives in _map); len 0.
                 lru_ptr.set(key.data(), <int64_t>key.size(), key.data(), 0, True)
@@ -269,6 +320,8 @@ cdef class ParquetParsedFooterCache:
             self._mutex.lock()
             self._map.clear()
             self._entry_bytes.clear()
+            self._entry_epoch.clear()
+            self._epoch_bytes.clear()
             self._resident_bytes = 0
             lru_ptr.clear(False)
             self._mutex.unlock()
@@ -278,11 +331,13 @@ cdef class ParquetParsedFooterCache:
         cdef int64_t count
         cdef int64_t resident
         cdef int64_t over
+        cdef int64_t refused
         with nogil:
             self._mutex.lock()
             count = <int64_t>self._map.size()
             resident = self._resident_bytes
             over = self._over_budget
+            refused = self._scan_refused
             self._mutex.unlock()
         lru_stats = self.lru.stats
         return {
@@ -290,6 +345,7 @@ cdef class ParquetParsedFooterCache:
             "resident_bytes": resident,
             "budget_bytes": self._budget_bytes,
             "over_budget": over,
+            "scan_refused": refused,
             "lru_hits": lru_stats[0],
             "lru_misses": lru_stats[1],
         }

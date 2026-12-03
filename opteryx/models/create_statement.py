@@ -232,7 +232,9 @@ def render_create_trigger(
     return ";\n\n".join(statements) + ";"
 
 
-def render_create_property_graph(graph_name: str, vertex_tables: List[Dict], edge_tables: List[Dict]) -> str:
+def render_create_property_graph(
+    graph_name: str, vertex_tables: List[Dict], edge_tables: List[Dict], includes: List[List[str]]
+) -> str:
     """The canonical CREATE PROPERTY GRAPH: what is stored, and what SHOW CREATE returns.
 
     Everything is written out - element names, keys, both endpoints of every edge,
@@ -242,6 +244,10 @@ def render_create_property_graph(graph_name: str, vertex_tables: List[Dict], edg
     Each element is a dict: `relation` (name parts), `name`, `key` (columns),
     `label`, `properties` ((column, property) pairs), and for an edge `source` and
     `destination`, each (key columns, vertex element name, referenced columns).
+
+    `includes` (name parts per graph) is the exception: an included graph's element
+    tables are NOT written out, because they are read from that graph each time this
+    one is, so the reader has to fetch those definitions as well.
     """
 
     def columns(names) -> str:
@@ -273,7 +279,12 @@ def render_create_property_graph(graph_name: str, vertex_tables: List[Dict], edg
         body = ",\n    ".join(element(table, edge) for table in tables)
         return f"  {title} (\n    {body}\n  )"
 
-    sections = [section("VERTEX TABLES", vertex_tables, False)]
+    sections = []
+    if includes:
+        names = ", ".join(".".join(quote_identifier(part) for part in parts) for parts in includes)
+        sections.append(f"  INCLUDES {names}")
+    if vertex_tables:
+        sections.append(section("VERTEX TABLES", vertex_tables, False))
     if edge_tables:
         sections.append(section("EDGE TABLES", edge_tables, True))
     return f"CREATE PROPERTY GRAPH {quote_qualified_name(graph_name)}\n" + "\n".join(sections) + ";"

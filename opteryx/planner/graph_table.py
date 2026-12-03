@@ -35,7 +35,8 @@ The graph's DEFINITION is read here, at READ on the graph, before a label or a
 property is looked up - an error about the pattern would otherwise let a caller
 with no access probe what the graph contains. The DATA is read by the scans of
 the lowered subquery, each bound and READ-checked like any other scan. A graph
-never lends access to its tables.
+never lends access to its tables. A graph that INCLUDES others is read the same
+way, once per included graph: READ on it, then its definition.
 
 gqlparser is imported here and nowhere else in the engine, lazily. Standalone
 GQL remains outside the engine (rulings D7/D8); what changed is that a pattern
@@ -333,7 +334,17 @@ def expand_graph_table(relation: dict, plan_context) -> dict:
 
     gqlparser = _gqlparser()
     try:
-        definition = gqlparser.parse_property_graph(_definition(graph))
+        text = _definition(graph)
+        definition = gqlparser.parse_property_graph(text)
+        if definition.includes:
+            # Read now, not when the graph was created, so the included graphs'
+            # current element tables are the ones matched against.
+            included = []
+            for name in (".".join(part.value for part in parts) for parts in definition.includes):
+                if not can_perform_action(plan_context.execution_context, name, action="READ"):
+                    raise PermissionError(f"User does not have permission to read {name}")
+                included.append(gqlparser.parse_property_graph(_definition(name)))
+            definition = gqlparser.parse_property_graph(text, included=included)
         query = gqlparser.parse(f"USE {graph} " + _columns_as_return(graph, pattern))
         lowered = gqlparser.lower(query, definition)
     except gqlparser.GqlNotSupportedError as error:

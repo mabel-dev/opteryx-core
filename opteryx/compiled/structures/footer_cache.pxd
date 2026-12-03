@@ -1,5 +1,5 @@
 # footer_cache.pxd — typed Cython interface for ParquetFooterBytesCache / ParquetParsedFooterCache
-from libc.stdint cimport int64_t, uint8_t
+from libc.stdint cimport int64_t, uint8_t, uint64_t
 from libcpp.memory cimport shared_ptr
 from libcpp.unordered_map cimport unordered_map
 from libcpp.string cimport string
@@ -39,13 +39,22 @@ cdef extern from "engine/parquet_footer_map.hpp" nogil:
 cdef class ParquetParsedFooterCache:
     cdef unordered_map[string, ParquetFooterRef] _map
     cdef unordered_map[string, int64_t] _entry_bytes
+    # Scan epoch that last touched each entry, and resident bytes per epoch: a put that
+    # needs more room than OTHER epochs hold is refused (see the class docstring).
+    cdef unordered_map[string, uint64_t] _entry_epoch
+    cdef unordered_map[uint64_t, int64_t] _epoch_bytes
+    cdef uint64_t _next_epoch
     cdef LRU_K lru
     cdef int64_t _budget_bytes
     cdef int64_t _resident_bytes
     cdef int64_t _over_budget
+    cdef int64_t _scan_refused
     cdef cpp_mutex* _mutex
 
-    cdef ParquetFooterRef get(self, str path)
-    cdef ParquetFooterRef put(self, str path, FileStats fs)
+    cdef uint64_t new_epoch(self)
+    cdef void _restamp(self, const string& key, uint64_t epoch) noexcept nogil
+    cdef void _drop(self, const string& key) noexcept nogil
+    cdef ParquetFooterRef get(self, str path, uint64_t epoch)
+    cdef ParquetFooterRef put(self, str path, FileStats fs, uint64_t epoch)
     cpdef void clear(self)
     cpdef dict stats(self)

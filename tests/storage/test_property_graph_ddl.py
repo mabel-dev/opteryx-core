@@ -296,3 +296,71 @@ def test_analyze_query_classifies_graph_ddl_like_view_ddl():
 
 def test_analyze_query_names_the_graph_for_show_create():
     assert opteryx.analyze_query("SHOW CREATE PROPERTY GRAPH ws.social")["tables"] == ["ws.social"]
+
+
+# --- INCLUDES ----------------------------------------------------------------------
+
+EXTENDED = """CREATE PROPERTY GRAPH ws.extended
+  INCLUDES ws.social
+  VERTEX TABLES (
+    ws.offices AS offices KEY (id)
+      LABEL Office PROPERTIES (id)
+  )
+  EDGE TABLES (
+    ws.desks AS desks KEY (person_id)
+      SOURCE KEY (person_id) REFERENCES people (id)
+      DESTINATION KEY (office_id) REFERENCES offices (id)
+      LABEL SITS_IN NO PROPERTIES
+  );"""
+
+
+@pytest.fixture
+def social(session):
+    run(session, PEOPLE_GRAPH)
+    run(session, "CREATE TABLE ws.offices (id BIGINT)")
+    run(session, "CREATE TABLE ws.desks (person_id BIGINT, office_id BIGINT)")
+    return session
+
+
+def test_includes_are_stored_as_written_and_the_text_recreates_itself(social):
+    run(social, EXTENDED.replace("REFERENCES people", "REFERENCES PEOPLE").replace(" AS offices", ""))
+    assert show_create(social, "ws.extended") == EXTENDED
+    run(social, EXTENDED.replace("CREATE", "CREATE OR REPLACE"))
+    assert show_create(social, "ws.extended") == EXTENDED
+
+
+def test_a_graph_may_include_and_add_nothing(social):
+    run(social, "CREATE PROPERTY GRAPH ws.same INCLUDES ws.social")
+    assert show_create(social, "ws.same") == "CREATE PROPERTY GRAPH ws.same\n  INCLUDES ws.social;"
+
+
+@pytest.mark.parametrize(
+    "statement, message",
+    [
+        (EXTENDED.replace("LABEL Office", "LABEL person"), "the label `person` is already in the included graph"),
+        (EXTENDED.replace("AS offices", "AS Companies"), "the element table `Companies` is already in the included"),
+        (EXTENDED.replace("REFERENCES people (id)", "REFERENCES people (nope)"), "has no column `nope`"),
+        (EXTENDED.replace("REFERENCES people", "REFERENCES nobody"), "its vertex tables: `offices`, `people`, `companies`"),
+        (EXTENDED.replace("INCLUDES ws.social", "INCLUDES ws.social, WS.Social"), "is included twice"),
+        (EXTENDED.replace("INCLUDES ws.social", "INCLUDES ws.extended"), "cannot include itself"),
+        (EXTENDED.replace("INCLUDES ws.social", "INCLUDES social"), "needs the graph's full name"),
+        (EXTENDED.replace("INCLUDES ws.social", "INCLUDES ws.missing"), "missing"),
+        (EXTENDED.replace("INCLUDES ws.social", "INCLUDES ws.people"), "people"),
+    ],
+)  # fmt: skip
+def test_includes_that_cannot_be_bound_are_refused(social, statement, message):
+    with pytest.raises((SqlError, DatasetNotFoundError)) as err:
+        run(social, statement)
+    assert message in str(err.value)
+
+
+def test_a_graph_that_includes_cannot_be_included(social):
+    run(social, EXTENDED)
+    with pytest.raises(SqlError, match="itself includes other graphs"):
+        run(social, "CREATE PROPERTY GRAPH ws.third INCLUDES ws.extended")
+
+
+def test_two_included_graphs_cannot_share_a_name(social):
+    run(social, PEOPLE_GRAPH.replace("ws.social", "ws.twin"))
+    with pytest.raises(SqlError, match="cannot be included together"):
+        run(social, "CREATE PROPERTY GRAPH ws.both INCLUDES ws.social, ws.twin")

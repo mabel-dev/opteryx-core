@@ -4838,8 +4838,9 @@ cdef class CreatePropertyGraphStep(PlanStep):
     cdef object _statement
     cdef object _vertex_tables
     cdef object _edge_tables
+    cdef object _includes
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, definition=None, graph_name=None, if_not_exists=None, or_replace=None, statement=None, vertex_tables=None, edge_tables=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, definition=None, graph_name=None, if_not_exists=None, or_replace=None, statement=None, vertex_tables=None, edge_tables=None, includes=None):
         self.node_type = _step_types().CreatePropertyGraph
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.connector = connector
@@ -4850,6 +4851,7 @@ cdef class CreatePropertyGraphStep(PlanStep):
         self.statement = statement
         self.vertex_tables = vertex_tables
         self.edge_tables = edge_tables
+        self.includes = includes
 
     @property
     def connector(self):
@@ -4927,6 +4929,16 @@ cdef class CreatePropertyGraphStep(PlanStep):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._edge_tables = value
 
+    # The full names of the graphs this one INCLUDES, for the store to keep too.
+    @property
+    def includes(self):
+        return self._includes
+
+    @includes.setter
+    def includes(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._includes = value
+
     cpdef tuple expressions(self, bint include_columns=True):
         cdef list out = []
         if include_columns:
@@ -4946,6 +4958,7 @@ cdef class CreatePropertyGraphStep(PlanStep):
         out["statement"] = self._statement
         out["vertex_tables"] = self._vertex_tables
         out["edge_tables"] = self._edge_tables
+        out["includes"] = self._includes
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -4966,6 +4979,7 @@ cdef class CreatePropertyGraphStep(PlanStep):
         new._statement = _copy_field(self._statement, memo)
         new._vertex_tables = _copy_field(self._vertex_tables, memo)
         new._edge_tables = _copy_field(self._edge_tables, memo)
+        new._includes = _copy_field(self._includes, memo)
         new._sync_row()
         return new
 
@@ -4981,6 +4995,7 @@ cdef class CreatePropertyGraphStep(PlanStep):
         new._statement = self._statement
         new._vertex_tables = self._vertex_tables
         new._edge_tables = self._edge_tables
+        new._includes = self._includes
         new._row[0] = self._row[0]
         return new
 

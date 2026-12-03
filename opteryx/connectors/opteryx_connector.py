@@ -4168,6 +4168,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         owner: Optional[str] = None,
         vertex_tables: Optional[list] = None,
         edge_tables: Optional[list] = None,
+        includes: Optional[list] = None,
     ):
         import inspect
 
@@ -4184,6 +4185,12 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             accepts = {}
         if vertex_tables is not None and "vertex_tables" in accepts and "edge_tables" in accepts:
             kwargs = {"vertex_tables": vertex_tables, "edge_tables": edge_tables or []}
+            if "includes" in accepts:
+                kwargs["includes"] = includes or []
+            elif includes:
+                # an older catalog refuses a structure whose edges end on another
+                # graph's vertex tables; the text alone still defines the graph
+                kwargs = {}
         catalog.create_property_graph(
             _collection_and_name(relative_id),
             statement,

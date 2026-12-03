@@ -8,6 +8,11 @@ name in that namespace answers to a read. What it answers with is its
 STRUCTURE: one row per vertex table and per edge table, enough to draw the
 graph without reading any of its data. Never the contents of those tables.
 
+A graph that INCLUDES others gets one `include` row per included graph, naming
+it in `table_name`, ahead of its own element tables. The included graph's
+element tables are not listed: they are that graph's structure, read from it,
+and an edge here may name one of its vertex tables.
+
 The rows come from the element tables the catalog stores beside the graph's
 canonical statement (`vertex-tables` / `edge-tables`, written from the same
 bind). A graph created before those were stored has only the statement, and
@@ -53,7 +58,7 @@ class PropertyGraphRelation(UnsupportedSyntaxError):
 
 
 STRUCTURE_COLUMNS = (
-    "element_kind",  # 'vertex' | 'edge'
+    "element_kind",  # 'include' | 'vertex' | 'edge'
     "element_name",  # the AS name edges refer to their vertices by
     "label",
     "table_name",  # fully qualified
@@ -81,9 +86,10 @@ def _property_list(properties) -> Optional[str]:
     )
 
 
-def structure_rows(vertex_tables: List[Dict], edge_tables: List[Dict]) -> List[tuple]:
-    """Rows in STRUCTURE_COLUMNS order, vertices first, each in definition order."""
-    rows = []
+def structure_rows(vertex_tables: List[Dict], edge_tables: List[Dict], includes: List[str]) -> List[tuple]:
+    """Rows in STRUCTURE_COLUMNS order: includes, vertices, edges, each in definition order."""
+    blank = (None,) * (len(STRUCTURE_COLUMNS) - 4)
+    rows = [("include", None, None, name, *blank) for name in includes]
     for kind, elements in (("vertex", vertex_tables), ("edge", edge_tables)):
         for element in elements:
             source = element.get("source") or {}
@@ -149,24 +155,31 @@ def _parsed_element(parsed: Dict) -> Dict:
     return element
 
 
-def elements_from_statement(statement: str):
-    """(vertex_tables, edge_tables) parsed back out of a canonical statement."""
+def parsed_statement(statement: str) -> Dict:
+    """A stored CREATE PROPERTY GRAPH statement, as the aside parser reads it."""
     from opteryx.planner.sql_rewriter import do_sql_rewrite
     from opteryx.third_party import sqloxide
 
     (parsed,) = sqloxide.parse_sql(do_sql_rewrite(statement), _dialect="opteryx")
-    body = parsed["CreatePropertyGraph"]
+    return parsed["CreatePropertyGraph"]
+
+
+def elements_from_statement(statement: str):
+    """(vertex_tables, edge_tables, includes) parsed back out of a canonical statement."""
+    body = parsed_statement(statement)
     return (
         [_parsed_element(v) for v in body["vertex_tables"]],
         [_parsed_element(e) for e in body["edge_tables"]],
+        [".".join(part["Identifier"]["value"] for part in name) for name in body["includes"]],
     )
 
 
 def graph_elements(record: Dict):
-    """(vertex_tables, edge_tables) for a stored graph record: the stored element
-    tables when the record has them, else parsed from its statement."""
+    """(vertex_tables, edge_tables, includes) for a stored graph record: the stored
+    structure when the record has it, else parsed from its statement. A record
+    stored before includes were kept has none, and so none in its statement."""
     if record.get("vertex-tables") is not None:
-        return record["vertex-tables"], record.get("edge-tables") or []
+        return record["vertex-tables"], record.get("edge-tables") or [], record.get("includes") or []
     return elements_from_statement(record["statement"])
 
 

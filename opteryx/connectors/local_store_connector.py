@@ -2181,10 +2181,11 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         owner: Optional[str] = None,
         vertex_tables: Optional[list] = None,
         edge_tables: Optional[list] = None,
+        includes: Optional[list] = None,
     ) -> None:
         """Create (or replace) a property graph's definition.
 
-        The element tables are accepted and not kept: this store has no reader
+        The element tables and includes are accepted and not kept: this store has no reader
         that draws a graph, and the canonical text alone defines it.
 
         Raises:

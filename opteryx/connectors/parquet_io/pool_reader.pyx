@@ -253,6 +253,11 @@ from opteryx import config as _config
 cdef ParquetParsedFooterCache _PARSED_FOOTER_CACHE = ParquetParsedFooterCache(
     _config.PARQUET_FOOTER_CACHE_BYTES)
 
+
+cpdef dict parsed_footer_cache_stats():
+    """`_PARSED_FOOTER_CACHE.stats()` — residency, hits and scan refusals."""
+    return _PARSED_FOOTER_CACHE.stats()
+
 # Per-file ADMIT verdicts of `native_scan_rejection`, keyed by path + request
 # signature (projected names, kinds, declared types, whether absent columns are
 # fillable). The gate's per-file walk is a pure function of the parsed footer and
@@ -1471,12 +1476,13 @@ cpdef dict fetch_column_chunk_info(
     cdef size_t rg_count, col_count, col_i
     cdef str col_name
 
-    footer = _PARSED_FOOTER_CACHE.get(path)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
+    footer = _PARSED_FOOTER_CACHE.get(path, epoch)
     if footer.get() == NULL:
         envelope, _ = _read_footer_payload(path, -1, footer_bytes_cache)
         buf_ptr = <const uint8_t*>envelope
         buf_size = <size_t>len(envelope)
-        footer = _PARSED_FOOTER_CACHE.put(path, _parse_footer_nogil(buf_ptr, buf_size))
+        footer = _PARSED_FOOTER_CACHE.put(path, _parse_footer_nogil(buf_ptr, buf_size), epoch)
     fsp = footer.get()
 
     rg_count = fsp.row_groups.size()
@@ -2866,7 +2872,14 @@ cdef class ScanFooters:
     footer, so a table whose footers outgrow `_PARSED_FOOTER_CACHE` had evicted
     each footer before its walk reached it — and each walk then re-fetched every
     file serially (measured 2026-11-05: 429 footers, 2 x 32 s on the fleet). The
-    shared references here pin them for the scan's planning instead."""
+    shared references here pin them for the scan's planning instead.
+
+    `epoch` is the scan's identity in `_PARSED_FOOTER_CACHE`: gate and plan touch the
+    cache as ONE scan, so the cache never evicts this scan's footers to fit more of
+    them (ParquetParsedFooterCache's scan resistance)."""
+
+    def __cinit__(self):
+        self.epoch = _PARSED_FOOTER_CACHE.new_epoch()
 
 
 cdef tuple _acquire_remote_footers(
@@ -2876,6 +2889,7 @@ cdef tuple _acquire_remote_footers(
     ParquetFooterBytesCache footer_bytes_cache,
     ParquetFooterMap* footer_map,
     object prefetched_footers,
+    uint64_t epoch,
     str auth_header=None,
     dict versions=None,
 ):
@@ -2954,7 +2968,7 @@ cdef tuple _acquire_remote_footers(
         # map. On a hit the map takes a SHARED reference — no copy — which keeps the
         # footer alive for the map's lifetime even if the cache evicts it.
         ckey = _vkey(path, versions, path)
-        probe = _PARSED_FOOTER_CACHE.get(ckey)
+        probe = _PARSED_FOOTER_CACHE.get(ckey, epoch)
         if probe.get() != NULL:
             if footer_map != NULL:
                 footer_map[0][path.encode('utf-8')] = probe
@@ -2963,7 +2977,7 @@ cdef tuple _acquire_remote_footers(
         if footer_bytes_cache is not None:
             envelope = footer_bytes_cache.get(_vkey(fetch_url, versions, path))
             if envelope is not None:
-                _parse_and_cache_footer(path, ckey, envelope, footer_map)
+                _parse_and_cache_footer(path, ckey, envelope, footer_map, epoch)
                 process_hits += 1
                 continue
         remote_candidates.append((path, fetch_url,
@@ -2982,7 +2996,7 @@ cdef tuple _acquire_remote_footers(
                 continue
             if footer_bytes_cache is not None:
                 footer_bytes_cache.put(_vkey(fetch_url, versions, path), envelope)
-            _parse_and_cache_footer(path, ckey, envelope, footer_map)
+            _parse_and_cache_footer(path, ckey, envelope, footer_map, epoch)
             probe_hits.add(path)
         disk_hits = len(probe_hits)
     if footer_remote is not None:
@@ -2993,7 +3007,7 @@ cdef tuple _acquire_remote_footers(
             path = tier_keys[ckey]
             if footer_bytes_cache is not None:
                 footer_bytes_cache.put(_vkey(orig_to_cpp.get(path, path), versions, path), envelope)
-            _parse_and_cache_footer(path, ckey, envelope, footer_map)
+            _parse_and_cache_footer(path, ckey, envelope, footer_map, epoch)
             if footer_disk is not None:
                 footer_disk.put(ckey, envelope)
             probe_hits.add(path)
@@ -3024,7 +3038,7 @@ cdef tuple _acquire_remote_footers(
             envelope = envelopes[bi]
             if footer_bytes_cache is not None:
                 footer_bytes_cache.put(_vkey(chunk_urls[bi], versions, path), envelope)
-            _parse_and_cache_footer(path, ckey, envelope, footer_map)
+            _parse_and_cache_footer(path, ckey, envelope, footer_map, epoch)
             # Write back only AFTER a successful parse, so a cross-instance reader never
             # receives bytes that fail to decode here.
             if footer_disk is not None:
@@ -3048,6 +3062,7 @@ cdef void _parse_and_cache_footer(
     str cache_key,
     bytes envelope,
     ParquetFooterMap* footer_map,
+    uint64_t epoch,
 ):
     """Parse one footer envelope and land it in `_PARSED_FOOTER_CACHE` under
     `cache_key` (the stable ORIGINAL path, versioned by `_vkey` where the file is),
@@ -3056,7 +3071,7 @@ cdef void _parse_and_cache_footer(
     cdef const uint8_t* buf_ptr = <const uint8_t*>envelope
     cdef size_t buf_size = len(envelope)
     cdef ParquetFooterRef footer = _PARSED_FOOTER_CACHE.put(
-        cache_key, _parse_footer_nogil(buf_ptr, buf_size))
+        cache_key, _parse_footer_nogil(buf_ptr, buf_size), epoch)
     if footer_map != NULL:
         footer_map[0][path.encode('utf-8')] = footer
 
@@ -3067,6 +3082,7 @@ cdef ParquetFooterRef _footer_after_acquire(
     dict file_sizes,
     ParquetFooterBytesCache footer_bytes_cache,
     ParquetFooterMap* footer_map,
+    uint64_t epoch,
     str auth_header=None,
     dict versions=None,
 ):
@@ -3084,7 +3100,7 @@ cdef ParquetFooterRef _footer_after_acquire(
     # an empty FileStats on a miss, which reads downstream as "zero row groups".
     if footer_map[0].count(path_bytes) != 0:
         return footer_map[0][path_bytes]
-    footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path))
+    footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), epoch)
     if footer.get() == NULL:
         fetch_url = orig_to_cpp.get(path, path)
         envelope, _ = _read_footer_payload(
@@ -3097,7 +3113,7 @@ cdef ParquetFooterRef _footer_after_acquire(
         buf_ptr = <const uint8_t*>envelope
         buf_size = <size_t>len(envelope)
         footer = _PARSED_FOOTER_CACHE.put(
-            _vkey(path, versions, path), _parse_footer_nogil(buf_ptr, buf_size))
+            _vkey(path, versions, path), _parse_footer_nogil(buf_ptr, buf_size), epoch)
     return footer
 
 
@@ -3165,12 +3181,13 @@ cpdef list fetch_column_stats_many(
 
     orig_to_cpp, _ = _sign_paths(filesystem, paths)
     versions = _object_versions(filesystem, paths)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       _native_auth_header(filesystem), versions)
+                                       epoch, _native_auth_header(filesystem), versions)
         agg_stats = AggregateColumnStats(deref(footer))
         out.append((
             deref(footer).num_rows,
@@ -3204,13 +3221,14 @@ cpdef set typed_paths_proven(
         return set()
     orig_to_cpp, _ = _sign_paths(filesystem, paths)
     versions = _object_versions(filesystem, paths)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
     for path in paths:
         if not proven:
             break
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       _native_auth_header(filesystem), versions)
+                                       epoch, _native_auth_header(filesystem), versions)
         proven = {name for name in proven
                   if typed_path_proven(deref(footer), (<str>name).encode('utf-8'))}
     return proven
@@ -3249,12 +3267,13 @@ cpdef list fetch_footer_key_values_many(
 
     orig_to_cpp, _ = _sign_paths(filesystem, paths)
     versions = _object_versions(filesystem, paths)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       _native_auth_header(filesystem), versions)
+                                       epoch, _native_auth_header(filesystem), versions)
         found = {}
         for key in wanted:
             if deref(footer).key_value_metadata.count(key) != 0:
@@ -3318,12 +3337,13 @@ cpdef list row_group_int_bounds(
 
     orig_to_cpp, _ = _sign_paths(filesystem, paths)
     versions = _object_versions(filesystem, paths)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       _native_auth_header(filesystem), versions)
+                                       epoch, _native_auth_header(filesystem), versions)
         bounds = []
         for g in range(deref(footer).row_groups.size()):
             rg = &deref(footer).row_groups[g]
@@ -3432,9 +3452,10 @@ cpdef IpcRowGroupSource open_ipc_source(
     # file already has a parsed footer in `_PARSED_FOOTER_CACHE` (and, since a non-NULL
     # footer_map is passed here, in `src.footer_map` too).
     cdef Py_ssize_t remote_files_seen, process_hits, disk_hits, tier_hits, tier_misses
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     remote_files_seen, process_hits, disk_hits, tier_hits, tier_misses = _acquire_remote_footers(
         paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-        src.footer_map, prefetched_footers, _native_auth_header(filesystem), versions,
+        src.footer_map, prefetched_footers, epoch, _native_auth_header(filesystem), versions,
     )
     # Reported whenever this scan considered a remote file, including when the in-process
     # caches served every one of them and the remote tier was never reached — that is
@@ -3475,7 +3496,7 @@ cpdef IpcRowGroupSource open_ipc_source(
         else:
             path_bytes_cpp = path.encode('utf-8')
             if src.footer_map[0].count(path_bytes_cpp) == 0:
-                footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path))
+                footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), epoch)
                 if footer.get() == NULL:
                     envelope, _ = _read_footer_payload(
                         orig_to_cpp.get(path, path),
@@ -3488,7 +3509,7 @@ cpdef IpcRowGroupSource open_ipc_source(
                     footer_buf_size = len(envelope)
                     footer = _PARSED_FOOTER_CACHE.put(
                         _vkey(path, versions, path),
-                        _parse_footer_nogil(footer_buf_ptr, footer_buf_size))
+                        _parse_footer_nogil(footer_buf_ptr, footer_buf_size), epoch)
                 src.footer_map[0][path_bytes_cpp] = footer
             fsp = src.footer_map[0][path_bytes_cpp].get()
             # Local file path for bloom probing (None for remote — blooms are read
@@ -3646,6 +3667,7 @@ cpdef IpcRowGroupSource open_pass2_source(
     src.orig_to_cpp = orig_to_cpp
     src.cpp_to_orig = cpp_to_orig
     cdef dict versions = _object_versions(filesystem, [w[0] for w in work_items])
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
 
     cdef string path_bytes_cpp
     cdef const uint8_t* footer_buf_ptr
@@ -3658,7 +3680,7 @@ cpdef IpcRowGroupSource open_pass2_source(
         masks.append(bytes(mask_bytes))
         path_bytes_cpp = path.encode('utf-8')
         if src.footer_map[0].count(path_bytes_cpp) == 0:
-            footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path))
+            footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), epoch)
             if footer.get() == NULL:
                 envelope, _ = _read_footer_payload(
                     orig_to_cpp.get(path, path),
@@ -3671,7 +3693,7 @@ cpdef IpcRowGroupSource open_pass2_source(
                 footer_buf_size = len(envelope)
                 footer = _PARSED_FOOTER_CACHE.put(
                     _vkey(path, versions, path),
-                    _parse_footer_nogil(footer_buf_ptr, footer_buf_size))
+                    _parse_footer_nogil(footer_buf_ptr, footer_buf_size), epoch)
             src.footer_map[0][path_bytes_cpp] = footer
     src.work_items = wi
     src.masks = masks
@@ -4189,7 +4211,7 @@ cpdef NativeScanPlan open_native_scan_plan(
     # remote file.
     _footer_t0 = time.perf_counter_ns()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footers.footers, None, _native_auth_header(filesystem), versions)
+                            &footers.footers, None, footers.epoch, _native_auth_header(filesystem), versions)
     plan.footer_fetch_ns += time.perf_counter_ns() - _footer_t0
 
     # PROTOTYPE (2026-08-14, unratified) — H5: batch the LOCAL cold footers the
@@ -4212,7 +4234,7 @@ cpdef NativeScanPlan open_native_scan_plan(
         if footers.footers.count(path.encode('utf-8')) != 0:
             plan.footer_map[0][path_bytes_cpp] = footers.footers[path.encode('utf-8')]
             continue
-        footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path))
+        footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), footers.epoch)
         if footer.get() != NULL:
             plan.footer_map[0][path_bytes_cpp] = footer
         else:
@@ -4231,7 +4253,8 @@ cpdef NativeScanPlan open_native_scan_plan(
             footer_buf_ptr = <const uint8_t*>envelope
             footer_buf_size = len(envelope)
             plan.footer_map[0][path_bytes_cpp] = _PARSED_FOOTER_CACHE.put(
-                _vkey(path, versions, path), _parse_footer_nogil(footer_buf_ptr, footer_buf_size))
+                _vkey(path, versions, path), _parse_footer_nogil(footer_buf_ptr, footer_buf_size),
+                footers.epoch)
         plan.footer_fetch_ns += time.perf_counter_ns() - _footer_t0
 
     cdef _CoverageRequest request = None if coverage is None else _CoverageRequest(coverage)
@@ -4280,7 +4303,7 @@ cpdef NativeScanPlan open_native_scan_plan(
             if footers.footers.count(path.encode('utf-8')) != 0:
                 footer = footers.footers[path.encode('utf-8')]
             else:
-                footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path))
+                footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), footers.epoch)
             if footer.get() == NULL:
                 # Not "compile" — a real network round-trip (cold cache), timed on its
                 # own so it cannot hide inside whatever span calls this function. Only
@@ -4294,7 +4317,8 @@ cpdef NativeScanPlan open_native_scan_plan(
                 footer_buf_ptr = <const uint8_t*>envelope
                 footer_buf_size = len(envelope)
                 footer = _PARSED_FOOTER_CACHE.put(
-                    _vkey(path, versions, path), _parse_footer_nogil(footer_buf_ptr, footer_buf_size))
+                    _vkey(path, versions, path), _parse_footer_nogil(footer_buf_ptr, footer_buf_size),
+                    footers.epoch)
                 plan.footer_fetch_ns += time.perf_counter_ns() - _footer_t0
             plan.footer_map[0][path_bytes_cpp] = footer
         fsp = plan.footer_map[0][path_bytes_cpp].get()
@@ -4779,7 +4803,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     if footers is None:
         footers = ScanFooters()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footers.footers, None, auth_header, versions)
+                            &footers.footers, None, footers.epoch, auth_header, versions)
 
     # PROTOTYPE (2026-08-14, unratified) — H5: batch the LOCAL cold footers.
     # This gate is the FIRST toucher of local footers on the native path (it
@@ -4794,7 +4818,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     for path in paths:
         fetch_url = orig_to_cpp.get(path, path)
         if (_is_local_path(fetch_url) and footers.footers.count(path.encode('utf-8')) == 0
-                and _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path)).get() == NULL):
+                and _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), footers.epoch).get() == NULL):
             _local_miss_paths.append(path)
             _local_miss_urls.append(fetch_url)
     if len(_local_miss_paths) > 1:
@@ -4808,7 +4832,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
             buf_size = <size_t>len(envelope)
             footers.footers[_local_miss_paths[_lm_i].encode('utf-8')] = _PARSED_FOOTER_CACHE.put(
                 _vkey(_local_miss_paths[_lm_i], versions, _local_miss_paths[_lm_i]),
-                _parse_footer_nogil(buf_ptr, buf_size))
+                _parse_footer_nogil(buf_ptr, buf_size), footers.epoch)
 
     for path in paths:
         fetch_url = orig_to_cpp.get(path, path)
@@ -4819,7 +4843,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
         if footers.footers.count(path.encode('utf-8')) != 0:
             footer = footers.footers[path.encode('utf-8')]
         else:
-            footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path))
+            footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), footers.epoch)
         if footer.get() == NULL:
             envelope, _ = _read_footer_payload(
                 fetch_url, file_sizes.get(path, -1) if file_sizes else -1, None, auth_header
@@ -4827,7 +4851,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
             buf_ptr = <const uint8_t*>envelope
             buf_size = <size_t>len(envelope)
             footer = _PARSED_FOOTER_CACHE.put(
-                _vkey(path, versions, path), _parse_footer_nogil(buf_ptr, buf_size))
+                _vkey(path, versions, path), _parse_footer_nogil(buf_ptr, buf_size), footers.epoch)
         footers.footers[path.encode('utf-8')] = footer
         fsp = footer.get()
         # A file already proven against THIS parsed footer for THIS request is

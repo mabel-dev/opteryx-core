@@ -85,6 +85,7 @@ class Eidetic:
         owner: Optional[str] = None,
         vertex_tables: Optional[list] = None,
         edge_tables: Optional[list] = None,
+        includes: Optional[list] = None,
     ):
         """Create (or, with `update_if_exists`, replace) a property graph.
 
@@ -92,6 +93,8 @@ class Eidetic:
         rendered from (binder/property_graph.py `_Element.rendered()`). A store
         may keep them for readers that draw the graph; the text stays the
         definition, and a store that ignores them loses nothing it needs.
+        `includes` are the full names of the graphs the text INCLUDES, kept on
+        the same terms.
         """
         raise _no_property_graphs(self)
 

@@ -11,6 +11,11 @@ definition against the element tables (every table and column must exist, and
 the creator must be able to read them) and renders the CANONICAL text that is
 stored - every key, endpoint, label and property written out - so a reader of
 it never needs a schema.
+
+INCLUDES names other graphs to build on. Their element tables are NOT written
+into the stored text: they are read from those graphs each time this one is
+(graph_table.py), so what is checked here - no name or label in two graphs, no
+included graph that itself includes - is checked again at every read.
 """
 
 from typing import Dict
@@ -158,13 +163,54 @@ def _foreign_key(edge: _Element, vertex: _Element, end: str, context: BindingCon
     )
 
 
-def _endpoint(edge: _Element, parsed: Dict, end: str, vertices: Dict, context: BindingContext):
+def _included_graphs(parsed_names: List, graph_name: str, context: BindingContext) -> List[Tuple]:
+    """(name parts, parsed statement) for each graph INCLUDES names, read as the creator."""
+    from opteryx.connectors.property_graph_structure import parsed_statement
+    from opteryx.managers.permissions import can_perform_action
+    from opteryx.planner.graph_table import _definition
+
+    graphs = []
+    seen = {graph_name.lower()}
+    for object_name in parsed_names:
+        parts = _name_parts(object_name)
+        name = ".".join(parts)
+        if len(parts) < 2:
+            raise _graph_error(f"**INCLUDES** needs the graph's full name; `{name}` is not one.")
+        if name.lower() in seen:
+            raise _graph_error(
+                f"{md_table(name)} is included twice."
+                if name.lower() != graph_name.lower()
+                else f"{md_table(name)} cannot include itself."
+            )
+        seen.add(name.lower())
+        # READ before the definition is consulted, as GRAPH_TABLE does: an error
+        # about a collision would otherwise tell the creator what the graph holds.
+        if not can_perform_action(context.execution_context, name, action="READ"):
+            raise PermissionError(f"User does not have permission to read {name}")
+        body = parsed_statement(_definition(name))
+        if body["includes"]:
+            raise _graph_error(
+                f"{md_table(name)} itself includes other graphs, and a graph that "
+                "includes others cannot be included."
+            )
+        graphs.append((parts, body))
+    return graphs
+
+
+def _endpoint(
+    edge: _Element, parsed: Dict, end: str, vertices: Dict, included: Dict, context: BindingContext
+):
     vertex_name = parsed["vertex"]["value"]
     vertex = vertices.get(vertex_name.lower())
+    if vertex is None and vertex_name.lower() in included:
+        # an included graph's vertex table: bound now, as the creator, like any other
+        vertex = vertices[vertex_name.lower()] = _Element(included[vertex_name.lower()], context)
     if vertex is None:
+        known = [v.name for v in vertices.values()]
+        known.extend(v["alias"]["value"] for key, v in included.items() if key not in vertices)
         raise _graph_error(
             f"`{edge.name}` {end} references `{vertex_name}`, which is not a vertex table of "
-            f"this graph (its vertex tables: {', '.join(f'`{v.name}`' for v in vertices.values())})."
+            f"this graph (its vertex tables: {', '.join(f'`{v}`' for v in known)})."
         )
     if parsed["key"] is None:
         key, references = _foreign_key(edge, vertex, end, context)
@@ -189,28 +235,54 @@ def visit_create_property_graph(self, node: PlanStep, context: BindingContext) -
     _assert_name_free_in_source(node.graph_name, context)
 
     definition = node.definition
+    included = _included_graphs(definition["includes"], node.graph_name, context)
     vertices = [_Element(parsed, context) for parsed in definition["vertex_tables"]]
     edges = [_Element(parsed, context) for parsed in definition["edge_tables"]]
 
-    # element names and labels are SQL names: they match whatever their case
-    names, labels = set(), set()
+    # element names and labels are SQL names: they match whatever their case.
+    # Each maps to the included graph that holds it, or None for this graph.
+    names, labels = {}, {}
+    included_vertices = {}
+    for parts, body in included:
+        owner = ".".join(parts)
+        for parsed in (*body["vertex_tables"], *body["edge_tables"]):
+            # a stored statement is canonical: every element has its AS name and LABEL
+            for what, value, owners in (
+                ("element table", parsed["alias"]["value"], names),
+                ("label", parsed["label"]["value"], labels),
+            ):
+                if value.lower() in owners:
+                    raise _graph_error(
+                        f"the {what} `{value}` is in both {md_table(owners[value.lower()])} and "
+                        f"{md_table(owner)}, so they cannot be included together."
+                    )
+                owners[value.lower()] = owner
+        for parsed in body["vertex_tables"]:
+            included_vertices[parsed["alias"]["value"].lower()] = parsed
+
     for element in (*vertices, *edges):
+        for what, value, owners in (("element table", element.name, names), ("label", element.label, labels)):
+            if owners.get(value.lower()) is not None:
+                raise _graph_error(
+                    f"the {what} `{value}` is already in the included graph "
+                    f"{md_table(owners[value.lower()])}; give this one a different name."
+                )
         if element.name.lower() in names:
             raise _graph_error(
                 f"two element tables are both named `{element.name}`; give one a different **AS** name."
             )
-        names.add(element.name.lower())
+        names[element.name.lower()] = None
         if element.label.lower() in labels:
             raise _graph_error(
                 f"the label `{element.label}` is on more than one element table, which is not supported."
             )
-        labels.add(element.label.lower())
+        labels[element.label.lower()] = None
 
     by_name = {vertex.name.lower(): vertex for vertex in vertices}
     for edge, parsed in zip(edges, definition["edge_tables"]):
         edge.endpoints = {
-            "source": _endpoint(edge, parsed["source"], "SOURCE", by_name, context),
-            "destination": _endpoint(edge, parsed["destination"], "DESTINATION", by_name, context),
+            end.lower(): _endpoint(edge, parsed[end.lower()], end, by_name, included_vertices, context)
+            for end in ("SOURCE", "DESTINATION")
         }
 
     # The same bound elements twice: rendered into the canonical text, and kept
@@ -218,7 +290,10 @@ def visit_create_property_graph(self, node: PlanStep, context: BindingContext) -
     # graph (Studio, OData) never has to parse the text back.
     node.vertex_tables = [vertex.rendered() for vertex in vertices]
     node.edge_tables = [edge.rendered() for edge in edges]
-    node.statement = render_create_property_graph(node.graph_name, node.vertex_tables, node.edge_tables)
+    node.includes = [".".join(parts) for parts, _ in included]
+    node.statement = render_create_property_graph(
+        node.graph_name, node.vertex_tables, node.edge_tables, [parts for parts, _ in included]
+    )
     node.columns = []
     return node, context
 

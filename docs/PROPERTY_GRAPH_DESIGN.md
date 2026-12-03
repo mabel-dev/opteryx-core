@@ -304,6 +304,51 @@ the author wrote - known, not yet rendered back.
 - A self-edge (an edge table that is also its vertex table) plans a join the
   optimizer could eliminate.
 
+## 6. `INCLUDES`: a graph built on other graphs
+
+```sql
+CREATE PROPERTY GRAPH my.estate
+  INCLUDES public.security.threat_graph
+  VERTEX TABLES (my.images KEY (id) LABEL Image PROPERTIES (id, name))
+  EDGE TABLES (
+    my.sbom AS contains KEY (image_id, purl)
+      SOURCE KEY (image_id) REFERENCES images (id)
+      DESTINATION KEY (purl) REFERENCES packages (purl)   -- a vertex table of the included graph
+      LABEL CONTAINS NO PROPERTIES
+  )
+```
+
+Built 2026-12-03 for [opteryx.app#582](https://github.com/mabel-dev/opteryx.app/issues/582).
+
+**Rulings (architect, 2026-12-03)**
+- **Expanded at every read.** The stored text keeps the `INCLUDES` clause and
+  none of the included graph's element tables. `GRAPH_TABLE` reads each included
+  graph's current definition, so a redefined platform graph flows through.
+- **`SHOW CREATE` returns the text as stored**, clause and all. This is the one
+  place the text is not fully explicit: a reader of it (gqlparser, the Studio,
+  user glue) must fetch the included definitions too. gqlparser takes them as
+  `parse_property_graph(text, included=[...])`.
+- **Collisions are refused.** An element name or label may be in one graph only.
+  Checked at CREATE, and again at every read, because an included graph can gain
+  a clashing name later; the graph that includes it then fails until renamed.
+- **Many graphs, no nesting.** `INCLUDES a, b` is allowed; an included graph may
+  not itself have `INCLUDES`, also checked at CREATE and at read.
+- **Names fold case.** Element names, labels and included graph names match
+  whatever their case, as SQL names do.
+
+**What the build does**
+- `VERTEX TABLES` is optional after `INCLUDES`: a graph may add only edges, or
+  nothing.
+- An edge's `REFERENCES` may name an included vertex table by its element name.
+  That table is bound at CREATE as the creator, like the graph's own.
+- Creating needs READ on each included graph; so does every `GRAPH_TABLE` over
+  the result. The data is still READ-checked scan by scan.
+- The stores take the included names beside the element tables (`includes`).
+  The catalog keeps them; `SELECT FROM <graph>` returns one `include` row per
+  included graph ahead of the graph's own element tables.
+- Dropping an included graph is not prevented; the graphs that include it then
+  fail at read with "no such graph".
+
 ## Follow-ups (not in this proposal)
 
 - **Scan sharing (from D5):** read a dataset once when a plan scans it more

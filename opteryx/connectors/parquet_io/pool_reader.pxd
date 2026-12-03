@@ -334,6 +334,7 @@ cdef class NativeScanPlan:
 # `_PARSED_FOOTER_CACHE` to hand footers on.
 cdef class ScanFooters:
     cdef ParquetFooterMap footers
+    cdef uint64_t epoch
 
 
 cpdef NativeScanPlan open_native_scan_plan(

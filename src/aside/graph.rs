@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! CREATE [OR REPLACE] PROPERTY GRAPH [IF NOT EXISTS] <name>
-//!   VERTEX TABLES ( <element> [, ...] )
+//!   [INCLUDES <graph> [, ...]]
+//!   VERTEX TABLES ( <element> [, ...] )      -- optional after INCLUDES
 //!   [EDGE TABLES ( <element> [, ...] )]
 //!
 //! <element>  ::= <relation> [AS <name>] KEY ( <col> [, ...] )
@@ -39,7 +40,7 @@ use super::cursor::{grammar_error, Cursor};
 use super::OpteryxOnly;
 
 const CREATE_GRAMMAR: &str = "Expected: **CREATE** [**OR REPLACE**] **PROPERTY GRAPH** \
-[**IF NOT EXISTS**] <name> **VERTEX TABLES** (<table> [**AS** <name>] **KEY** (<column>, ...) \
+[**IF NOT EXISTS**] <name> [**INCLUDES** <graph>, ...] **VERTEX TABLES** (<table> [**AS** <name>] **KEY** (<column>, ...) \
 [**LABEL** <label>] [**PROPERTIES** (<column> [**AS** <name>], ...) | **PROPERTIES ALL COLUMNS** \
 | **NO PROPERTIES**], ...) [**EDGE TABLES** (<table> [**AS** <name>] **KEY** (<column>, ...) \
 **SOURCE KEY** (<column>, ...) **REFERENCES** <vertex table> (<column>, ...) \
@@ -70,6 +71,8 @@ pub struct CreatePropertyGraph {
     pub name: ObjectName,
     pub or_replace: bool,
     pub if_not_exists: bool,
+    /// Other graphs whose element tables this one builds on; read when it is.
+    pub includes: Vec<ObjectName>,
     pub vertex_tables: Vec<GraphElement>,
     pub edge_tables: Vec<GraphElement>,
 }
@@ -157,9 +160,21 @@ fn create(cursor: &mut Cursor, or_replace: bool) -> Result<CreatePropertyGraph, 
     }
     let name = cursor.object_name(CREATE_GRAMMAR)?;
 
-    cursor.expect_word("VERTEX", CREATE_GRAMMAR)?;
-    cursor.expect_word("TABLES", CREATE_GRAMMAR)?;
-    let vertex_tables = element_list(cursor, false)?;
+    let mut includes = Vec::new();
+    if cursor.take_word("INCLUDES") {
+        includes.push(cursor.object_name(CREATE_GRAMMAR)?);
+        while cursor.take_token(&Token::Comma) {
+            includes.push(cursor.object_name(CREATE_GRAMMAR)?);
+        }
+    }
+
+    // A graph that includes others may add edges alone, or nothing.
+    let mut vertex_tables = Vec::new();
+    if includes.is_empty() || cursor.peek_word("VERTEX") {
+        cursor.expect_word("VERTEX", CREATE_GRAMMAR)?;
+        cursor.expect_word("TABLES", CREATE_GRAMMAR)?;
+        vertex_tables = element_list(cursor, false)?;
+    }
 
     let mut edge_tables = Vec::new();
     if cursor.take_word("EDGE") {
@@ -172,6 +187,7 @@ fn create(cursor: &mut Cursor, or_replace: bool) -> Result<CreatePropertyGraph, 
         name,
         or_replace,
         if_not_exists,
+        includes,
         vertex_tables,
         edge_tables,
     })

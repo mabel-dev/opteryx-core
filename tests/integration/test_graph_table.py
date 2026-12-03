@@ -286,6 +286,93 @@ def test_what_cannot_be_planned_says_why(catalog, inner, error, message):
         _rows(f"SELECT * FROM GRAPH_TABLE ({inner})")
 
 
+# --- INCLUDES ------------------------------------------------------------------------
+
+ESTATE = """CREATE PROPERTY GRAPH gt.mine.estate INCLUDES gt.org.g
+  VERTEX TABLES (gt.mine.offices KEY (id) LABEL Office PROPERTIES (id, name))
+  EDGE TABLES (
+    gt.mine.desks AS sits_in KEY (person_id)
+      SOURCE KEY (person_id) REFERENCES people (id)
+      DESTINATION KEY (office_id) REFERENCES offices (id)
+      LABEL SITS_IN NO PROPERTIES
+  )"""
+
+SITS_IN = (
+    "GRAPH_TABLE (gt.mine.estate MATCH (t:Team)<-[:MEMBER_OF]-(p:Person)-[:SITS_IN]->(o:Office) "
+    "COLUMNS (t.name AS team, p.name AS person, o.name AS office))"
+)
+
+
+@pytest.fixture
+def estate(catalog):
+    _rows("CREATE TABLE gt.mine.offices AS SELECT id, name FROM $planets WHERE id <= 2")
+    _rows("CREATE TABLE gt.mine.desks AS SELECT id AS person_id, id % 2 + 1 AS office_id FROM $planets")
+    _rows(ESTATE)
+    return catalog
+
+
+def test_one_match_crosses_into_the_included_graph(estate):
+    by_hand = (
+        "SELECT t.name AS team, p.name AS person, o.name AS office FROM gt.org.people p "
+        "JOIN gt.org.memberships m ON m.person_id = p.id JOIN gt.org.teams t ON t.id = m.team_id "
+        "JOIN gt.mine.desks d ON d.person_id = p.id JOIN gt.mine.offices o ON o.id = d.office_id"
+    )
+    rows = sorted(_rows(f"SELECT * FROM {SITS_IN}"))
+    assert rows == sorted(_rows(by_hand))
+    assert len(rows) == 9
+
+
+def test_show_create_keeps_the_includes_clause(estate):
+    (row,) = _rows("SHOW CREATE PROPERTY GRAPH gt.mine.estate")
+    assert row[1].startswith("CREATE PROPERTY GRAPH gt.mine.estate\n  INCLUDES gt.org.g\n  VERTEX TABLES")
+    assert "people" not in row[1].split("EDGE TABLES")[0]
+
+
+def test_the_structure_names_the_included_graph(estate):
+    rows = _rows("SELECT element_kind, table_name, element_name FROM gt.mine.estate")
+    assert rows == [
+        ("include", "gt.org.g", None),
+        ("vertex", "gt.mine.offices", "offices"),
+        ("edge", "gt.mine.desks", "sits_in"),
+    ]
+    assert estate(workspace="gt").load_property_graph(("mine", "estate"))["includes"] == ["gt.org.g"]
+
+
+def test_a_redefined_included_graph_flows_through(estate):
+    _rows(GRAPH.replace("CREATE", "CREATE OR REPLACE").replace("LABEL Team", "LABEL Squad"))
+    assert len(_rows(f"SELECT * FROM {SITS_IN.replace(':Team', ':Squad')}")) == 9
+    with pytest.raises(SqlError, match="no label `Team`"):
+        _rows(f"SELECT * FROM {SITS_IN}")
+
+
+def test_a_collision_that_arrives_later_is_refused_at_read(estate):
+    _rows(GRAPH.replace("CREATE", "CREATE OR REPLACE").replace("LABEL Team", "LABEL Office"))
+    with pytest.raises(SqlError, match="the label `Office` is in both `gt.org.g` and `gt.mine.estate`"):
+        _rows(f"SELECT * FROM {SITS_IN}")
+
+
+def test_an_included_graph_that_starts_including_is_refused_at_read(estate):
+    _rows("CREATE PROPERTY GRAPH gt.org.base VERTEX TABLES (gt.org.teams AS base_teams KEY (id) LABEL Base)")
+    _rows("CREATE OR REPLACE PROPERTY GRAPH gt.org.g INCLUDES gt.org.base")
+    with pytest.raises(UnsupportedSyntaxError, match="nested INCLUDES"):
+        _rows(f"SELECT * FROM {SITS_IN}")
+
+
+def test_a_graph_that_only_includes_reads_as_the_graph_it_includes(estate):
+    _rows("CREATE PROPERTY GRAPH gt.mine.same INCLUDES gt.org.g")
+    assert sorted(_rows(f"SELECT * FROM {MANAGES.replace('gt.org.g', 'gt.mine.same')}")) == sorted(
+        _rows(f"SELECT * FROM {MANAGES}")
+    )
+
+
+def test_including_a_graph_needs_read_on_it_to_create_and_to_query(estate, monkeypatch):
+    _deny(monkeypatch, "gt.org.g")
+    with pytest.raises(PermissionError, match="permission to read gt.org.g"):
+        _rows(f"SELECT * FROM {SITS_IN}")
+    with pytest.raises(PermissionError, match="permission to read gt.org.g"):
+        _rows(ESTATE.replace("gt.mine.estate", "gt.mine.other"))
+
+
 def test_sqlparser_format_matches_the_parser_this_engine_is_built_with():
     """gqlparser's statement dicts are spliced into this engine's AST, so the two
     must be shaped for the same sqlparser release."""

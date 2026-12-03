@@ -86,9 +86,35 @@ def test_other_statements_pass_through(statement, root):
     assert next(iter(parsed)) == root
 
 
+def test_includes_shape():
+    (statement,) = parse("CREATE PROPERTY GRAPH g INCLUDES a.b.c, d.e VERTEX TABLES (t KEY (k))")
+    body = statement["CreatePropertyGraph"]
+    assert [names(n) for n in body["includes"]] == [["a", "b", "c"], ["d", "e"]]
+    assert len(body["vertex_tables"]) == 1
+
+    (statement,) = parse("CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (k))")
+    assert statement["CreatePropertyGraph"]["includes"] == []
+
+
+@pytest.mark.parametrize(
+    "tail, vertices, edges",
+    [
+        ("", 0, 0),
+        ("EDGE TABLES (e KEY (k) SOURCE KEY (a) REFERENCES v (k) DESTINATION KEY (b) REFERENCES v (k))", 0, 1),
+    ],
+)
+def test_a_graph_that_includes_may_leave_out_vertex_tables(tail, vertices, edges):
+    (statement,) = parse(f"CREATE PROPERTY GRAPH g INCLUDES a.b {tail}")
+    body = statement["CreatePropertyGraph"]
+    assert (len(body["vertex_tables"]), len(body["edge_tables"])) == (vertices, edges)
+
+
 @pytest.mark.parametrize(
     "statement, message",
     [
+        ("CREATE PROPERTY GRAPH g INCLUDES VERTEX TABLES (t KEY (k))", "Expected: **CREATE**"),
+        ("CREATE PROPERTY GRAPH g INCLUDES a.b, VERTEX TABLES (t KEY (k))", "Expected: **CREATE**"),
+        ("CREATE PROPERTY GRAPH g EDGE TABLES (e KEY (k) SOURCE v DESTINATION v)", "Expected: **CREATE**"),
         ("CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (k)) EDGE TABLES (e KEY (k) LABEL E)",
          "Expected: **CREATE**"),
         ("CREATE PROPERTY GRAPH g VERTEX TABLES (t KEY (k) PROPERTIES (a, ))", "<column> [**AS** <name>]"),
