@@ -264,24 +264,30 @@ def extract_predicate_stats(conditions) -> List[Tuple[str, str, Any]]:
 
 
 def _try_extract_str_func(node) -> Optional[Tuple[str, str, Any]]:
-    """Return ``(col_name, "_STARTS_WITH"/"_ENDS_WITH"/"InStr"/"NotInStr", pattern_bytes)``
-    for a LIKE-rewritten string-match FUNCTION node, or None.
+    """Return ``(col_name, "_STARTS_WITH"/"_ENDS_WITH"/"InStr"/"NotInStr"/"IInStr"/"NotIInStr",
+    pattern_bytes)`` for a LIKE/ILIKE-rewritten string-match FUNCTION node, or None.
 
     These are the case-sensitive prefix/suffix/substring predicates the optimizer
     produces from ``col LIKE 'p%'`` / ``'%s'`` / ``'%x%'``, and ``col NOT LIKE
     '%x%'``. They are pure per-value predicates, so the dictionary decode-skip
     can evaluate them against the unique values, and the parquet page search
-    (docs/PARQUET_PAGE_SEARCH_DESIGN.md) on raw page bytes. (Case-insensitive
-    ``_CI_*`` / ``IInStr`` variants need case folding and are intentionally not
-    extracted here.) Used only by those two; ``_rg_passes_predicates_native``
-    and ``row_group_may_satisfy`` ignore these op tags (fail-open).
+    (docs/PARQUET_PAGE_SEARCH_DESIGN.md) on raw page bytes. Used only by those
+    two; ``_rg_passes_predicates_native`` and ``row_group_may_satisfy`` ignore
+    these op tags (fail-open).
+
+    ``IInStr`` / ``NotIInStr`` (``ILIKE '%x%'``) are searched with an ASCII case
+    fold on bytes (docs/PARQUET_PAGE_SEARCH_CI_DESIGN.md §2), so the needle leaves
+    here ASCII-lowercased. That is the kernel's own fold for a VARCHAR/VARBINARY
+    subject; for NVARCHAR (a Unicode fold) it is exact only for an all-ASCII
+    needle, so a non-ASCII needle on NVARCHAR, or any other subject type, is
+    declined. The ``_CI_*`` affix variants are not extracted.
     """
     if node is None:
         return None
 
     from opteryx.expression import NodeType
 
-    if node.value not in ("_STARTS_WITH", "_ENDS_WITH", "InStr", "NotInStr"):
+    if node.value not in ("_STARTS_WITH", "_ENDS_WITH", "InStr", "NotInStr", "IInStr", "NotIInStr"):
         return None
     # Two node shapes carry the same rewritten predicate, and BOTH have to be
     # read here. The optimizer's LIKE rewrite emits a COMPARISON_OPERATOR with
@@ -310,6 +316,22 @@ def _try_extract_str_func(node) -> Optional[Tuple[str, str, Any]]:
     col_name = col_sc.name
     if not col_name:
         return None
+    if node.value in ("IInStr", "NotIInStr"):
+        needle = pat_node.value
+        if type(needle) is str:
+            needle = needle.encode("utf-8")
+        if type(needle) is not bytes:
+            return None
+        # The fold is chosen by the subject's planned type: no type, no proof.
+        if col_sc.column_type is None:
+            return None
+        subject = col_sc.column_type.physical.name
+        if subject not in ("VARCHAR", "VARBINARY", "NVARCHAR"):
+            return None
+        if subject == "NVARCHAR" and not needle.isascii():
+            return None
+        # bytes.lower() folds A-Z only: the ASCII fold the page search applies.
+        return (col_name, node.value, needle.lower())
     return (col_name, node.value, pat_node.value)
 
 

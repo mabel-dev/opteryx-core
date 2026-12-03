@@ -1,0 +1,106 @@
+# ILIKE '%x%' / NOT ILIKE '%x%' (the IInStr rewrite, draken_contains ci) after the
+# per-value matcher moved from a scalar O(n·m) fold loop to simd_find_ci
+# (docs/PARQUET_PAGE_SEARCH_CI_DESIGN.md, Stage 2, 2026-12-03). Every expected
+# answer here was taken from the scalar matcher BEFORE the swap.
+# VARCHAR / VARBINARY fold ASCII only; NVARCHAR keeps its Unicode fold.
+
+# column subjects: multi-byte and 1-byte (memchr path) needles, negation
+query I
+SELECT COUNT(*) FROM $planets WHERE name ILIKE '%AR%'
+----
+2
+
+query I
+SELECT COUNT(*) FROM $planets WHERE name NOT ILIKE '%ar%'
+----
+7
+
+query I
+SELECT COUNT(*) FROM $planets WHERE name ILIKE '%U%'
+----
+7
+
+query I
+SELECT COUNT(*) FROM $planets WHERE name ILIKE '%pLuTo%'
+----
+1
+
+query I
+SELECT COUNT(*) FROM $planets WHERE name ILIKE '%E%' AND name NOT ILIKE '%n%'
+----
+3
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE name ILIKE '%ARMSTRONG%'
+----
+1
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE name ILIKE '%A%'
+----
+284
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE name NOT ILIKE '%z%'
+----
+344
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE name ILIKE '%nEiL%'
+----
+2
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE birth_place->>'town' ILIKE '%CITY%'
+----
+4
+
+# the bytes either side of A-Z / a-z do not fold: '@' is not '`', '[' is not '{'
+query I
+SELECT 'a@b' ILIKE '%`%'
+----
+0
+
+query I
+SELECT 'a[b' ILIKE '%{%'
+----
+0
+
+query I
+SELECT 'xGoOgLe.com' ILIKE '%google%'
+----
+1
+
+# a match past the first 64-byte block
+query I
+SELECT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxGOOGLE' ILIKE '%google%'
+----
+1
+
+# VARBINARY folds ASCII, like VARCHAR
+query I
+SELECT b'XGOOGLEx' ILIKE b'%google%'
+----
+1
+
+query I
+SELECT b'XGOOGLEx' NOT ILIKE b'%google%'
+----
+0
+
+# VARCHAR: ASCII fold only, so 'É' (C3 89) is not 'é' (C3 A9)
+query I
+SELECT 'ÉCOLE' ILIKE '%école%'
+----
+0
+
+# NVARCHAR: Unicode fold (draken_utf8ci), unchanged by the swap
+query I
+SELECT CAST('ÉCOLE Abc' AS NVARCHAR) ILIKE '%école%'
+----
+1
+
+query I
+SELECT CAST('ÉCOLE Abc' AS NVARCHAR) ILIKE '%ABC%'
+----
+1

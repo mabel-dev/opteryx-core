@@ -866,15 +866,17 @@ cdef class CppIOPipeline:
             v.push_back(x)
         self.pipeline.add_int_not_needles(column.encode('utf-8'), v)
 
-    def add_str_pred(self, str column, int kind, list patterns):
+    def add_str_pred(self, str column, int kind, list patterns, bint ci):
         """Phase 2: register a pushed string decode-skip predicate. kind: 1=membership
-        (=/IN), 2=starts-with, 3=ends-with, 4=contains. `patterns` are bytes."""
+        (=/IN), 2=starts-with, 3=ends-with, 4=contains, 5=not-contains. `patterns`
+        are bytes. `ci` (kinds 4/5 only): ASCII case-insensitive, patterns already
+        ASCII-lowercased."""
         cdef vector[string] v
         cdef bytes b
         for p in patterns:
             b = p if isinstance(p, bytes) else str(p).encode('utf-8')
             v.push_back(<string>b)
-        self.pipeline.add_str_pred(column.encode('utf-8'), kind, v)
+        self.pipeline.add_str_pred(column.encode('utf-8'), kind, v, ci)
 
     def set_pass1_predicate(self, size_t fn, size_t ctx, list columns):
         """Q24 latmat: register a pushed pass-1 predicate evaluated on the decode
@@ -2634,10 +2636,11 @@ def _needle_slot(value):
 def _flatten_value_predicates(predicates):
     """Flatten pushed (col, op, value) triples into the decoder's per-value
     predicate inputs (ValuePredicate, rugo/src/parquet/decode.hpp):
-    ``(int_needles{col:[int]}, str_preds{col:(kind,[bytes])}, int_ranges{col:[lo, hi]},
+    ``(int_needles{col:[int]}, str_preds{col:(kind,[bytes],ci)}, int_ranges{col:[lo, hi]},
     int_not_needles{col:[int]})``.
     kind: 1=membership (=/IN), 2=starts-with, 3=ends-with, 4=contains,
-    5=not-contains. One predicate per column for strings (first wins) — a single
+    5=not-contains. `ci` is True for IInStr/NotIInStr (kinds 4/5, needle already
+    ASCII-lowercased by `predicates._try_extract_str_func`). One predicate per column for strings (first wins) — a single
     conjunct is sound for skipping. `str_preds` keeps the order the conjuncts were
     pushed in, and the page search picks its column in that order (first
     registered kind 4/5 column wins, then the integer columns).
@@ -2689,7 +2692,7 @@ def _flatten_value_predicates_exact(predicates):
     int_ranges = {}
     int_not_needles = {}
     declined = set()
-    _kind = {"_STARTS_WITH": 2, "_ENDS_WITH": 3, "InStr": 4, "NotInStr": 5}
+    _kind = {"_STARTS_WITH": 2, "_ENDS_WITH": 3, "InStr": 4, "NotInStr": 5, "IInStr": 4, "NotIInStr": 5}
     for pred in predicates:
         p_col, p_op, p_val = pred
         if p_op == "Eq":
@@ -2700,7 +2703,7 @@ def _flatten_value_predicates_exact(predicates):
             else:
                 b = p_val if isinstance(p_val, bytes) else (p_val.encode("utf-8") if isinstance(p_val, str) else None)
                 if b is not None and p_col not in str_preds:
-                    str_preds[p_col] = (1, [b])
+                    str_preds[p_col] = (1, [b], False)
         elif p_op == "InList":
             # An IN list is a disjunction: a member that cannot be represented
             # cannot be shown absent either, so ONE unrepresentable member
@@ -2718,7 +2721,7 @@ def _flatten_value_predicates_exact(predicates):
                     elif isinstance(vv, str):
                         strs.append(vv.encode("utf-8"))
                 if strs:
-                    str_preds[p_col] = (1, strs)
+                    str_preds[p_col] = (1, strs, False)
         elif p_op == "NotEq":
             if type(p_val) is int:
                 slot = _needle_slot(p_val)
@@ -2737,7 +2740,7 @@ def _flatten_value_predicates_exact(predicates):
         elif p_op in _kind:
             b = p_val if isinstance(p_val, bytes) else (p_val.encode("utf-8") if isinstance(p_val, str) else None)
             if b is not None and p_col not in str_preds:
-                str_preds[p_col] = (_kind[p_op], [b])
+                str_preds[p_col] = (_kind[p_op], [b], p_op in ("IInStr", "NotIInStr"))
         elif p_op in _RANGE_OPS and type(p_val) is int:
             if p_op in ("Gt", "GtEq"):
                 lo = p_val + 1 if p_op == "Gt" else p_val
@@ -3601,9 +3604,9 @@ cpdef IpcRowGroupSource open_ipc_source(
         # Strings first: the page search takes the first registered column present
         # in a row group, and a string column is the costlier one to decode.
         for cname in str_preds:
-            kind, pats = str_preds[cname]
+            kind, pats, ci = str_preds[cname]
             if pats:
-                src.pipeline.add_str_pred(cname, kind, pats)
+                src.pipeline.add_str_pred(cname, kind, pats, ci)
         for cname, needles in int_needles.items():
             if needles and cname not in str_preds:
                 src.pipeline.add_int_needles(cname, needles)
@@ -4503,13 +4506,13 @@ cpdef NativeScanPlan open_native_scan_plan(
         # Strings first: the page search takes the first registered column present
         # in a row group, and a string column is the costlier one to decode.
         for cname in str_preds:
-            kind, pats = str_preds[cname]
+            kind, pats, ci = str_preds[cname]
             if pats:
                 _str_v.clear()
                 for p in pats:
                     _pat = p if isinstance(p, bytes) else str(p).encode('utf-8')
                     _str_v.push_back(<string>_pat)
-                plan.pipeline_ptr.add_str_pred(cname.encode('utf-8'), <int>kind, _str_v)
+                plan.pipeline_ptr.add_str_pred(cname.encode('utf-8'), <int>kind, _str_v, <bint>ci)
         for cname, needles in int_needles.items():
             if needles and cname not in str_preds:
                 _int_v.clear()

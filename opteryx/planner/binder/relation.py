@@ -1730,6 +1730,44 @@ def visit_drop_tag(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
     return _bind_snapshot_ddl(self, node, context, "**ALTER TABLE ... DROP TAG**")
 
 
+def visit_set_property(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    """Bind ALTER TABLE ... SET TBLPROPERTIES ('search_column' = '<column>').
+
+    Same tier as CLUSTER BY: a property changes how the relation is served, not its rows.
+    `search_column` names the column text search (OData `$search`) matches against, so it
+    must exist and hold text; it is stored with the column's canonical spelling.
+    """
+    from opteryx.connectors import connector_factory
+    from opteryx.connectors.capabilities import Writable
+    from opteryx.exceptions import ReadOnlyConnectorError
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.managers.permissions import can_perform_action
+    from opteryx.types.logical_type import LogicalCategory
+
+    statement = "**ALTER TABLE ... SET TBLPROPERTIES**"
+    node.connector = connector_factory(node.relation_name, telemetry=context.telemetry)
+    if not isinstance(node.connector, Writable):
+        raise ReadOnlyConnectorError(f"connector for {node.relation_name} does not support {statement}")
+    if not can_perform_action(context.execution_context, node.relation_name, action="ALTER"):
+        raise PermissionError(f"User does not have permission to alter table {node.relation_name}")
+    # Allowed on a materialized view: see `_reject_materialized_view_target`.
+
+    schema = node.connector.relation_schema(node.relation_name)
+    column = next((c for c in schema.columns if c.name.lower() == node.property_value.lower()), None)
+    if column is None:
+        raise UnsupportedSyntaxError(
+            f"{node.relation_name} has no column `{node.property_value}` to search."
+        )
+    if column.column_type.category not in (LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR):
+        raise UnsupportedSyntaxError(
+            f"A search column holds text: `{column.name}` is {column.column_type}, not VARCHAR."
+        )
+    node.property_value = column.name
+
+    node.columns = []
+    return node, context
+
+
 def visit_rollback_relation(
     self, node: PlanStep, context: BindingContext
 ) -> Tuple[PlanStep, BindingContext]:
@@ -2119,7 +2157,7 @@ def _reject_materialized_view_target(node, statement: str) -> None:
     `DROP TABLE` is refused in the same spirit, one layer down in
     relation_management, where the drop path already had the type guard.
 
-    Exactly four statements may land on a view, and each is allowed for its own
+    Exactly five statements may land on a view, and each is allowed for its own
     reason rather than by omission:
 
       CREATE MATERIALIZED VIEW   it defines the view (carries
@@ -2131,6 +2169,10 @@ def _reject_materialized_view_target(node, statement: str) -> None:
       OPTIMIZE                   it compacts files losslessly and changes no
                                  contents, so there is nothing a REFRESH could
                                  discard (see visit_compaction_commit)
+      SET TBLPROPERTIES          it changes how the view is served (its
+                                 search column), not its rows, so likewise
+                                 nothing for a REFRESH to discard (ruled
+                                 2026-12-03; see visit_set_property)
 
     Everything else - DDL and mutation alike, including MERGE, UPDATE and
     DELETE - is refused. A statement added here that mutates a relation and is

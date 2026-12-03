@@ -1689,8 +1689,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         if (all_hit) {
           std::fill(entry_pass.begin(), entry_pass.end(), uint8_t(1));
         } else {
+          const auto mark = skip_pred->ci ? rugo::page_search::mark_values_containing<true>
+                                          : rugo::page_search::mark_values_containing<false>;
           for (const std::string& pat : *skip_pred->str_vals)
-            rugo::page_search::mark_values_containing(
+            mark(
                 dict_bytes, dict_bytes_len, n,
                 reinterpret_cast<const uint8_t*>(pat.data()), pat.size(), entry_pass.data());
         }
@@ -2764,8 +2766,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         constexpr uint64_t kSearchKeepWholeDenom = 64;   // a page is kept whole above 1/64 of its rows passing
         if (enc == 0 && search_str_on) {
           _page_vpass.assign((size_t)pc, 0);
+          const auto mark = skip_pred->ci ? rugo::page_search::mark_values_containing<true>
+                                          : rugo::page_search::mark_values_containing<false>;
           for (const std::string& pat : *skip_pred->str_vals)
-            rugo::page_search::mark_values_containing(
+            mark(
                 data_ptr, data_size, (uint32_t)pc,
                 reinterpret_cast<const uint8_t*>(pat.data()), pat.size(),
                 _page_vpass.data());

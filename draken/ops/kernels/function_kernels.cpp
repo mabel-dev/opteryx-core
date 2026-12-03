@@ -1428,8 +1428,20 @@ VecResult draken_ends_with(void* ctx, const DrakenVector* const* args, uint32_t 
     return fk_affix(ctx, args, nargs, true, "draken_ends_with");
 }
 
-// Single haystack/needle substring verdict (memchr-anchored; ci = ASCII fold,
-// or Unicode codepoint fold via draken_utf8ci::contains when ci_utf8).
+// The needle form fk_contains_hit takes: ASCII-folded into `buf` for the
+// VARCHAR / VARBINARY ILIKE search (simd_contains_ci folds only the haystack),
+// the needle itself otherwise.
+static inline const uint8_t* fk_contains_needle(const uint8_t* ndl, uint32_t nlen, bool ascii_ci,
+                                                std::vector<uint8_t>& buf) {
+    if (!ascii_ci) return ndl;
+    buf.resize(nlen);
+    for (uint32_t k = 0; k < nlen; ++k) buf[k] = fk_ascii_lower(ndl[k]);
+    return buf.data();
+}
+
+// Single haystack/needle substring verdict: SIMD two-anchor search; ci = ASCII
+// fold (`ndl` already folded by fk_contains_needle), or Unicode codepoint fold
+// via draken_utf8ci::contains when ci_utf8.
 static inline bool fk_contains_hit(const uint8_t* hay, uint32_t hlen,
                                    const uint8_t* ndl, uint32_t nlen, bool ci,
                                    bool ci_utf8) {
@@ -1437,12 +1449,7 @@ static inline bool fk_contains_hit(const uint8_t* hay, uint32_t hlen,
     if (nlen > hlen) return false;
     if (ci_utf8) return draken_utf8ci::contains(hay, hlen, ndl, nlen);
     if (!ci) return simd_contains_cs(hay, hlen, ndl, nlen);
-    for (uint32_t s0 = 0; s0 + nlen <= hlen; ++s0) {
-        uint32_t k = 0;
-        while (k < nlen && fk_ascii_lower(hay[s0 + k]) == fk_ascii_lower(ndl[k])) ++k;
-        if (k == nlen) return true;
-    }
-    return false;
+    return simd_contains_ci(hay, hlen, ndl, nlen);
 }
 
 // CONTAINS — draken_contains(value, needle): the optimizer's InStr family
@@ -1450,7 +1457,7 @@ static inline bool fk_contains_hit(const uint8_t* hay, uint32_t hlen,
 // ctx.op_code: bit0 = negate, bit1 = case-insensitive (same encoding as LIKE).
 // Compressed haystack + constant needle: probe each DISTINCT slot once, then
 // scatter the per-slot verdicts (§11 fast path — bit-identical to the per-row
-// scan). Otherwise per-row memchr-anchored search; NULL row → NULL out.
+// scan). Otherwise per-row SIMD search; NULL row → NULL out.
 VecResult draken_contains(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
     if (nargs != 2)
         return draken_error_sentinel("draken_contains: expected 2 arguments");
@@ -1469,6 +1476,8 @@ VecResult draken_contains(void* ctx, const DrakenVector* const* args, uint32_t n
     // the `ILIKE '%x%'` rewrite target, so it has to lift with it or the binder
     // would accept a predicate the optimizer then rewrites into a refusal.
     const bool ci_utf8 = ci && v->type == DRAKEN_NVARCHAR;
+    const bool ascii_ci = ci && !ci_utf8;
+    std::vector<uint8_t> ndl_buf;   // the ASCII-folded needle (ascii_ci only)
 
     const auto* vsa = static_cast<const DrakenStringArena*>(v->data);
     const auto* psa = static_cast<const DrakenStringArena*>(p->data);
@@ -1486,8 +1495,8 @@ VecResult draken_contains(void* ctx, const DrakenVector* const* args, uint32_t n
     if (draken_is_compressed(v) && draken_is_constant(p) && fk_row_valid(p, 0)) {
         // dict/constant haystack, constant needle: one verdict per DISTINCT slot.
         const DrakenStringSlot* ps = &psa->slots[p->selection[0]];
-        const uint8_t* ndl = str_data(ps, psa->arena);
         const uint32_t nlen = str_length(ps);
+        const uint8_t* ndl = fk_contains_needle(str_data(ps, psa->arena), nlen, ascii_ci, ndl_buf);
         std::vector<uint8_t> uhit(v->data_length > 0 ? v->data_length : 1, 0);
         for (uint32_t j = 0; j < v->data_length; ++j) {
             const DrakenStringSlot* vs = &vsa->slots[j];
@@ -1511,9 +1520,11 @@ VecResult draken_contains(void* ctx, const DrakenVector* const* args, uint32_t n
             }
             const DrakenStringSlot* vs = &vsa->slots[v->selection[i]];
             const DrakenStringSlot* ps = &psa->slots[p->selection[i]];
+            const uint32_t nlen = str_length(ps);
             bool hit = fk_contains_hit(
                 str_data(vs, vsa->arena), str_length(vs),
-                str_data(ps, psa->arena), str_length(ps), ci, ci_utf8);
+                fk_contains_needle(str_data(ps, psa->arena), nlen, ascii_ci, ndl_buf), nlen,
+                ci, ci_utf8);
             if (hit != negate) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
         }
     }

@@ -140,6 +140,8 @@ class RelationManagementNode(BasePlanNode):
             return f"create tag {self.step.tag_name} on {self.step.relation_name} as of {self.step.version_spec}"
         if self.action == "drop_tag":
             return f"drop tag {self.step.tag_name} on {self.step.relation_name}"
+        if self.action == "set_property":
+            return f"set {self.step.property_name} = {self.step.property_value} on {self.step.relation_name}"
         if self.action == "rollback_relation":
             return f"rollback {self.step.relation_name} to version {self.step.version_spec}"
         if self.action == "drop_trigger":
@@ -391,6 +393,12 @@ class RelationManagementNode(BasePlanNode):
 
         if action == "drop_tag":
             return f"dropped tag {md_code(self.step.tag_name)} on {md_code(self.step.relation_name)}"
+
+        if action == "set_property":
+            return (
+                f"set {md_code(self.step.property_name)} to {md_code(self.step.property_value)} "
+                f"on {md_code(self.step.relation_name)}"
+            )
 
         if action == "rollback_relation":
             return (
@@ -869,6 +877,15 @@ class RelationManagementNode(BasePlanNode):
             self.step.connector.drop_tag(
                 self.step.relation_name,
                 self.step.tag_name,
+                author=self._author,
+            )
+            return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
+
+        elif self.action == "set_property":
+            self.step.connector.set_relation_property(
+                self.step.relation_name,
+                self.step.property_name,
+                self.step.property_value,
                 author=self._author,
             )
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)

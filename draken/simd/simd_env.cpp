@@ -153,6 +153,7 @@ constexpr unsigned long kHwcapAtomics = 1UL << 8;
 constexpr unsigned long kHwcapAsimdDp = 1UL << 20;
 constexpr unsigned long kHwcapSve     = 1UL << 22;
 constexpr unsigned long kHwcap2Sve2   = 1UL << 1;
+constexpr unsigned long kHwcap2SveBitperm = 1UL << 4;
 constexpr unsigned long kHwcap2I8mm   = 1UL << 13;
 constexpr unsigned long kHwcap2Bf16   = 1UL << 14;
 constexpr unsigned long kHwcap2Sme    = 1UL << 23;
@@ -165,6 +166,9 @@ static_assert(HWCAP_SVE == kHwcapSve, "HWCAP_SVE ABI mismatch");
 #endif
 #ifdef HWCAP2_SVE2
 static_assert(HWCAP2_SVE2 == kHwcap2Sve2, "HWCAP2_SVE2 ABI mismatch");
+#endif
+#ifdef HWCAP2_SVEBITPERM
+static_assert(HWCAP2_SVEBITPERM == kHwcap2SveBitperm, "HWCAP2_SVEBITPERM ABI mismatch");
 #endif
 #ifdef HWCAP2_SME
 static_assert(HWCAP2_SME == kHwcap2Sme, "HWCAP2_SME ABI mismatch");
@@ -190,6 +194,7 @@ void collect(FeatureList& out) {
     if (hw & kHwcapSve) {
         out.add("SVE");
         if (hw2 & kHwcap2Sve2) out.add("SVE2");
+        if (hw2 & kHwcap2SveBitperm) out.add("SVE2_BITPERM");
         const int vl = prctl(kPrSveGetVl, 0, 0, 0, 0);
         if (vl < 0) {
             std::fprintf(stderr, "opteryx cpu probe: HWCAP reports SVE but PR_SVE_GET_VL failed\n");
@@ -259,18 +264,20 @@ void collect(FeatureList& out) {
 
 void opteryx_check_simd_env_or_abort() {
 #if defined(OPTERYX_SVE2_VL128_BUILD)
-    // Built with -msve-vector-bits=128: SVE2 missing is SIGILL, any other VL is wrong answers.
+    // Built with -msve-vector-bits=128 +sve2-bitperm: SVE2 or bit-permute (optional in Armv9)
+    // missing is SIGILL, any other VL is wrong answers.
     FeatureList list;
     collect(list);
-    bool sve2 = false, vl128 = false;
+    bool sve2 = false, bitperm = false, vl128 = false;
     for (int i = 0; i < list.count; ++i) {
-        sve2  = sve2  || std::strcmp(list.names[i], "SVE2") == 0;
-        vl128 = vl128 || std::strcmp(list.names[i], "SVE_VL128") == 0;
+        sve2    = sve2    || std::strcmp(list.names[i], "SVE2") == 0;
+        bitperm = bitperm || std::strcmp(list.names[i], "SVE2_BITPERM") == 0;
+        vl128   = vl128   || std::strcmp(list.names[i], "SVE_VL128") == 0;
     }
-    if (!(sve2 && vl128)) {
+    if (!(sve2 && bitperm && vl128)) {
         std::fprintf(stderr,
             "This opteryx_core wheel is the Artifact Registry fleet build: it requires "
-            "SVE2 with 128-bit vectors (e.g. Google Axion / Neoverse N2/N3). This CPU reports:");
+            "SVE2 with bit-permute and 128-bit vectors (e.g. Google Axion / Neoverse N2/N3). This CPU reports:");
         for (int i = 0; i < list.count; ++i) std::fprintf(stderr, " %s", list.names[i]);
         std::fprintf(stderr, "\nInstall the PyPI opteryx_core wheel on this machine instead.\n");
         std::abort();

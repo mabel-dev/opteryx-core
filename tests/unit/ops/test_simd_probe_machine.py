@@ -23,7 +23,7 @@ X86_FLAGS = {
 ARM_FLAGS = {
     "NEON": "asimd", "AES": "aes", "PMULL": "pmull", "CRC32": "crc32", "LSE": "atomics",
     "DOTPROD": "asimddp", "I8MM": "i8mm", "BF16": "bf16", "SVE": "sve", "SVE2": "sve2",
-    "SME": "sme", "SME2": "sme2",
+    "SVE2_BITPERM": "svebitperm", "SME": "sme", "SME2": "sme2",
 }
 # our token -> macOS sysctl key
 MAC_KEYS = {
@@ -90,7 +90,7 @@ int main() { opteryx_check_simd_env_or_abort(); return 0; }
 
 
 def test_sve2_build_guard(tmp_path):
-    """An OPTERYX_TARGET_SVE2 build's guard admits only SVE2 at VL=128 and aborts, saying why, elsewhere."""
+    """An OPTERYX_TARGET_SVE2 build's guard admits only SVE2 + bit-permute at VL=128 and aborts, saying why, elsewhere."""
     import shutil
 
     import pytest
@@ -112,11 +112,11 @@ def test_sve2_build_guard(tmp_path):
 
     run = subprocess.run([str(exe)], capture_output=True, text=True)
     caps = cpu_architecture()
-    if "SVE2" in caps and "SVE_VL128" in caps:
+    if "SVE2" in caps and "SVE2_BITPERM" in caps and "SVE_VL128" in caps:
         assert run.returncode == 0, run.stderr
     else:
         assert run.returncode != 0, run.stderr
-        assert "requires SVE2 with 128-bit vectors" in run.stderr, run.stderr
+        assert "requires SVE2 with bit-permute and 128-bit vectors" in run.stderr, run.stderr
         assert "Install the PyPI opteryx_core wheel" in run.stderr, run.stderr
 
 
@@ -130,7 +130,7 @@ def test_sve2_switch_only_on_linux_aarch64():
     if platform.system() == "Linux" and platform.machine().lower() in ("aarch64", "arm64"):
         assert out.returncode == 0, out.stderr
         probe, engine = out.stdout.splitlines()
-        assert "-msve-vector-bits=128" in engine and "-march=armv9-a+aes" in engine, engine
+        assert "-msve-vector-bits=128" in engine and "-march=armv9-a+aes+sve2-bitperm" in engine, engine
         assert "-DOPTERYX_SVE2_VL128_BUILD" in probe and "-march=armv9-a+aes" not in probe, probe
     else:
         assert out.returncode != 0, out.stdout

@@ -2299,6 +2299,7 @@ class ParquetIOPipeline {
         int kind = -1;                       // see ValuePredicate::kind
         std::vector<int64_t>     int_vals;   // kind 0
         std::vector<std::string> str_vals;   // kinds 1..5
+        bool ci = false;                     // kinds 4/5: see ValuePredicate::ci
     };
     ankerl::unordered_dense::map<std::string, ColValuePred> value_preds_;
     // Page search (docs/PARQUET_PAGE_SEARCH_DESIGN.md §5): the columns carrying a
@@ -4062,6 +4063,7 @@ class ParquetIOPipeline {
                         skip.kind = nit->second.kind;
                         skip.int_vals = &nit->second.int_vals;
                         skip.str_vals = &nit->second.str_vals;
+                        skip.ci = nit->second.ci;
                         skip_ptr = &skip;
                     }
                 }
@@ -5166,9 +5168,11 @@ class ParquetIOPipeline {
         p.kind = 0; p.int_vals = needles;
         add_search_col(column);
     }
-    void add_str_pred(const std::string& column, int kind, const std::vector<std::string>& vals) {
+    void add_str_pred(const std::string& column, int kind, const std::vector<std::string>& vals, bool ci) {
+        if (ci && kind != 4 && kind != 5)
+            throw std::logic_error("add_str_pred: case-insensitive is only defined for kinds 4/5, got " + std::to_string(kind));
         ColValuePred& p = value_preds_[column];
-        p.kind = kind; p.str_vals = vals;
+        p.kind = kind; p.str_vals = vals; p.ci = ci;
         if (kind == 4 || kind == 5) add_search_col(column);
     }
     // Inclusive int64 range conjunct (kind 6): PageIndex pruning, range

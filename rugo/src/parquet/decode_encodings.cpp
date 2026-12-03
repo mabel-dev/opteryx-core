@@ -202,6 +202,96 @@ static void unpack_bitpacked_groups_neon(const uint8_t* src, int32_t* dst,
 }
 #endif  // __ARM_NEON
 
+// ---- SVE2 bit permute (OPTERYX_TARGET_SVE2 wheels only) ---------------------
+// Compiled only when the build targets SVE2 with the bit-permute extension at a
+// fixed 128-bit vector length; the NEON kernel above stays the PyPI wheel's.
+// Each 64-bit lane is given its packed bits by a byte table lookup, then ONE
+// BDEP deposits the lane's 4 (bw 9-16) or 8 (bw 1-8) fields into 16- or 8-bit
+// slots, which widen to int32. Loads are predicated to the group's own bytes,
+// so no group over-reads and the final group needs no safe path.
+#if defined(__ARM_FEATURE_SVE2_BITPERM) && defined(__ARM_FEATURE_SVE_BITS) && __ARM_FEATURE_SVE_BITS == 128
+#  include <arm_sve.h>
+
+struct Sve2UnpackTables {
+    // bw 1-8, two groups per vector: lane L takes group L's bw bytes (rest zero).
+    uint8_t idx8[9][16];
+    // bw 9-16, one group per vector: lane 0 takes the bytes from 0, lane 1 those
+    // from the byte holding value 4's first bit (shifted right by shift16[bw] after).
+    uint8_t idx16[17][16];
+    uint64_t shift16[17][2];
+    constexpr Sve2UnpackTables() : idx8{}, idx16{}, shift16{} {
+        for (int bw = 1; bw <= 8; bw++)
+            for (int j = 0; j < 16; j++)
+                idx8[bw][j] = (j % 8) < bw ? (uint8_t)((j / 8) * bw + (j % 8)) : (uint8_t)0xFF;
+        for (int bw = 9; bw <= 16; bw++) {
+            const int s = (4 * bw) >> 3;
+            for (int j = 0; j < 8; j++) {
+                idx16[bw][j] = (uint8_t)j;
+                idx16[bw][8 + j] = (uint8_t)(s + j);   // >= 16 reads as zero
+            }
+            shift16[bw][0] = 0;
+            shift16[bw][1] = (uint64_t)((4 * bw) & 7);
+        }
+    }
+};
+static constexpr Sve2UnpackTables kSve2Unpack{};
+
+static void unpack_bitpacked_groups_sve2(const uint8_t* src, int32_t* dst,
+                                         int num_groups, int bit_width)
+{
+    // bw 1/2/4: NEON's dedicated shift paths measured faster on long runs (n4a).
+    if (bit_width == 1 || bit_width == 2 || bit_width == 4) {
+        unpack_bitpacked_groups_neon(src, dst, num_groups, bit_width);
+        return;
+    }
+    const svbool_t all8 = svptrue_b8();
+    if (bit_width <= 8) {
+        const int bw = bit_width;
+        const svuint8_t idx = svld1_u8(all8, kSve2Unpack.idx8[bw]);
+        const svuint64_t m = svdup_n_u64(0x0101010101010101ULL * ((1ULL << bw) - 1ULL));
+        for (int g = 0; g < num_groups; g += 2) {
+            const int nb = (g + 1 < num_groups) ? 2 * bw : bw;
+            const svuint8_t raw = svld1_u8(svwhilelt_b8_s32(0, nb), src + (size_t)g * bw);
+            const svuint8_t b = svreinterpret_u8_u64(
+                svbdep_u64(svreinterpret_u64_u8(svtbl_u8(raw, idx)), m));
+            const svuint16_t h0 = svunpklo_u16(b);
+            int32_t* out = dst + (size_t)g * 8;
+            svst1_u32(svptrue_b32(), (uint32_t*)out, svunpklo_u32(h0));
+            svst1_u32(svptrue_b32(), (uint32_t*)out + 4, svunpkhi_u32(h0));
+            if (nb == bw) break;
+            const svuint16_t h1 = svunpkhi_u16(b);
+            svst1_u32(svptrue_b32(), (uint32_t*)out + 8, svunpklo_u32(h1));
+            svst1_u32(svptrue_b32(), (uint32_t*)out + 12, svunpkhi_u32(h1));
+        }
+        return;
+    }
+    if (bit_width <= 16) {
+        const int bw = bit_width;
+        const svbool_t pg = svwhilelt_b8_s32(0, bw);
+        const svuint8_t idx = svld1_u8(all8, kSve2Unpack.idx16[bw]);
+        const svuint64_t sh = svld1_u64(svptrue_b64(), kSve2Unpack.shift16[bw]);
+        const svuint64_t m = svdup_n_u64(0x0001000100010001ULL * ((1ULL << bw) - 1ULL));
+        for (int g = 0; g < num_groups; g++) {
+            const svuint8_t raw = svld1_u8(pg, src + (size_t)g * bw);
+            const svuint64_t lanes = svlsr_u64_x(svptrue_b64(), svreinterpret_u64_u8(svtbl_u8(raw, idx)), sh);
+            const svuint16_t h = svreinterpret_u16_u64(svbdep_u64(lanes, m));
+            int32_t* out = dst + (size_t)g * 8;
+            svst1_u32(svptrue_b32(), (uint32_t*)out, svunpklo_u32(h));
+            svst1_u32(svptrue_b32(), (uint32_t*)out + 4, svunpkhi_u32(h));
+        }
+        return;
+    }
+    // bw 17-32: the NEON wheel's own scalar path.
+    const int bpg = (8 * bit_width + 7) / 8;
+    int g = 0;
+    for (; g + 1 < num_groups; g++)
+        unpack_group_8_scalar_fast(src + g * bpg, dst + g * 8, bit_width);
+    for (; g < num_groups; g++)
+        unpack_group_8_scalar(src + g * bpg, dst + g * 8, bit_width);
+}
+#  define OPTERYX_UNPACK_SVE2 1
+#endif  // SVE2 bit permute
+
 // ---- AVX2 -------------------------------------------------------------------
 #if defined(__AVX2__)
 
@@ -265,6 +355,9 @@ using unpack_groups_fn_t = void(*)(const uint8_t*, int32_t*, int, int);
 
 static unpack_groups_fn_t get_unpack_fn()
 {
+#if defined(OPTERYX_UNPACK_SVE2)
+    return unpack_bitpacked_groups_sve2;
+#endif
     return SIMD_STATIC_SELECT(unpack_bitpacked_groups_avx2, unpack_bitpacked_groups_neon, unpack_bitpacked_groups_scalar, unpack_bitpacked_groups_scalar);
 }
 

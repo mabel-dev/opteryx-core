@@ -471,11 +471,12 @@ elif arch == "aarch64" and not is_mac():
     # OPTERYX_TARGET_SVE2 swaps the floor for the fleet target. armv9-a implies
     # SVE2, LSE atomics (inlined, not -moutline-atomics calls) and CRC; +aes keeps
     # PMULL, which -mcpu=neoverse-n2 alone would drop (GCC's N2 entry has no
-    # crypto). N2, not N3: the ubuntu-24.04-arm CI runners are Cobalt 100 (N2) and
+    # crypto); +sve2-bitperm (optional in Armv9, present on N2/N3) gives the rugo
+    # BDEP bit-unpack kernel. N2, not N3: the ubuntu-24.04-arm CI runners are Cobalt 100 (N2) and
     # must run the wheel's tests natively. -msve-vector-bits=128 makes SVE code
     # correct ONLY at VL=128, so simd_probe refuses any other CPU at import.
     _arm_target = (
-        ["-march=armv9-a+aes", "-mtune=neoverse-n2", "-msve-vector-bits=128"]
+        ["-march=armv9-a+aes+sve2-bitperm", "-mtune=neoverse-n2", "-msve-vector-bits=128"]
         if OPTERYX_TARGET_SVE2
         else ["-march=armv8-a+crc+aes", "-mtune=generic"]
     )

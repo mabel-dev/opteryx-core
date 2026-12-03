@@ -36,6 +36,9 @@ struct ValuePredicate {
   int kind = -1;
   const std::vector<int64_t>*     int_vals = nullptr;  // kinds 0, 6, 7
   const std::vector<std::string>* str_vals = nullptr;  // kinds 1..5 (operands/patterns)
+  // Kinds 4/5 only: ASCII case-insensitive (ILIKE); str_vals are then already
+  // ASCII-lowercased (docs/PARQUET_PAGE_SEARCH_CI_DESIGN.md, D2).
+  bool ci = false;
 };
 
 // Page search result (docs/PARQUET_PAGE_SEARCH_DESIGN.md §3). A caller arms the

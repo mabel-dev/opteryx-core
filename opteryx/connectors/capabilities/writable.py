@@ -650,6 +650,26 @@ class Writable:
             f"{self.__class__.__name__} does not support ALTER TABLE ... CLUSTER BY"
         )
 
+    def set_relation_property(
+        self, relation_name: str, name: str, value: str, author: Optional[str] = None
+    ) -> None:
+        """Set one named property of a relation (``ALTER TABLE ... SET TBLPROPERTIES``).
+
+        The planner admits only the properties Opteryx reads (today `search_column`),
+        and the binder has validated the value against the relation's schema.
+
+        Args:
+            relation_name: Fully-qualified relation name
+            name: The property, already admitted by the planner
+            value: Its value
+            author: session user this change is attributed to (see create_relation)
+        """
+        # Reachable, like set_cluster_by: a Writable connector with no catalog has
+        # nowhere to keep a property, and must say so rather than drop it.
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support ALTER TABLE ... SET TBLPROPERTIES"
+        )
+
     def declare_relationship(
         self,
         relation_parts: "List[str]",

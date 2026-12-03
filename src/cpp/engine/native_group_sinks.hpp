@@ -7728,7 +7728,16 @@ struct GroupBySink : Sink {
         uint32_t* te = l.t_ent.data();
         const uint64_t* mkh = l.mk_hash.data();
         uint32_t maxt = l.tl_rows;
+        // A row whose hash equals the previous row's is that row's group (groups are
+        // identified by hash): reuse its ticket and skip the shared-table probe.
+        uint64_t prev_h = 0;
+        uint32_t prev_t = 0;
+        bool have_prev = false;
         for (uint32_t i = 0; i < rows; ++i) {
+            if (have_prev && mkh[i] == prev_h) {
+                te[i] = prev_t;
+                continue;
+            }
             bool is_new;
             const uint32_t t = T.find_or_insert(mkh[i], l.tcur, is_new);
             if (t == kGBTicketNone) {
@@ -7743,6 +7752,9 @@ struct GroupBySink : Sink {
             }
             te[i] = t;
             if (t >= maxt) maxt = t + 1;
+            prev_h = mkh[i];
+            prev_t = t;
+            have_prev = true;
         }
         if (maxt > l.tl_rows) {
             l.tl_rows = maxt;

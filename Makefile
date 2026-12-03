@@ -473,7 +473,7 @@ simd-find-test: ## Build and run the substring-search (simd_find.h) + parquet pa
 	$(call print_blue,"Building and running simd_find / page search oracle tests...")
 	@mkdir -p /tmp/opteryx-tests
 	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
-	    -I$(CURDIR)/draken/simd -I$(CURDIR)/rugo/src/parquet \
+	    -I$(CURDIR)/draken/simd -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/third_party/utf8h \
 	    $(CURDIR)/draken/simd/simd_find_test.cpp \
 	    -o /tmp/opteryx-tests/simd_find_test
 	@/tmp/opteryx-tests/simd_find_test

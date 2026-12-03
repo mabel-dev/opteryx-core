@@ -92,6 +92,7 @@ from opteryx.compiled.structures.plan_steps import DropRelationStep
 from opteryx.compiled.structures.plan_steps import DropRelationshipStep
 from opteryx.compiled.structures.plan_steps import DropSecretStep
 from opteryx.compiled.structures.plan_steps import DropTagStep
+from opteryx.compiled.structures.plan_steps import SetPropertyStep
 from opteryx.compiled.structures.plan_steps import DropTaskStep
 from opteryx.compiled.structures.plan_steps import DropTriggerStep
 from opteryx.compiled.structures.plan_steps import DropPropertyGraphStep
@@ -231,6 +232,7 @@ class LogicalPlanStepType(int, Enum):
     DetachRelation = auto()  # ALTER TABLE <fork> DETACH
     VectorIndexDdl = auto()  # CREATE / ALTER / DROP INDEX ... (vector index)
     DropSecret = auto()  # DROP SECRET [IF EXISTS] <name> IN <workspace>
+    SetProperty = auto()  # ALTER TABLE <t> SET TBLPROPERTIES ('<settable property>' = '<value>')
 
 
 # The native plan graph counts steps per kind in a fixed number of slots
@@ -5388,6 +5390,9 @@ _TAG_ACTION_KEY = "__opteryx.tag.action"
 _TAG_NAME_KEY = "__opteryx.tag.name"
 _TAG_VERSION_KEY = "__opteryx.tag.version"
 _ROLLBACK_VERSION_KEY = "__opteryx.rollback.version"
+# The table properties a reader may set, each named here on purpose: a property
+# store that took any key would be one nothing reads and every typo lands in.
+_SETTABLE_PROPERTIES = ("search_column",)
 
 
 def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool, *, plan_context):
@@ -5408,6 +5413,7 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
     exactly one spelling rather than a documented one and a discoverable one.
     """
     values = {}
+    settable = []
     for entry in properties:
         key_value = entry.get("KeyValue") if isinstance(entry, dict) else None
         if key_value is None:
@@ -5415,6 +5421,7 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
         key = key_value["key"]
         name = key["value"]
         if not name.startswith(_RESERVED_PROPERTY_PREFIX):
+            settable.append((name, key_value["value"]))
             continue
         if key.get("quote_style") is not None:
             raise UnsupportedSyntaxError(
@@ -5424,6 +5431,36 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
         values[name] = key_value["value"]["Value"]["value"]["SingleQuotedString"]
 
     plan = LogicalPlan(plan_context)
+
+    if settable:
+        if values:
+            raise UnsupportedSyntaxError(
+                "**ALTER TABLE ... SET TBLPROPERTIES** cannot be combined with tag or rollback DDL."
+            )
+        if len(settable) != 1:
+            raise UnsupportedSyntaxError(
+                "**ALTER TABLE ... SET TBLPROPERTIES** sets one property per statement."
+            )
+        (name, value), = settable
+        if name.lower() not in _SETTABLE_PROPERTIES:
+            raise UnsupportedSyntaxError(
+                f"'{name}' is not a property **ALTER TABLE ... SET TBLPROPERTIES** supports. Settable properties: "
+                + ", ".join(f"'{p}'" for p in _SETTABLE_PROPERTIES)
+                + "."
+            )
+        literal = value.get("Value", {}).get("value") if isinstance(value, dict) else None
+        if not isinstance(literal, dict) or "SingleQuotedString" not in literal:
+            raise UnsupportedSyntaxError(
+                f"The value of '{name}' is a quoted string, for example "
+                f"`SET TBLPROPERTIES ('{name}' = 'body')`."
+            )
+        node = SetPropertyStep()
+        node.relation_name = relation_name
+        node.if_exists = if_exists
+        node.property_name = name.lower()
+        node.property_value = literal["SingleQuotedString"]
+        plan.add_node(node)
+        return plan
 
     if _ROLLBACK_VERSION_KEY in values:
         node = RollbackRelationStep()

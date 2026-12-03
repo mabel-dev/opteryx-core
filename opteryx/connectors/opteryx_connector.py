@@ -2211,6 +2211,14 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog = self._get_catalog(workspace)
         catalog.update_dataset_sort_order(relative_id, columns, author=author)
 
+    def set_relation_property(
+        self, relation_name: str, name: str, value: str, author: Optional[str] = None
+    ) -> None:
+        """Set one dataset property in the catalog - see Writable.set_relation_property."""
+        workspace, relative_id = self._parse_identifier(relation_name)
+        catalog = self._get_catalog(workspace)
+        catalog.set_dataset_property(relative_id, name, value, author=author)
+
     def rename_relation(
         self, relation_name: str, new_relation_name: str, author: Optional[str] = None
     ) -> None:
