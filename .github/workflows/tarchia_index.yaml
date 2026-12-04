@@ -1,0 +1,61 @@
+#
+# Rebuild tarchia's code index (tarchia.opteryx_core.files/symbols/tokens) from main
+# as pushed, and record the commit in tarchia.opteryx_core.code_ref. Memory anchors
+# are checked for staleness against this index (`python -m tarchia stale`).
+#
+# Authenticates as this workflow over GitHub OIDC - no stored secret. The repository
+# must be registered against an opteryx.app client pinned to this file on main; see
+# authenticate.opteryx/scripts/register_federated_credential.py.
+#
+
+name: tarchia code index
+on:
+  push:
+    branches:
+      - main
+
+# Each run overwrites three tables one after another; a cancelled run would leave
+# them from different commits, so runs queue instead (GitHub keeps only the newest
+# pending one).
+concurrency:
+  group: tarchia-index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write    # the OIDC token opteryx-upload exchanges with authenticate.opteryx.app
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: opteryx-core
+          persist-credentials: false
+
+      # tarchia finds opteryx-upload as a sibling checkout.
+      - uses: actions/checkout@v5
+        with:
+          repository: mabel-dev/tarchia
+          path: tarchia
+          persist-credentials: false
+
+      - uses: actions/checkout@v5
+        with:
+          repository: mabel-dev/opteryx-upload
+          path: opteryx-upload
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: install opteryx-upload dependencies
+        run: python -m pip install --quiet "requests>=2.34.2,<3" "zstandard>=0.22,<1"
+
+      - name: sync
+        working-directory: tarchia
+        env:
+          REF: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc
