@@ -15,6 +15,9 @@ jobs:
     name: "Native coverage (aarch64)"
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write  # OIDC to authenticate.opteryx for the upload; no stored secret
     env:
       CC: clang
       CXX: clang++
@@ -115,3 +118,40 @@ jobs:
             .native-coverage/html
           if-no-files-found: ignore
           retention-days: 30
+
+      # Runs whenever the rows were written, red suites included: the rows carry
+      # suites_passed. Same action and OIDC path as the fleet's security scans
+      # (mabel-dev/.github security_scan.yaml); this repository must be registered
+      # in authenticate.opteryx against a client that may append to opteryx.coverage.
+      # The columns are declared so nothing is catalogued from inference.
+      - name: Upload coverage rows to Opteryx
+        if: always() && hashFiles('.native-coverage/coverage_components.parquet') != ''
+        uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+        with:
+          files: .native-coverage/coverage_components.parquet
+          to: opteryx.coverage.native
+          mode: append
+          auth: oidc
+          version: "0.7.0"
+          declare: |
+            run_id:VARCHAR
+            run_date:TIMESTAMP
+            engine_version:VARCHAR
+            engine_build:INTEGER
+            git_sha:VARCHAR
+            arch:VARCHAR
+            os:VARCHAR
+            compiler:VARCHAR
+            suites:VARCHAR
+            suites_passed:BOOLEAN
+            mismatched_functions:INTEGER
+            component:VARCHAR
+            files:INTEGER
+            lines_total:INTEGER
+            lines_hit:INTEGER
+            branches_total:INTEGER
+            branches_hit:INTEGER
+            functions_total:INTEGER
+            functions_hit:INTEGER
+            regions_total:INTEGER
+            regions_hit:INTEGER
