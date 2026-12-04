@@ -30,12 +30,13 @@ jobs:
           allow-prereleases: true
           architecture: arm64
 
-      # No `apt-get update` (the mirror flakes for hours; see regression_suite.yaml).
-      # clang and llvm come from the same Ubuntu release, so llvm-profdata/llvm-cov
-      # read the profiles clang writes.
+      # `apt-get update` is time-boxed (see regression_suite.yaml): the image's
+      # cached index goes stale and 404s. clang and llvm come from the same
+      # Ubuntu release, so llvm-profdata/llvm-cov read the profiles clang writes.
       - name: Install system packages
         run: |
           dpkg -s libssl-dev pkg-config > /dev/null
+          sudo timeout 300 apt-get update
           sudo apt-get install -y --no-install-recommends libnghttp2-dev clang llvm
           pkg-config --exists openssl libnghttp2
 

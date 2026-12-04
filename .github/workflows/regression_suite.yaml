@@ -52,20 +52,22 @@ jobs:
           architecture: x64
 
       # libssl-dev and pkg-config are preinstalled on the ubuntu-24.04 runner
-      # image, so assert rather than install: `apt-get update` hangs for hours
-      # whenever the azure.archive.ubuntu.com mirror flakes. Fails loudly if the
-      # image ever drops them. libnghttp2-dev is installed WITHOUT
-      # `apt-get update`: the vendored libcurl must have HTTP/2 (setup.py
-      # _assert_vendored_curl_http2 fails the build without it).
+      # image, so assert rather than install. Fails loudly if the image ever
+      # drops them. libnghttp2-dev is installed because the vendored libcurl
+      # must have HTTP/2 (setup.py _assert_vendored_curl_http2 fails the build
+      # without it). `apt-get update` is required (the image's cached index goes
+      # stale: superseded .debs 404) but time-boxed at 5 min, because it hangs
+      # for hours whenever the mirror flakes; a timeout fails the step.
       - name: Verify system packages
         run: |
           dpkg -s libssl-dev pkg-config > /dev/null
+          sudo timeout 300 apt-get update
           sudo apt-get install -y --no-install-recommends libnghttp2-dev
           pkg-config --exists openssl libnghttp2
 
       # Content-addressed C/C++ object cache: `compile tree` is ~32 of the run's
-      # ~55 job-minutes, and most commits change few native sources. Installed
-      # without `apt-get update` (see above). /usr/lib/ccache holds gcc/g++/cc/
+      # ~55 job-minutes, and most commits change few native sources. Uses the
+      # index refreshed above. /usr/lib/ccache holds gcc/g++/cc/
       # clang wrappers; putting it first on PATH routes the same compilers the
       # build already picks through ccache, so no compiler choice changes. Safe
       # to share across runners: build flags pin -march (no -march=native).
