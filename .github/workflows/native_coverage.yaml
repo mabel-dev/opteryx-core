@@ -96,8 +96,12 @@ jobs:
             echo "### Native coverage (aarch64, ${GITHUB_SHA::12})"
             echo
             echo '```'
-            sed -n '/== Native coverage by component ==/,/^Rows:/p' native-coverage.log
+            # Stop at Per-file: too — with no Rows: line sed ran to EOF (1.8 MB > the 1 MiB cap).
+            sed -nE '/== Native coverage by component ==/,/^(Rows|Per-file):/p' native-coverage.log > coverage-section.txt
+            head -c 200000 coverage-section.txt
             echo '```'
+            echo
+            echo "Failed steps: $(grep -o 'native-coverage FAILED steps:.*' native-coverage.log || echo none)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report

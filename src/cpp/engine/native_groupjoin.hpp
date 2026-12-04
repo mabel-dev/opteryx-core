@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "fork_join.hpp"
+#include "i128_checked.h"
 #include "native_group_sinks.hpp"
 #include "native_join2.hpp"
 #include "native_key_hash.hpp"
@@ -567,8 +568,8 @@ struct GroupJoinSource : Source {
                         wval.assign(n, 0);
                         for (uint32_t i = 0; i < n; ++i) {
                             if (vgath[i] == 0) continue;
-                            if (__builtin_mul_overflow(F.i128[rows[i].slot],
-                                                       static_cast<__int128>(rows[i].d), &wval[i])) {
+                            if (i128_mul_overflow(F.i128[rows[i].slot],
+                                                  static_cast<__int128>(rows[i].d), &wval[i])) {
                                 err.code = 1;
                                 err.msg = "SUM overflow: DECIMAL128 sum exceeds int128 in "
                                           "groupjoin multiplicity — fail loud";

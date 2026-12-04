@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "i128_checked.h"
 #include "planner/expr_arena.hpp"
 
 namespace opteryx::planner {
@@ -174,7 +175,7 @@ inline std::optional<BVal> add(const BVal& a, const BVal& b) {
 inline std::optional<BVal> mul(const BVal& a, const BVal& b) {
     if (a.kind == BKind::INT && b.kind == BKind::INT) {
         __int128 r;
-        if (__builtin_mul_overflow(a.i, b.i, &r)) return std::nullopt;
+        if (i128_mul_overflow(a.i, b.i, &r)) return std::nullopt;
         return BVal::of_int(r);
     }
     return BVal::of_float(as_double(a) * as_double(b));

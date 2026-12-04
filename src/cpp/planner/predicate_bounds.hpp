@@ -214,7 +214,7 @@ struct Deriver {
         const int64_t ticks = ticks_per_second(t);
         if (ticks == 0) return std::nullopt;
         __int128 scaled;
-        if (__builtin_mul_overflow(value.i, static_cast<__int128>(1000000), &scaled)) return std::nullopt;
+        if (i128_mul_overflow(value.i, 1000000, &scaled)) return std::nullopt;
         const __int128 micros = int_floordiv(scaled, ticks);
         if (!(micros > -60000000000000000LL && micros < 250000000000000000LL)) return std::nullopt;
         return static_cast<int64_t>(micros);

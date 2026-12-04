@@ -300,6 +300,11 @@ orc-timestamp-test: ## Build and run the native ORC timestamp conversion tests
 	@clang++ -std=c++20 -O2 -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_timestamp_test.cpp -o /tmp/opteryx-tests/orc_timestamp_test
 	@/tmp/opteryx-tests/orc_timestamp_test
 
+i128-checked-test: ## Build and run the signed int128 overflow-multiply check against the builtin
+	@mkdir -p /tmp/opteryx-tests
+	@clang++ -std=c++20 -O2 -Wall -Wextra -I$(CURDIR)/src/cpp $(CURDIR)/tests/compiled/i128_checked_test.cpp -o /tmp/opteryx-tests/i128_checked_test
+	@/tmp/opteryx-tests/i128_checked_test
+
 orc-test: ## Run ORC reader and native scan tests
 	@$(PYTEST) tests/rugo/test_orc*.py tests/unit/connectors/test_orc_folder_dataset.py tests/unit/connectors/test_read_orc.py -q
 

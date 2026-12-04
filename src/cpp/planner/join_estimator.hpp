@@ -32,6 +32,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "i128_checked.h"
+
 
 namespace opteryx { namespace planner {
 
@@ -100,7 +102,7 @@ constexpr i128 kI128Min = -kI128Max - 1;
 
 inline i128 sat_mul_i128(i128 a, i128 b) {
     i128 out;
-    if (__builtin_mul_overflow(a, b, &out)) {
+    if (i128_mul_overflow(a, b, &out)) {
         return ((a < 0) != (b < 0)) ? kI128Min : kI128Max;
     }
     return out;

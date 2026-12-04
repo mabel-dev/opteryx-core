@@ -119,7 +119,7 @@ inline std::optional<__int128> on_gridline(__int128 unscaled, int32_t exponent, 
     if (shift >= 0) {
         if (!pow10(shift, factor)) return std::nullopt;
         __int128 out;
-        if (__builtin_mul_overflow(unscaled, factor, &out)) return std::nullopt;
+        if (i128_mul_overflow(unscaled, factor, &out)) return std::nullopt;
         const __int128 limit = static_cast<__int128>(1000000000000000000LL) * 10000000000LL;   // 10^28
         if (out >= limit || out <= -limit) return std::nullopt;
         return out;
@@ -280,11 +280,11 @@ inline int cmp_decimal(__int128 a, int32_t ea, __int128 b, int32_t eb) {
     if (shift >= 0) {
         if (pow10(shift, factor)) {
             __int128 scaled;
-            if (!__builtin_mul_overflow(a, factor, &scaled)) return scaled < b ? -1 : (scaled > b ? 1 : 0);
+            if (!i128_mul_overflow(a, factor, &scaled)) return scaled < b ? -1 : (scaled > b ? 1 : 0);
         }
     } else if (pow10(-shift, factor)) {
         __int128 scaled;
-        if (!__builtin_mul_overflow(b, factor, &scaled)) return a < scaled ? -1 : (a > scaled ? 1 : 0);
+        if (!i128_mul_overflow(b, factor, &scaled)) return a < scaled ? -1 : (a > scaled ? 1 : 0);
     }
     const long double x = static_cast<long double>(a) * std::pow(10.0L, ea);
     const long double y = static_cast<long double>(b) * std::pow(10.0L, eb);
