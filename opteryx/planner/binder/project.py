@@ -75,6 +75,8 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                     for schema_col in schema.columns:
                         if (schema_col.identity, schema_col.name) in seen_identities:
                             continue
+                        if schema_col.identity in context.invisible_identities:
+                            continue
                         origin = schema_col.origin
                         # Case-folded: `origin` holds the relation's own-cased alias
                         # (from dataset.py/subquery.py), `qualifier` is the user's
@@ -103,6 +105,8 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                         continue
                     for schema_col in schema.columns:
                         if schema_col.name in hidden_columns:
+                            continue
+                        if schema_col.identity in context.invisible_identities:
                             continue
                         if (schema_col.identity, schema_col.name) in seen_identities:
                             continue
@@ -238,6 +242,8 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
                 for schema_column in schema.columns:
                     if schema_column.name in hidden_columns:
                         continue
+                    if schema_column.identity in context.invisible_identities:
+                        continue
                     if schema_column.name in except_columns:
                         except_columns.remove(schema_column.name)
                         continue
@@ -328,6 +334,8 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
                     found_match = True
                     # Expand all columns from this schema
                     for schema_column in schema.columns:
+                        if schema_column.identity in context.invisible_identities:
+                            continue
                         column_reference = LogicalColumn(
                             node_type=NodeType.IDENTIFIER,  # column type
                             source_column=schema_column.name,  # the source column

@@ -37,6 +37,13 @@ inline bool IsPlainIntegerLogical(const std::string &lt) {
   return w == "8" || w == "16" || w == "32" || w == "64";
 }
 
+// A FINITE_VECTOR(n) of FLOAT16 leaf: FLBA(2) under the "vector_fp16(n)" logical
+// type metadata.cpp gives the column. Decoded as raw FLBA(2) values and built as
+// draken VECTOR_FP16 (column_materialize.cpp materialize_vector_fp16).
+inline bool IsVectorFp16Leaf(const std::string &lt, int32_t type_length) {
+  return type_length == 2 && lt.rfind("vector_fp16(", 0) == 0;
+}
+
 struct ColumnStats {
   std::string name;          // joined path_in_schema: "a.b.c"
   std::string physical_type; // e.g. "INT64", "BYTE_ARRAY"
@@ -179,6 +186,10 @@ struct SchemaElement {
   int32_t precision = 0;   // for DECIMAL
   int32_t repetition_type = -1;
   int32_t field_id = -1;   // the schema's field id (Iceberg writes one on every field); -1 = absent
+  // FINITE_VECTOR(num_elements) (LogicalType union member 20) on a LIST-shaped
+  // group; 0 = not one. The group's logical_type stays "array": it IS the
+  // canonical 3-level list structure, so every list walk applies unchanged.
+  int32_t finite_vector_dim = 0;
   // Draken logical-descriptor kind (see ColumnStats::draken_logical_kind).
   // Stamped on TOP-LEVEL elements only — the annotation is keyed by the
   // column's top-level name. Carried here so the column-patch writer, which

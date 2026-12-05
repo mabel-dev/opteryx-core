@@ -1,8 +1,11 @@
 #pragma once
 #include "decode.hpp"
+#include "vector_fp16_levels.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 /**
@@ -21,6 +24,8 @@
  *     13 = uint8   14 = uint16   15 = uint32   16 = uint64  (E33, plain — exact
  *       declared width, never widened, unlike the int32->int64 convention above)
  *     17 = uint8 dict   18 = uint16 dict   19 = uint32 dict   20 = uint64 dict
+ *     21-26 = signed narrow ints (see serialize_core)
+ *     27 = VECTOR_FP16 (a FINITE_VECTOR(n) of FLOAT16; serialize_vector_fp16)
  *
  *   uint32_t num_rows
  *   uint32_t null_bitmap_len   (0 if column is non-nullable)
@@ -982,6 +987,36 @@ static void serialize_list_column(ByteSink& out, const DecodedColumn& col) {
     }
 }
 
+// ── VECTOR_FP16 serializer ──────────────────────────────────────────────────
+// TAG_VECTOR_FP16 = 27: a FINITE_VECTOR(n) of FLOAT16 as draken VECTOR_FP16 storage.
+//
+//   uint8_t   tag = 27
+//   uint32_t  num_rows
+//   uint32_t  validity_len      (== ceil(num_rows/8); bit i = 1: row i is non-null)
+//   uint8_t[validity_len]       validity
+//   uint32_t  dimension
+//   uint8_t[num_rows * dimension * 2]  half bits, row-major, little-endian
+//                               (null rows zero-filled)
+//
+// The level walk and its shape checks are vector_fp16_levels.hpp's, shared with
+// rugo's own reader.
+static void serialize_vector_fp16(ByteSink& out, const DecodedColumn& col) {
+    const uint32_t dim  = _parquet::vector_fp16_dimension(col);
+    const uint32_t rows = _parquet::vector_fp16_rows(col);
+    const uint32_t vlen = (rows + 7u) / 8u;
+    const size_t data_bytes = (size_t)rows * dim * 2u;
+    write_u8(out, 27);
+    write_u32(out, rows);
+    write_u32(out, vlen);
+    uint8_t* vdst = out.advance(vlen);
+    write_u32(out, dim);
+    uint8_t* ddst = out.advance(data_bytes);
+    if (vdst == nullptr) return;  // count pass
+    // fill_vector_fp16 stores bytewise, so it fills the (unaligned) pool region in place.
+    if (vlen) std::memset(vdst, 0xFF, vlen);
+    _parquet::fill_vector_fp16(col, dim, rows, ddst, vdst);
+}
+
 // ── dispatch core (runs over a ByteSink: count or write) ─────────────────────
 
 static void serialize_core(const DecodedColumn& col,
@@ -991,7 +1026,10 @@ static void serialize_core(const DecodedColumn& col,
     // List columns take precedence over the flat byte_array path. Routed on the
     // schema: a zero-row chunk decodes no levels at all.
     if (col.max_rep_level > 0) {
-        serialize_list_column(out, col);
+        if (col.logical_type.rfind("vector_fp16(", 0) == 0)
+            serialize_vector_fp16(out, col);
+        else
+            serialize_list_column(out, col);
         return;
     }
 
@@ -1063,12 +1101,8 @@ static void serialize_core(const DecodedColumn& col,
             serialize_string_plain(out, col);
         }
     } else {
-        // Unknown type — emit an empty int64 placeholder so the pipeline
-        // doesn't stall; the column will be empty but not fatal.
-        write_u8(out, 1);
-        write_u32(out, 0);
-        write_u32(out, 0);
-        write_u32(out, 0);
+        throw std::runtime_error("ipc_serialize: no pool wire format for physical type '" + t +
+                                 "' (logical type '" + col.logical_type + "')");
     }
 }
 

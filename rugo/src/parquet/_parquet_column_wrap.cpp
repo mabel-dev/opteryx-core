@@ -21,6 +21,10 @@ PyObject* wrap_parquet_column(MaterializedColumn& mc) {
         case DRAKEN_DECIMAL128:
             return draken_vector_own_decimal128(mc.data, mc.validity, mc.length,
                                                 mc.precision, mc.scale);
+        // VECTOR_FP16's dimension lives on the owner too (LogicalKind 4 = VECTOR).
+        case DRAKEN_VECTOR_FP16:
+            return draken_vector_own_raw_logical(mc.data, mc.validity, mc.length, mc.type,
+                                                 4, 0, 0, 0, 0, mc.dimension);
         default:
             return draken_vector_own_raw(mc.data, mc.validity, mc.length, mc.type);
     }

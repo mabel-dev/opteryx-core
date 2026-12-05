@@ -74,6 +74,21 @@ class InsertNode(BasePlanNode):
         self._total_rows = 0
         self.result: Optional[NonTabularResult] = None
 
+        # The embedding column, when the target has one (binder/relation.py
+        # _embedding_fill): the native fill, and the plan whose rows seed its
+        # carry-forward map - run by serial_engine before the first row is written.
+        self.carry_plan = None
+        embedder = None
+        if step.embedding_fill is not None:
+            from draken.ops.kernels._kernel_registry import lookup_kernel
+            from opteryx.compiled.vector_ops.vector_ops import EmbeddingFill
+
+            dimensions = step.embedding_fill[2]
+            self.carry_plan = step.embedding_fill[4]
+            embed_fn, _ = lookup_kernel("draken_embed")
+            embedder = EmbeddingFill(dimensions, embed_fn)
+        self._embedder = embedder
+
         # Rows become row groups of streaming, target-sized files - see
         # DataFileStream for the shape and for why never a file per batch.
         self._stream = DataFileStream(
@@ -90,7 +105,18 @@ class InsertNode(BasePlanNode):
             pending_schema=(
                 self.target_schema if self.create_target and not self.is_replace else None
             ),
+            embedding=step.embedding_fill,
+            embedder=embedder,
+            column_order=(
+                None if self.target_schema is None
+                else [c.name for c in self.target_schema.columns]
+            ),
         )
+
+    def carry(self, morsel):
+        """Feed the carry-forward map one morsel of the carry plan: (source, embedding)."""
+        names = morsel.column_names
+        self._embedder.carry(morsel._cxx_column(names[0]), morsel._cxx_column(names[1]))
 
     @property
     def name(self):

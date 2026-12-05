@@ -1160,7 +1160,8 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
                         row_groups_per_block: int = DEFAULT_ROW_GROUPS_PER_BLOCK,
                         alp=False, statistics: bool = True,
                         narrow_chunk_bytes: int = 0, narrow_run_blocks: int = 0,
-                        narrow_held_budget_bytes: int = 0, field_ids=None):
+                        narrow_held_budget_bytes: int = 0, field_ids=None,
+                        key_value_metadata=None):
     """Open a streaming, bounded-memory Parquet writer.
 
     Unlike write_parquet (whole morsel in, whole file out), this writes one row
@@ -1194,6 +1195,9 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
             `narrow_demoted_columns` and `narrow_budget_closes` report it.
         field_ids: as write_parquet; checked against, and applied to, every
             row group's columns.
+        key_value_metadata: the caller's own file-level footer entries
+            (str -> str), written verbatim after rugo's. A key under a prefix
+            rugo writes itself (rugo., draken.) raises ValueError.
 
     Returns a context manager:
 
@@ -1215,7 +1219,8 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
                                        narrow_chunk_bytes=narrow_chunk_bytes,
                                        narrow_run_blocks=narrow_run_blocks,
                                        narrow_held_budget_bytes=narrow_held_budget_bytes,
-                                       field_ids=None if field_ids is None else dict(field_ids))
+                                       field_ids=None if field_ids is None else dict(field_ids),
+                                       key_value_metadata=key_value_metadata)
 
 
 def write_parquet_stream(morsel_iter, sink, compression: str = "zstd",
@@ -1291,10 +1296,12 @@ def patch_columns(source: bytes, drop=None, rename=None, add=None, retype=None) 
 
             A LIST column is carried: it is one leaf chunk however deep it
             nests, so drop/rename copy its pages verbatim like a primitive's.
+            A FINITE_VECTOR of FLOAT16 (VECTOR_FP16) is carried the same way.
             The refusals that remain are STRUCT columns, a LIST whose element
             is not OPTIONAL (its definition levels are encoded against a
             different nesting scheme, so re-declaring them would misread every
-            row), a LIST element carrying a logical type the writer cannot
+            row) other than a FINITE_VECTOR's REQUIRED element, a FINITE_VECTOR
+            of any element but FLOAT16, a LIST element carrying a logical type the writer cannot
             annotate (DECIMAL/DATE/TIMESTAMP/FLBA), and any logical type on a
             primitive it would have to approximate. `add` still takes only
             primitive donors.

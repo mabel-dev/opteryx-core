@@ -192,6 +192,8 @@ const TAG_ACTION_KEY: &str = "__opteryx.tag.action";
 const TAG_NAME_KEY: &str = "__opteryx.tag.name";
 const TAG_VERSION_KEY: &str = "__opteryx.tag.version";
 const ROLLBACK_VERSION_KEY: &str = "__opteryx.rollback.version";
+const UNSET_PROPERTY_KEY: &str = "__opteryx.unset.property";
+const UNSET_IF_EXISTS_KEY: &str = "__opteryx.unset.if_exists";
 
 /// `ALTER TABLE [IF EXISTS] [ONLY] name (CREATE|DROP) TAG ...`, or nothing.
 struct TagDdl {
@@ -426,6 +428,161 @@ fn parse_rollback_ddl(parser: &mut Parser, prefix: RollbackDdl) -> Result<Statem
     }))
 }
 
+/// `ALTER TABLE [IF EXISTS] [ONLY] name UNSET TBLPROPERTIES`, or nothing.
+struct UnsetPropertyDdl {
+    name: ObjectName,
+    if_exists: bool,
+    only: bool,
+}
+
+/// Errors mean "this is not that statement" and are discarded by the caller's
+/// `maybe_parse`, which rewinds the parser. Nothing here is a diagnostic.
+fn parse_unset_property_prefix(parser: &mut Parser) -> Result<UnsetPropertyDdl, ParserError> {
+    parser.expect_keywords(&[Keyword::ALTER, Keyword::TABLE])?;
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let only = parser.parse_keyword(Keyword::ONLY);
+    let name = parser.parse_object_name(false)?;
+    if !parser.parse_keywords(&[Keyword::UNSET, Keyword::TBLPROPERTIES]) {
+        return Err(ParserError::ParserError("not UNSET TBLPROPERTIES".to_string()));
+    }
+    Ok(UnsetPropertyDdl {
+        name,
+        if_exists,
+        only,
+    })
+}
+
+/// The rest of `UNSET TBLPROPERTIES [IF EXISTS] ('<name>')`, once those words have been
+/// seen. Errors from here ARE diagnostics. Upstream has no grammar for it (only Hive's
+/// SET), so it travels on the transport tag DDL uses - see `parse_tag_ddl`. One property
+/// per statement, as `SET TBLPROPERTIES` sets one.
+fn parse_unset_property(
+    parser: &mut Parser,
+    prefix: UnsetPropertyDdl,
+) -> Result<Statement, ParserError> {
+    let property_if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    parser.expect_token(&Token::LParen)?;
+    let property_name = parser.parse_literal_string()?;
+    if parser.peek_token_ref().token == Token::Comma {
+        return Err(ParserError::ParserError(
+            "ALTER TABLE ... UNSET TBLPROPERTIES removes one property per statement".to_string(),
+        ));
+    }
+    parser.expect_token(&Token::RParen)?;
+
+    let end_token = if parser.peek_token_ref().token == Token::SemiColon {
+        parser.peek_token_ref().clone()
+    } else {
+        parser.get_current_token().clone()
+    };
+
+    Ok(Statement::AlterTable(AlterTable {
+        name: prefix.name,
+        if_exists: prefix.if_exists,
+        only: prefix.only,
+        operations: vec![AlterTableOperation::SetTblProperties {
+            table_properties: vec![
+                property(UNSET_PROPERTY_KEY, &property_name),
+                property(
+                    UNSET_IF_EXISTS_KEY,
+                    if property_if_exists { "true" } else { "false" },
+                ),
+            ],
+        }],
+        location: None,
+        on_cluster: None,
+        table_type: None,
+        end_token: AttachedToken(end_token),
+    }))
+}
+
+const EMBEDDING_INDEX_ACTION_KEY: &str = "__opteryx.embedding_index.action";
+const EMBEDDING_INDEX_NAME_KEY: &str = "__opteryx.embedding_index.name";
+const EMBEDDING_INDEX_COLUMN_KEY: &str = "__opteryx.embedding_index.column";
+
+/// `CREATE EMBEDDING INDEX` / `DROP [EMBEDDING] INDEX <name> ON`, or nothing.
+/// EMBEDDING is not a keyword, so it is matched as a word.
+struct EmbeddingIndexDdl {
+    create: bool,
+    index: Ident,
+}
+
+/// Errors mean "this is not that statement" and are discarded by the caller's
+/// `maybe_parse`, which rewinds the parser. Nothing here is a diagnostic. A bare
+/// `DROP INDEX x` (no ON) is not ours and rewinds to upstream.
+fn parse_embedding_index_prefix(parser: &mut Parser) -> Result<EmbeddingIndexDdl, ParserError> {
+    let not_ours = || ParserError::ParserError("not embedding index DDL".to_string());
+    let create = if parser.parse_keyword(Keyword::CREATE) {
+        true
+    } else if parser.parse_keyword(Keyword::DROP) {
+        false
+    } else {
+        return Err(not_ours());
+    };
+    let embedding = match &parser.peek_token_ref().token {
+        Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("EMBEDDING") => {
+            parser.next_token();
+            true
+        }
+        _ => false,
+    };
+    if (create && !embedding) || !parser.parse_keyword(Keyword::INDEX) {
+        return Err(not_ours());
+    }
+    let index = parser.parse_identifier()?;
+    if !parser.parse_keyword(Keyword::ON) {
+        return Err(not_ours());
+    }
+    Ok(EmbeddingIndexDdl { create, index })
+}
+
+/// The rest of `CREATE EMBEDDING INDEX <name> ON <table> (<text column>)` or
+/// `DROP [EMBEDDING] INDEX <name> ON <table>`, once `ON` has been seen. Errors from
+/// here ARE diagnostics. Travels on the transport tag DDL uses - see `parse_tag_ddl`.
+fn parse_embedding_index(
+    parser: &mut Parser,
+    prefix: EmbeddingIndexDdl,
+) -> Result<Statement, ParserError> {
+    let name = parser.parse_object_name(false)?;
+    let mut properties = vec![
+        property(
+            EMBEDDING_INDEX_ACTION_KEY,
+            if prefix.create { "create" } else { "drop" },
+        ),
+        property(EMBEDDING_INDEX_NAME_KEY, &prefix.index.value),
+    ];
+    if prefix.create {
+        parser.expect_token(&Token::LParen)?;
+        let column = parser.parse_identifier()?;
+        if parser.peek_token_ref().token == Token::Comma {
+            return Err(ParserError::ParserError(
+                "CREATE EMBEDDING INDEX embeds one text column".to_string(),
+            ));
+        }
+        parser.expect_token(&Token::RParen)?;
+        properties.push(property(EMBEDDING_INDEX_COLUMN_KEY, &column.value));
+    }
+
+    let end_token = if parser.peek_token_ref().token == Token::SemiColon {
+        parser.peek_token_ref().clone()
+    } else {
+        parser.get_current_token().clone()
+    };
+
+    Ok(Statement::AlterTable(AlterTable {
+        name,
+        if_exists: false,
+        only: false,
+        operations: vec![AlterTableOperation::SetTblProperties {
+            table_properties: properties,
+        }],
+        location: None,
+        on_cluster: None,
+        table_type: None,
+        end_token: AttachedToken(end_token),
+    }))
+}
+
 /// One transport property. The key is an UNQUOTED identifier containing dots,
 /// which is a shape reader text cannot produce - a bare key cannot contain a dot,
 /// and a quoted one arrives carrying its quote style - so the planner can tell a
@@ -438,10 +595,11 @@ fn property(key: &str, value: &str) -> SqlOption {
 }
 
 impl Dialect for OpteryxDialect {
-    /// Opteryx owns three `ALTER TABLE` productions: snapshot tag DDL and
-    /// `ROLLBACK TO VERSION`, which upstream has no grammar for at all (see
-    /// `parse_tag_ddl` and `parse_rollback_ddl`), and `ADD COLUMN IF NOT
-    /// EXISTS` - see `parse_guarded_add_column_prefix`.
+    /// Opteryx owns four `ALTER TABLE` productions: snapshot tag DDL, `ROLLBACK TO
+    /// VERSION` and `UNSET TBLPROPERTIES`, which upstream has no grammar for at all
+    /// (see `parse_tag_ddl`, `parse_rollback_ddl`, `parse_unset_property`), and `ADD COLUMN IF NOT
+    /// EXISTS` - see `parse_guarded_add_column_prefix`. It also owns `CREATE EMBEDDING
+    /// INDEX` and `DROP [EMBEDDING] INDEX ... ON`, see `parse_embedding_index`.
     ///
     /// Upstream gates the column-level guard on `dialect_of!(self is PostgreSql |
     /// BigQuery | DuckDb | Generic)` with no trait flag to opt into, so a custom
@@ -468,6 +626,13 @@ impl Dialect for OpteryxDialect {
         // opening with ALTER is rejected on one peek, before `maybe_parse`.
         match &parser.peek_token_ref().token {
             Token::Word(word) if word.keyword == Keyword::ALTER => {}
+            Token::Word(word) if word.keyword == Keyword::CREATE || word.keyword == Keyword::DROP => {
+                return match parser.maybe_parse(parse_embedding_index_prefix) {
+                    Ok(Some(prefix)) => Some(parse_embedding_index(parser, prefix)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err(err)),
+                };
+            }
             _ => return None,
         }
 
@@ -482,6 +647,12 @@ impl Dialect for OpteryxDialect {
 
         match parser.maybe_parse(parse_rollback_ddl_prefix) {
             Ok(Some(prefix)) => return Some(parse_rollback_ddl(parser, prefix)),
+            Ok(None) => {}
+            Err(err) => return Some(Err(err)),
+        }
+
+        match parser.maybe_parse(parse_unset_property_prefix) {
+            Ok(Some(prefix)) => return Some(parse_unset_property(parser, prefix)),
             Ok(None) => {}
             Err(err) => return Some(Err(err)),
         }
@@ -834,12 +1005,6 @@ impl Dialect for OpteryxDialect {
     /// OPTIMIZE TABLE table [WHERE ]
     /// TODO - not implemented
     fn supports_optimize_table(&self) -> bool {
-        true
-    }
-
-    /// `CREATE INDEX ... USING IVF (col) WITH (build = 'sync', nprobe = 32)` — the
-    /// vector-index options (docs/VECTOR_INDEX_DESIGN.md §7).
-    fn supports_create_index_with_clause(&self) -> bool {
         true
     }
 

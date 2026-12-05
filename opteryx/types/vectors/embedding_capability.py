@@ -11,10 +11,11 @@
 
 """The active embedding capability — the ONE place the embedding width is decided.
 
-VECTOR is not a SQL type (architect ruling 2026-10-01): vectors exist only inside vector
-indexes. Text reaches an embedding through COSINE_SIMILARITY / COSINE_DISTANCE / MATCH over
-text (and, later, the vector index builder), all of which call the registered
-`draken_embed` kernel.
+VECTOR is not a type SQL can spell (architect ruling 2026-10-01): vectors are made by the
+system, never typed. Text reaches an embedding through COSINE_SIMILARITY / COSINE_DISTANCE /
+MATCH over text, and through the fill of a table's embedding column on every write
+(docs/RAG_EMBEDDING_COLUMN_DESIGN.md), all of which call the registered `draken_embed`
+kernel.
 
 The core kernel (draken/ops/kernels/function_vector_distance.cpp) is the static hashed
 projection: part of the zero-dependency core, a total function of its input, therefore
@@ -54,20 +55,20 @@ class EmbeddingCapability:
     """What an embedding currently means.
 
     `name` is for diagnostics. `identity` is the exact embedder: two capabilities with the
-    same identity produce the same vector for the same text. `batch_rows` is how many rows
-    one kernel call should carry to keep the embedder busy (1 on a CPU; a GPU wants full
-    batches) - a throughput hint for bulk callers such as the index builder, never part of
-    the identity.
+    same identity produce the same vector for the same text.
     """
 
     name: str
     dimensions: int
     identity: str
-    batch_rows: int = 1
 
+
+# The core's identity. An embedding column never pins it: it is lexical, and a table
+# filled with it would read as semantic search that is not (RAG design §5.3).
+CORE_EMBEDDING_IDENTITY = f"static-hash:{_CORE_DIMENSIONS}"
 
 _CORE = EmbeddingCapability(
-    name="static-hash", dimensions=_CORE_DIMENSIONS, identity=f"static-hash:{_CORE_DIMENSIONS}"
+    name="static-hash", dimensions=_CORE_DIMENSIONS, identity=CORE_EMBEDDING_IDENTITY
 )
 
 _active: EmbeddingCapability = _CORE
@@ -89,7 +90,7 @@ def embedding_dimensions() -> int:
 
 
 def register_embedding_capability(
-    name: str, dimensions: int, kernel_ptr: int, identity: str, batch_rows: int = 1
+    name: str, dimensions: int, kernel_ptr: int, identity: str
 ) -> None:
     """Install `kernel_ptr` as the embedding kernel, replacing the core static-hash one.
 
@@ -100,7 +101,6 @@ def register_embedding_capability(
             C-ABI kernel. It must live for the process lifetime, and must honour the width
             handed to it in `vector_dim_ctx` or return an error sentinel.
         identity: the exact embedder (see EmbeddingCapability).
-        batch_rows: rows per kernel call that keep the embedder busy (see EmbeddingCapability).
 
     Raises:
         InvalidConfigurationError: on a bad width, or on a width change after the width has
@@ -136,15 +136,7 @@ def register_embedding_capability(
     from draken.ops.kernels._kernel_registry import register_kernel
 
     register_kernel(_EMBED_KERNEL_NAME, kernel_ptr)
-    if not isinstance(batch_rows, int) or isinstance(batch_rows, bool) or batch_rows < 1:
-        raise InvalidConfigurationError(
-            config_item="embedding_capability.batch_rows",
-            provided_value=repr(batch_rows),
-            valid_value_description="a whole number of rows, at least 1.",
-        )
-    _active = EmbeddingCapability(
-        name=name, dimensions=dimensions, identity=identity, batch_rows=batch_rows
-    )
+    _active = EmbeddingCapability(name=name, dimensions=dimensions, identity=identity)
 
 
 def _onnxruntime_library() -> Path:
@@ -238,7 +230,7 @@ def install_minilm_capability(max_length: int = 256, accelerator: str = None) ->
             provided_value="coreml",
             valid_value_description="CoreML exists only on macOS; use \"cpu\".",
         )
-    kernel_ptr, dimensions, batch_rows = minilm_native.install_embed_capability(
+    kernel_ptr, dimensions = minilm_native.install_embed_capability(
         str(library), str(model_path), str(vocab_path), max_length, accelerator
     )
     register_embedding_capability(
@@ -246,6 +238,5 @@ def install_minilm_capability(max_length: int = 256, accelerator: str = None) ->
         int(dimensions),
         int(kernel_ptr),
         identity=f"minilm-l6-v2:{max_length}:sha256:{digest.hexdigest()}",
-        batch_rows=int(batch_rows),
     )
     return active_embedding_capability()

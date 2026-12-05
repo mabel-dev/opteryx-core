@@ -87,7 +87,7 @@ format_ctx* kernel_alloc_format_ctx(unsigned char ts_unit, const char* fmt, size
 // Text-embedding kernels (function_vector_distance.cpp). The _text suffix is the
 // catalog OVERLOAD id: compiled_expression.pyx probes draken_{overload_id} before the
 // bare draken_{name}. draken_embed is not a SQL function — it is the active embedding
-// capability, which the text kernels (and the vector index) delegate to.
+// capability, which the text kernels and the embedding-column fill delegate to.
 VecResult draken_embed(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_cosine_similarity_text(void* ctx, const DrakenVector* const* args,
                                         uint32_t nargs);

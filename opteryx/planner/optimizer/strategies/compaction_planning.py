@@ -135,7 +135,7 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             # the engine has no reader for maintenance policy at all, so every
             # dataset gets the default. A dataset that set its own threshold is
             # planned against the wrong one.
-            result = self._select(sink, scan, files, sort_column, key_ranges)
+            result = self._select(sink, files, sort_column, key_ranges)
 
             if result.outcome is not SelectionOutcome.PLANNED:
                 # Nothing to do. The sink retires no files and commits nothing,
@@ -149,8 +149,6 @@ class CompactionPlanningStrategy(OptimizationStrategy):
                 # unnecessary OPTIMIZE free, and therefore what lets the
                 # scheduled sweep submit without pre-checking.
                 scan.manifest = manifest.subset([])
-                if scan.emit_row_identity:
-                    scan.row_identity_files = ()
                 plan[scan_id] = scan
                 self._drop_order(plan, nid)
                 self.record_decision(
@@ -168,13 +166,8 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             # through it rather than by rebuilding a Manifest.
             scan.manifest = manifest.subset(positions)
 
-            # In SCAN order - the narrowed manifest's order. The vector carry maps a
-            # row's `$file` back through this list (§5.6), so the scan numbers its
-            # files by it too: `$file` indexes ScanStep.row_identity_files, which the
-            # binder set to the UNNARROWED list and must be re-pinned to this one.
+            # In SCAN order - the narrowed manifest's order.
             sink.retired_files = [files[row].file_path for row in positions]
-            if scan.emit_row_identity:
-                scan.row_identity_files = tuple(sink.retired_files)
             plan[scan_id] = scan
             sink.baseline_snapshot_id = scan.connector.snapshot_id
             # The ordering claim the sink writes into its output files. Only a
@@ -201,14 +194,8 @@ class CompactionPlanningStrategy(OptimizationStrategy):
 
         return plan
 
-    def _select(self, sink, scan, files, sort_column, key_ranges):
-        """Selection, within ONE vector index coverage (design §5.6, D-14).
-
-        Compaction only merges files the same indexes cover: an output's index is carried
-        from its inputs', so its inputs must all be indexed - by the same indexes - or all
-        not. A relation with no index is one group. Each group is selected on its own and
-        the pass takes the group whose plan rewrites the most bytes; the others wait for a
-        later pass.
+    def _select(self, sink, files, sort_column, key_ranges):
+        """Selection over the relation's files.
 
         `OPTIMIZE TABLE x FINAL` (`sink.final`) selects one contiguous key window under
         COMPACTION_DISK_BYTES instead of one regular pass."""
@@ -223,26 +210,7 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             def select(members, ranges):
                 return select_compaction_plan(members, sort_column=sort_column, key_ranges=ranges)
 
-        if not sink.row_origins:
-            return select(files, key_ranges)
-        coverage = sink.connector.vector_index_coverage(
-            sink.relation_name, scan.connector.snapshot_id
-        )
-        groups = {}
-        for entry in files:
-            groups.setdefault(coverage.get(entry.file_path, frozenset()), []).append(entry)
-        results = []
-        for key in sorted(groups, key=sorted):
-            members = groups[key]
-            in_group = {id(entry) for entry in members}
-            ranges = (
-                [r for r in key_ranges if id(r[0]) in in_group] if key_ranges is not None else None
-            )
-            results.append(select(members, ranges))
-        planned = [r for r in results if r.outcome is SelectionOutcome.PLANNED]
-        if not planned:
-            return results[0]
-        return max(planned, key=lambda r: r.plan.input_bytes)
+        return select(files, key_ranges)
 
     def _mark_layout_debt(self, sink, scan, manifest, files) -> None:
         """Flag the parquet files written without the per-column layout the

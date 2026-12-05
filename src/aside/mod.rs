@@ -37,7 +37,6 @@ mod admin;
 mod cursor;
 mod grant;
 mod graph;
-mod index;
 mod listen;
 mod secret;
 mod task;
@@ -101,8 +100,6 @@ pub enum OpteryxOnly {
     ShowCreate(admin::ShowCreate),
     ResyncRelation(admin::ResyncRelation),
     DetachRelation(admin::DetachRelation),
-    AlterIndexBuild(index::AlterIndexBuild),
-    RefreshIndex(index::RefreshIndex),
     CreateSecret(secret::CreateSecret),
     DropSecret(secret::DropSecret),
     ShowSecrets(secret::ShowSecrets),
@@ -160,9 +157,6 @@ pub fn parse_statements(
         }
         if recognised.is_none() {
             recognised = admin::parse(&mut cursor)?;
-        }
-        if recognised.is_none() {
-            recognised = index::parse(&mut cursor)?;
         }
         if recognised.is_none() {
             recognised = secret::parse(&mut cursor)?;

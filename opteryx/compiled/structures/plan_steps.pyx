@@ -2821,24 +2821,20 @@ cdef class CommentStep(PlanStep):
 cdef class CompactionCommitStep(PlanStep):
     """The CompactionCommit logical plan step.
 
-    `row_origins` is set when OPTIMIZE asked its scan for row identity (the relation has a
-    vector index): every row reaching the sink carries its input file and ordinal, which
-    the sink records natively and strips, to carry the inputs' vectors (§5.6).
-
     `final` is set by `OPTIMIZE TABLE x FINAL`: selection rewrites one contiguous key
     window under COMPACTION_DISK_BYTES rather than a single regular pass."""
 
     cdef object _baseline_snapshot_id
     cdef object _final
-    cdef object _row_origins
     cdef object _write_coalesce_rows
+    cdef tuple _embedding_fill
     cdef object _connector
     cdef str _relation_name
     cdef tuple _retired_files
     cdef object _sorted_by
     cdef object _source_tail_id
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, baseline_snapshot_id=None, connector=None, relation_name=None, retired_files=None, sorted_by=None, source_tail_id=None, row_origins=None, write_coalesce_rows=None, final=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, baseline_snapshot_id=None, connector=None, relation_name=None, retired_files=None, sorted_by=None, source_tail_id=None, write_coalesce_rows=None, final=None, embedding_fill=None):
         self.node_type = _step_types().CompactionCommit
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.baseline_snapshot_id = baseline_snapshot_id
@@ -2847,19 +2843,9 @@ cdef class CompactionCommitStep(PlanStep):
         self.retired_files = retired_files
         self.sorted_by = sorted_by
         self.source_tail_id = source_tail_id
-        self.row_origins = row_origins
         self.write_coalesce_rows = write_coalesce_rows
+        self.embedding_fill = embedding_fill
         self.final = final
-
-    @property
-    def row_origins(self):
-        return self._row_origins
-
-    @row_origins.setter
-    def row_origins(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        _require_optional_bool("CompactionCommitStep.row_origins", value)
-        self._row_origins = value
 
     @property
     def final(self):
@@ -2937,6 +2923,17 @@ cdef class CompactionCommitStep(PlanStep):
         _require_optional_int("CompactionCommitStep.write_coalesce_rows", value)
         self._write_coalesce_rows = value
 
+    @property
+    def embedding_fill(self):
+        """(source column, embedding column, dimensions, identity, carry) or None: what the
+        write fills (see the binder's relation.py)."""
+        return self._embedding_fill
+
+    @embedding_fill.setter
+    def embedding_fill(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._embedding_fill = value
+
     cpdef tuple expressions(self, bint include_columns=True):
         cdef list out = []
         if include_columns:
@@ -2954,8 +2951,8 @@ cdef class CompactionCommitStep(PlanStep):
         out["retired_files"] = self._retired_files
         out["sorted_by"] = self._sorted_by
         out["source_tail_id"] = self._source_tail_id
-        out["row_origins"] = self._row_origins
         out["write_coalesce_rows"] = self._write_coalesce_rows
+        out["embedding_fill"] = self._embedding_fill
         out["final"] = self._final
         return out
 
@@ -2975,8 +2972,8 @@ cdef class CompactionCommitStep(PlanStep):
         new._retired_files = _copy_field(self._retired_files, memo)
         new._sorted_by = _copy_field(self._sorted_by, memo)
         new._source_tail_id = _copy_field(self._source_tail_id, memo)
-        new._row_origins = _copy_field(self._row_origins, memo)
         new._write_coalesce_rows = _copy_field(self._write_coalesce_rows, memo)
+        new._embedding_fill = self._embedding_fill
         new._final = _copy_field(self._final, memo)
         new._sync_row()
         return new
@@ -2991,8 +2988,8 @@ cdef class CompactionCommitStep(PlanStep):
         new._retired_files = self._retired_files
         new._sorted_by = self._sorted_by
         new._source_tail_id = self._source_tail_id
-        new._row_origins = self._row_origins
         new._write_coalesce_rows = self._write_coalesce_rows
+        new._embedding_fill = self._embedding_fill
         new._final = self._final
         new._row[0] = self._row[0]
         return new
@@ -4667,6 +4664,303 @@ cdef class SetPropertyStep(PlanStep):
         new._relation_name = self._relation_name
         new._property_name = self._property_name
         new._property_value = self._property_value
+        new._row[0] = self._row[0]
+        return new
+
+
+cdef class UnsetPropertyStep(PlanStep):
+    """The UnsetProperty logical plan step."""
+
+    cdef object _connector
+    cdef object _if_exists
+    cdef str _relation_name
+    cdef str _property_name
+    cdef object _property_if_exists
+
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, if_exists=None, relation_name=None, property_name=None, property_if_exists=None):
+        self.node_type = _step_types().UnsetProperty
+        self._init_common(columns, all_relations, pre_update_columns, uuid)
+        self.connector = connector
+        self.if_exists = if_exists
+        self.relation_name = relation_name
+        self.property_name = property_name
+        self.property_if_exists = property_if_exists
+
+    @property
+    def connector(self):
+        return self._connector
+
+    @connector.setter
+    def connector(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._connector = value
+
+    @property
+    def if_exists(self):
+        return self._if_exists
+
+    @if_exists.setter
+    def if_exists(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        _require_optional_bool("UnsetPropertyStep.if_exists", value)
+        self._if_exists = value
+
+    @property
+    def relation_name(self):
+        return self._relation_name
+
+    @relation_name.setter
+    def relation_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._relation_name = value
+
+    @property
+    def property_name(self):
+        return self._property_name
+
+    @property_name.setter
+    def property_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._property_name = value
+
+    @property
+    def property_if_exists(self):
+        """`UNSET TBLPROPERTIES IF EXISTS`: a property that is not set is not an error."""
+        return self._property_if_exists
+
+    @property_if_exists.setter
+    def property_if_exists(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        _require_optional_bool("UnsetPropertyStep.property_if_exists", value)
+        self._property_if_exists = value
+
+    cpdef tuple expressions(self, bint include_columns=True):
+        cdef list out = []
+        if include_columns:
+            _extend_expressions(out, self._columns)
+        return tuple(out)
+
+    cpdef map_expressions(self, object fn):
+        self.columns = _map_expressions(fn, self._columns)
+
+    cpdef dict field_values(self):
+        cdef dict out = self._common_values()
+        out["connector"] = self._connector
+        out["if_exists"] = self._if_exists
+        out["relation_name"] = self._relation_name
+        out["property_name"] = self._property_name
+        out["property_if_exists"] = self._property_if_exists
+        return out
+
+    cpdef PlanStep copy(self, dict memo=None):
+        if memo is None:
+            memo = {}
+        cached = memo.get(id(self))
+        if cached is not None:
+            return cached
+        cdef UnsetPropertyStep new = UnsetPropertyStep.__new__(UnsetPropertyStep)
+        new.node_type = self.node_type
+        memo[id(self)] = new
+        self._copy_common_into(new, memo)
+        new._connector = _copy_field(self._connector, memo)
+        new._if_exists = _copy_field(self._if_exists, memo)
+        new._relation_name = _copy_field(self._relation_name, memo)
+        new._property_name = _copy_field(self._property_name, memo)
+        new._property_if_exists = _copy_field(self._property_if_exists, memo)
+        new._sync_row()
+        return new
+
+    cdef PlanStep _shallow_copy(self):
+        cdef UnsetPropertyStep new = UnsetPropertyStep.__new__(UnsetPropertyStep)
+        new.node_type = self.node_type
+        self._share_common_into(new)
+        new._connector = self._connector
+        new._if_exists = self._if_exists
+        new._relation_name = self._relation_name
+        new._property_name = self._property_name
+        new._property_if_exists = self._property_if_exists
+        new._row[0] = self._row[0]
+        return new
+
+
+cdef class CreateEmbeddingIndexStep(PlanStep):
+    """The CreateEmbeddingIndex logical plan step: `column_name` is the text the index embeds."""
+
+    cdef object _connector
+    cdef str _relation_name
+    cdef str _index_name
+    cdef str _column_name
+
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, relation_name=None, index_name=None, column_name=None):
+        self.node_type = _step_types().CreateEmbeddingIndex
+        self._init_common(columns, all_relations, pre_update_columns, uuid)
+        self.connector = connector
+        self.relation_name = relation_name
+        self.index_name = index_name
+        self.column_name = column_name
+
+    @property
+    def connector(self):
+        return self._connector
+
+    @connector.setter
+    def connector(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._connector = value
+
+    @property
+    def relation_name(self):
+        return self._relation_name
+
+    @relation_name.setter
+    def relation_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._relation_name = value
+
+    @property
+    def index_name(self):
+        return self._index_name
+
+    @index_name.setter
+    def index_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._index_name = value
+
+    @property
+    def column_name(self):
+        return self._column_name
+
+    @column_name.setter
+    def column_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._column_name = value
+
+    cpdef tuple expressions(self, bint include_columns=True):
+        cdef list out = []
+        if include_columns:
+            _extend_expressions(out, self._columns)
+        return tuple(out)
+
+    cpdef map_expressions(self, object fn):
+        self.columns = _map_expressions(fn, self._columns)
+
+    cpdef dict field_values(self):
+        cdef dict out = self._common_values()
+        out["connector"] = self._connector
+        out["relation_name"] = self._relation_name
+        out["index_name"] = self._index_name
+        out["column_name"] = self._column_name
+        return out
+
+    cpdef PlanStep copy(self, dict memo=None):
+        if memo is None:
+            memo = {}
+        cached = memo.get(id(self))
+        if cached is not None:
+            return cached
+        cdef CreateEmbeddingIndexStep new = CreateEmbeddingIndexStep.__new__(CreateEmbeddingIndexStep)
+        new.node_type = self.node_type
+        memo[id(self)] = new
+        self._copy_common_into(new, memo)
+        new._connector = _copy_field(self._connector, memo)
+        new._relation_name = _copy_field(self._relation_name, memo)
+        new._index_name = _copy_field(self._index_name, memo)
+        new._column_name = _copy_field(self._column_name, memo)
+        new._sync_row()
+        return new
+
+    cdef PlanStep _shallow_copy(self):
+        cdef CreateEmbeddingIndexStep new = CreateEmbeddingIndexStep.__new__(CreateEmbeddingIndexStep)
+        new.node_type = self.node_type
+        self._share_common_into(new)
+        new._connector = self._connector
+        new._relation_name = self._relation_name
+        new._index_name = self._index_name
+        new._column_name = self._column_name
+        new._row[0] = self._row[0]
+        return new
+
+
+cdef class DropEmbeddingIndexStep(PlanStep):
+    """The DropEmbeddingIndex logical plan step."""
+
+    cdef object _connector
+    cdef str _relation_name
+    cdef str _index_name
+
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, relation_name=None, index_name=None):
+        self.node_type = _step_types().DropEmbeddingIndex
+        self._init_common(columns, all_relations, pre_update_columns, uuid)
+        self.connector = connector
+        self.relation_name = relation_name
+        self.index_name = index_name
+
+    @property
+    def connector(self):
+        return self._connector
+
+    @connector.setter
+    def connector(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._connector = value
+
+    @property
+    def relation_name(self):
+        return self._relation_name
+
+    @relation_name.setter
+    def relation_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._relation_name = value
+
+    @property
+    def index_name(self):
+        return self._index_name
+
+    @index_name.setter
+    def index_name(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._index_name = value
+
+    cpdef tuple expressions(self, bint include_columns=True):
+        cdef list out = []
+        if include_columns:
+            _extend_expressions(out, self._columns)
+        return tuple(out)
+
+    cpdef map_expressions(self, object fn):
+        self.columns = _map_expressions(fn, self._columns)
+
+    cpdef dict field_values(self):
+        cdef dict out = self._common_values()
+        out["connector"] = self._connector
+        out["relation_name"] = self._relation_name
+        out["index_name"] = self._index_name
+        return out
+
+    cpdef PlanStep copy(self, dict memo=None):
+        if memo is None:
+            memo = {}
+        cached = memo.get(id(self))
+        if cached is not None:
+            return cached
+        cdef DropEmbeddingIndexStep new = DropEmbeddingIndexStep.__new__(DropEmbeddingIndexStep)
+        new.node_type = self.node_type
+        memo[id(self)] = new
+        self._copy_common_into(new, memo)
+        new._connector = _copy_field(self._connector, memo)
+        new._relation_name = _copy_field(self._relation_name, memo)
+        new._index_name = _copy_field(self._index_name, memo)
+        new._sync_row()
+        return new
+
+    cdef PlanStep _shallow_copy(self):
+        cdef DropEmbeddingIndexStep new = DropEmbeddingIndexStep.__new__(DropEmbeddingIndexStep)
+        new.node_type = self.node_type
+        self._share_common_into(new)
+        new._connector = self._connector
+        new._relation_name = self._relation_name
+        new._index_name = self._index_name
         new._row[0] = self._row[0]
         return new
 
@@ -6588,13 +6882,8 @@ cdef class GrantAccessStep(PlanStep):
 
 
 cdef class HeapSortStep(PlanStep):
-    """The HeapSort logical plan step.
+    """The HeapSort logical plan step."""
 
-    `drops_unsearchable` (VectorSearchStrategy): the leading ORDER BY key is
-    COSINE_DISTANCE, so rows whose distance is NULL or NaN are never returned (ruled
-    2026-10-03) - set on the sort, with or without a vector index."""
-
-    cdef object _drops_unsearchable
     cdef object _limit
     cdef tuple _order_by
 
@@ -6603,21 +6892,11 @@ cdef class HeapSortStep(PlanStep):
         self._row.limit = _row_int(self._limit)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, drops_unsearchable=None, limit=None, order_by=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, limit=None, order_by=None):
         self.node_type = _step_types().HeapSort
         self._init_common(columns, all_relations, pre_update_columns, uuid)
-        self.drops_unsearchable = drops_unsearchable
         self.limit = limit
         self.order_by = order_by
-
-    @property
-    def drops_unsearchable(self):
-        return self._drops_unsearchable
-
-    @drops_unsearchable.setter
-    def drops_unsearchable(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._drops_unsearchable = value
 
     @property
     def limit(self):
@@ -6652,7 +6931,6 @@ cdef class HeapSortStep(PlanStep):
 
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
-        out["drops_unsearchable"] = self._drops_unsearchable
         out["limit"] = self._limit
         out["order_by"] = self._order_by
         return out
@@ -6667,7 +6945,6 @@ cdef class HeapSortStep(PlanStep):
         new.node_type = self.node_type
         memo[id(self)] = new
         self._copy_common_into(new, memo)
-        new._drops_unsearchable = _copy_field(self._drops_unsearchable, memo)
         new._limit = _copy_field(self._limit, memo)
         new._order_by = _copy_field(self._order_by, memo)
         new._sync_row()
@@ -6677,7 +6954,6 @@ cdef class HeapSortStep(PlanStep):
         cdef HeapSortStep new = HeapSortStep.__new__(HeapSortStep)
         new.node_type = self.node_type
         self._share_common_into(new)
-        new._drops_unsearchable = self._drops_unsearchable
         new._limit = self._limit
         new._order_by = self._order_by
         new._row[0] = self._row[0]
@@ -6708,8 +6984,9 @@ cdef class InsertStep(PlanStep):
     cdef object _target_schema
     cdef object _values_feeder
     cdef object _write_coalesce_rows
+    cdef tuple _embedding_fill
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, column_mapping=None, connector=None, create_target=None, defining_query=None, executing_task=None, explicit_columns=None, if_not_exists=None, is_materialized_view=None, is_noop=None, is_refresh=None, is_replace=None, or_replace=None, produced_by=None, read_sources=None, relation_name=None, source_tables=None, source_tail_id=None, target_column_names=None, target_schema=None, values_feeder=None, write_coalesce_rows=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, column_mapping=None, connector=None, create_target=None, defining_query=None, executing_task=None, explicit_columns=None, if_not_exists=None, is_materialized_view=None, is_noop=None, is_refresh=None, is_replace=None, or_replace=None, produced_by=None, read_sources=None, relation_name=None, source_tables=None, source_tail_id=None, target_column_names=None, target_schema=None, values_feeder=None, write_coalesce_rows=None, embedding_fill=None):
         self.node_type = _step_types().Insert
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.column_mapping = column_mapping
@@ -6733,6 +7010,7 @@ cdef class InsertStep(PlanStep):
         self.target_schema = target_schema
         self.values_feeder = values_feeder
         self.write_coalesce_rows = write_coalesce_rows
+        self.embedding_fill = embedding_fill
 
     @property
     def column_mapping(self):
@@ -6933,6 +7211,17 @@ cdef class InsertStep(PlanStep):
         _require_optional_int("InsertStep.write_coalesce_rows", value)
         self._write_coalesce_rows = value
 
+    @property
+    def embedding_fill(self):
+        """(source column, embedding column, dimensions, identity, carry) or None: what the
+        write fills (see the binder's relation.py)."""
+        return self._embedding_fill
+
+    @embedding_fill.setter
+    def embedding_fill(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._embedding_fill = value
+
     cpdef tuple expressions(self, bint include_columns=True):
         cdef list out = []
         if include_columns:
@@ -6965,6 +7254,7 @@ cdef class InsertStep(PlanStep):
         out["target_schema"] = self._target_schema
         out["values_feeder"] = self._values_feeder
         out["write_coalesce_rows"] = self._write_coalesce_rows
+        out["embedding_fill"] = self._embedding_fill
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -6998,6 +7288,7 @@ cdef class InsertStep(PlanStep):
         new._target_schema = _copy_field(self._target_schema, memo)
         new._values_feeder = _copy_field(self._values_feeder, memo)
         new._write_coalesce_rows = _copy_field(self._write_coalesce_rows, memo)
+        new._embedding_fill = self._embedding_fill
         new._sync_row()
         return new
 
@@ -7026,6 +7317,7 @@ cdef class InsertStep(PlanStep):
         new._target_schema = self._target_schema
         new._values_feeder = self._values_feeder
         new._write_coalesce_rows = self._write_coalesce_rows
+        new._embedding_fill = self._embedding_fill
         new._row[0] = self._row[0]
         return new
 
@@ -8090,8 +8382,9 @@ cdef class MergeStep(PlanStep):
     cdef tuple _target_column_names
     cdef object _target_schema
     cdef object _write_coalesce_rows
+    cdef tuple _embedding_fill
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, executing_task=None, file_paths=None, operation=None, produced_by=None, read_sources=None, relation_name=None, source_tail_id=None, statement_name=None, target_alias=None, target_column_names=None, target_schema=None, write_coalesce_rows=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, executing_task=None, file_paths=None, operation=None, produced_by=None, read_sources=None, relation_name=None, source_tail_id=None, statement_name=None, target_alias=None, target_column_names=None, target_schema=None, write_coalesce_rows=None, embedding_fill=None):
         self.node_type = _step_types().Merge
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.connector = connector
@@ -8107,6 +8400,7 @@ cdef class MergeStep(PlanStep):
         self.target_column_names = target_column_names
         self.target_schema = target_schema
         self.write_coalesce_rows = write_coalesce_rows
+        self.embedding_fill = embedding_fill
 
     @property
     def connector(self):
@@ -8227,6 +8521,17 @@ cdef class MergeStep(PlanStep):
         _require_optional_int("MergeStep.write_coalesce_rows", value)
         self._write_coalesce_rows = value
 
+    @property
+    def embedding_fill(self):
+        """(source column, embedding column, dimensions, identity, carry) or None: what the
+        rewritten rows fill (see the binder's relation.py)."""
+        return self._embedding_fill
+
+    @embedding_fill.setter
+    def embedding_fill(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._embedding_fill = value
+
     cpdef tuple expressions(self, bint include_columns=True):
         cdef list out = []
         if include_columns:
@@ -8251,6 +8556,7 @@ cdef class MergeStep(PlanStep):
         out["target_column_names"] = self._target_column_names
         out["target_schema"] = self._target_schema
         out["write_coalesce_rows"] = self._write_coalesce_rows
+        out["embedding_fill"] = self._embedding_fill
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -8276,6 +8582,7 @@ cdef class MergeStep(PlanStep):
         new._target_column_names = _copy_field(self._target_column_names, memo)
         new._target_schema = _copy_field(self._target_schema, memo)
         new._write_coalesce_rows = _copy_field(self._write_coalesce_rows, memo)
+        new._embedding_fill = self._embedding_fill
         new._sync_row()
         return new
 
@@ -8296,26 +8603,21 @@ cdef class MergeStep(PlanStep):
         new._target_column_names = self._target_column_names
         new._target_schema = self._target_schema
         new._write_coalesce_rows = self._write_coalesce_rows
+        new._embedding_fill = self._embedding_fill
         new._row[0] = self._row[0]
         return new
 
 
 cdef class OrderStep(PlanStep):
-    """The Order logical plan step.
-
-    `drops_unsearchable` (VectorSearchStrategy): the leading ORDER BY key is
-    COSINE_DISTANCE, so rows whose distance is NULL or NaN are never returned (ruled
-    2026-10-03) - set on the sort, with or without a vector index."""
+    """The Order logical plan step."""
 
     cdef str _alias
-    cdef object _drops_unsearchable
     cdef tuple _order_by
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, drops_unsearchable=None, order_by=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, order_by=None):
         self.node_type = _step_types().Order
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
-        self.drops_unsearchable = drops_unsearchable
         self.order_by = order_by
 
     @property
@@ -8326,15 +8628,6 @@ cdef class OrderStep(PlanStep):
     def alias(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._alias = value
-
-    @property
-    def drops_unsearchable(self):
-        return self._drops_unsearchable
-
-    @drops_unsearchable.setter
-    def drops_unsearchable(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._drops_unsearchable = value
 
     @property
     def order_by(self):
@@ -8359,7 +8652,6 @@ cdef class OrderStep(PlanStep):
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
         out["alias"] = self._alias
-        out["drops_unsearchable"] = self._drops_unsearchable
         out["order_by"] = self._order_by
         return out
 
@@ -8374,7 +8666,6 @@ cdef class OrderStep(PlanStep):
         memo[id(self)] = new
         self._copy_common_into(new, memo)
         new._alias = _copy_field(self._alias, memo)
-        new._drops_unsearchable = _copy_field(self._drops_unsearchable, memo)
         new._order_by = _copy_field(self._order_by, memo)
         new._sync_row()
         return new
@@ -8384,7 +8675,6 @@ cdef class OrderStep(PlanStep):
         new.node_type = self.node_type
         self._share_common_into(new)
         new._alias = self._alias
-        new._drops_unsearchable = self._drops_unsearchable
         new._order_by = self._order_by
         new._row[0] = self._row[0]
         return new
@@ -9116,12 +9406,7 @@ cdef class ScalarSubqueryGuardStep(PlanStep):
 
 
 cdef class ScanStep(PlanStep):
-    """The Scan logical plan step.
-
-    `vector_search` marks the scan of a vector index search (D-4, VectorSearchStrategy):
-    a dict naming the index, the query text, k and `exact_files` (covered files the cost
-    model chose to search exactly). The compiler gives such a scan a row admission that
-    decodes only the index's candidates (and every row of the files searched exactly)."""
+    """The Scan logical plan step."""
 
     cdef str _alias
     cdef object _at_date
@@ -9149,7 +9434,6 @@ cdef class ScanStep(PlanStep):
     cdef object _resolved_dataset
     cdef tuple _row_identity_files
     cdef str _row_identity_statement
-    cdef object _vector_search
     cdef object _schema
     cdef str _source
     cdef object _start_date
@@ -9178,7 +9462,7 @@ cdef class ScanStep(PlanStep):
         self._row.pushed_distinct = self._pushed_distinct is True
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, at_date=None, connector=None, dataset_committed_at=None, emit_row_identity=None, end_date=None, for_manifest_only=None, for_snapshots_only=None, hint_settings=None, hints=None, history_view=None, internal_relation=None, length_only_columns=None, limit=None, manifest=None, parquet_physical_by_identity=None, parquet_typed_paths=None, pending_cte_key=None, predicates=None, pushed_aggregates=None, pushed_distinct=None, pushed_groups=None, relation=None, resolved_dataset=None, row_identity_files=None, row_identity_statement=None, schema=None, source=None, start_date=None, topn_boundary_key=None, topn_descending=None, topn_limit=None, topn_nulls_first=None, topn_order_by=None, topn_sort_identity=None, topn_sort_name=None, unpruned_columns=None, version=None, version_tag=None, via_view=None, vector_search=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, at_date=None, connector=None, dataset_committed_at=None, emit_row_identity=None, end_date=None, for_manifest_only=None, for_snapshots_only=None, hint_settings=None, hints=None, history_view=None, internal_relation=None, length_only_columns=None, limit=None, manifest=None, parquet_physical_by_identity=None, parquet_typed_paths=None, pending_cte_key=None, predicates=None, pushed_aggregates=None, pushed_distinct=None, pushed_groups=None, relation=None, resolved_dataset=None, row_identity_files=None, row_identity_statement=None, schema=None, source=None, start_date=None, topn_boundary_key=None, topn_descending=None, topn_limit=None, topn_nulls_first=None, topn_order_by=None, topn_sort_identity=None, topn_sort_name=None, unpruned_columns=None, version=None, version_tag=None, via_view=None):
         self.node_type = _step_types().Scan
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -9207,7 +9491,6 @@ cdef class ScanStep(PlanStep):
         self.resolved_dataset = resolved_dataset
         self.row_identity_files = row_identity_files
         self.row_identity_statement = row_identity_statement
-        self.vector_search = vector_search
         self.schema = schema
         self.source = source
         self.start_date = start_date
@@ -9459,15 +9742,6 @@ cdef class ScanStep(PlanStep):
         self._resolved_dataset = value
 
     @property
-    def vector_search(self):
-        return self._vector_search
-
-    @vector_search.setter
-    def vector_search(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._vector_search = value
-
-    @property
     def row_identity_files(self):
         """The target's unpruned data-file list, in order, for a Scan asked for row
         identity: `$file` is an index into it, and the write sink maps the index back
@@ -9674,7 +9948,6 @@ cdef class ScanStep(PlanStep):
         out["resolved_dataset"] = self._resolved_dataset
         out["row_identity_files"] = self._row_identity_files
         out["row_identity_statement"] = self._row_identity_statement
-        out["vector_search"] = self._vector_search
         out["schema"] = self._schema
         out["source"] = self._source
         out["start_date"] = self._start_date
@@ -9727,7 +10000,6 @@ cdef class ScanStep(PlanStep):
         new._resolved_dataset = _copy_field(self._resolved_dataset, memo)
         new._row_identity_files = _copy_field(self._row_identity_files, memo)
         new._row_identity_statement = _copy_field(self._row_identity_statement, memo)
-        new._vector_search = _copy_field(self._vector_search, memo)
         new._schema = _copy_field(self._schema, memo)
         new._source = _copy_field(self._source, memo)
         new._start_date = _copy_field(self._start_date, memo)
@@ -9775,7 +10047,6 @@ cdef class ScanStep(PlanStep):
         new._resolved_dataset = self._resolved_dataset
         new._row_identity_files = self._row_identity_files
         new._row_identity_statement = self._row_identity_statement
-        new._vector_search = self._vector_search
         new._schema = self._schema
         new._source = self._source
         new._start_date = self._start_date
@@ -11468,182 +11739,7 @@ cdef class WindowStep(PlanStep):
         return new
 
 
-cdef class VectorIndexDdlStep(PlanStep):
-    """CREATE / ALTER / DROP / REFRESH INDEX on a relation (vector index;
-    docs/VECTOR_INDEX_DESIGN.md).
-
-    `operation` is "create", "alter", "drop" or "refresh". `index_options` carries the WITH (...) /
-    SET (...) key-values as written; the binder validates them and stamps the active
-    embedding identity and width a CREATE is defined against."""
-
-    cdef object _connector
-    cdef str _relation_name
-    cdef str _index_name
-    cdef str _operation
-    cdef str _column_name
-    cdef object _index_options
-    cdef object _if_exists
-    cdef str _embedding_identity
-    cdef object _embedding_dimensions
-
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, relation_name=None, index_name=None, operation=None, column_name=None, index_options=None, if_exists=None, embedding_identity=None, embedding_dimensions=None):
-        self.node_type = _step_types().VectorIndexDdl
-        self._init_common(columns, all_relations, pre_update_columns, uuid)
-        self.connector = connector
-        self.relation_name = relation_name
-        self.index_name = index_name
-        self.operation = operation
-        self.column_name = column_name
-        self.index_options = index_options
-        self.if_exists = if_exists
-        self.embedding_identity = embedding_identity
-        self.embedding_dimensions = embedding_dimensions
-
-    @property
-    def connector(self):
-        return self._connector
-
-    @connector.setter
-    def connector(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._connector = value
-
-    @property
-    def relation_name(self):
-        return self._relation_name
-
-    @relation_name.setter
-    def relation_name(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._relation_name = value
-
-    @property
-    def index_name(self):
-        return self._index_name
-
-    @index_name.setter
-    def index_name(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._index_name = value
-
-    @property
-    def operation(self):
-        return self._operation
-
-    @operation.setter
-    def operation(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._operation = value
-
-    @property
-    def column_name(self):
-        return self._column_name
-
-    @column_name.setter
-    def column_name(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._column_name = value
-
-    @property
-    def index_options(self):
-        return self._index_options
-
-    @index_options.setter
-    def index_options(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._index_options = value
-
-    @property
-    def if_exists(self):
-        return self._if_exists
-
-    @if_exists.setter
-    def if_exists(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        _require_optional_bool("VectorIndexDdlStep.if_exists", value)
-        self._if_exists = value
-
-    @property
-    def embedding_identity(self):
-        return self._embedding_identity
-
-    @embedding_identity.setter
-    def embedding_identity(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        self._embedding_identity = value
-
-    @property
-    def embedding_dimensions(self):
-        return self._embedding_dimensions
-
-    @embedding_dimensions.setter
-    def embedding_dimensions(self, value):
-        self.write_count += 1  # a written field (auto-stale, ruling Q2)
-        _require_optional_int("VectorIndexDdlStep.embedding_dimensions", value)
-        self._embedding_dimensions = value
-
-    cpdef tuple expressions(self, bint include_columns=True):
-        cdef list out = []
-        if include_columns:
-            _extend_expressions(out, self._columns)
-        return tuple(out)
-
-    cpdef map_expressions(self, object fn):
-        self.columns = _map_expressions(fn, self._columns)
-
-    cpdef dict field_values(self):
-        cdef dict out = self._common_values()
-        out["connector"] = self._connector
-        out["relation_name"] = self._relation_name
-        out["index_name"] = self._index_name
-        out["operation"] = self._operation
-        out["column_name"] = self._column_name
-        out["index_options"] = self._index_options
-        out["if_exists"] = self._if_exists
-        out["embedding_identity"] = self._embedding_identity
-        out["embedding_dimensions"] = self._embedding_dimensions
-        return out
-
-    cpdef PlanStep copy(self, dict memo=None):
-        if memo is None:
-            memo = {}
-        cached = memo.get(id(self))
-        if cached is not None:
-            return cached
-        cdef VectorIndexDdlStep new = VectorIndexDdlStep.__new__(VectorIndexDdlStep)
-        new.node_type = self.node_type
-        memo[id(self)] = new
-        self._copy_common_into(new, memo)
-        new._connector = _copy_field(self._connector, memo)
-        new._relation_name = _copy_field(self._relation_name, memo)
-        new._index_name = _copy_field(self._index_name, memo)
-        new._operation = _copy_field(self._operation, memo)
-        new._column_name = _copy_field(self._column_name, memo)
-        new._index_options = _copy_field(self._index_options, memo)
-        new._if_exists = _copy_field(self._if_exists, memo)
-        new._embedding_identity = _copy_field(self._embedding_identity, memo)
-        new._embedding_dimensions = _copy_field(self._embedding_dimensions, memo)
-        new._sync_row()
-        return new
-
-    cdef PlanStep _shallow_copy(self):
-        cdef VectorIndexDdlStep new = VectorIndexDdlStep.__new__(VectorIndexDdlStep)
-        new.node_type = self.node_type
-        self._share_common_into(new)
-        new._connector = self._connector
-        new._relation_name = self._relation_name
-        new._index_name = self._index_name
-        new._operation = self._operation
-        new._column_name = self._column_name
-        new._index_options = self._index_options
-        new._if_exists = self._if_exists
-        new._embedding_identity = self._embedding_identity
-        new._embedding_dimensions = self._embedding_dimensions
-        new._row[0] = self._row[0]
-        return new
-
-
-PLAN_STEP_TYPES = frozenset({VectorIndexDdlStep, AddColumnStep, AddRelationshipStep, AggregateStep, AggregateAndGroupStep, AlterColumnTypeStep, AlterMaterializedViewOwnerStep, AlterMaterializedViewSuspendedStep, AlterRelationStep, AlterTaskStep, AlterTriggerMinimumIntervalStep, AlterTriggerOwnerStep, AlterTriggerSuspendedStep, AlterViewStep, AlterWorkspaceStep, AlterWorkspaceSecureStep, AnalyzeStep, CallProcedureStep, CloneCollectionStep, CloneRelationStep, CommentStep, CompactionCommitStep, CreateCollectionStep, CreateRelationStep, CreateTagStep, CreateTaskStep, CreateTriggerStep, CreateViewStep, CreatePropertyGraphStep, DropPropertyGraphStep, DetachRelationStep, DistinctStep, DropCollectionStep, DropColumnStep, DropRelationStep, DropRelationshipStep, DropTagStep, SetPropertyStep, DropTaskStep, DropTriggerStep, DropViewStep, DropSecretStep, DropWorkspaceStep, ExceptStep, ExitStep, ExplainStep, FilterStep, FramedWindowStep, FunctionDatasetStep, GrantAccessStep, HeapSortStep, InsertStep, IntersectStep, JoinStep, LimitStep, ListenStep, MaterializedCteRefStep, MergeStep, OrderStep, ProjectStep, RenameColumnStep, RenameRelationStep, ResyncRelationStep, RevokeAccessStep, RollbackRelationStep, ScalarSubqueryGuardStep, ScanStep, SetStep, ShowStep, ShowColumnsStep, ShowEffectiveGrantsOnStep, ShowGrantsOnStep, ShowLineageStep, ShowManifestStep, ShowSnapshotsStep, ShowSourcesStep, SubqueryStep, TruncateRelationStep, UnionStep, UnlistenStep, UnnestStep, WindowStep})
+PLAN_STEP_TYPES = frozenset({CreateEmbeddingIndexStep, DropEmbeddingIndexStep, AddColumnStep, AddRelationshipStep, AggregateStep, AggregateAndGroupStep, AlterColumnTypeStep, AlterMaterializedViewOwnerStep, AlterMaterializedViewSuspendedStep, AlterRelationStep, AlterTaskStep, AlterTriggerMinimumIntervalStep, AlterTriggerOwnerStep, AlterTriggerSuspendedStep, AlterViewStep, AlterWorkspaceStep, AlterWorkspaceSecureStep, AnalyzeStep, CallProcedureStep, CloneCollectionStep, CloneRelationStep, CommentStep, CompactionCommitStep, CreateCollectionStep, CreateRelationStep, CreateTagStep, CreateTaskStep, CreateTriggerStep, CreateViewStep, CreatePropertyGraphStep, DropPropertyGraphStep, DetachRelationStep, DistinctStep, DropCollectionStep, DropColumnStep, DropRelationStep, DropRelationshipStep, DropTagStep, SetPropertyStep, UnsetPropertyStep, DropTaskStep, DropTriggerStep, DropViewStep, DropSecretStep, DropWorkspaceStep, ExceptStep, ExitStep, ExplainStep, FilterStep, FramedWindowStep, FunctionDatasetStep, GrantAccessStep, HeapSortStep, InsertStep, IntersectStep, JoinStep, LimitStep, ListenStep, MaterializedCteRefStep, MergeStep, OrderStep, ProjectStep, RenameColumnStep, RenameRelationStep, ResyncRelationStep, RevokeAccessStep, RollbackRelationStep, ScalarSubqueryGuardStep, ScanStep, SetStep, ShowStep, ShowColumnsStep, ShowEffectiveGrantsOnStep, ShowGrantsOnStep, ShowLineageStep, ShowManifestStep, ShowSnapshotsStep, ShowSourcesStep, SubqueryStep, TruncateRelationStep, UnionStep, UnlistenStep, UnnestStep, WindowStep})
 
 # The class for each LogicalPlanStepType, for the few sites that build a step
 # whose type is only known at run time.
@@ -11654,7 +11750,7 @@ cpdef dict step_classes():
     global _STEP_CLASSES
     if _STEP_CLASSES is None:
         T = _step_types()
-        _STEP_CLASSES = {T.VectorIndexDdl: VectorIndexDdlStep, T.AddColumn: AddColumnStep, T.AddRelationship: AddRelationshipStep, T.Aggregate: AggregateStep, T.AggregateAndGroup: AggregateAndGroupStep, T.AlterColumnType: AlterColumnTypeStep, T.AlterMaterializedViewOwner: AlterMaterializedViewOwnerStep, T.AlterMaterializedViewSuspended: AlterMaterializedViewSuspendedStep, T.AlterRelation: AlterRelationStep, T.AlterTask: AlterTaskStep, T.AlterTriggerMinimumInterval: AlterTriggerMinimumIntervalStep, T.AlterTriggerOwner: AlterTriggerOwnerStep, T.AlterTriggerSuspended: AlterTriggerSuspendedStep, T.AlterView: AlterViewStep, T.AlterWorkspace: AlterWorkspaceStep, T.AlterWorkspaceSecure: AlterWorkspaceSecureStep, T.Analyze: AnalyzeStep, T.CallProcedure: CallProcedureStep, T.CloneCollection: CloneCollectionStep, T.CloneRelation: CloneRelationStep, T.Comment: CommentStep, T.CompactionCommit: CompactionCommitStep, T.CreateCollection: CreateCollectionStep, T.CreateRelation: CreateRelationStep, T.CreateTag: CreateTagStep, T.CreateTask: CreateTaskStep, T.CreateTrigger: CreateTriggerStep, T.CreateView: CreateViewStep, T.CreatePropertyGraph: CreatePropertyGraphStep, T.DropPropertyGraph: DropPropertyGraphStep, T.DetachRelation: DetachRelationStep, T.Distinct: DistinctStep, T.DropCollection: DropCollectionStep, T.DropColumn: DropColumnStep, T.DropRelation: DropRelationStep, T.DropRelationship: DropRelationshipStep, T.DropTag: DropTagStep, T.SetProperty: SetPropertyStep, T.DropTask: DropTaskStep, T.DropTrigger: DropTriggerStep, T.DropView: DropViewStep, T.DropSecret: DropSecretStep, T.DropWorkspace: DropWorkspaceStep, T.Except: ExceptStep, T.Exit: ExitStep, T.Explain: ExplainStep, T.Filter: FilterStep, T.FramedWindow: FramedWindowStep, T.FunctionDataset: FunctionDatasetStep, T.GrantAccess: GrantAccessStep, T.HeapSort: HeapSortStep, T.Insert: InsertStep, T.Intersect: IntersectStep, T.Join: JoinStep, T.Limit: LimitStep, T.Listen: ListenStep, T.MaterializedCteRef: MaterializedCteRefStep, T.Merge: MergeStep, T.Order: OrderStep, T.Project: ProjectStep, T.RenameColumn: RenameColumnStep, T.RenameRelation: RenameRelationStep, T.ResyncRelation: ResyncRelationStep, T.RevokeAccess: RevokeAccessStep, T.RollbackRelation: RollbackRelationStep, T.ScalarSubqueryGuard: ScalarSubqueryGuardStep, T.Scan: ScanStep, T.Set: SetStep, T.Show: ShowStep, T.ShowColumns: ShowColumnsStep, T.ShowEffectiveGrantsOn: ShowEffectiveGrantsOnStep, T.ShowGrantsOn: ShowGrantsOnStep, T.ShowLineage: ShowLineageStep, T.ShowManifest: ShowManifestStep, T.ShowSnapshots: ShowSnapshotsStep, T.ShowSources: ShowSourcesStep, T.Subquery: SubqueryStep, T.TruncateRelation: TruncateRelationStep, T.Union: UnionStep, T.Unlisten: UnlistenStep, T.Unnest: UnnestStep, T.Window: WindowStep}
+        _STEP_CLASSES = {T.CreateEmbeddingIndex: CreateEmbeddingIndexStep, T.DropEmbeddingIndex: DropEmbeddingIndexStep, T.AddColumn: AddColumnStep, T.AddRelationship: AddRelationshipStep, T.Aggregate: AggregateStep, T.AggregateAndGroup: AggregateAndGroupStep, T.AlterColumnType: AlterColumnTypeStep, T.AlterMaterializedViewOwner: AlterMaterializedViewOwnerStep, T.AlterMaterializedViewSuspended: AlterMaterializedViewSuspendedStep, T.AlterRelation: AlterRelationStep, T.AlterTask: AlterTaskStep, T.AlterTriggerMinimumInterval: AlterTriggerMinimumIntervalStep, T.AlterTriggerOwner: AlterTriggerOwnerStep, T.AlterTriggerSuspended: AlterTriggerSuspendedStep, T.AlterView: AlterViewStep, T.AlterWorkspace: AlterWorkspaceStep, T.AlterWorkspaceSecure: AlterWorkspaceSecureStep, T.Analyze: AnalyzeStep, T.CallProcedure: CallProcedureStep, T.CloneCollection: CloneCollectionStep, T.CloneRelation: CloneRelationStep, T.Comment: CommentStep, T.CompactionCommit: CompactionCommitStep, T.CreateCollection: CreateCollectionStep, T.CreateRelation: CreateRelationStep, T.CreateTag: CreateTagStep, T.CreateTask: CreateTaskStep, T.CreateTrigger: CreateTriggerStep, T.CreateView: CreateViewStep, T.CreatePropertyGraph: CreatePropertyGraphStep, T.DropPropertyGraph: DropPropertyGraphStep, T.DetachRelation: DetachRelationStep, T.Distinct: DistinctStep, T.DropCollection: DropCollectionStep, T.DropColumn: DropColumnStep, T.DropRelation: DropRelationStep, T.DropRelationship: DropRelationshipStep, T.DropTag: DropTagStep, T.SetProperty: SetPropertyStep, T.UnsetProperty: UnsetPropertyStep, T.DropTask: DropTaskStep, T.DropTrigger: DropTriggerStep, T.DropView: DropViewStep, T.DropSecret: DropSecretStep, T.DropWorkspace: DropWorkspaceStep, T.Except: ExceptStep, T.Exit: ExitStep, T.Explain: ExplainStep, T.Filter: FilterStep, T.FramedWindow: FramedWindowStep, T.FunctionDataset: FunctionDatasetStep, T.GrantAccess: GrantAccessStep, T.HeapSort: HeapSortStep, T.Insert: InsertStep, T.Intersect: IntersectStep, T.Join: JoinStep, T.Limit: LimitStep, T.Listen: ListenStep, T.MaterializedCteRef: MaterializedCteRefStep, T.Merge: MergeStep, T.Order: OrderStep, T.Project: ProjectStep, T.RenameColumn: RenameColumnStep, T.RenameRelation: RenameRelationStep, T.ResyncRelation: ResyncRelationStep, T.RevokeAccess: RevokeAccessStep, T.RollbackRelation: RollbackRelationStep, T.ScalarSubqueryGuard: ScalarSubqueryGuardStep, T.Scan: ScanStep, T.Set: SetStep, T.Show: ShowStep, T.ShowColumns: ShowColumnsStep, T.ShowEffectiveGrantsOn: ShowEffectiveGrantsOnStep, T.ShowGrantsOn: ShowGrantsOnStep, T.ShowLineage: ShowLineageStep, T.ShowManifest: ShowManifestStep, T.ShowSnapshots: ShowSnapshotsStep, T.ShowSources: ShowSourcesStep, T.Subquery: SubqueryStep, T.TruncateRelation: TruncateRelationStep, T.Union: UnionStep, T.Unlisten: UnlistenStep, T.Unnest: UnnestStep, T.Window: WindowStep}
     return _STEP_CLASSES
 
 
@@ -11671,7 +11767,7 @@ cpdef frozenset steps_with(str field):
             "action": frozenset({T.Analyze}),
             "aggregates": frozenset({T.Aggregate, T.AggregateAndGroup, T.Window}),
             "alias": frozenset({T.Distinct, T.Filter, T.FunctionDataset, T.Join, T.Limit, T.MaterializedCteRef, T.Order, T.Project, T.Scan, T.Subquery, T.Union, T.Unnest}),
-            "all_relations": frozenset({T.AddColumn, T.AddRelationship, T.Aggregate, T.AggregateAndGroup, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CallProcedure, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.Distinct, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.Except, T.Exit, T.Explain, T.Filter, T.FramedWindow, T.FunctionDataset, T.GrantAccess, T.HeapSort, T.Insert, T.Intersect, T.Join, T.Limit, T.Listen, T.MaterializedCteRef, T.Merge, T.Order, T.Project, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RevokeAccess, T.RollbackRelation, T.ScalarSubqueryGuard, T.Scan, T.Set, T.Show, T.ShowColumns, T.ShowEffectiveGrantsOn, T.ShowGrantsOn, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery, T.TruncateRelation, T.Union, T.Unlisten, T.Unnest, T.Window, T.CreatePropertyGraph, T.DropPropertyGraph}),
+            "all_relations": frozenset({T.CreateEmbeddingIndex, T.DropEmbeddingIndex, T.AddColumn, T.AddRelationship, T.Aggregate, T.AggregateAndGroup, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CallProcedure, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.Distinct, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.Except, T.Exit, T.Explain, T.Filter, T.FramedWindow, T.FunctionDataset, T.GrantAccess, T.HeapSort, T.Insert, T.Intersect, T.Join, T.Limit, T.Listen, T.MaterializedCteRef, T.Merge, T.Order, T.Project, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RevokeAccess, T.RollbackRelation, T.ScalarSubqueryGuard, T.Scan, T.Set, T.Show, T.ShowColumns, T.ShowEffectiveGrantsOn, T.ShowGrantsOn, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery, T.TruncateRelation, T.Union, T.Unlisten, T.Unnest, T.Window, T.CreatePropertyGraph, T.DropPropertyGraph}),
             "analyze": frozenset({T.Explain}),
             "analyze_columns": frozenset({T.Analyze}),
             "args": frozenset({T.FunctionDataset}),
@@ -11705,12 +11801,12 @@ cpdef frozenset steps_with(str field):
             "column_aliases": frozenset({T.FunctionDataset}),
             "column_if_exists": frozenset({T.DropColumn}),
             "column_mapping": frozenset({T.Insert}),
-            "column_name": frozenset({T.VectorIndexDdl, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.DropColumn, T.RenameColumn}),
+            "column_name": frozenset({T.CreateEmbeddingIndex, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.DropColumn, T.RenameColumn}),
             "column_type": frozenset({T.AddColumn}),
-            "columns": frozenset({T.AddColumn, T.AddRelationship, T.Aggregate, T.AggregateAndGroup, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CallProcedure, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.Distinct, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.Except, T.Exit, T.Explain, T.Filter, T.FramedWindow, T.FunctionDataset, T.GrantAccess, T.HeapSort, T.Insert, T.Intersect, T.Join, T.Limit, T.Listen, T.MaterializedCteRef, T.Merge, T.Order, T.Project, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RevokeAccess, T.RollbackRelation, T.ScalarSubqueryGuard, T.Scan, T.Set, T.Show, T.ShowColumns, T.ShowEffectiveGrantsOn, T.ShowGrantsOn, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery, T.TruncateRelation, T.Union, T.Unlisten, T.Unnest, T.Window, T.CreatePropertyGraph, T.DropPropertyGraph}),
+            "columns": frozenset({T.CreateEmbeddingIndex, T.DropEmbeddingIndex, T.AddColumn, T.AddRelationship, T.Aggregate, T.AggregateAndGroup, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CallProcedure, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.Distinct, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.Except, T.Exit, T.Explain, T.Filter, T.FramedWindow, T.FunctionDataset, T.GrantAccess, T.HeapSort, T.Insert, T.Intersect, T.Join, T.Limit, T.Listen, T.MaterializedCteRef, T.Merge, T.Order, T.Project, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RevokeAccess, T.RollbackRelation, T.ScalarSubqueryGuard, T.Scan, T.Set, T.Show, T.ShowColumns, T.ShowEffectiveGrantsOn, T.ShowGrantsOn, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery, T.TruncateRelation, T.Union, T.Unlisten, T.Unnest, T.Window, T.CreatePropertyGraph, T.DropPropertyGraph}),
             "comment": frozenset({T.Comment}),
             "condition": frozenset({T.Filter}),
-            "connector": frozenset({T.VectorIndexDdl, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.DropColumn, T.DropRelationship, T.DropTag, T.SetProperty, T.DropTask, T.DropTrigger, T.DropSecret, T.DropWorkspace, T.FunctionDataset, T.Insert, T.Listen, T.Merge, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RollbackRelation, T.Scan, T.Show, T.TruncateRelation, T.Unlisten, T.CreatePropertyGraph, T.DropPropertyGraph}),
+            "connector": frozenset({T.CreateEmbeddingIndex, T.DropEmbeddingIndex, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.DropColumn, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.DropTask, T.DropTrigger, T.DropSecret, T.DropWorkspace, T.FunctionDataset, T.Insert, T.Listen, T.Merge, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RollbackRelation, T.Scan, T.Show, T.TruncateRelation, T.Unlisten, T.CreatePropertyGraph, T.DropPropertyGraph}),
             "connectors": frozenset({T.DropCollection, T.DropRelation, T.DropView}),
             "constraint_if_exists": frozenset({T.DropRelationship}),
             "constraint_name": frozenset({T.AddRelationship, T.DropRelationship}),
@@ -11732,7 +11828,6 @@ cpdef frozenset steps_with(str field):
             "default": frozenset({T.AddColumn}),
             "defining_query": frozenset({T.Insert}),
             "distinct_target": frozenset({T.Unnest}),
-            "drops_unsearchable": frozenset({T.HeapSort, T.Order}),
             "effective": frozenset({T.ShowEffectiveGrantsOn, T.ShowGrantsOn}),
             "emit_row_identity": frozenset({T.Scan}),
             "end_date": frozenset({T.Scan}),
@@ -11764,7 +11859,7 @@ cpdef frozenset steps_with(str field):
             "hints": frozenset({T.FunctionDataset, T.MaterializedCteRef, T.Scan, T.Subquery}),
             "history_view": frozenset({T.Scan, T.ShowLineage, T.ShowSnapshots, T.ShowSources}),
             "hoisted_columns": frozenset({T.Project}),
-            "if_exists": frozenset({T.VectorIndexDdl, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterRelation, T.Comment, T.CreateTag, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.RenameColumn, T.RenameRelation, T.RollbackRelation, T.TruncateRelation, T.DropPropertyGraph}),
+            "if_exists": frozenset({T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterRelation, T.Comment, T.CreateTag, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.RenameColumn, T.RenameRelation, T.RollbackRelation, T.TruncateRelation, T.DropPropertyGraph}),
             "if_not_exists": frozenset({T.AddColumn, T.CloneRelation, T.CreateCollection, T.CreateRelation, T.CreateTask, T.CreateTrigger, T.CreateView, T.Insert, T.CreatePropertyGraph}),
             "implied_join": frozenset({T.Join}),
             "internal_relation": frozenset({T.Scan}),
@@ -11802,7 +11897,7 @@ cpdef frozenset steps_with(str field):
             "offset": frozenset({T.Limit}),
             "on": frozenset({T.Distinct, T.Join}),
             "on_table": frozenset({T.CreateTask}),
-            "operation": frozenset({T.VectorIndexDdl, T.Merge}),
+            "operation": frozenset({T.Merge}),
             "or_replace": frozenset({T.CreateTask, T.CreateTrigger, T.CreateView, T.Insert, T.CreatePropertyGraph}),
             "order_by": frozenset({T.FramedWindow, T.HeapSort, T.Order, T.Window}),
             "outcome": frozenset({T.Listen}),
@@ -11818,13 +11913,14 @@ cpdef frozenset steps_with(str field):
             "pre_inline_columns": frozenset({T.Filter}),
             "pre_inline_condition": frozenset({T.Filter}),
             "pre_inline_relations": frozenset({T.Filter}),
-            "pre_update_columns": frozenset({T.AddColumn, T.AddRelationship, T.Aggregate, T.AggregateAndGroup, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CallProcedure, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.Distinct, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.Except, T.Exit, T.Explain, T.Filter, T.FramedWindow, T.FunctionDataset, T.GrantAccess, T.HeapSort, T.Insert, T.Intersect, T.Join, T.Limit, T.Listen, T.MaterializedCteRef, T.Merge, T.Order, T.Project, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RevokeAccess, T.RollbackRelation, T.ScalarSubqueryGuard, T.Scan, T.Set, T.Show, T.ShowColumns, T.ShowEffectiveGrantsOn, T.ShowGrantsOn, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery, T.TruncateRelation, T.Union, T.Unlisten, T.Unnest, T.Window, T.CreatePropertyGraph, T.DropPropertyGraph}),
+            "pre_update_columns": frozenset({T.CreateEmbeddingIndex, T.DropEmbeddingIndex, T.AddColumn, T.AddRelationship, T.Aggregate, T.AggregateAndGroup, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.AlterTask, T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.AlterView, T.AlterWorkspace, T.AlterWorkspaceSecure, T.Analyze, T.CallProcedure, T.CloneCollection, T.CloneRelation, T.Comment, T.CompactionCommit, T.CreateCollection, T.CreateRelation, T.CreateTag, T.CreateTask, T.CreateTrigger, T.CreateView, T.DetachRelation, T.Distinct, T.DropCollection, T.DropColumn, T.DropRelation, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.DropTask, T.DropTrigger, T.DropView, T.DropSecret, T.DropWorkspace, T.Except, T.Exit, T.Explain, T.Filter, T.FramedWindow, T.FunctionDataset, T.GrantAccess, T.HeapSort, T.Insert, T.Intersect, T.Join, T.Limit, T.Listen, T.MaterializedCteRef, T.Merge, T.Order, T.Project, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RevokeAccess, T.RollbackRelation, T.ScalarSubqueryGuard, T.Scan, T.Set, T.Show, T.ShowColumns, T.ShowEffectiveGrantsOn, T.ShowGrantsOn, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery, T.TruncateRelation, T.Union, T.Unlisten, T.Unnest, T.Window, T.CreatePropertyGraph, T.DropPropertyGraph}),
             "predicates": frozenset({T.FunctionDataset, T.Scan}),
             "principal": frozenset({T.GrantAccess, T.RevokeAccess}),
             "procedure_name": frozenset({T.CallProcedure}),
             "produced_by": frozenset({T.Insert, T.Merge}),
             "projection": frozenset({T.Aggregate, T.AggregateAndGroup}),
-            "property_name": frozenset({T.AlterWorkspace, T.SetProperty}),
+            "property_if_exists": frozenset({T.UnsetProperty}),
+            "property_name": frozenset({T.AlterWorkspace, T.SetProperty, T.UnsetProperty}),
             "property_value": frozenset({T.AlterWorkspace, T.SetProperty}),
             "pushed_aggregates": frozenset({T.Scan}),
             "pushed_distinct": frozenset({T.Scan}),
@@ -11836,7 +11932,7 @@ cpdef frozenset steps_with(str field):
             "references_relation_name": frozenset({T.AddRelationship}),
             "references_relation_parts": frozenset({T.AddRelationship}),
             "relation": frozenset({T.FunctionDataset, T.MaterializedCteRef, T.Scan, T.ShowColumns, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery}),
-            "relation_name": frozenset({T.VectorIndexDdl, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.CloneRelation, T.CompactionCommit, T.CreateRelation, T.CreateTag, T.DetachRelation, T.DropColumn, T.DropRelationship, T.DropTag, T.SetProperty, T.Exit, T.FunctionDataset, T.Insert, T.Merge, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RollbackRelation, T.TruncateRelation}),
+            "relation_name": frozenset({T.CreateEmbeddingIndex, T.DropEmbeddingIndex, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.CloneRelation, T.CompactionCommit, T.CreateRelation, T.CreateTag, T.DetachRelation, T.DropColumn, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.Exit, T.FunctionDataset, T.Insert, T.Merge, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RollbackRelation, T.TruncateRelation}),
             "relation_names": frozenset({T.DropRelation, T.Join}),
             "relation_parts": frozenset({T.AddRelationship, T.DropRelationship}),
             "relations": frozenset({T.Filter}),
@@ -11852,7 +11948,6 @@ cpdef frozenset steps_with(str field):
             "role": frozenset({T.GrantAccess, T.RevokeAccess}),
             "row_identity_files": frozenset({T.Scan}),
             "row_identity_statement": frozenset({T.Scan}),
-            "row_origins": frozenset({T.CompactionCommit}),
             "schedule": frozenset({T.CreateTrigger}),
             "schema": frozenset({T.Aggregate, T.AggregateAndGroup, T.CreateRelation, T.FunctionDataset, T.MaterializedCteRef, T.Project, T.Scan, T.ShowColumns, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery}),
             "schemas": frozenset({T.Join}),
@@ -11881,10 +11976,7 @@ cpdef frozenset steps_with(str field):
             "groupjoin": frozenset({T.AggregateAndGroup, T.Join}),
             "table_name": frozenset({T.AlterTriggerMinimumInterval, T.AlterTriggerOwner, T.AlterTriggerSuspended, T.Analyze, T.CreateTrigger, T.DropTrigger}),
             "tag_name": frozenset({T.CreateTag, T.DropTag}),
-            "index_name": frozenset({T.VectorIndexDdl}),
-            "index_options": frozenset({T.VectorIndexDdl}),
-            "embedding_identity": frozenset({T.VectorIndexDdl}),
-            "embedding_dimensions": frozenset({T.VectorIndexDdl}),
+            "index_name": frozenset({T.CreateEmbeddingIndex, T.DropEmbeddingIndex}),
             "target_alias": frozenset({T.Merge}),
             "target_column_names": frozenset({T.Insert, T.Merge}),
             "target_schema": frozenset({T.Insert, T.Merge}),
@@ -11915,7 +12007,6 @@ cpdef frozenset steps_with(str field):
             "variables": frozenset({T.Set}),
             "version": frozenset({T.Scan}),
             "version_spec": frozenset({T.CreateTag, T.RollbackRelation}),
-            "vector_search": frozenset({T.Scan}),
             "version_tag": frozenset({T.Scan}),
             "via_view": frozenset({T.Scan}),
             "view_name": frozenset({T.AlterView, T.CreateView}),

@@ -95,6 +95,10 @@ inline int ts_unit_from_logical(const std::string &lt) {
 // the legacy 2-level Hive/Avro list - encodes different level values in those
 // very bytes, so re-declaring them under this scheme would make every row read
 // back wrong while the file still looked well-formed. Refuse instead.
+//
+// The one exception is a FINITE_VECTOR group (e.finite_vector_dim > 0): the spec
+// REQUIRES its element, and the writer re-declares it that way (max_def 2), so a
+// REQUIRED element is the only element accepted there.
 inline const SchemaElement *list_leaf_and_depth(const SchemaElement &e, int &depth) {
   depth = 0;
   const SchemaElement *node = &e;
@@ -117,6 +121,13 @@ inline const SchemaElement *list_leaf_and_depth(const SchemaElement &e, int &dep
     throw std::runtime_error(
         "parquet patch: column '" + e.name +
         "' is a LIST of STRUCT; patching struct columns is not supported yet");
+  if (e.finite_vector_dim > 0) {
+    if (depth != 1 || node->repetition_type != REP_REQUIRED)
+      throw std::runtime_error(
+          "parquet patch: column '" + e.name +
+          "' is a FINITE_VECTOR that is not one level deep over a REQUIRED element");
+    return node;
+  }
   if (node->repetition_type != REP_OPTIONAL)
     throw std::runtime_error(
         "parquet patch: column '" + e.name +
@@ -163,6 +174,20 @@ inline ColumnInput shape_from_schema_element(const SchemaElement &e) {
     // elem_type : type`); keeping the two agreeing means a stray read of
     // `type` cannot disagree with the bytes.
     ci.type = ci.elem_type;
+
+    // FINITE_VECTOR: the writer declares it over a FLOAT16 FLBA(2) element only
+    // (draken VECTOR_FP16), so that is the only one re-declarable exactly.
+    if (e.finite_vector_dim > 0) {
+      if (ci.elem_type != PT_FLBA || leaf->type_length != 2 || leaf->logical_type != "float16")
+        throw std::runtime_error(
+            "parquet patch: column '" + e.name + "' is a FINITE_VECTOR of '" +
+            leaf->physical_type + "' / '" + leaf->logical_type +
+            "'; only FLOAT16 elements can be re-declared");
+      ci.vector_dim = e.finite_vector_dim;
+      ci.dec_width = 2;
+      ci.logical = LK_FLOAT16;
+      return ci;
+    }
 
     // The writer annotates an array leaf with UTF8 or INTEGER(width, signed)
     // and nothing else - see write_schema's is_array branch, which emits no
@@ -944,8 +969,16 @@ inline std::vector<uint8_t> PatchParquetColumns(const uint8_t *src, size_t src_l
       file_ndv[j] = it->second;
     }
   }
+  // Opteryx's own file-level entries (opteryx.embedding.*) describe the file's rows, not
+  // the chunks rugo re-lays: carried verbatim, in key order so the footer is
+  // deterministic. Any other foreign key (ARROW:schema, ...) may describe the columns
+  // this patch changes, so it is not carried.
+  std::vector<std::pair<std::string, std::string>> caller_kv;
+  for (const auto &entry : fs.key_value_metadata)
+    if (entry.first.rfind("opteryx.", 0) == 0) caller_kv.push_back(entry);
+  std::sort(caller_kv.begin(), caller_kv.end());
   write_parquet_footer(out, shapes, (size_t)fs.num_rows, rg_metas, all_rg_cols,
-                       &file_ndv, 0, &file_mcv);
+                       &file_ndv, 0, &file_mcv, &caller_kv);
   return out;
 }
 
@@ -1167,7 +1200,7 @@ inline bool same_column_shape(const ColumnInput &a, const ColumnInput &b) {
          a.elem_type == b.elem_type && a.elem_is_utf8 == b.elem_is_utf8 &&
          a.draken_logical_kind == b.draken_logical_kind &&
          a.field_id == b.field_id && a.element_ids == b.element_ids &&
-         a.leaf_required == b.leaf_required;
+         a.leaf_required == b.leaf_required && a.vector_dim == b.vector_dim;
 }
 
 // One source of an append: a complete parquet file and which of its row groups

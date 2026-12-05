@@ -102,8 +102,8 @@ def test_type_catalog_includes_runtime_metadata():
     assert "array<...>" in array_type["ingestion_mappings"]["jsonl_patterns"]
     assert "integer" in array_type["element_type_aliases"]
 
-    # VECTOR is not a SQL type (architect ruling 2026-10-01) — it exists only inside
-    # vector indexes, so it is not part of the documented type vocabulary.
+    # VECTOR is not a SQL type (architect ruling 2026-10-01) — vectors are made by the
+    # system, so it is not part of the documented type vocabulary.
     assert "vector" not in catalog
 
 

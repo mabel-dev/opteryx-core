@@ -28,7 +28,7 @@ files from that, which renumbers the rest, and an index read through a different
 list deletes rows the statement never matched (0.9.153-0.9.155: an UPDATE whose
 WHERE pruned a file deleted a row from the wrong file).
 
-MERGE, UPDATE, DELETE and OPTIMIZE (carrying a vector index) ask for these. They
+MERGE, UPDATE, DELETE and OPTIMIZE ask for these. They
 are deliberately NOT a general SQL surface - the names are unspellable in user SQL
 by convention (a leading `$` marks engine-internal columns), and the binder only
 adds them when the planner set `emit_row_identity` on the Scan.
@@ -51,9 +51,3 @@ ROW_IDENTITY_FILE = "$file"
 ROW_IDENTITY_ORDINAL = "$ordinal"
 
 ROW_IDENTITY_COLUMNS = (ROW_IDENTITY_FILE, ROW_IDENTITY_ORDINAL)
-
-# What OPTIMIZE names the two when the relation has a vector index: the compaction sink
-# records each written row's origin under these (natively, never written to a file) to
-# carry the inputs' vectors into the outputs' index files (docs/VECTOR_INDEX_DESIGN.md §5.6).
-COMPACTION_ORIGIN_FILE = "$carry_file"
-COMPACTION_ORIGIN_ORDINAL = "$carry_ordinal"

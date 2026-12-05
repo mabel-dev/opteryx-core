@@ -20,9 +20,9 @@
 // `draken_cosine_similarity` / `draken_cosine_distance` names are deliberately NOT
 // registered: a name-level hit would bind the generic arm (all operands, no ctx).
 //
-// VECTOR is not a SQL type (architect ruling 2026-10-01): it exists only inside vector
-// indexes. draken_embed is therefore not a SQL function — it is the active embedding
-// capability, reached by the text kernels here and by the index builder.
+// VECTOR is not a SQL type (architect ruling 2026-10-01): vectors are made by the system.
+// draken_embed is therefore not a SQL function — it is the active embedding
+// capability, reached by the text kernels here and by the embedding-column fill.
 //
 // EMBED semantics (architect decision, 2026-07-16): EMBED is the static hashed
 // projection — a total, deterministic, dependency-free function of the input text.

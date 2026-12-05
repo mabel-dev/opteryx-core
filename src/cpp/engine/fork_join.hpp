@@ -2,8 +2,8 @@
 // that raises its own threads.
 //
 // A sink's finalize() runs once, on the executor's driver thread, with every
-// pipeline worker already retired, so its parallel phases raise their own threads;
-// so do other one-shot native phases (vector index build/search). An exception
+// pipeline worker already retired, so its parallel phases raise their own threads.
+// An exception
 // thrown on one of those threads used to call std::terminate (it escaped a
 // std::thread body), and one thrown on the calling thread's own share destroyed a
 // vector of still-joinable threads — std::terminate again. Neither ever reached
@@ -12,8 +12,7 @@
 // fork_join catches each thread's exception, ALWAYS joins every thread it started,
 // then rethrows the first one on the calling thread, where the caller's own error
 // channel takes it: run_pipeline_impl (executor.hpp) converts an exception out of
-// finalize() into the pipeline's ErrCtx; the vector index functions convert it to
-// their `*err`.
+// finalize() into the pipeline's ErrCtx.
 #pragma once
 
 #include <exception>

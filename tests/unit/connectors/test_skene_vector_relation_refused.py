@@ -1,7 +1,7 @@
 """A skene relation carrying a VECTOR column is refused.
 
-VECTOR is not a SQL value (architect ruling 2026-10-01): vectors exist only inside
-vector indexes. skene can still store one, so the place a skene relation's schema enters
+Vectors are made by the system (architect ruling 2026-10-01): the only stored vectors a
+query reads are a table's embedding column. skene can still store one, so the place a skene relation's schema enters
 a query refuses it — naming the column — rather than letting a vector reach a projection,
 a filter or a client.
 """
@@ -41,7 +41,7 @@ def test_relation_with_a_vector_column_is_refused(tmp_path):
     with pytest.raises(UnsupportedTypeError) as err:
         list(opteryx.session().execute_to_morsels(f"SELECT id FROM '{dataset}'"))
     assert "emb" in str(err.value), str(err.value)
-    assert "vector indexes" in str(err.value), str(err.value)
+    assert "embedding column" in str(err.value), str(err.value)
 
 
 def test_relation_without_a_vector_column_still_reads(tmp_path):

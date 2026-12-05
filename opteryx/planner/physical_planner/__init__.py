@@ -768,8 +768,6 @@ def _create_show_node(logical_node, query_properties, registry):
 
     if object_type in ("TABLE", "VIEW", "MATERIALIZED VIEW", "TASK", "TRIGGER", "PROPERTY GRAPH"):
         return registry.create("Show Create", query_properties, logical_node)
-    elif object_type == "INDEXES":
-        return registry.create("Show Indexes", query_properties, logical_node)
     else:
         raise UnsupportedSyntaxError(f"Unsupported SHOW type '{object_type}'")
 
@@ -887,16 +885,24 @@ def _create_create_tag_node(logical_node, query_properties, registry):
     return registry.create("Relation Management", query_properties, logical_node, action="create_tag")
 
 
-def _create_vector_index_ddl_node(logical_node, query_properties, registry):
-    return registry.create("Relation Management", query_properties, logical_node, action="vector_index_ddl")
-
-
 def _create_drop_tag_node(logical_node, query_properties, registry):
     return registry.create("Relation Management", query_properties, logical_node, action="drop_tag")
 
 
 def _create_set_property_node(logical_node, query_properties, registry):
     return registry.create("Relation Management", query_properties, logical_node, action="set_property")
+
+
+def _create_unset_property_node(logical_node, query_properties, registry):
+    return registry.create("Relation Management", query_properties, logical_node, action="unset_property")
+
+
+def _create_create_embedding_index_node(logical_node, query_properties, registry):
+    return registry.create("Relation Management", query_properties, logical_node, action="create_embedding_index")
+
+
+def _create_drop_embedding_index_node(logical_node, query_properties, registry):
+    return registry.create("Relation Management", query_properties, logical_node, action="drop_embedding_index")
 
 
 def _create_rollback_relation_node(logical_node, query_properties, registry):
@@ -1078,7 +1084,9 @@ _DISPATCH = {
     LogicalPlanStepType.CreateTag:        _create_create_tag_node,
     LogicalPlanStepType.DropTag:          _create_drop_tag_node,
     LogicalPlanStepType.SetProperty:      _create_set_property_node,
-    LogicalPlanStepType.VectorIndexDdl:   _create_vector_index_ddl_node,
+    LogicalPlanStepType.UnsetProperty:    _create_unset_property_node,
+    LogicalPlanStepType.CreateEmbeddingIndex: _create_create_embedding_index_node,
+    LogicalPlanStepType.DropEmbeddingIndex: _create_drop_embedding_index_node,
     LogicalPlanStepType.RollbackRelation: _create_rollback_relation_node,
     LogicalPlanStepType.AddColumn:        _create_add_column_node,
     LogicalPlanStepType.DropColumn:       _create_drop_column_node,

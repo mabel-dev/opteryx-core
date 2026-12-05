@@ -37,8 +37,8 @@ Order:
             predicates-pushed), JoinPlanning, JoinAlgorithm and SemiJoinReducer (the
             join order, build sides and any reducer are final before the pair is
             judged).
-    Before: nothing depends on it; annotation only, so VectorSearch and the
-            scan-absorbing pushdowns that follow see an unchanged plan.
+    Before: nothing depends on it; annotation only, so the scan-absorbing
+            pushdowns that follow see an unchanged plan.
     Declares: requires project-fused, predicates-pushed.
 
 Rewrite:

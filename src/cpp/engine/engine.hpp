@@ -838,8 +838,8 @@ public:
         if (avro != nullptr) avro->set_prefilter(std::move(pass1_prog), std::move(full_prog), fn, std::move(pass1));
         else orc->set_prefilter(std::move(pass1_prog), std::move(full_prog), fn, std::move(pass1));
     }
-    // Give pipeline `p`'s native parquet scan a row admission (the vector index search,
-    // vector_index_admission.hpp): which rows it may decode, decided at make_global.
+    // Give pipeline `p`'s native parquet scan a row admission (merge-on-read deletes,
+    // delete_admission.hpp): which rows it may decode, decided at make_global.
     // Borrowed; the plan's holder keeps it alive for the run.
     void set_native_scan_admission(size_t p, RowAdmission* admission) {
         auto* src = dynamic_cast<NativeParquetScanSource*>(pipelines[p]->source.get());
@@ -1612,18 +1612,6 @@ public:
                        bool emit_prune, std::vector<uint32_t> emit_cols) {
         set_sink_(p, std::make_unique<TopNSink>(std::move(spec), n, sink_buffer_(buf),
                                                 emit_prune, std::move(emit_cols)));
-    }
-    // ORDER BY COSINE_DISTANCE(...): rows with no distance are never returned
-    // (rows_with_distance), by the Sort or the Top-N sink of pipeline `p`.
-    void set_sort_drop_unsearchable(size_t p) {
-        if (auto* topn = dynamic_cast<TopNSink*>(pipelines[p]->sink.get())) {
-            topn->drop_unsearchable_leading = true;
-            return;
-        }
-        auto* sort = dynamic_cast<SortSink*>(pipelines[p]->sink.get());
-        if (sort == nullptr)
-            throw std::runtime_error("set_sort_drop_unsearchable: pipeline sink is not a sort");
-        sort->drop_unsearchable_leading = true;
     }
     // Window functions: sort_spec = [partition keys asc..., order keys...]; n_part =
     // count of leading partition keys; fn_kinds[i] / fn_names[i] / fn_args[i] /

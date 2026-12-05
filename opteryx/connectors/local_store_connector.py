@@ -16,7 +16,7 @@ import time
 import re
 import shutil
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import opteryx
 from opteryx.connectors import TableType
@@ -26,11 +26,13 @@ from opteryx.connectors.capabilities import Writable
 from opteryx.connectors.capabilities.eidetic import PropertyGraphDefinition
 from opteryx.connectors.capabilities.eidetic import ViewDefinition
 from opteryx.exceptions import ColumnNotFoundError, ConcurrentModificationError, DatasetNotFoundError
-from opteryx.exceptions import ExecutionError, InvalidInternalStateError
+from opteryx.exceptions import ExecutionError
 from opteryx.models.dataset_descriptor import DatasetDescriptor
 from opteryx.models.manifest import Manifest
 from opteryx.types.schema import ColumnDescriptor
 from opteryx.types.schema import RelationDescriptor
+from opteryx.types.schema import VECTOR_INDEX_PURPOSE
+from opteryx.types.schema import is_vector_index
 
 logger = logging.getLogger(__name__)
 from opteryx.utils import suggest_alternative, unique_id
@@ -1276,6 +1278,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         write_profile: str = "fast",
         pending_schema=None,
         pending_location: Optional[str] = None,
+        key_value_metadata: Optional[Dict[str, str]] = None,
     ):
         """Open one streaming parquet file in the relation's directory.
 
@@ -1300,6 +1303,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             sorted_by=sorted_by,
             sorted_descending=sorted_descending,
             write_profile=write_profile,
+            key_value_metadata=key_value_metadata,
         )
 
     def delete_data_file(self, relation_name: str, file_path: str) -> None:
@@ -1396,7 +1400,6 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         author: Optional[str] = None,
         baseline_snapshot_id: Optional[int] = None,
         commit_message: Optional[str] = None,
-        index_files: Optional[dict] = None,
     ) -> None:
         """Retire whole data files and add their replacements as ONE snapshot.
 
@@ -1419,17 +1422,11 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             author: unused by this store (see create_relation)
             baseline_snapshot_id: ignored, see above
             commit_message: unused by this store (see `_commit`)
-            index_files: this store has no vector indexes; supplying any is a bug
 
         Raises:
             ConcurrentModificationError: a retired file is no longer current
         """
         self._validate_relation_name(relation_name)
-        if index_files:
-            raise InvalidInternalStateError(
-                f"{relation_name}: this store carries no vector index files, but "
-                f"{len(index_files)} were supplied to compaction_commit"
-            )
         relation_dir = self._relation_dir(relation_name)
 
         # Before the lock: its file lives in the relation's directory
@@ -1560,6 +1557,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         add: Optional[List[bytes]] = None,
         retype: Optional[Dict[str, bytes]] = None,
         keep: Optional[List[int]] = None,
+        unset_properties: Tuple[str, ...] = (),
     ) -> None:
         """Rewrite every live file's SHAPE, then commit the new schema.
 
@@ -1635,6 +1633,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
                 relocated=patched_files,
             ),
             schema=new_schema,
+            unset_properties=unset_properties,
         )
 
     def add_column(
@@ -1690,6 +1689,125 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         # keep=None: appending shifts no existing column's position, so the
         # per-position manifest statistics stay attached to the right columns.
         self._patch_column(relation_name, new_columns=columns, add=donors)
+
+    def set_relation_property(
+        self, relation_name: str, name: str, value: str, author: Optional[str] = None
+    ) -> None:
+        """Set one table property in dataset.json - see Writable.set_relation_property."""
+        self._validate_relation_name(relation_name)
+        relation_dir = self._relation_dir(relation_name)
+        with _commit_lock(relation_dir):
+            descriptor = self._read_dataset_json(relation_dir)
+            if descriptor is None:
+                raise DatasetNotFoundError(
+                    dataset=relation_name, connector=self.__class__.__name__
+                )
+            descriptor.properties[name] = value
+            dataset_path = os.path.join(relation_dir, "dataset.json")
+            with open(dataset_path + ".tmp", "w") as f:
+                json.dump(descriptor.to_dict(), f)
+            os.replace(dataset_path + ".tmp", dataset_path)
+
+    def unset_relation_property(
+        self, relation_name: str, name: str, author: Optional[str] = None
+    ) -> bool:
+        """Remove one table property from dataset.json - see Writable.unset_relation_property."""
+        self._validate_relation_name(relation_name)
+        relation_dir = self._relation_dir(relation_name)
+        with _commit_lock(relation_dir):
+            descriptor = self._read_dataset_json(relation_dir)
+            if descriptor is None:
+                raise DatasetNotFoundError(
+                    dataset=relation_name, connector=self.__class__.__name__
+                )
+            if descriptor.properties.pop(name, None) is None:
+                return False
+            dataset_path = os.path.join(relation_dir, "dataset.json")
+            with open(dataset_path + ".tmp", "w") as f:
+                json.dump(descriptor.to_dict(), f)
+            os.replace(dataset_path + ".tmp", dataset_path)
+            return True
+
+    def relation_properties(self, relation_name: str) -> Dict[str, str]:
+        """The relation's table properties - see Writable.relation_properties."""
+        self._validate_relation_name(relation_name)
+        descriptor = self._read_dataset_json(self._relation_dir(relation_name))
+        if descriptor is None:
+            raise DatasetNotFoundError(
+                dataset=relation_name, connector=self.__class__.__name__
+            )
+        return dict(descriptor.properties)
+
+    def declare_embedding_column(
+        self,
+        relation_name: str,
+        source_column: str,
+        column_name: str,
+        column_type,
+        identity: str,
+        author: Optional[str] = None,
+    ) -> None:
+        """Add the embedding column and its properties in ONE snapshot - see
+        Writable.declare_embedding_column. Schema only: no file is touched, so the
+        files already written have no such column and read it as NULL."""
+        self._validate_relation_name(relation_name)
+        relation_dir = self._relation_dir(relation_name)
+        with _commit_lock(relation_dir):
+            descriptor = self._read_dataset_json(relation_dir)
+            if descriptor is None:
+                raise DatasetNotFoundError(
+                    dataset=relation_name, connector=self.__class__.__name__
+                )
+            columns = list(descriptor.schema.columns)
+            if column_name in {c.name for c in columns}:
+                raise ValueError(
+                    f"cannot declare {column_name} on {relation_name}: it already has a "
+                    "column of that name"
+                )
+            columns.append(
+                ColumnDescriptor(
+                    name=column_name,
+                    column_type=column_type,
+                    nullable=True,
+                    purpose={"type": VECTOR_INDEX_PURPOSE, "describes": source_column},
+                )
+            )
+            new_schema = RelationDescriptor(name=relation_name, columns=columns)
+            current = _read_current_rows(relation_dir, descriptor)
+            carried_width = 0 if current is None else len(current.columns)
+            self._commit_locked(
+                relation_name,
+                _assemble(
+                    new_schema,
+                    carried=current,
+                    carried_positions=[k if k < carried_width else None for k in range(len(columns))],
+                ),
+                schema=new_schema,
+                properties={"embedding_column": source_column, "embedding_identity": identity},
+            )
+
+    def drop_embedding_column(
+        self, relation_name: str, column_name: str, author: Optional[str] = None
+    ) -> None:
+        """Drop the embedding column and its two properties in ONE snapshot - see
+        Writable.drop_embedding_column."""
+        self._validate_relation_name(relation_name)
+        descriptor = self._read_dataset_json(self._relation_dir(relation_name))
+        if descriptor is None:
+            raise DatasetNotFoundError(
+                dataset=relation_name, connector=self.__class__.__name__
+            )
+        columns = list(descriptor.schema.columns)
+        if not any(c.name == column_name and is_vector_index(c) for c in columns):
+            raise ValueError(f"{relation_name} has no embedding column {column_name}")
+        keep = [i for i, c in enumerate(columns) if c.name != column_name]
+        self._patch_column(
+            relation_name,
+            new_columns=[columns[i] for i in keep],
+            drop=[column_name],
+            keep=keep,
+            unset_properties=("embedding_column", "embedding_identity"),
+        )
 
     def drop_column(
         self,
@@ -1889,6 +2007,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         relation_name: str,
         manifest,
         schema: Optional[RelationDescriptor] = None,
+        unset_properties: Tuple[str, ...] = (),
     ) -> None:
         """Publish a new snapshot, holding the relation's commit lock throughout.
 
@@ -1896,7 +2015,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         caller that does not already hold the lock.
         """
         with _commit_lock(self._relation_dir(relation_name)):
-            self._commit_locked(relation_name, manifest, schema)
+            self._commit_locked(relation_name, manifest, schema, unset_properties=unset_properties)
 
     def _commit_locked(
         self,
@@ -1904,6 +2023,8 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         manifest,
         schema: Optional[RelationDescriptor] = None,
         creating: Optional["DatasetDescriptor"] = None,
+        properties: Optional[Dict[str, str]] = None,
+        unset_properties: Tuple[str, ...] = (),
     ) -> None:
         """Optimistic concurrency control commit protocol. The caller holds the
         relation's commit lock.
@@ -1926,6 +2047,9 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             creating: the descriptor of a relation being CREATED with this first
                 snapshot (CREATE TABLE AS). There is no dataset.json yet: it is
                 written last, so the relation appears with its data or not at all.
+            properties: table properties to set with this snapshot, merged over the
+                relation's own in the same descriptor write
+            unset_properties: table properties to remove in the same descriptor write
 
         Raises:
             ConcurrentModificationError: If relation was modified concurrently, or a
@@ -2032,6 +2156,11 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             schema=new_schema,
             current_snapshot=snapshot_name,
             created_at=base_descriptor.created_at,
+            properties={
+                k: v
+                for k, v in {**base_descriptor.properties, **(properties or {})}.items()
+                if k not in unset_properties
+            },
         )
 
         # Step 8: Atomic descriptor write

@@ -134,8 +134,7 @@ the per-pipeline descriptor cache, `LocalFdLease` and their destructor cleanup.
   .so files). Every pipeline binds `files_ = &LocalFileTable::instance()` at
   construction, so this header's code compiled into `_operators` (the consumer's
   inline decode, `NativeParquetScanSource::submit_block`) uses the constructing
-  extension's table. Scans construct in `pool_reader`; the vector-index builder
-  (`src/cpp/engine/vector_index_build.hpp`) gets its own table.
+  extension's table. Scans construct in `pool_reader`.
 - **Cost accepted:** a GC-deleted file stays open/mapped (its disk blocks
   pinned) until evicted; whole-file mappings hold address space (~14 GB for the
   ClickBench split set) but no memory.

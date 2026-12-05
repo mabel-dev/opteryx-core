@@ -32,6 +32,7 @@ from opteryx.types.logical_type import (
 )
 from opteryx.types import logical_type as _lt
 from opteryx.types.schema import RelationSchema
+from opteryx.types.schema import is_vector_index
 from opteryx.utils import random_string
 
 # JSONL columns rugo's decoder can currently produce that READ_JSONL knows how to
@@ -1657,6 +1658,13 @@ def visit_function_dataset(
     return node, context
 
 
+def _mark_invisible(schema, described, context: BindingContext) -> None:
+    """A table's embedding (vector_index) columns are invisible: out of `*`, selectable by name."""
+    for described_column in described.columns:
+        if is_vector_index(described_column):
+            context.invisible_identities.add(schema.column(described_column.name).identity)
+
+
 def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
     import time as _bind_time
 
@@ -1871,15 +1879,16 @@ def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                 output_schema(node.alias), node.alias
             )
         elif context.schema_only:
-            node.schema = context.plan_context.columns.bind_relation(
-                node.connector.get_dataset_schema(), node.alias
-            )
+            described = node.connector.get_dataset_schema()
+            node.schema = context.plan_context.columns.bind_relation(described, node.alias)
             node.manifest = None
+            _mark_invisible(node.schema, described, context)
         else:
             # A reader with no manifest returns (schema, None) - see
             # BaseTable.get_dataset_metadata.
             described, node.manifest = node.connector.get_dataset_metadata()
             node.schema = context.plan_context.columns.bind_relation_lazily(described, node.alias)
+            _mark_invisible(node.schema, described, context)
             if node.manifest is not None:
                 # The manifest was built over the source's DESCRIPTION; its
                 # statistics are keyed by BOUND column identity and projection

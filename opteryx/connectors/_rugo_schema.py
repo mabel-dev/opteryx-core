@@ -303,6 +303,10 @@ def _map_parquet_type_to_sql(
         # function reject the column at bind time ("SORT arg1: expected ARRAY, got
         # TIMESTAMP"). An element type is the ELEMENT's business — parse the whole
         # string and let the container win.
+        # A parquet FINITE_VECTOR(n) of FLOAT16 (D-7): rugo names it "vector_fp16(n)".
+        if logical_lower.startswith("vector_fp16("):
+            return LogicalCategory.VECTOR
+
         if logical_lower.startswith(("array", "decimal")):
             from opteryx.types.logical_type import parse_column_type
             return parse_column_type(_normalize_parquet_type_string(logical_lower)).category
@@ -328,6 +332,14 @@ def _columns_from_metadata(metadata: Dict[str, Any]) -> Iterable[Dict[str, Any]]
         return schema_columns
 
     return _fallback_schema_columns(metadata)
+
+
+def _parse_vector_fp16_dimension(logical_type: str) -> int:
+    """The n of rugo's "vector_fp16(n)" logical type string (a parquet FINITE_VECTOR)."""
+    match = re.fullmatch(r"vector_fp16\((\d+)\)", logical_type)
+    if match is None:
+        raise ValueError(f"malformed parquet FINITE_VECTOR logical type {logical_type!r}")
+    return int(match.group(1))
 
 
 def _parse_decimal_params(logical_type: Optional[str]) -> tuple:
@@ -482,6 +494,8 @@ def rugo_to_relation_schema(
                 and _ct.element.category == LogicalCategory.TIMESTAMP
             ):
                 _ct = _lt.ARRAY(_lt.TIMESTAMP(_ts_unit))
+        elif sql_type == LogicalCategory.VECTOR:
+            _ct = _lt.VECTOR(_parse_vector_fp16_dimension(logical_type))
         elif sql_type == LogicalCategory.FLOAT:
             # Declare the column's REAL width — _CATEGORY_TO_CANONICAL would hand
             # back FLOAT64 for every float, contradicting the FLOAT32 vector the

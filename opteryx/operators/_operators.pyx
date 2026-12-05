@@ -654,7 +654,6 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                             cppvector[int] lp, cppvector[int] ls,
                                             cppvector[int] ld,
                                             cppvector[cppvector[int]] elem_chain) except +
-        void set_sort_drop_unsearchable(size_t p) except +
         void set_native_postgres_scan_source(size_t p, const PgScanSpec* spec)
         void set_native_jsonl_scan_source(size_t p, const JsonlScanSpec* spec)
         void set_native_avro_scan_source(size_t p, const AvroScanSpec* spec)
@@ -2407,9 +2406,6 @@ cdef class NativePlan:
     # Read after the run to report each scan's `row_groups_pruned_topn`; empty for
     # every plan that armed none.
     cdef public list topn_boundary_scans
-    # (scan identity, VectorIndexAdmissionHandle) for every vector index search armed,
-    # read after the run for its counts (compiler._fold_skene_scan_facts).
-    cdef public list vector_admission_scans
 
     def __cinit__(self):
         self._e = new Engine()
@@ -2421,7 +2417,6 @@ cdef class NativePlan:
         self.avro_scan_plans = []
         self.orc_scan_plans = []
         self.topn_boundary_scans = []
-        self.vector_admission_scans = []
         # Spill root for this plan's MorselBuffers (docs/MORSEL_SPILL_DESIGN.md).
         # KVSTORE_LOCATION is the per-query spill store the config has always
         # documented; the native SpillStore is its first-party caller. Only a
@@ -3522,14 +3517,6 @@ cdef class NativePlan:
         self._e.add_expr_filter(p, <void*>bc.instrs, <int>bc.count, col_idx, lit_dv,
                                 _expr_filter_tramp, c_const_col_idx, c_const_scalar_dv)
 
-    def set_native_scan_admission(self, size_t p, size_t admission, object holder, object scan_identity):
-        """Give pipeline `p`'s native parquet scan a row admission (a VectorIndexAdmission's
-        address): which rows it may decode, decided natively at execution start. `holder`
-        owns it and is held here for the run; its counts are read after it."""
-        self.held.append(holder)
-        self.vector_admission_scans.append((scan_identity, holder))
-        self._e.set_native_scan_admission(p, <RowAdmission*><void*>admission)
-
     def set_native_scan_row_identity(self, size_t p, list files, list file_index,
                                      list kinds, list names):
         """Make pipeline `p`'s native parquet scan append row identity after its read
@@ -3871,11 +3858,6 @@ cdef class NativePlan:
         full width."""
         self._e.set_topn_sink(p, _sort_spec_from_list(spec), n, buf,
                               emit is not None, _emit_cols_from_list(emit))
-
-    def set_sort_drop_unsearchable(self, size_t p):
-        """Pipeline `p`'s sort (Sort or Top-N) orders by COSINE_DISTANCE first: rows whose
-        distance is NULL or NaN (no embedding) are never returned."""
-        self._e.set_sort_drop_unsearchable(p)
 
     def set_window_sink(self, size_t p, list sort_spec, size_t n_part,
                         list fn_kinds, list fn_names, list fn_args, list fn_offsets,
@@ -4365,9 +4347,6 @@ include "read/read.pyx"
 
 include "data_file_stream/data_file_stream.pyx"
 include "compaction_commit/compaction_commit.pyx"
-include "vector_index_build/vector_index_build.pyx"
-include "vector_index_build/vector_index_carry.pyx"
-include "vector_index_build/vector_index_search.pyx"
 include "avro_read/avro_read.pyx"
 include "orc_read/orc_read.pyx"
 include "csv_read/csv_read.pyx"
@@ -4387,7 +4366,6 @@ include "show_snapshots/show_snapshots.pyx"
 include "show_lineage/show_lineage.pyx"
 include "show_sources/show_sources.pyx"
 include "show_create/show_create.pyx"
-include "show_indexes/show_indexes.pyx"
 include "table_management/table_management.pyx"
 include "relation_management/relation_management.pyx"
 include "insert/insert.pyx"

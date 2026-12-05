@@ -24,7 +24,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -39,11 +38,6 @@
 #include "pipeline_buffers.hpp"
 #include "morsels/sort.hpp"      // THE sort (build: -Idraken)
 #include "topn_boundary.hpp"     // TopNBoundary / TopNBoundaryTracker (Top-N runtime boundary)
-
-// Row take for rows_with_distance; resolved from draken_native at load time, as
-// native_cidr_unnest.hpp does.
-extern "C" CxxMorsel* cxx_take_c(const CxxMorsel* m, const int32_t* idx, uint32_t n);
-extern "C" void cxx_morsel_delete(CxxMorsel* m);
 
 namespace opteryx::engine {
 
@@ -97,36 +91,6 @@ inline void sort_and_emit(const std::vector<MorselPtr>& ms,
     }
 }
 
-// ORDER BY COSINE_DISTANCE(...) (docs/VECTOR_INDEX_DESIGN.md §8, ruled 2026-10-03): a row
-// whose leading key, the distance, is NULL (null text) or NaN (no defined cosine) has no
-// embedding, is not a neighbour and is never returned - with or without a vector index,
-// so an index never changes an answer. The sorts drop it before buffering, and return
-// fewer rows than a LIMIT when fewer have one. Returns `in` itself when every row has a
-// distance.
-inline MorselPtr rows_with_distance(const MorselPtr& in, int32_t col, ErrCtx& err) {
-    const DrakenVector& v = in->columns[static_cast<size_t>(col)].view;
-    if (v.type != DRAKEN_FLOAT64) {
-        err.code = 1;
-        err.msg = "sort: a COSINE_DISTANCE key is not FLOAT64";
-        return nullptr;
-    }
-    const double* d = static_cast<const double*>(v.data);
-    std::vector<int32_t> keep;
-    keep.reserve(v.length);
-    for (uint32_t i = 0; i < v.length; ++i) {
-        const bool valid = v.validity == nullptr || ((v.validity[i >> 3] >> (i & 7u)) & 1u);
-        if (valid && !std::isnan(d[v.selection[i]])) keep.push_back(static_cast<int32_t>(i));
-    }
-    if (keep.size() == v.length) return in;
-    CxxMorsel* taken = cxx_take_c(in.get(), keep.data(), static_cast<uint32_t>(keep.size()));
-    if (taken == nullptr) {
-        err.code = 1;
-        err.msg = "sort: cannot drop the rows with no distance";
-        return nullptr;
-    }
-    return MorselPtr(taken, cxx_morsel_delete);
-}
-
 // ---- SortSink ---------------------------------------------------------------------
 
 // Every worker appends to ONE pile, under the lock, so the pile's bytes are the
@@ -167,8 +131,6 @@ struct SortSink : Sink, EmitSubset {
     std::vector<SortKeySpec> spec;
     MorselBuffer* out;
     size_t chunk_rows;
-    // A leading COSINE_DISTANCE key (rows_with_distance). false = NULL placement as ordered.
-    bool drop_unsearchable_leading = false;
     // Where runs spill, and the input bytes that make one (SORT_RUN_BYTES).
     SpillEnv* spill_env;
     size_t run_bytes;
@@ -189,17 +151,12 @@ struct SortSink : Sink, EmitSubset {
     SinkResult sink(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState&,
                     ErrCtx& err) override {
         if (in->num_rows() == 0) return SinkResult::CONTINUE;
-        MorselPtr rows = in;
-        if (drop_unsearchable_leading) {
-            rows = rows_with_distance(in, spec[0].col_idx, err);
-            if (err.code != 0 || rows->num_rows() == 0) return SinkResult::CONTINUE;
-        }
         auto& g = static_cast<SortGlobal&>(gs);
         std::vector<MorselPtr> pile;
         {
             std::unique_lock<std::mutex> lk(g.mtx);
-            g.morsels.push_back(rows);
-            g.pile_bytes += cxx_morsel_nbytes(rows.get());
+            g.morsels.push_back(in);
+            g.pile_bytes += cxx_morsel_nbytes(in.get());
             if (g.pile_bytes < run_bytes) return SinkResult::CONTINUE;
             // Backpressure: one run sorts at a time, so resident input stays near two
             // budgets however many workers feed the sink.
@@ -366,8 +323,6 @@ struct TopNSink : Sink, EmitSubset {
     // `boundary_col` is spec[0].col_idx; Engine::arm_topn_sink_boundary sets both.
     TopNBoundary* boundary = nullptr;
     int32_t boundary_col = -1;
-    // A leading COSINE_DISTANCE key (rows_with_distance). false = NULL placement as ordered.
-    bool drop_unsearchable_leading = false;
 
     TopNSink(std::vector<SortKeySpec> s, size_t n, MorselBuffer* b,
              bool prune = false, std::vector<uint32_t> emit = {})
@@ -405,16 +360,11 @@ struct TopNSink : Sink, EmitSubset {
                     ErrCtx& err) override {
         auto& l = static_cast<TopNLocal&>(ls);
         if (in->num_rows() == 0) return SinkResult::CONTINUE;
-        MorselPtr rows = in;
-        if (drop_unsearchable_leading) {
-            rows = rows_with_distance(in, spec[0].col_idx, err);
-            if (err.code != 0 || rows->num_rows() == 0) return SinkResult::CONTINUE;
-        }
         if (boundary != nullptr)
-            l.tracker.observe(rows.get(), boundary_col, static_cast<uint32_t>(n_limit),
+            l.tracker.observe(in.get(), boundary_col, static_cast<uint32_t>(n_limit),
                               *boundary);
-        l.morsels.push_back(rows);
-        l.rows += rows->num_rows();
+        l.morsels.push_back(in);
+        l.rows += in->num_rows();
         if (l.rows > compact_threshold) compact(l, err);
         return SinkResult::CONTINUE;
     }

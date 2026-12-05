@@ -3,6 +3,7 @@
 
 include "vector_dfa_compile.pyx"
 include "vector_dfa_extract.pyx"
+include "vector_embedding_fill.pyx"
 include "vector_like.pyx"
 include "vector_like_any_compile.pyx"
 include "vector_rlike.pyx"

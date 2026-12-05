@@ -1,0 +1,431 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# See the License at http://www.apache.org/licenses/LICENSE-2.0
+# Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+
+"""The embedding column (docs/RAG_EMBEDDING_COLUMN_DESIGN.md stage 2), on the local store.
+
+A table declares `CREATE EMBEDDING INDEX body_embedding ON t (body)`; it gains the column
+`body_embedding`, VECTOR(n) FLOAT16, invisible to `SELECT *` but selectable by name, and
+every write fills it natively: carried forward where the text is unchanged, embedded where
+it is not. The embedder's identity is pinned on the table; a write under another refuses.
+
+The real embedder (MiniLM) needs weights these tests do not ship, so they install a test
+capability: the core static-hash kernel under a non-core identity. What is under test is
+the plumbing, not the vectors' meaning.
+"""
+
+import glob
+import json
+import os
+
+import pytest
+
+import opteryx
+from draken.draken_native import DrakenType
+from draken.interop.vector_sequence import vector_from_sequence
+from draken.morsels.morsel import Morsel
+from draken.vectors.vector import Vector
+from draken.ops.kernels._kernel_registry import lookup_kernel
+from opteryx.connectors import register_workspace
+from opteryx.connectors.local_store_connector import LocalStoreConnector
+from opteryx.types.vectors.embedding_capability import CORE_EMBEDDING_IDENTITY
+from opteryx.types.vectors.embedding_capability import active_embedding_capability
+from opteryx.types.vectors.embedding_capability import register_embedding_capability
+
+_TEST_IDENTITY = "test-hash:256"
+_OWNER_POLICY = [{"pattern": "*", "role": "owner"}]
+
+
+def _install(identity):
+    register_embedding_capability(
+        "test" if identity == _TEST_IDENTITY else "static-hash",
+        256,
+        lookup_kernel("draken_embed")[0],
+        identity,
+    )
+
+
+@pytest.fixture
+def embedder():
+    _install(_TEST_IDENTITY)
+    yield
+    _install(CORE_EMBEDDING_IDENTITY)
+
+
+def _session(tmp_path):
+    register_workspace("ws", LocalStoreConnector, store_root=str(tmp_path))
+    return opteryx.session(user="alice", access_policies=_OWNER_POLICY)
+
+
+def _run(session, sql):
+    return Morsel.combine(list(session.execute_to_morsels(sql)))
+
+
+def _rows(session, sql):
+    morsel = _run(session, sql)
+    return [
+        dict(zip([n.decode() for n in morsel.column_names], row))
+        for row in zip(*(morsel.column(n).to_pylist() for n in morsel.column_names))
+    ]
+
+
+def _dataset(tmp_path, name="docs"):
+    with open(os.path.join(str(tmp_path), "ws", name, "dataset.json")) as f:
+        return json.load(f)
+
+
+_CREATE_INDEX = "CREATE EMBEDDING INDEX body_embedding ON ws.docs (body)"
+
+
+def _seed(session, declare=True):
+    _run(session, "CREATE TABLE ws.docs (id BIGINT, body VARCHAR)")
+    if declare:
+        _run(session, _CREATE_INDEX)
+
+
+def test_declaring_adds_the_column_and_pins_the_identity(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    dataset = _dataset(tmp_path)
+    [column] = [c for c in dataset["schema"]["columns"] if c["name"] == "body_embedding"]
+    assert column["purpose"] == {"type": "vector_index", "describes": "body"}
+    assert dataset["properties"]["embedding_column"] == "body"
+    assert dataset["properties"]["embedding_identity"] == _TEST_IDENTITY
+
+
+def test_declaring_refuses_the_static_hash(tmp_path):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    assert active_embedding_capability().identity == CORE_EMBEDDING_IDENTITY
+    with pytest.raises(Exception, match="embed"):
+        _run(session, _CREATE_INDEX)
+
+
+def test_insert_fills_it_and_star_leaves_it_out(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'red planet'), (2, NULL), (3, '')")
+
+    assert _run(session, "SELECT * FROM ws.docs").column_names == [b"id", b"body"]
+    rows = _rows(session, "SELECT id, body_embedding FROM ws.docs ORDER BY id")
+    assert len(rows[0]["body_embedding"]) == 256
+    # NULL or empty text gives a NULL vector, never a zero vector.
+    assert rows[1]["body_embedding"] is None
+    assert rows[2]["body_embedding"] is None
+    # Named through a subquery, it is visible to the outer `*`.
+    names = _run(session, "SELECT * FROM (SELECT id, body_embedding FROM ws.docs) AS s").column_names
+    assert names == [b"id", b"body_embedding"]
+    # The footer says which embedder made the vectors.
+    files = glob.glob(os.path.join(str(tmp_path), "ws", "docs", "**", "data-*.parquet"), recursive=True)
+    stamped = []
+    for path in files:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if b"opteryx.embedding.identity" in raw and _TEST_IDENTITY.encode() in raw:
+            stamped.append(path)
+    assert len(stamped) == 1, files
+
+
+def test_insert_naming_the_column_is_refused(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    with pytest.raises(Exception, match="body_embedding"):
+        _run(session, "INSERT INTO ws.docs (id, body, body_embedding) VALUES (1, 'a', NULL)")
+
+
+def test_replace_carries_the_vectors_forward(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha'), (2, 'beta')")
+    before = _rows(session, "SELECT id, body_embedding FROM ws.docs ORDER BY id")
+
+    _run(session, "CREATE OR REPLACE TABLE ws.docs AS SELECT id, body FROM ws.docs")
+
+    assert _rows(session, "SELECT id, body_embedding FROM ws.docs ORDER BY id") == before
+    assert _run(session, "SELECT * FROM ws.docs").column_names == [b"id", b"body"]
+
+
+def test_optimize_keeps_vectors_and_writes_nulls_for_older_rows(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'before')")
+    _run(session, _CREATE_INDEX)
+    _run(session, "INSERT INTO ws.docs VALUES (2, 'after')")
+    before = _rows(session, "SELECT id, body_embedding FROM ws.docs ORDER BY id")
+    assert before[0]["body_embedding"] is None and before[1]["body_embedding"] is not None
+
+    _run(session, "OPTIMIZE TABLE ws.docs")
+
+    assert _rows(session, "SELECT id, body_embedding FROM ws.docs ORDER BY id") == before
+
+
+def test_a_write_under_another_identity_is_refused(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    _install(CORE_EMBEDDING_IDENTITY)
+    with pytest.raises(Exception, match=_TEST_IDENTITY):
+        _run(session, "INSERT INTO ws.docs VALUES (1, 'a')")
+
+
+def _vectors(session):
+    return {r["id"]: r["body_embedding"] for r in _rows(session, "SELECT id, body_embedding FROM ws.docs")}
+
+
+def test_fill_embeds_only_what_the_carry_map_lacks():
+    from opteryx.compiled.vector_ops.vector_ops import EmbeddingFill
+
+    embed_fn = lookup_kernel("draken_embed")[0]
+    seed = Vector(vector_from_sequence(["alpha", "beta"], DrakenType.VARCHAR))
+    first = EmbeddingFill(16, embed_fn)
+    carried = first.fill(seed)
+    assert first.embedded == 2
+
+    second = EmbeddingFill(16, embed_fn)
+    second.carry(seed, Vector(carried))
+    assert second.carried == 2
+    text = Vector(vector_from_sequence(["alpha", "gamma", "alpha", None, "gamma"], DrakenType.VARCHAR))
+    filled = second.fill(text).to_pylist()
+    assert second.embedded == 1  # gamma, once
+    assert filled[0] == carried.to_pylist()[0] == filled[2]
+    assert filled[3] is None
+    assert filled[1] == filled[4]
+
+
+def test_rugo_refuses_footer_keys_it_owns():
+    from rugo.parquet import open_parquet_writer
+
+    with pytest.raises(ValueError):
+        open_parquet_writer(lambda b: None, key_value_metadata={"rugo.x": "1"})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE ws.docs DROP COLUMN body",
+        "ALTER TABLE ws.docs RENAME COLUMN body TO text",
+        "ALTER TABLE ws.docs DROP COLUMN BODY",
+        "ALTER TABLE ws.docs ALTER COLUMN body TYPE BLOB",
+    ],
+)
+def test_the_source_column_cannot_be_dropped_or_renamed(tmp_path, embedder, sql):
+    session = _session(tmp_path)
+    _seed(session)
+    with pytest.raises(Exception, match="DROP EMBEDDING INDEX body_embedding"):
+        _run(session, sql)
+    assert [c["name"] for c in _dataset(tmp_path)["schema"]["columns"]] == ["id", "body", "body_embedding"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE ws.docs DROP COLUMN body_embedding",
+        "ALTER TABLE ws.docs RENAME COLUMN body_embedding TO v",
+    ],
+)
+def test_the_index_column_goes_only_by_drop_index(tmp_path, embedder, sql):
+    session = _session(tmp_path)
+    _seed(session)
+    with pytest.raises(Exception, match="DROP EMBEDDING INDEX body_embedding"):
+        _run(session, sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DROP EMBEDDING INDEX body_embedding ON ws.docs",
+        "DROP INDEX body_embedding ON ws.docs",
+        "DROP INDEX BODY_EMBEDDING ON ws.docs",
+    ],
+)
+def test_drop_index_removes_the_column_and_both_properties_in_one_snapshot(tmp_path, embedder, sql):
+    session = _session(tmp_path)
+    _seed(session)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha')")
+    snapshot = _dataset(tmp_path)["current_snapshot"]
+
+    _run(session, sql)
+
+    dataset = _dataset(tmp_path)
+    assert [c["name"] for c in dataset["schema"]["columns"]] == ["id", "body"]
+    assert "embedding_column" not in dataset["properties"]
+    assert "embedding_identity" not in dataset["properties"]
+    assert dataset["current_snapshot"] != snapshot
+    assert _rows(session, "SELECT id, body FROM ws.docs") == [{"id": 1, "body": "alpha"}]
+    # The source column is free again, and a new index may be made.
+    _run(session, "ALTER TABLE ws.docs RENAME COLUMN body TO text")
+    _run(session, "CREATE EMBEDDING INDEX text_vec ON ws.docs (text)")
+    assert _dataset(tmp_path)["properties"]["embedding_column"] == "text"
+
+
+def test_the_column_takes_the_index_name(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "CREATE EMBEDDING INDEX body_vec ON ws.docs (BODY)")
+    [column] = [c for c in _dataset(tmp_path)["schema"]["columns"] if c.get("purpose")]
+    assert column["name"] == "body_vec"
+    assert column["purpose"] == {"type": "vector_index", "describes": "body"}
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha')")
+    assert len(_rows(session, "SELECT body_vec FROM ws.docs")[0]["body_vec"]) == 256
+
+
+@pytest.mark.parametrize(
+    "sql, match",
+    [
+        ("CREATE EMBEDDING INDEX body_vec ON ws.docs (body)", "already has an embedding index"),
+        ("DROP INDEX nothing ON ws.docs", "no embedding index `nothing`"),
+        ("DROP INDEX id ON ws.docs", "no embedding index `id`"),
+    ],
+)
+def test_index_ddl_refusals(tmp_path, embedder, sql, match):
+    session = _session(tmp_path)
+    _seed(session)
+    with pytest.raises(Exception, match=match):
+        _run(session, sql)
+
+
+@pytest.mark.parametrize(
+    "sql, match",
+    [
+        ("CREATE EMBEDDING INDEX id ON ws.docs (body)", "already has a column `id`"),
+        ("CREATE EMBEDDING INDEX v ON ws.docs (id)", "not VARCHAR"),
+        ("CREATE EMBEDDING INDEX v ON ws.docs (missing)", "no column `missing`"),
+        ("CREATE EMBEDDING INDEX v ON ws.nope (body)", "nope"),
+    ],
+)
+def test_create_index_refusals(tmp_path, embedder, sql, match):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    with pytest.raises(Exception, match=match):
+        _run(session, sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ALTER TABLE ws.docs SET TBLPROPERTIES ('embedding_column'='body')",
+        "ALTER TABLE ws.docs SET TBLPROPERTIES ('embedding_identity'='x')",
+        "ALTER TABLE ws.docs UNSET TBLPROPERTIES ('embedding_column')",
+        "ALTER TABLE ws.docs UNSET TBLPROPERTIES IF EXISTS ('embedding_identity')",
+    ],
+)
+def test_the_properties_are_the_index_s_alone(tmp_path, embedder, sql):
+    session = _session(tmp_path)
+    _seed(session)
+    with pytest.raises(Exception, match="CREATE EMBEDDING INDEX"):
+        _run(session, sql)
+    assert _dataset(tmp_path)["properties"]["embedding_column"] == "body"
+
+
+def test_show_create_emits_the_index_not_the_column(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    [statement] = _run(session, "SHOW CREATE TABLE ws.docs").column(b"create_statement").to_pylist()
+    table, index = statement.split(";\n\n")
+    assert "body_embedding" not in table
+    assert index == "CREATE EMBEDDING INDEX body_embedding ON ws.docs (body);"
+
+
+# ── MERGE / UPDATE / DELETE ─────────────────────────────────────────────────
+# The local store has no `merge_commit` (MERGE commits through the catalog, whose
+# connector cannot declare an embedding column yet - see the hand-over note). So these
+# drive the statements against a local store that records the commit instead of making
+# it, and read the rewritten rows from the files the statement wrote.
+
+
+class _RecordingStore(LocalStoreConnector):
+    commits = []
+
+    def merge_commit(self, relation_name, rows, delete_positions, **kwargs):
+        _RecordingStore.commits.append((relation_name, delete_positions, kwargs["operation"]))
+
+
+def _merge_session(tmp_path):
+    _RecordingStore.commits = []
+    register_workspace("ws", _RecordingStore, store_root=str(tmp_path))
+    return opteryx.session(user="alice", access_policies=_OWNER_POLICY)
+
+
+def _data_files(tmp_path):
+    return set(glob.glob(os.path.join(str(tmp_path), "ws", "docs", "**", "data-*.parquet"), recursive=True))
+
+
+def _written(tmp_path, before):
+    """{id: (body, vector)} of the rows a MERGE / UPDATE appended."""
+    from rugo.parquet import read_parquet
+
+    out = {}
+    for path in sorted(_data_files(tmp_path) - before):
+        with read_parquet(path) as reader:
+            for morsel in reader:
+                names = [n.decode() if isinstance(n, bytes) else n for n in morsel.column_names]
+                assert names == ["id", "body", "body_embedding"], names
+                columns = [morsel.column(n).to_pylist() for n in morsel.column_names]
+                for i, body, vector in zip(*columns):
+                    out[i] = (body, vector)
+    return out
+
+
+def test_update_keeps_vectors_of_unchanged_text_and_embeds_changed_text(tmp_path, embedder):
+    session = _merge_session(tmp_path)
+    _seed(session)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha'), (2, 'beta'), (3, NULL)")
+    before = _vectors(session)
+    files = _data_files(tmp_path)
+
+    _run(session, "UPDATE ws.docs SET body = CASE WHEN id = 2 THEN 'gamma' WHEN id = 3 THEN 'beta' ELSE body END")
+
+    written = _written(tmp_path, files)
+    assert written[1] == ("alpha", before[1])  # text unchanged: vector kept
+    assert written[2][1] is not None and written[2][1] != before[2]  # changed: embedded
+    assert written[3] == ("beta", before[2])  # NULL gained text: embedded, same as 'beta'
+    assert _RecordingStore.commits[-1][2] == "update"
+
+
+def test_merge_fills_inserted_and_updated_rows(tmp_path, embedder):
+    session = _merge_session(tmp_path)
+    _seed(session)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha'), (2, 'beta')")
+    before = _vectors(session)
+    _run(session, "CREATE TABLE ws.src (id BIGINT, body VARCHAR)")
+    _run(session, "INSERT INTO ws.src VALUES (1, 'alpha'), (2, 'gamma'), (3, 'beta')")
+    files = _data_files(tmp_path)
+
+    _run(
+        session,
+        "MERGE INTO ws.docs t USING ws.src s ON t.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET body = s.body "
+        "WHEN NOT MATCHED THEN INSERT (id, body) VALUES (s.id, s.body)",
+    )
+    written = _written(tmp_path, files)
+    assert written[1] == ("alpha", before[1])
+    assert written[2][1] is not None and written[2][1] != before[2]
+    assert written[3] == ("beta", before[2])  # inserted: embedded, same text as row 2 had
+
+
+def test_delete_on_a_declaring_table_needs_no_embedder(tmp_path, embedder):
+    session = _merge_session(tmp_path)
+    _seed(session)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha'), (2, 'beta')")
+    _install(CORE_EMBEDDING_IDENTITY)
+    files = _data_files(tmp_path)
+    _run(session, "DELETE FROM ws.docs WHERE id = 1")
+    assert _data_files(tmp_path) == files
+    assert _RecordingStore.commits[-1][2] == "delete"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE ws.docs SET body_embedding = NULL",
+        "MERGE INTO ws.docs t USING ws.docs s ON t.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET body_embedding = NULL",
+        "MERGE INTO ws.docs t USING ws.docs s ON t.id = s.id "
+        "WHEN NOT MATCHED THEN INSERT (id, body, body_embedding) VALUES (s.id, s.body, NULL)",
+    ],
+)
+def test_setting_the_embedding_column_is_refused(tmp_path, embedder, sql):
+    session = _session(tmp_path)
+    _seed(session)
+    with pytest.raises(Exception, match="embedding column"):
+        _run(session, sql)

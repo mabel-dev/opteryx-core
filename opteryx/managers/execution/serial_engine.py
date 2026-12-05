@@ -34,7 +34,6 @@ def _special_op_types():
     from opteryx.operators.show_lineage import ShowLineageNode
     from opteryx.operators.show_sources import ShowSourcesNode
     from opteryx.operators.show_create import ShowCreateNode
-    from opteryx.operators.show_indexes import ShowIndexesNode
     from opteryx.operators.table_management import TableManagementNode
     from opteryx.operators.view_management import ViewManagementNode
     from opteryx.operators.graph_management import PropertyGraphManagementNode
@@ -53,7 +52,6 @@ def _special_op_types():
         ShowLineageNode,
         ShowSourcesNode,
         ShowCreateNode,
-        ShowIndexesNode,
         TableManagementNode,
         ViewManagementNode,
         PropertyGraphManagementNode,
@@ -84,7 +82,6 @@ def execute(
     from opteryx.operators.show_lineage import ShowLineageNode
     from opteryx.operators.show_sources import ShowSourcesNode
     from opteryx.operators.show_create import ShowCreateNode
-    from opteryx.operators.show_indexes import ShowIndexesNode
     from opteryx.operators.table_management import TableManagementNode
     from opteryx.operators.view_management import ViewManagementNode
     from opteryx.operators.graph_management import PropertyGraphManagementNode
@@ -170,6 +167,12 @@ def execute(
         # accepted here rather than building a native write sink.
         from opteryx.managers.execution.compiler import execute_native
 
+        if head_node.carry_plan is not None:
+            # The embedding column's carry-forward map is seeded from the rows the
+            # write replaces, before the first row of the write is filled.
+            carried, _ = execute_native(head_node.carry_plan, telemetry=telemetry, cancel=cancel)
+            for morsel in carried:
+                head_node.carry(morsel)
         generator, _ = execute_native(subplan, telemetry=telemetry, cancel=cancel)
         for morsel in generator:
             head_node._push_impl(morsel)
@@ -188,7 +191,6 @@ def execute(
         head_node,
         (
             ShowCreateNode,
-            ShowIndexesNode,
             ShowColumnsNode,
             ShowGrantsNode,
             ShowManifestNode,

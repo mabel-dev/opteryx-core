@@ -34,7 +34,6 @@ from opteryx.connectors.local_store_connector import _read_current_rows
 from opteryx.exceptions import ConcurrentModificationError
 from opteryx.exceptions import DatasetNotFoundError
 from opteryx.exceptions import ExecutionError
-from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.types.logical_type import INT64, VARCHAR
 from opteryx.types.schema import ColumnDescriptor, RelationDescriptor
@@ -252,12 +251,6 @@ def test_compaction_commit_refuses_when_a_retired_file_is_no_longer_current(conn
             [os.path.join(directory, "data-a.parquet")],
         )
     assert _live_paths(connector, "t") == []
-
-
-def test_compaction_commit_refuses_vector_index_files(connector):
-    connector.create_relation("t", _schema())
-    with pytest.raises(InvalidInternalStateError):
-        connector.compaction_commit("t", _rows(), [], index_files={"some-index": object()})
 
 
 def test_a_second_compaction_is_refused_while_one_holds_the_lease(connector):

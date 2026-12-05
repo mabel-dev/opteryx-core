@@ -200,7 +200,9 @@ static inline std::string CanonicalizeColumnName(std::string name) {
 // ------------------- Schema parsing -------------------
 
 // Correct logical type structure parsing
-static std::string ParseLogicalType(TInput &in) {
+// `finite_vector_dim` receives FINITE_VECTOR's num_elements (union member 20),
+// which the returned string cannot carry; it is left untouched otherwise.
+static std::string ParseLogicalType(TInput &in, int32_t &finite_vector_dim) {
   std::string result;
   int16_t last_id = 0;
 
@@ -384,6 +386,25 @@ static std::string ParseLogicalType(TInput &in) {
       result = "variant";
       break;
     }
+    case 20: { // FINITE_VECTOR (FiniteVectorType { 1: required i32 num_elements })
+      int16_t fv_last = 0;
+      int32_t num_elements = 0;
+      while (true) {
+        auto inner = ReadFieldHeader(in, fv_last);
+        if (inner.type == 0)
+          break;
+        if (inner.id == 1)
+          num_elements = ReadI32(in);
+        else
+          SkipField(in, inner.type);
+      }
+      if (num_elements <= 0)
+        throw std::runtime_error("parquet FINITE_VECTOR declares num_elements " +
+                                 std::to_string(num_elements) + "; it must be > 0");
+      finite_vector_dim = num_elements;
+      result = "array"; // annotates the canonical 3-level LIST structure
+      break;
+    }
     default:
       std::cerr << "Skipping unknown logical type id " << fh.id << " type "
                 << (int)fh.type << "\n";
@@ -452,7 +473,7 @@ static SchemaElement ParseSchemaElement(TInput &in) {
       break;
     }
     case 10: { // logicalType (newer format)
-      std::string logical = ParseLogicalType(in);
+      std::string logical = ParseLogicalType(in, elem.finite_vector_dim);
       if (!logical.empty()) {
         elem.logical_type = logical;
       }
@@ -1067,7 +1088,11 @@ static void EmitSchemaEntry(const SchemaElement &elem, bool ancestor_optional,
   }
 
   if (elem.logical_type == "array") {
-    const std::string array_type = ResolveArrayLogicalType(elem);
+    std::string array_type = ResolveArrayLogicalType(elem);
+    // FINITE_VECTOR(n) of FLOAT16 is draken's VECTOR_FP16 of dimension n; any
+    // other element type reads as the ARRAY it is (draken has no other vector tag).
+    if (elem.finite_vector_dim > 0 && array_type == "array<float16>")
+      array_type = "vector_fp16(" + std::to_string(elem.finite_vector_dim) + ")";
     if (is_top_level) {
       SchemaField field;
       field.name = canonical;

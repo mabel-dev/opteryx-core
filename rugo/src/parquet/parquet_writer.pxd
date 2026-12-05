@@ -26,6 +26,7 @@ cdef extern from "_parquet_writer.hpp" namespace "rugo_pq_write":
         LK_TIME
         LK_INTERVAL
         LK_UUID
+        LK_FLOAT16
 
     cdef enum:
         CODEC_UNCOMPRESSED
@@ -84,6 +85,7 @@ cdef extern from "_parquet_writer.hpp" namespace "rugo_pq_write":
         size_t num_elements
         const uint32_t* row_level_offsets
         const uint32_t* row_element_offsets
+        int32_t vector_dim
         bint sorted_hint
         bint sorted_descending
         bint sorted_nulls_first
@@ -122,6 +124,7 @@ cdef extern from "_parquet_writer.hpp" namespace "rugo_pq_write":
                            size_t rg_rows) except + nogil
         vector[uint8_t] take_pending() except + nogil
         vector[uint8_t] finish() except + nogil
+        void set_key_value_metadata(const vector[pair[string, string]]& kv) except +
         size_t held_narrow_bytes()
         size_t peak_held_narrow_bytes()
         size_t narrow_demoted_columns()

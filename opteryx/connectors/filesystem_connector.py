@@ -92,15 +92,16 @@ def _read_parquet_footer_envelope(filesystem, path: str, size: int) -> bytes:
 
 
 def _refuse_vector_columns(schema: RelationDescriptor, blob_name: str) -> RelationDescriptor:
-    """VECTOR is not a SQL value (architect ruling 2026-10-01): vectors exist only inside
-    vector indexes. A skene file can still carry one, so a relation that does is refused
-    here — at the one place a skene relation's schema enters a query — rather than
-    letting a vector reach a projection, a filter or a client."""
+    """Vectors are made by the system, never brought in (architect ruling 2026-10-01): the
+    only stored vectors a query reads are a table's embedding column, which the table's own
+    writes fill. A skene file can still carry one, so a relation that does is refused here —
+    at the one place a skene relation's schema enters a query — rather than letting a vector
+    of unknown origin reach a projection, a filter or a client."""
     for column in schema.columns:
         if column.column_type.category == LogicalCategory.VECTOR:
             raise UnsupportedTypeError(
                 f"Column {md_code(column.name)} of {md_code(blob_name)} is a VECTOR. Vectors are "
-                "not a SQL value — they exist only inside vector indexes."
+                "made by the system — only a table's embedding column holds them."
             )
     return schema
 

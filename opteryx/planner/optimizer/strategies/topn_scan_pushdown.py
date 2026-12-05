@@ -14,8 +14,7 @@ Order:
             RedundantOperations and ProjectFusion (requires project-fused: the
             Project a SELECT list leaves between HeapSort and Scan is gone — before
             them the HeapSort is adjacent to a Scan only for `SELECT *`),
-            PredicatePushdown (a Filter left between them blocks the stamp),
-            VectorSearch (pipeline position).
+            PredicatePushdown (a Filter left between them blocks the stamp).
     Before: TopNManifestPruning (requires topn-scan-pushdown).
     Declares: requires heapsort-fused, project-fused; provides topn-scan-pushdown.
 

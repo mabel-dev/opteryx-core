@@ -16,15 +16,12 @@ writers actually claim to support it.
 None of these are clean, type-preserving round-trips, and all are pinned
 down as current behaviour rather than silently avoided:
 
-  * VECTOR_FP16 has no wire representation in any of the three formats (no
-    Parquet vector type, no CSV/JSON vector type), so all three writers emit
-    it as an array of floats (fp16->fp32, lossy by construction) rather than
-    rejecting the column or -- as write_csv/write_jsonl previously did --
-    silently rendering every row as NULL/blank regardless of real data. A
-    rugo re-read of the Parquet output comes back as an ordinary
-    ARRAY<FLOAT64>, not VECTOR_FP16; that type-identity loss is accepted,
-    per the architect, in exchange for not rejecting or silently dropping
-    the column.
+  * VECTOR_FP16 has no CSV/JSON vector type, so those writers emit it as an
+    array of floats rather than rejecting the column or -- as they previously
+    did -- silently rendering every row as NULL/blank regardless of real data.
+    Parquet is the exception: it is written as FINITE_VECTOR(dimension) of
+    FLOAT16 and reads back as VECTOR_FP16 (ruling D-7; the format's own tests
+    are in test_parquet_finite_vector.py).
 
   * VARIANT round-trips through Parquet as a plain string (Parquet has no
     variant/JSON logical type in this codebase, so the tag is lost on
@@ -247,9 +244,8 @@ def test_variant_jsonl_write_reescapes_as_json_string_not_nested_object():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# VECTOR_FP16 — no wire type in Parquet, CSV, or JSONL; all three writers
-# emit it as an array of floats (fp16->fp32, lossy) rather than reject the
-# column. write_csv/write_jsonl previously (silently, incorrectly) rendered
+# VECTOR_FP16 — no wire type in CSV or JSONL; those writers emit it as an
+# array of floats rather than reject the column. Parquet keeps it (D-7). write_csv/write_jsonl previously (silently, incorrectly) rendered
 # every row as NULL/blank regardless of real data -- that's fixed below to
 # assert the real content actually comes through.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -261,23 +257,17 @@ def test_vector_fp16_type_identity():
     assert v.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
 
 
-def test_vector_fp16_write_parquet_renders_as_array_of_floats():
-    """No native Parquet vector type -- VECTOR_FP16 writes as LIST<DOUBLE>.
-    The VECTOR_FP16 tag itself does not survive a rugo write->read cycle
-    (Parquet has nothing to preserve it as); a re-read comes back as an
-    ordinary ARRAY<FLOAT64>, which is accepted, not asserted as a defect."""
+def test_vector_fp16_parquet_roundtrip_keeps_the_type():
+    """Written as FINITE_VECTOR(3) of FLOAT16, so a rugo re-read is VECTOR_FP16."""
     values = [[1.0, 2.0, 3.0], None, [4.5, 5.5, 6.5]]
     v = dn.vector_fp16_from_sequence(values, 3)
     m = _morsel("v", v)
     data = rp.write_parquet(m, compression="none", bloom_filters=False)
 
-    got = pq.read_table(io.BytesIO(data)).column("v").to_pylist()
-    assert got == values
-
     morsels = list(rp.read_parquet(data))
     col = morsels[0].column(b"v")
     assert col.to_pylist() == values
-    assert col.type == DrakenType.ARRAY
+    assert col.type == DrakenType.VECTOR_FP16
 
 
 def test_vector_fp16_write_csv_renders_as_json_array():

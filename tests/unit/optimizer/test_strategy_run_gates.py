@@ -3,14 +3,13 @@
 # See the License at http://www.apache.org/licenses/LICENSE-2.0
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
-"""The cheap `should_i_run` gates of VectorSearch, DecorrelateSubquery, TimestampCastSink
-and LengthOnlyColumn.
+"""The cheap `should_i_run` gates of DecorrelateSubquery, TimestampCastSink and
+LengthOnlyColumn.
 
 Both gates used to walk the expressions of every node to learn that a plan has nothing
 for the strategy. They now ask a narrower question that is still a NECESSARY condition
 for the strategy to change anything:
 
-* VectorSearch acts only on a HeapSort carrying `drops_unsearchable`.
 * DecorrelateSubquery acts only on a plan with a SUBQUERY node in some step's
   expressions (it then runs its original precise search, unchanged).
 * TimestampCastSink acts only if a pure-retag CAST is reachable from the roots it
@@ -45,20 +44,16 @@ from opteryx.planner.relation_resolver import do_resolve_relations
 from opteryx.planner.sql_rewriter import do_sql_rewrite
 from opteryx.third_party import sqloxide
 import uuid
-from opteryx.expression import NodeType
-from opteryx.expression import get_all_nodes_of_type
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.optimizer.strategies import DecorrelateSubqueryStrategy
 from opteryx.planner.optimizer.strategies import LengthOnlyColumnStrategy
 from opteryx.planner.optimizer.strategies import TimestampCastSinkStrategy
-from opteryx.planner.optimizer.strategies import VectorSearchStrategy
 from opteryx.planner.optimizer.strategies import decorrelate_subquery as decorrelate_module
 
 MOONS = "testdata.satellites"
 
 # Plans with no subquery, every kind of subquery the strategy handles, subqueries it
-# leaves alone or refuses, and plans that mention COSINE_DISTANCE in places a vector
-# search cannot use.
+# leaves alone or refuses, and plans that mention COSINE_DISTANCE.
 NO_SUBQUERY = [
     "SELECT * FROM $planets",
     "SELECT name, id FROM $planets WHERE id > 3 ORDER BY name LIMIT 4",
@@ -95,15 +90,6 @@ def _decorrelate_gate_before(plan):
         or decorrelate_module._node_has_existence(node)
         for _, node in plan.nodes(True)
     )
-
-
-def _vector_gate_before(plan):
-    """should_i_run as it was before: a COSINE_DISTANCE call anywhere in the plan."""
-    for _, node in plan.nodes(True):
-        for call in get_all_nodes_of_type(list(node.expressions()), (NodeType.FUNCTION,)):
-            if str(call.value).upper() == "COSINE_DISTANCE":
-                return True
-    return False
 
 
 def _explain(sql):
@@ -176,38 +162,6 @@ def test_decorrelate_gate_still_lets_an_unsupported_subquery_be_refused():
     with pytest.raises(Exception) as raised:
         _explain(f"SELECT name FROM $planets WHERE id = ANY (SELECT planetId FROM {MOONS})")
     assert "ANY" in str(raised.value)
-
-
-@pytest.mark.parametrize("sql", ALL_SQL)
-def test_vector_gate_never_runs_where_the_old_gate_did_not(monkeypatch, sql):
-    seen = _capture(monkeypatch, VectorSearchStrategy, _vector_gate_before)
-    _explain(sql)
-    assert seen, "the strategy was never asked"
-    for answer, before in seen:
-        assert not answer or before, sql
-
-
-def test_vector_gate_is_true_only_for_a_marked_heapsort(monkeypatch):
-    seen = _capture(monkeypatch, VectorSearchStrategy, _vector_gate_before)
-
-    def answers(sql):
-        seen.clear()
-        _explain(sql)
-        return [answer for answer, _ in seen]
-
-    # A COSINE_DISTANCE that is not a sort key gives the strategy nothing to do.
-    assert answers("SELECT name FROM $planets WHERE COSINE_DISTANCE(name, 'earth') < 1") == [False]
-    assert answers("SELECT name, COSINE_DISTANCE(name, 'earth') AS d FROM $planets") == [False]
-    assert answers("SELECT name FROM $planets ORDER BY name LIMIT 3") == [False]
-    # ... and a COSINE_DISTANCE-led ORDER BY ... LIMIT becomes the marked HeapSort.
-    assert answers("SELECT name FROM $planets ORDER BY COSINE_DISTANCE(name, 'earth') LIMIT 3") == [True]
-
-
-@pytest.mark.parametrize("sql", ALL_SQL)
-def test_vector_gate_leaves_the_plan_unchanged(monkeypatch, sql):
-    now = _explain(sql)
-    before = _explain_with_gate(monkeypatch, VectorSearchStrategy, _vector_gate_before, sql)
-    assert now == before
 
 
 LINEITEM = "testdata.tpch_001.lineitem"

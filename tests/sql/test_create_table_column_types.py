@@ -125,11 +125,11 @@ def test_timestamp_unit_is_part_of_the_declared_type(unit, expected):
 
 
 def test_vector_is_refused_as_a_declared_type():
-    """VECTOR is not a SQL type (architect ruling 2026-10-01): vectors exist only
-    inside vector indexes. A column cannot be declared as one."""
+    """VECTOR is not a SQL type (architect ruling 2026-10-01): vectors are made by
+    the system. A column cannot be declared as one."""
     with pytest.raises(UnsupportedSyntaxError) as err:
         _declared("VECTOR(384)")
-    assert "vector indexes" in str(err.value), str(err.value)
+    assert "vectors are made by the system" in str(err.value), str(err.value)
 
 
 def test_timestamp_days_is_refused_as_a_declared_type():

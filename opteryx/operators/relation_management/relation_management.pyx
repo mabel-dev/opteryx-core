@@ -79,7 +79,6 @@ class RelationManagementNode(BasePlanNode):
         `action` names which statement this is (the physical planner's dispatch)."""
         BasePlanNode.__init__(self, properties, step, step.columns, step.pre_update_columns)
         self.action = action
-        self._index_files_built = None
 
     @property
     def name(self):
@@ -142,6 +141,12 @@ class RelationManagementNode(BasePlanNode):
             return f"drop tag {self.step.tag_name} on {self.step.relation_name}"
         if self.action == "set_property":
             return f"set {self.step.property_name} = {self.step.property_value} on {self.step.relation_name}"
+        if self.action == "unset_property":
+            return f"unset {self.step.property_name} on {self.step.relation_name}"
+        if self.action == "create_embedding_index":
+            return f"create embedding index {self.step.index_name} on {self.step.relation_name} ({self.step.column_name})"
+        if self.action == "drop_embedding_index":
+            return f"drop embedding index {self.step.index_name} on {self.step.relation_name}"
         if self.action == "rollback_relation":
             return f"rollback {self.step.relation_name} to version {self.step.version_spec}"
         if self.action == "drop_trigger":
@@ -400,6 +405,21 @@ class RelationManagementNode(BasePlanNode):
                 f"on {md_code(self.step.relation_name)}"
             )
 
+        if action == "unset_property":
+            return f"unset {md_code(self.step.property_name)} on {md_code(self.step.relation_name)}"
+
+        if action == "create_embedding_index":
+            return (
+                f"created embedding index {md_code(self.step.index_name)} on "
+                f"{md_code(self.step.relation_name)} ({md_code(self.step.column_name)})"
+            )
+
+        if action == "drop_embedding_index":
+            return (
+                f"dropped embedding index {md_code(self.step.index_name)} on "
+                f"{md_code(self.step.relation_name)}"
+            )
+
         if action == "rollback_relation":
             return (
                 f"rolled {md_code(self.step.relation_name)} back to "
@@ -453,23 +473,6 @@ class RelationManagementNode(BasePlanNode):
 
         if action == "call_procedure":
             return object_message("called", "procedure", self.step.procedure_name)
-
-        if action == "vector_index_ddl":
-            if self.step.operation == "refresh":
-                return (
-                    f"refreshed index {md_code(self.step.index_name)} on "
-                    f"{md_code(self.step.relation_name)}: {count} file(s) indexed"
-                )
-            verb = {"create": "created", "alter": "altered", "drop": "dropped"}[self.step.operation]
-            if self.step.operation == "alter":
-                return (
-                    f"set index {md_code(self.step.index_name)} on {md_code(self.step.relation_name)} "
-                    f"to build {self.step.index_options['build']}"
-                )
-            receipt = f"{verb} index {md_code(self.step.index_name)} on {md_code(self.step.relation_name)}"
-            if self.step.operation == "create" and self._index_files_built is not None:
-                receipt += f": {self._index_files_built} file(s) indexed"
-            return receipt
 
         raise InvalidInternalStateError(f"no receipt wording for relation action: {action}")
 
@@ -881,6 +884,29 @@ class RelationManagementNode(BasePlanNode):
             )
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
 
+        elif self.action == "create_embedding_index":
+            # The binder refused the static-hash core; what is installed now is
+            # what the table pins (RAG_EMBEDDING_COLUMN_DESIGN.md §5.1).
+            from opteryx.types.logical_type import VECTOR
+            from opteryx.types.vectors.embedding_capability import active_embedding_capability
+
+            capability = active_embedding_capability()
+            self.step.connector.declare_embedding_column(
+                self.step.relation_name,
+                self.step.column_name,
+                self.step.index_name,
+                VECTOR(capability.dimensions),
+                capability.identity,
+                author=self._author,
+            )
+            return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
+
+        elif self.action == "drop_embedding_index":
+            self.step.connector.drop_embedding_column(
+                self.step.relation_name, self.step.index_name, author=self._author
+            )
+            return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
+
         elif self.action == "set_property":
             self.step.connector.set_relation_property(
                 self.step.relation_name,
@@ -890,37 +916,22 @@ class RelationManagementNode(BasePlanNode):
             )
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
 
-        elif self.action == "vector_index_ddl":
-            step = self.step
-            if step.operation == "create":
-                built = step.connector.create_vector_index(
-                    step.relation_name,
-                    step.index_name,
-                    step.column_name,
-                    options=step.index_options,
-                    embedding_identity=step.embedding_identity,
-                    dimensions=step.embedding_dimensions,
-                    if_not_exists=bool(step.if_exists),
-                    author=self._author,
+        elif self.action == "unset_property":
+            if not self.step.connector.relation_exists(self.step.relation_name):
+                if self.step.if_exists:
+                    return NonTabularResult(record_count=0, status=QueryStatus.SQL_SUCCESS)
+                raise DatasetNotFoundError(connector=self.step.connector, dataset=self.step.relation_name)
+            removed = self.step.connector.unset_relation_property(
+                self.step.relation_name, self.step.property_name, author=self._author
+            )
+            if not removed and not self.step.property_if_exists:
+                from opteryx.exceptions import UnsupportedSyntaxError
+
+                raise UnsupportedSyntaxError(
+                    f"{self.step.relation_name} has no `{self.step.property_name}` property to "
+                    "unset. **UNSET TBLPROPERTIES IF EXISTS** accepts that."
                 )
-                # A sync index was built before CREATE returned: say how much of it.
-                self._index_files_built = built if step.index_options["build"] == "sync" else None
-            elif step.operation == "alter":
-                step.connector.alter_vector_index_build(
-                    step.relation_name, step.index_name, step.index_options["build"], author=self._author
-                )
-            elif step.operation == "drop":
-                step.connector.drop_vector_index(
-                    step.relation_name, step.index_name, bool(step.if_exists), author=self._author
-                )
-            elif step.operation == "refresh":
-                indexed = step.connector.refresh_vector_index(
-                    step.relation_name, step.index_name, author=self._author
-                )
-                return NonTabularResult(record_count=indexed, status=QueryStatus.SQL_SUCCESS)
-            else:
-                raise InvalidInternalStateError(f"unknown index operation {step.operation!r}")
-            return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
+            return NonTabularResult(record_count=1 if removed else 0, status=QueryStatus.SQL_SUCCESS)
 
         elif self.action == "rollback_relation":
             self.step.connector.rollback_relation(

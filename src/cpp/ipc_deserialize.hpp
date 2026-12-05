@@ -66,6 +66,9 @@ enum IpcTag : uint8_t {
     kTagInt8Dict    = 24,
     kTagInt16Dict   = 25,
     kTagInt32Dict   = 26,
+    // VECTOR_FP16 (a parquet FINITE_VECTOR of FLOAT16). Native scan only:
+    // native_vector_pool_decode.hpp; not handled by this fast path.
+    kTagVectorFp16  = 27,
 };
 
 // IpcKind describes the Vector shape produced for the caller.

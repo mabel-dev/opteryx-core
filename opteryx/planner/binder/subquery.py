@@ -150,6 +150,9 @@ def visit_subquery(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
     # without this filter an internal column — `COUNT(*)` from `HAVING COUNT(*) <= n`,
     # or the ORDER BY key — leaked into the subquery's schema and out of the query.
     projected_identities = {column.schema_column.identity for column in node.columns}
+    # An invisible column the SELECT list names is an ordinary column of the derived
+    # relation: `SELECT * FROM (SELECT body_embedding FROM t)` returns it.
+    context.invisible_identities.difference_update(projected_identities)
 
     # we sack all the tables we previously knew and create a new set of schemas here
     columns: list = []

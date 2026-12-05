@@ -117,6 +117,7 @@
 #include "core/vector_owner.h"    // VectorOwner, OwnedBuffer
 #include "memory_pool.hpp"        // opteryx::MemoryPool
 #include "native_decimal_pool_decode.hpp"  // build_pool_decimal_column
+#include "native_vector_pool_decode.hpp"   // build_pool_vector_fp16_column
 #include "native_varchar_pool_decode.hpp"  // build_pool_varchar_dict_column
 #include "native_array_pool_decode.hpp"    // build_pool_array_column (R6)
 #include "engine/ladder_widening.hpp"     // is_ladder_widening / ladder_widen (declared-width coercion)
@@ -146,9 +147,11 @@ namespace opteryx::engine {
 //                       ColumnOut.dec_* and needs NO entry)
 //                       6=ipv4 7=time (parquet TIME -> INT64 + TIME[unit], scaled
 //                       from the file's unit to the packed unit)
+//                       8=vector_fp16 (parquet FINITE_VECTOR of FLOAT16)
 //   bits [4:8]  unit   0=s 1=ms 2=us 3=ns  (timestamp, array<timestamp>, time)
 //   bits [8:16] precision  (int64-backed decimal only)
 //   bits [16:24] scale      (int64-backed decimal only)
+//   bits [8:31]  dimension  (vector_fp16 only; the declared VECTOR(n))
 enum : int {
     LC_NONE = 0, LC_DECIMAL64 = 1, LC_DATE = 3, LC_TIMEOFDAYSTAMP = 4,
     // R6: ARRAY whose ELEMENT is a TIMESTAMP. The parquet list<timestamp> leaf
@@ -170,11 +173,16 @@ enum : int {
     // unit (ColumnOut::time_unit) to the DECLARED unit packed in bits [4:8] and
     // attaches the descriptor.
     LC_TIMEOFDAY = 7,
+    // A FINITE_VECTOR(n) of FLOAT16 lands DK_POOL (it has repetition levels) as
+    // TAG_VECTOR_FP16, already in VECTOR_FP16 layout; the declared n is checked
+    // against the file's (native_vector_pool_decode.hpp).
+    LC_VECTOR_FP16 = 8,
 };
 static inline int lc_kind(int packed)      { return packed & 0xF; }
 static inline int lc_unit(int packed)      { return (packed >> 4) & 0xF; }
 static inline int lc_precision(int packed) { return (packed >> 8) & 0xFF; }
 static inline int lc_scale(int packed)     { return (packed >> 16) & 0xFF; }
+static inline uint32_t lc_dimension(int packed) { return ((uint32_t)packed >> 8) & 0x7FFFFFu; }
 
 // Rescale a TIME value between unit codes (0=s 1=ms 2=us 3=ns). Widening goes
 // through unsigned arithmetic so a garbage value under a NULL slot cannot be signed
@@ -513,6 +521,13 @@ struct NativeScanColumnBuilder {
         // to the pool unconditionally. Anything else means the plan's schema and
         // the decoded data disagree — a direct-kind buffer read as a list would be
         // silent garbage, so fail loud instead.
+        const bool is_vector = lc_kind(coerce_for(i)) == LC_VECTOR_FP16;
+        if (is_vector && dk != rugo::DK_POOL) {
+            err.code = 1;
+            err.msg = "NativeParquetScanSource: column planned as VECTOR_FP16 did not "
+                      "decode to the pool path";
+            return false;
+        }
         if (is_array_column(i) && dk != rugo::DK_POOL) {
             err.code = 1;
             err.msg = "NativeParquetScanSource: column planned as ARRAY did not decode "
@@ -520,6 +535,15 @@ struct NativeScanColumnBuilder {
             return false;
         }
         if (dk == rugo::DK_POOL) {
+            if (is_vector) {
+                if (pool == nullptr) {
+                    err.code = 1;
+                    err.msg = "NativeParquetScanSource: VECTOR_FP16 column with no wired MemoryPool";
+                    return false;
+                }
+                return build_pool_vector_fp16_column(pool, result.columns[i].ref_id,
+                                                     lc_dimension(coerce_for(i)), out, err);
+            }
             if (is_array_column(i)) {
                 if (pool == nullptr) {
                     err.code = 1;
@@ -767,10 +791,9 @@ inline bool topn_excludes_row_group(const RowGroupStats& rg, const std::string& 
 }
 
 // Row admission: WHICH ROWS of each row group the scan may decode at all, decided once at
-// execution start (make_global, on the driver thread, before any worker runs). The vector
-// index search (vector_index_admission.hpp, docs/VECTOR_INDEX_DESIGN.md §8) is the one
-// admission today: an indexed file admits its search candidates, an unindexed one every
-// row that is not deleted. Admitted rows are decoded through the pipeline's row masks
+// execution start (make_global, on the driver thread, before any worker runs). Merge-on-read
+// deletes (delete_admission.hpp) are the one admission: a file admits every row that is not
+// deleted. Admitted rows are decoded through the pipeline's row masks
 // (selective decode), and a row group with no admitted row is never submitted.
 struct RowAdmission {
     virtual ~RowAdmission() = default;
@@ -1172,7 +1195,10 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
             sa->length = 1u;
             sa->type = t;
         } else {
-            const size_t width = t == DRAKEN_BOOL ? 1u : draken_type_fixed_itemsize(t);
+            // A VECTOR_FP16 slot is one whole vector: dimension halves.
+            const size_t width = t == DRAKEN_BOOL ? 1u
+                : t == DRAKEN_VECTOR_FP16 ? (lt != nullptr ? (size_t)lt->dimension * 2u : 0u)
+                : draken_type_fixed_itemsize(t);
             if (width == 0u)
                 throw std::invalid_argument(
                     "set_absent_columns: no all-NULL fill for draken type " +

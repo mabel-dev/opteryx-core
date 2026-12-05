@@ -86,7 +86,6 @@ from opteryx.planner.optimizer.strategies import (
     TimestampCastSinkStrategy,
     TopNManifestPruningStrategy,
     TopNScanPushdownStrategy,
-    VectorSearchStrategy,
     WindowTopKFusionStrategy,
 )
 
@@ -153,8 +152,6 @@ _STRATEGY_DISABLE_FLAGS = {
     "TimestampCastSinkStrategy": lambda: config.features.disable_timestamp_cast_sink,
     "TopNManifestPruningStrategy": lambda: config.features.disable_topn_manifest_pruning,
     "TopNScanPushdownStrategy": lambda: config.features.disable_topn_scan_pushdown,
-    # Routing through a vector index only: the sort semantics are not this strategy's.
-    "VectorSearchStrategy": lambda: config.features.disable_vector_index_routing,
     "WindowTopKFusionStrategy": lambda: config.features.disable_window_topk_fusion,
 }
 
@@ -380,10 +377,6 @@ class OptimizerVisitor:
             # them and the Scan is only removed by RedundantOperations/ProjectFusion
             # above — before that point the HeapSort is adjacent to a Scan only for
             # `SELECT *`, and the top-N spec was never stamped on a real query.
-            # COSINE_DISTANCE (D-4): marks every sort led by it to drop rows with no
-            # distance (semantics, so never disabled), and stamps the scan of
-            # `ORDER BY COSINE_DISTANCE(col, 'q') LIMIT k` over one indexed scan.
-            VectorSearchStrategy(telemetry),
             TopNScanPushdownStrategy(telemetry),  # WP-2: top-N spec onto scan feeding HeapSort
             TopNManifestPruningStrategy(telemetry),  # prune files using topn spec + manifest min/max
             AggregateScanPushdownStrategy(telemetry),  # remote GROUP BY / aggregate, node removed

@@ -300,11 +300,3 @@ class CachingFileIO:
         return self._inner.list_files(prefix)
 
     ls = list_files
-
-    # GCS only (the catalog's GcsFileIO): the vector index build streams its index file
-    # into a resumable session the control plane opens. None of it is a manifest.
-    def open_upload_session(self, location: str) -> str:
-        return self._inner.open_upload_session(location)
-
-    def cancel_upload_session(self, session_uri: str) -> None:
-        return self._inner.cancel_upload_session(session_uri)

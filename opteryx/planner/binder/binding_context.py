@@ -127,6 +127,12 @@ class BindingContext:
     # and a step that holds the schema being replaced is re-bound with it - see
     # rebind_schema.
     schema_steps: List[Any] = field(default_factory=list)
+    # Identities of INVISIBLE columns: a table's vector_index (embedding) columns,
+    # which a wildcard does not expand into but a name selects (RAG design §6.2).
+    # Added by the scan that binds one; removed by a subquery whose output names it,
+    # since a derived relation that selected it by name holds it as an ordinary
+    # column. Shared by reference with every context derived from this one.
+    invisible_identities: Set[bytes] = field(default_factory=set)
 
     def rebind_schema(self, old, new) -> None:
         """Replace schema `old` by `new` everywhere this bind shares it: this
@@ -228,6 +234,7 @@ class BindingContext:
             schema_only=self.schema_only,
             retained_columns=set(self.retained_columns),
             schema_steps=self.schema_steps,
+            invisible_identities=self.invisible_identities,
         )
 
     def open_correlated_scope(self) -> "BindingContext":
@@ -253,4 +260,5 @@ class BindingContext:
             reused_expressions=self.reused_expressions,
             schema_only=self.schema_only,
             schema_steps=self.schema_steps,
+            invisible_identities=self.invisible_identities,
         )

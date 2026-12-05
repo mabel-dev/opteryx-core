@@ -11,6 +11,7 @@ serialized straight to well-formed, PyArrow-readable parquet bytes.
 """
 
 import os
+from typing import Dict
 from typing import Optional
 
 from draken.morsels.morsel import Morsel
@@ -60,7 +61,7 @@ class LocalDataFileWriter:
     """
 
     def __init__(self, relation_dir: str, sorted_by: Optional[str], sorted_descending: bool,
-                 write_profile: str):
+                 write_profile: str, key_value_metadata: Optional[Dict[str, str]] = None):
         from rugo.parquet import open_parquet_writer
 
         # lazy: the native manifest module must not be the first thing to load
@@ -79,6 +80,7 @@ class LocalDataFileWriter:
             sorted_by=sorted_by,
             sorted_descending=sorted_descending,
             profile=write_profile,
+            key_value_metadata=key_value_metadata,
             **narrow_write_options(),
         )
         self._rows = 0
@@ -155,8 +157,11 @@ def open_data_file_writer(
     sorted_by: Optional[str] = None,
     sorted_descending: bool = False,
     write_profile: str = "fast",
+    key_value_metadata: Optional[Dict[str, str]] = None,
 ) -> LocalDataFileWriter:
     """Open a streaming parquet file in `relation_dir` (must already exist).
 
     See Writable.open_data_file_writer for the handle's contract."""
-    return LocalDataFileWriter(relation_dir, sorted_by, sorted_descending, write_profile)
+    return LocalDataFileWriter(
+        relation_dir, sorted_by, sorted_descending, write_profile, key_value_metadata
+    )

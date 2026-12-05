@@ -55,9 +55,11 @@ from opteryx.planner.binder.relation import (
     visit_drop_relation,
     visit_resync_relation,
     visit_create_tag,
-    visit_vector_index_ddl,
     visit_drop_tag,
     visit_set_property,
+    visit_unset_property,
+    visit_create_embedding_index,
+    visit_drop_embedding_index,
     visit_rollback_relation,
     visit_drop_trigger,
     visit_create_task,
@@ -373,11 +375,6 @@ class BinderVisitor:
     ) -> Tuple[PlanStep, BindingContext]:
         return visit_create_tag(self, node, context)
 
-    def visit_vector_index_ddl(
-        self, node: PlanStep, context: BindingContext
-    ) -> Tuple[PlanStep, BindingContext]:
-        return visit_vector_index_ddl(self, node, context)
-
     def visit_drop_tag(
         self, node: PlanStep, context: BindingContext
     ) -> Tuple[PlanStep, BindingContext]:
@@ -388,10 +385,25 @@ class BinderVisitor:
     ) -> Tuple[PlanStep, BindingContext]:
         return visit_set_property(self, node, context)
 
+    def visit_unset_property(
+        self, node: PlanStep, context: BindingContext
+    ) -> Tuple[PlanStep, BindingContext]:
+        return visit_unset_property(self, node, context)
+
     def visit_rollback_relation(
         self, node: PlanStep, context: BindingContext
     ) -> Tuple[PlanStep, BindingContext]:
         return visit_rollback_relation(self, node, context)
+
+    def visit_create_embedding_index(
+        self, node: PlanStep, context: BindingContext
+    ) -> Tuple[PlanStep, BindingContext]:
+        return visit_create_embedding_index(self, node, context)
+
+    def visit_drop_embedding_index(
+        self, node: PlanStep, context: BindingContext
+    ) -> Tuple[PlanStep, BindingContext]:
+        return visit_drop_embedding_index(self, node, context)
 
     def visit_alter_materialized_view_owner(
         self, node: PlanStep, context: BindingContext

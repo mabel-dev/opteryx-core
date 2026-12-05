@@ -34,6 +34,7 @@ struct MaterializedColumn {
     size_t     arena_len = 0;
     uint8_t    precision = 0;        // DECIMAL / DECIMAL128 only
     uint8_t    scale     = 0;
+    uint32_t   dimension = 0;        // VECTOR_FP16 only
 };
 
 // DECIMAL (p<=18, int64) or DECIMAL128 (p>18, int128) from a decoded DECIMAL column.
@@ -67,6 +68,12 @@ bool logical_is_string(const std::string& logical_type);
 // materializers do; a caller on a worker thread catches and falls back to the edge so
 // the error surfaces there with its Python type.
 bool materialize_scalar(const DecodedColumn& col, int32_t num_rows, MaterializedColumn& out);
+
+// VECTOR_FP16 from a decoded FINITE_VECTOR(n) of FLOAT16 (IsVectorFp16Leaf); the
+// dimension n is read from its "vector_fp16(n)" logical type. Enforces the spec's shape: one nesting level, a REQUIRED
+// element, and exactly `dimension` elements in every non-null row; a file that
+// breaks it throws std::invalid_argument rather than being read some other way.
+MaterializedColumn materialize_vector_fp16(const DecodedColumn& col);
 
 // Free buffers that were materialized but never handed to wrap_parquet_column.
 void release_materialized(MaterializedColumn& mc) noexcept;

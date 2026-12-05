@@ -49,7 +49,6 @@ python dev/vendor_boost_math.py
 | `ssb_generate.py`, `tpcds/`, `tpch/` | Star Schema Benchmark, TPC-DS and TPC-H data and query generators; `tpch/generate_slt_golden.py` writes the TPC-H sqllogictest goldens |
 | `rewrite_parquet_layout.py` | Rewrite a directory of Parquet files with rugo's writer at a chosen layout |
 | `parquet_to_skene.py` | Convert a Parquet dataset tree to its `.skene` mirror |
-| `vector_fixture.py` | Build the real-embedding fixture used for vector-index measurements |
 | `bench_data/` | Generated (git-ignored) inputs for the remote-IO benchmarks |
 
 ## Benchmarks and profiling
@@ -101,7 +100,6 @@ The helper keeps its bw login in `~/.config/opteryx-secrets/bw`, apart from any 
 |------|---------|
 | `worker_executor.py` | Local stand-in for the deployed worker: run one statement the way it does |
 | `temporal_arith_duckdb_harness.py` | DuckDB-comparison harness for native temporal arithmetic |
-| `vector_index_recall.py` | Recall of the IVF vector index against exact search |
 | `kafka_avro/` | Docker-compose Kafka and Avro fixtures |
 | `odata_benchmark/`, `parity/` | OData snapshot fetcher and native parity checks |
 | `clickbench/` | ClickBench submission entry, golden-result and data-conversion helpers |

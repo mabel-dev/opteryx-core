@@ -65,10 +65,10 @@ def test_value_that_does_not_fold_is_refused():
 
 def test_set_at_at_name_sets_the_system_variable():
     session = opteryx.session()
-    _run(session, "SET @@nprobe = 4")
-    assert _one(session, "SELECT @@nprobe") == (4,)
-    _run(session, "SET @@nprobe = @@nprobe + 1")
-    assert _one(session, "SELECT @@nprobe") == (5,)
+    _run(session, "SET @@write_coalesce_rows = 4")
+    assert _one(session, "SELECT @@write_coalesce_rows") == (4,)
+    _run(session, "SET @@write_coalesce_rows = @@write_coalesce_rows + 1")
+    assert _one(session, "SELECT @@write_coalesce_rows") == (5,)
 
 
 def test_set_at_at_name_is_permission_checked():

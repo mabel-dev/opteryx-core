@@ -160,6 +160,40 @@ def _aliased(expr: dict, alias: str) -> dict:
     return {"ExprWithAlias": {"expr": expr, "alias": {"value": alias}}}
 
 
+# ── the embedding column (docs/RAG_EMBEDDING_COLUMN_DESIGN.md) ──────────────
+# A rewritten row's vector is the sink's to fill, from its NEW text. The projection
+# carries the row's OLD vector in the embedding column, untouched, and its OLD text in
+# one more column after the three control columns; the sink seeds its carry map with
+# those pairs, so a row whose text is unchanged keeps its vector and only changed text
+# is embedded. A NOT MATCHED row has no old row: both are NULL and carry nothing.
+MERGE_EMBEDDING_TEXT_COLUMN = "$merge_embedding_text"
+
+
+def _embedding_columns(connector, relation_name: str) -> Dict[str, str]:
+    """The target's embedding column, mapped to the text column it describes: {} or one."""
+    from opteryx.types.schema import is_vector_index
+
+    embeddings = {
+        c.name: c.purpose["describes"]
+        for c in connector.relation_schema(relation_name).columns
+        if is_vector_index(c)
+    }
+    if len(embeddings) > 1:
+        raise UnsupportedSyntaxError(
+            f"{relation_name} has {len(embeddings)} embedding columns; a table has one."
+        )
+    return embeddings
+
+
+def _refuse_embedding_assignment(assignments, embeddings: Dict[str, str], owner: str) -> None:
+    for column in assignments:
+        if column in embeddings:
+            raise UnsupportedSyntaxError(
+                f"{owner} cannot set `{column}`: it is the embedding column of "
+                f"`{embeddings[column]}`, filled on every write from that text."
+            )
+
+
 # ── Clause inspection ───────────────────────────────────────────────────────
 
 
@@ -592,6 +626,7 @@ def plan_merge(statement, *, plan_context, **kwargs):
     target_columns = list(connector.relation_column_names(target_name))
     if not target_columns:
         raise UnsupportedSyntaxError(f"**MERGE INTO** target {target_name} has no columns.")
+    embeddings = _embedding_columns(connector, target_name)
 
     # Re-key every arm's assignments by the target's own spelling BEFORE the
     # blend chain is built - it looks columns up by schema name, so an
@@ -607,6 +642,7 @@ def plan_merge(statement, *, plan_context, **kwargs):
         arm.assignments = _resolve_assignments(
             arm.assignments, target_columns, target_name, owner
         )
+        _refuse_embedding_assignment(arm.assignments, embeddings, owner)
 
     # ── the population guards ────────────────────────────────────────────────
     # Without a NOT MATCHED BY SOURCE arm there are no target-only rows to tell
@@ -651,6 +687,7 @@ def plan_merge(statement, *, plan_context, **kwargs):
     # value, which is correct only by accident. Keeping the branch means arm
     # order in this chain is the same arm order as in the action chain.
     projection = []
+    blended = {}
     for column in target_columns:
         old_value = _ident(target_alias, column)
 
@@ -662,25 +699,26 @@ def plan_merge(statement, *, plan_context, **kwargs):
                 return arm.assignments.get(_column, _old)
             return arm.assignments.get(_column, _null())
 
-        projection.append(
-            _aliased(
-                _chain(
-                    arms,
-                    # A row no arm claimed is dropped by the sink, so its values
-                    # are never read. For a NOT MATCHED row NULL says that
-                    # honestly rather than reaching for a target row that does
-                    # not exist; for a NOT MATCHED BY SOURCE row the target row
-                    # is right there, so the old value is what is honest.
-                    _groups(_null(), old_value, old_value),
-                    result_for,
-                ),
-                column,
-            )
+        blended[column] = _chain(
+            arms,
+            # A row no arm claimed is dropped by the sink, so its values
+            # are never read. For a NOT MATCHED row NULL says that
+            # honestly rather than reaching for a target row that does
+            # not exist; for a NOT MATCHED BY SOURCE row the target row
+            # is right there, so the old value is what is honest.
+            _groups(_null(), old_value, old_value),
+            result_for,
         )
+    for column in target_columns:
+        # The embedding column is never blended (it takes no assignment): the old vector.
+        value = _ident(target_alias, column) if column in embeddings else blended[column]
+        projection.append(_aliased(value, column))
 
     projection.append(_aliased(action_expr, MERGE_ACTION_COLUMN))
     projection.append(_aliased(_ident(target_alias, ROW_IDENTITY_FILE), MERGE_FILE_COLUMN))
     projection.append(_aliased(_ident(target_alias, ROW_IDENTITY_ORDINAL), MERGE_ORDINAL_COLUMN))
+    for source in embeddings.values():
+        projection.append(_aliased(_ident(target_alias, source), MERGE_EMBEDDING_TEXT_COLUMN))
 
     # Held as a local because `create_node_relation` stamps the id of the Scan it
     # builds back onto this dict, and that id is how the target scan is found
@@ -1092,6 +1130,8 @@ def plan_update(statement, *, plan_context, **kwargs):
     resolved = _resolve_assignments(
         assignments, target_columns, relation_name, "**UPDATE**'s **SET**"
     )
+    embeddings = _embedding_columns(connector, relation_name)
+    _refuse_embedding_assignment(resolved, embeddings, "**UPDATE**'s **SET**")
 
     projection = [
         _aliased(resolved.get(column) or _identifier(column), column)
@@ -1100,6 +1140,8 @@ def plan_update(statement, *, plan_context, **kwargs):
     projection.append(_aliased(_int(MERGE_UPDATE), MERGE_ACTION_COLUMN))
     projection.append(_aliased(_identifier(ROW_IDENTITY_FILE), MERGE_FILE_COLUMN))
     projection.append(_aliased(_identifier(ROW_IDENTITY_ORDINAL), MERGE_ORDINAL_COLUMN))
+    for source in embeddings.values():
+        projection.append(_aliased(_identifier(source), MERGE_EMBEDDING_TEXT_COLUMN))
 
     plan = plan_query(
         _select_over(

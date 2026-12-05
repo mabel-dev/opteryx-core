@@ -1247,9 +1247,6 @@ extensions = [
             "third_party/snappy",        # Avro's snappy block codec
             "third_party/libdeflate",    # Avro's deflate block codec (libdeflate.h)
             "third_party/bzip2",         # Avro's bzip2 block codec (bzlib.h)
-            # The vector index builder (src/cpp/engine/vector_index_build.hpp) runs
-            # draken/ops/ann, which converts fp16 via <fp16/fp16.h>.
-            "third_party/usearch/fp16/include",
         ]
         + _curl_include_dirs
         + _openssl_include_dirs,
@@ -1499,7 +1496,6 @@ _bitwise_bridge_link_args = (
 # from draken_native, and folding it in would rebind it to this module's
 # vector_alloc.cpp copy.)
 _vectors_op_cpp = [
-    "opteryx/compiled/nanobind/vector_ann.cpp",
     "opteryx/compiled/nanobind/vector_json.cpp",
     "opteryx/compiled/nanobind/vector_sketch_reduce.cpp",
     # Local-disk file IO (was opteryx.compiled.io.disk_reader).
@@ -1509,8 +1505,6 @@ _vectors_op_cpp = [
 _vectors_extra_sources = [
     # vector_json — yyjson (compiled as C11 by build_extension's .c handling)
     "third_party/yyjson/src/yyjson.c",
-    # vector_ann — runtime SIMD dispatch (simd_dispatch.h → cpu_features)
-    "draken/simd/cpu_features.cpp",
     # disk_reader_native — mmap/pread file reads + directory listing
     "src/cpp/disk_io.cpp",
     "src/cpp/directories.cpp",
@@ -1532,7 +1526,6 @@ extensions.append(
             # mabel base16/base64/base85 include dirs now come from build_common's
             # include_dirs (the C libraries moved to the repo root).
             "third_party/yyjson/src",
-            "third_party/usearch/fp16/include",
             "third_party/nanobind",
             "third_party/nanobind/src",
             "third_party/nanobind/ext/robin_map/include",

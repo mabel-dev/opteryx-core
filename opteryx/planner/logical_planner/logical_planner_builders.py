@@ -955,14 +955,15 @@ def _normalize_cast_type(data_type: str, *, refused_as: str) -> str:
     ):
         return upper_type
 
-    # VECTOR is not a SQL type (architect ruling 2026-10-01): vectors exist only inside
-    # vector indexes, which embed text themselves. Refused on every surface that spells a
-    # type — CAST, `::`, and column declarations — with the reason, not a typo hint.
+    # VECTOR is not a type SQL can spell (architect ruling 2026-10-01): vectors are made by
+    # the system - a table's embedding column is filled on every write. Refused on every
+    # surface that spells a type — CAST, `::`, and column declarations — with the reason,
+    # not a typo hint.
     if lower_type == "vector":
         raise SqlError(
-            f"{md_code('VECTOR')} is not a type {refused_as} — vectors are not a SQL "
-            "value. They exist only inside vector indexes, which embed text columns "
-            "themselves."
+            f"{md_code('VECTOR')} is not a type {refused_as} — vectors are made by the "
+            "system, never typed. A table embeds a text column with an embedding index: "
+            "`CREATE EMBEDDING INDEX <name> ON t (<text column>)`."
         )
 
     # NVARCHAR is its own name, matched exactly. It was `"nvarchar" in lower_type`,

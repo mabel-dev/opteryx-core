@@ -518,14 +518,6 @@ def bind_logical_plan(
         raise
     finally:
         telemetry.time_planning_binder += time.monotonic_ns() - start
-
-    # Semantics, not optimization: decided on the bound plan (and every shared CTE body)
-    # so that no optimizer flag can change an answer. See unsearchable_sorts.
-    from opteryx.planner.unsearchable_sorts import mark_unsearchable_sorts
-
-    mark_unsearchable_sorts(bound_plan)
-    for body in plan_context.shared_ctes.values():
-        mark_unsearchable_sorts(body)
     return bound_plan
 
 

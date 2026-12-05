@@ -322,7 +322,7 @@ cdef class NativeScanPlan:
     cdef public uint64_t footer_fetch_ns
     # {original path: fetch path} for every path the plan signed (empty when none
     # were): work items name files by their FETCH path, and a row admission
-    # (vector_index_admission.hpp) must name them the same way.
+    # (delete_admission.hpp) must name them the same way.
     cdef public dict fetch_paths
 
     cpdef void drain(self)

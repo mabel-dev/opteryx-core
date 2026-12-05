@@ -8,6 +8,7 @@ In-memory representation of dataset.json metadata.
 """
 
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Any, Dict, Optional
 
 from opteryx.types.schema import RelationDescriptor
@@ -26,6 +27,8 @@ class DatasetDescriptor:
         current_snapshot: Filename of the CURRENT snapshot - the one an
             unqualified read returns - or None for an empty relation
         created_at: ISO 8601 UTC timestamp when relation was created
+        properties: the table properties `ALTER TABLE ... SET TBLPROPERTIES` set
+            (`search_column`, `embedding_column`, `embedding_identity`)
     """
 
     format_version: int
@@ -33,6 +36,7 @@ class DatasetDescriptor:
     schema: RelationDescriptor
     current_snapshot: Optional[str]
     created_at: str
+    properties: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -47,6 +51,7 @@ class DatasetDescriptor:
             # than reversed - there is one name and nothing to keep in step.
             "current_snapshot": self.current_snapshot,
             "created_at": self.created_at,
+            "properties": self.properties,
         }
 
     @classmethod

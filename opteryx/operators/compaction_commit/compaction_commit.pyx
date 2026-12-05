@@ -21,11 +21,7 @@ failure that made it so. What is particular to this sink: the ordering claim
 (the sort-aware plan's primary key), the "storage" write profile (bytes a
 compaction writes are read many times), and the whole-file retirement.
 
-A relation with a vector index compacts with ROW ORIGINS (§5.6): the writer records,
-natively, each written row's input file and ordinal, and before the commit this node
-has the connector CARRY the inputs' vectors into each output's index files - no model,
-no embedding (D-14) - which land in the same commit. The whole pass holds the dataset's
-maintenance lease (§5.7), so an index build never runs beside it.
+The whole pass holds the dataset's maintenance lease, claimed with the first rows.
 
 Every data file is durably written before any catalog mutation, so a failure
 before the commit leaves the relation completely untouched. Outputs are
@@ -58,7 +54,6 @@ class CompactionCommitNode(BasePlanNode):
         # rule fired.
         self.sorted_by: Optional[str] = step.sorted_by
         self.result: Optional[NonTabularResult] = None
-        self.row_origins = bool(step.row_origins)
         self._lease = None
 
         self._stream = DataFileStream(
@@ -67,7 +62,8 @@ class CompactionCommitNode(BasePlanNode):
             coalesce_rows=step.write_coalesce_rows,
             sorted_by=self.sorted_by,
             write_profile="storage",
-            row_origins=self.row_origins,
+            # Footer keys only: compaction carries the embedding column, never embeds.
+            embedding=step.embedding_fill,
         )
 
     @property
@@ -104,9 +100,8 @@ class CompactionCommitNode(BasePlanNode):
 
     def _push_impl(self, morsel):
         if self._lease is None and self.retired_files:
-            # Claimed with the first rows, before any output is written: an index build
-            # holding the table refuses this compaction loudly (§5.7), and one cannot start
-            # while this runs.
+            # Claimed with the first rows, before any output is written: another holder
+            # refuses this compaction loudly, and none can start while this runs.
             self._lease = self.connector.claim_compaction_lease(
                 self.relation_name, f"OPTIMIZE TABLE by {self._author}"
             )
@@ -152,31 +147,18 @@ class CompactionCommitNode(BasePlanNode):
             return
 
         try:
-            index_files = None
-            if self.row_origins:
-                self._lease.renew()
-                index_files = self.connector.carry_compaction_vectors(
-                    self.relation_name,
-                    self.retired_files,
-                    self.baseline_snapshot_id,
-                    [path for row in self._stream.rows for path in row.file_paths()],
-                    self._stream.origins,
-                )
-                self._lease.renew()
             self.connector.compaction_commit(
                 self.relation_name,
                 rows,
                 self.retired_files,
                 author=self._author,
                 baseline_snapshot_id=self.baseline_snapshot_id,
-                index_files=index_files,
             )
         except Exception:
             # The outputs are unreferenced by anything now, and only this
             # node knows their paths. Remove them before the error leaves,
             # then let it leave - a refused commit is a real failure and
-            # must not be reported as a quiet no-op. Carried index files are
-            # orphans for deep clean, like any uncommitted index file (§5.4).
+            # must not be reported as a quiet no-op.
             self._stream.discard_outputs()
             self._release_lease()
             raise

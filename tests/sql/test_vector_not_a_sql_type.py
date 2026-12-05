@@ -1,8 +1,8 @@
 """VECTOR is not a SQL type (architect ruling 2026-10-01).
 
-Vectors exist only inside vector indexes, which embed text themselves. Every surface that
-could put a vector in user hands is refused; the text similarity surface, which embeds
-internally and returns a FLOAT64, stays.
+Vectors are made by the system, never typed: a table's embedding column is filled on every
+write. Every surface that spells VECTOR as a type is refused; the text similarity surface,
+which embeds internally and returns a FLOAT64, stays.
 """
 
 import os
@@ -32,7 +32,7 @@ def _run(sql):
 def test_vector_type_spelling_is_refused(sql):
     with pytest.raises(SqlError) as err:
         _run(sql)
-    assert "vector indexes" in str(err.value), str(err.value)
+    assert "embedding column" in str(err.value), str(err.value)
 
 
 @pytest.mark.parametrize(

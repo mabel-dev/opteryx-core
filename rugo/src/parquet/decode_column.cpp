@@ -1171,13 +1171,20 @@ void DecodeColumnFromChunk(DecodedColumn &result,
 
     int flba_byte_width = 0;
     bool flba_int128 = false;
+    bool fp16_raw = false;  // FINITE_VECTOR FLOAT16 leaf: PLAIN values land raw in fp16_values
     if (target_col->physical_type == "fixed_len_byte_array") {
       const bool flba_uuid =
           target_col->logical_type == "uuid" && target_col->type_length == 16;
       const bool flba_interval =
           target_col->logical_type == "interval" && target_col->type_length == 12;
+      // FINITE_VECTOR of FLOAT16: PLAIN pages are copied whole into fp16_values
+      // (raw little-endian half bits); a dictionary page rides the BE-stride int64
+      // dictionary read. vector_fp16_levels.hpp builds VECTOR_FP16 from either.
+      const bool flba_fp16 =
+          IsVectorFp16Leaf(target_col->logical_type, target_col->type_length) &&
+          target_col->max_repetition_level > 0;
       if (target_col->type_length <= 0 || target_col->type_length > 16 ||
-          (!flba_uuid && !flba_interval &&
+          (!flba_uuid && !flba_interval && !flba_fp16 &&
            target_col->logical_type.rfind("decimal", 0) != 0)) {
         // Other FIXED_LEN_BYTE_ARRAY (fixed-width hashes, ...) and out-of-range
         // widths have no decode path. Reason-carrying so callers fail loud
@@ -1191,6 +1198,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       }
       result.is_uuid = flba_uuid;
       result.is_interval = flba_interval;
+      fp16_raw = flba_fp16;
       flba_byte_width = target_col->type_length;
       if (flba_byte_width > 8) {
         flba_int128 = true;
@@ -2009,6 +2017,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         result.dict_indices.reserve(tn);
       } else if (result.type == "int32") {
         result.int32_values.reserve(tn);
+      } else if (fp16_raw) {
+        result.fp16_values.reserve(tn);
       } else if (result.type == "int64") {
         result.int64_values.reserve(tn);
       } else if (result.type == "float32") {
@@ -3612,6 +3622,18 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 result.code_width, all_def_levels, sel_mode ? total_emitted : total_collected, _md,
                 total_needed);
             int64_dict_mode = false;
+            if (_ok && fp16_raw) {
+              // The dictionary prefix arrives BE sign-extended; the PLAIN pages that
+              // follow append raw halves, so the prefix joins them as raw halves.
+              const size_t _np = result.int64_values.size();
+              result.fp16_values.resize_uninit(result.fp16_values.size() + _np);
+              uint16_t* _dst = result.fp16_values.data() + result.fp16_values.size() - _np;
+              for (size_t _k = 0; _k < _np; ++_k) {
+                const uint16_t _be = (uint16_t)result.int64_values[_k];
+                _dst[_k] = (uint16_t)((_be >> 8) | (_be << 8));
+              }
+              result.int64_values.clear();
+            }
           } else if (int128_dict_mode) {
             _ok = MaterializeDictPrefixToDense(
                 result.dict_int128_values, result.int128_values,
@@ -3804,6 +3826,20 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 }
               }
               data_ptr += safe_count * int96_stride;
+            } else if (fp16_raw) {
+              // FLBA(2) FLOAT16: the page's values are one contiguous run of
+              // little-endian halves (present elements only).
+              int32_t safe_count = std::min(present_count, (int32_t)((data_end - data_ptr) / 2));
+              size_t old_sz = result.fp16_values.size();
+              result.fp16_values.resize_uninit(old_sz + safe_count);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+              std::memcpy(result.fp16_values.data() + old_sz, data_ptr, (size_t)safe_count * 2u);
+#else
+              uint16_t* dst = result.fp16_values.data() + old_sz;
+              for (int32_t i = 0; i < safe_count; i++)
+                dst[i] = (uint16_t)(data_ptr[2 * i] | (data_ptr[2 * i + 1] << 8));
+#endif
+              data_ptr += (size_t)safe_count * 2u;
             } else if (flba_byte_width > 0) {
               int32_t safe_count = std::min(
                   present_count,
@@ -4216,6 +4252,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       draken::AppendBuffer<int32_t> new_dict_indices;
       const bool use_strings = !result.string_lens.empty();
       const bool use_dicts   = !result.dict_indices.empty();
+      // The fixed-width value buffers (one entry per present value) are compacted in
+      // place after the walk: the selected rows' values form runs [begin, end) of
+      // value indices, each moved whole, so the work follows the selected values.
+      const bool use_fixed =
+          !result.int32_values.empty() || !result.int64_values.empty() ||
+          !result.int128_values.empty() || !result.float32_values.empty() ||
+          !result.float64_values.empty() || !result.boolean_values.empty() ||
+          !result.fp16_values.empty();
+      draken::AppendBuffer<int32_t> run_begin, run_end;
 
       int32_t logical_row = -1;
       bool     selected   = false;
@@ -4247,7 +4292,47 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               new_dict_indices.push_back(result.dict_indices[value_idx]);
           }
         }
-        if (is_value) ++value_idx;
+        if (is_value) {
+          if (use_fixed && selected) {
+            if (!run_end.empty() && run_end[run_end.size() - 1] == value_idx) {
+              ++run_end[run_end.size() - 1];
+            } else {
+              run_begin.push_back(value_idx);
+              run_end.push_back(value_idx + 1);
+            }
+          }
+          ++value_idx;
+        }
+      }
+
+      if (use_fixed) {
+        bool sizes_ok = true;
+        auto compact_values = [&](auto& values) {
+          if (values.empty()) return;
+          if (values.size() != (size_t)value_idx) { sizes_ok = false; return; }
+          size_t w = 0;
+          for (size_t r = 0; r < run_begin.size(); ++r) {
+            const size_t len = (size_t)(run_end[r] - run_begin[r]);
+            if (w != (size_t)run_begin[r])
+              std::memmove(values.data() + w, values.data() + run_begin[r],
+                           len * sizeof(values[0]));
+            w += len;
+          }
+          values.resize_uninit(w);
+        };
+        compact_values(result.int32_values);
+        compact_values(result.int64_values);
+        compact_values(result.int128_values);
+        compact_values(result.float32_values);
+        compact_values(result.float64_values);
+        compact_values(result.boolean_values);
+        compact_values(result.fp16_values);
+        if (!sizes_ok) {
+          result.error_message =
+              "LIST column '" + target_col->name + "': " + std::to_string(value_idx) +
+              " present values in the levels but a value buffer of another size";
+          return;
+        }
       }
 
       all_rep_levels = std::move(new_rep);

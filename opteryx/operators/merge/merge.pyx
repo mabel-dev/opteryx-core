@@ -107,10 +107,30 @@ class MergeNode(BasePlanNode):
 
         # Appended rows become row groups of streaming, target-sized files -
         # see DataFileStream for the shape and for why never a file per batch.
+        # The embedding column (binder/relation.py _embedding_fill): each appended row
+        # arrives with its OLD vector and, after the control columns, its OLD text
+        # (merge_desugar); the stream carries the vector where the text is unchanged and
+        # embeds the rest. A DELETE appends nothing.
+        from opteryx.planner.logical_planner.merge_desugar import MERGE_EMBEDDING_TEXT_COLUMN
+
+        embedder = None
+        if step.embedding_fill is not None and self.target_column_names:
+            from draken.ops.kernels._kernel_registry import lookup_kernel
+            from opteryx.compiled.vector_ops.vector_ops import EmbeddingFill
+
+            embed_fn, _ = lookup_kernel("draken_embed")
+            embedder = EmbeddingFill(step.embedding_fill[2], embed_fn)
         self._stream = DataFileStream(
             self.connector,
             self.relation_name,
             coalesce_rows=step.write_coalesce_rows,
+            embedding=step.embedding_fill,
+            embedder=embedder,
+            column_order=list(self.target_column_names),
+            carry_text_column=MERGE_EMBEDDING_TEXT_COLUMN if embedder is not None else None,
+        )
+        self._embedding_text = (
+            None if embedder is None else MERGE_EMBEDDING_TEXT_COLUMN.encode()
         )
 
     @property
@@ -226,7 +246,10 @@ class MergeNode(BasePlanNode):
         # `take` gathers natively off an int32 array without leaving the
         # substrate; `select` narrows to the target's own columns, dropping the
         # three control columns the sink has now consumed.
-        rows = morsel.take(indices).select(morsel.column_names[:n_target])
+        kept = morsel.column_names[:n_target]
+        if self._embedding_text is not None:
+            kept = kept + [self._embedding_text]
+        rows = morsel.take(indices).select(kept)
         self._stream.push(rows)
 
     def _raise_split_error(self, int status):

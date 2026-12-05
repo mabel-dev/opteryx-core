@@ -59,7 +59,7 @@ static void check(bool ok, const char* what) {
     X(list_def_thresholds) X(string_dict_arena)    X(string_dict_offsets)      \
     X(string_dict_lens)    X(dict_codes_array)     X(rle_int64_values)         \
     X(rle_float64_values)  X(rle_run_lengths)      X(rle_str_arena)            \
-    X(rle_str_offsets)     X(rle_str_lens)
+    X(rle_str_offsets)     X(rle_str_lens)         X(fp16_values)
 
 #define DECODED_COLUMN_STRINGS(X)                                              \
     X(type)                X(logical_type)         X(error_message)
@@ -118,7 +118,7 @@ static void test_containers_cleared() {
 #define CONFIRM_STR(m) all_filled = all_filled && !d.m.empty();
     DECODED_COLUMN_STRINGS(CONFIRM_STR)
 #undef CONFIRM_STR
-    check(all_filled, "pre-condition: all 32 containers hold data");
+    check(all_filled, "pre-condition: all 33 containers hold data");
 
     d.reset();
 

@@ -163,6 +163,7 @@ enum LogicalKindPq {
   LK_TIME,
   LK_INTERVAL,
   LK_UUID,      // FLBA(16), the 16 bytes verbatim (network order), UUIDType annotation
+  LK_FLOAT16,   // FLBA(2), the IEEE half bits verbatim (little-endian), Float16Type annotation
 };
 
 // Parquet TimeUnit union member ids (1=MILLIS, 2=MICROS, 3=NANOS).
@@ -328,6 +329,11 @@ struct ColumnInput {
   // the elem_* buffers (it already walks rows in order to do so).
   const uint32_t *row_level_offsets = nullptr;
   const uint32_t *row_element_offsets = nullptr;
+  // FINITE_VECTOR(vector_dim) when > 0 (draken VECTOR_FP16): array_depth 1,
+  // a REQUIRED FLBA(2) FLOAT16 leaf in dec_raw (dec_width 2, logical
+  // LK_FLOAT16), so max_def is 2 not 3 (array_max_def). Every non-null row
+  // holds exactly vector_dim elements; the caller enforces that and finiteness.
+  int32_t vector_dim = 0;
 
   // ---- a leaf of a group column (a shredded VARIANT, variant_columns.hpp) ----
   // `path` is the leaf's path_in_schema from the top-level field down; empty for
@@ -354,6 +360,12 @@ struct ColumnInput {
   bool sorted_descending = false;
   bool sorted_nulls_first = false;
 };
+
+// Max definition level of an ARRAY leaf: all-nullable nesting is 2*depth + 1;
+// a FINITE_VECTOR's element is REQUIRED, which drops the leaf's own +1.
+inline int array_max_def(const ColumnInput &col) {
+  return 2 * col.array_depth + (col.vector_dim > 0 ? 0 : 1);
+}
 
 // Minimum bit width to hold values in [0, maxval]. bit_width(0)=0, (1)=1,
 // (2)=2, (5)=3. Used for RLE level packing of rep/def streams.
@@ -560,7 +572,7 @@ inline void encode_values(const ColumnInput &col, size_t num_rows,
     for (size_t i = 0; i < num_rows; i++)
       if (is_valid(col.validity, i)) {
         const uint8_t *p = col.dec_raw + (size_t)i * col.dec_width;
-        if (col.logical == LK_INTERVAL || col.logical == LK_UUID)
+        if (col.logical == LK_INTERVAL || col.logical == LK_UUID || col.logical == LK_FLOAT16)
           out.insert(out.end(), p, p + col.dec_width);
         else
           put_be_from_le(out, p, col.dec_width);
@@ -1576,7 +1588,7 @@ inline PageBuild build_array_data_page(const ColumnInput &col, int codec,
   // 2*array_depth + 1. RLE level packing needs the bit width of each max
   // (depth 1: rep bw 1, def bw 2; depth 2: rep bw 2, def bw 3).
   const int rep_bw = level_bit_width((uint32_t)col.array_depth);
-  const int def_bw = level_bit_width((uint32_t)(2 * col.array_depth + 1));
+  const int def_bw = level_bit_width((uint32_t)array_max_def(col));
   std::vector<uint8_t> body;
   std::vector<uint8_t> rep = encode_levels_rle(col.rep_levels, col.num_levels, rep_bw);
   put_u32_le(body, (uint32_t)rep.size());
@@ -1590,7 +1602,7 @@ inline PageBuild build_array_data_page(const ColumnInput &col, int codec,
   elem.type = col.elem_type;
   elem.is_utf8 = col.elem_is_utf8;
   elem.validity = nullptr; // present-only; nullity is in the def levels
-  elem.logical = LK_NONE;
+  elem.logical = col.vector_dim > 0 ? LK_FLOAT16 : LK_NONE;
   if (elem.alp) encode_values_alp(elem, col.num_elements, body);
   else encode_values(elem, col.num_elements, body);
 
@@ -1699,7 +1711,7 @@ inline PageBuild build_array_data_pages(const ColumnInput &rg_col, int codec,
   // marks a present leaf element, i.e. one consumed elem_* entry). Entirely
   // local to rg_col's already row-group-scoped buffers — no dependency on
   // the caller's global row_level_offsets/row_element_offsets.
-  const int max_def = 2 * rg_col.array_depth + 1;
+  const int max_def = array_max_def(rg_col);
   std::vector<uint32_t> row_lvl(rg_rows + 1);
   std::vector<uint32_t> row_elem(rg_rows + 1);
   size_t row = 0, elem_count = 0;
@@ -1732,7 +1744,8 @@ inline PageBuild build_array_data_pages(const ColumnInput &rg_col, int codec,
     // DOUBLE are 8) — this only sizes a page boundary, but an 8-byte assumption
     // over a 4-byte leaf halves the rows a page holds for no reason.
     const size_t elem_width =
-        (rg_col.elem_type == PT_INT32 || rg_col.elem_type == PT_FLOAT) ? 4 : 8;
+        rg_col.elem_type == PT_FLBA ? (size_t)rg_col.dec_width
+        : (rg_col.elem_type == PT_INT32 || rg_col.elem_type == PT_FLOAT) ? 4 : 8;
     elem_bytes = rg_col.num_elements * elem_width;
   }
   size_t approx_bytes = rg_col.num_levels * 2 /* rep+def, pre-RLE */ + elem_bytes;
@@ -1759,6 +1772,7 @@ inline PageBuild build_array_data_pages(const ColumnInput &rg_col, int codec,
     if (rg_col.f64)     sub.f64     = rg_col.f64     + el_s;
     if (rg_col.boolean) sub.boolean = rg_col.boolean + el_s;
     if (rg_col.strs)    sub.strs    = rg_col.strs    + el_s;
+    if (rg_col.dec_raw) sub.dec_raw = rg_col.dec_raw + (size_t)el_s * (size_t)rg_col.dec_width;
     PageBuild pb = build_array_data_page(sub, codec, zstd_level);
     out.insert(out.end(), pb.bytes.begin(), pb.bytes.end());
     plain_out.insert(plain_out.end(), pb.plain_bytes.begin(), pb.plain_bytes.end());
@@ -2662,9 +2676,16 @@ inline void write_schema(TCompactWriter &w, const std::vector<ColumnInput> &cols
         emit_field_id(w, lvl == 0 ? c.field_id : elem_id(lvl - 1));
         w.writeFieldHeader(CT_STRUCT, 10);         // logicalType
         w.structBegin();                           //   LogicalType union
-        w.writeFieldHeader(CT_STRUCT, 3);          //   LIST member
-        w.structBegin();                           //   ListType {}
-        w.structEnd();
+        if (c.vector_dim > 0) {
+          w.writeFieldHeader(CT_STRUCT, 20);       //   FINITE_VECTOR member
+          w.structBegin();                         //   FiniteVectorType
+          w.writeI32Field(1, c.vector_dim);        //     num_elements
+          w.structEnd();
+        } else {
+          w.writeFieldHeader(CT_STRUCT, 3);        //   LIST member
+          w.structBegin();                         //   ListType {}
+          w.structEnd();
+        }
         w.structEnd();
         w.structEnd();
 
@@ -2677,6 +2698,22 @@ inline void write_schema(TCompactWriter &w, const std::vector<ColumnInput> &cols
 
       w.structBegin();                             // "element" leaf
       w.writeI32Field(1, (int32_t)c.elem_type);    // type
+      if (c.vector_dim > 0) {
+        // FINITE_VECTOR leaf: REQUIRED FLBA(2) annotated FLOAT16 (LogicalTypes.md
+        // "Finite Vectors" requires the element REQUIRED).
+        w.writeI32Field(2, c.dec_width);           // type_length
+        w.writeI32Field(3, REP_REQUIRED);
+        w.writeStringField(4, "element");
+        emit_field_id(w, elem_id(0));
+        w.writeFieldHeader(CT_STRUCT, 10);         // logicalType
+        w.structBegin();                           //   LogicalType union
+        w.writeFieldHeader(CT_STRUCT, 15);         //   FLOAT16 member
+        w.structBegin();                           //   Float16Type {}
+        w.structEnd();
+        w.structEnd();
+        w.structEnd();
+        continue;
+      }
       w.writeI32Field(3, REP_OPTIONAL);            // repetition_type
       w.writeStringField(4, "element");
       if (c.elem_type == PT_BYTE_ARRAY && c.elem_is_utf8)
@@ -3834,6 +3871,8 @@ inline std::vector<ColumnInput> slice_row_group_cols(const std::vector<ColumnInp
       if (cols[i].f64)     rg_cols[i].f64     = cols[i].f64     + el_start;
       if (cols[i].boolean) rg_cols[i].boolean = cols[i].boolean + el_start;
       if (cols[i].strs)    rg_cols[i].strs    = cols[i].strs    + el_start;
+      if (cols[i].dec_raw) rg_cols[i].dec_raw = cols[i].dec_raw
+                                                 + (size_t)el_start * (size_t)cols[i].dec_width;
       // Row-level validity bitmap (outer-list null/not-null) is still one
       // bit per ROW like any scalar column — same rg_start>>3 slice below.
     } else if (!cols[i].codes) {
@@ -3956,11 +3995,19 @@ inline void append_draken_logical_kv(
 // forever (docs/PARQUET_WRITE_FOR_READ_SPEED.md §4.7.3).
 inline constexpr const char *kNarrowChunkBytesKey = "rugo.narrow_chunk_bytes";
 
+// The prefixes of the footer keys rugo writes itself. A caller's own entries
+// (StreamingParquetWriter::set_key_value_metadata) may not use them.
+inline bool is_rugo_owned_kv_key(const std::string &key) {
+  return key.rfind("rugo.", 0) == 0 || key.rfind("draken.", 0) == 0;
+}
+
+// `extra_kv`: the caller's own file-level entries, written after rugo's, verbatim.
 inline void write_file_kv(TCompactWriter &fm,
                           const std::vector<ColumnInput> &schema_cols,
                           const std::vector<std::string> *file_ndv,
                           size_t narrow_chunk_bytes = 0,
-                          const std::vector<std::string> *file_mcv = nullptr) {
+                          const std::vector<std::string> *file_mcv = nullptr,
+                          const std::vector<std::pair<std::string, std::string>> *extra_kv = nullptr) {
   std::vector<std::pair<std::string, std::string>> kv;
   append_draken_logical_kv(kv, schema_cols);
   if (narrow_chunk_bytes > 0)
@@ -3981,6 +4028,8 @@ inline void write_file_kv(TCompactWriter &fm,
         kv.emplace_back(std::string(rugo_parquet::kFileMcvKeyPrefix) + schema_cols[i].name,
                         (*file_mcv)[i]);
   }
+  if (extra_kv != nullptr)
+    kv.insert(kv.end(), extra_kv->begin(), extra_kv->end());
   if (kv.empty())
     return;
   fm.writeFieldHeader(CT_LIST, 5);
@@ -4064,7 +4113,8 @@ inline void write_parquet_footer(std::vector<uint8_t> &out,
                                  const std::vector<std::vector<ColumnInput>> &all_rg_cols,
                                  const std::vector<std::string> *file_ndv = nullptr,
                                  size_t narrow_chunk_bytes = 0,
-                                 const std::vector<std::string> *file_mcv = nullptr) {
+                                 const std::vector<std::string> *file_mcv = nullptr,
+                                 const std::vector<std::pair<std::string, std::string>> *extra_kv = nullptr) {
   const char *MAGIC = "PAR1";
   TCompactWriter fm;
   fm.structBegin();
@@ -4106,7 +4156,7 @@ inline void write_parquet_footer(std::vector<uint8_t> &out,
     fm.writeI64Field(6, rg_compressed);                 // total_compressed_size
     fm.structEnd();
   }
-  write_file_kv(fm, schema_cols, file_ndv, narrow_chunk_bytes, file_mcv); // key_value_metadata (field 5, optional)
+  write_file_kv(fm, schema_cols, file_ndv, narrow_chunk_bytes, file_mcv, extra_kv); // key_value_metadata (field 5, optional)
   fm.writeStringField(6, RUGO_PARQUET_CREATED_BY); // created_by
   // column_orders (field 7): one TypeDefinedOrder per leaf column.
   fm.writeFieldHeader(CT_LIST, 7);
@@ -4415,11 +4465,29 @@ class StreamingParquetWriter {
     const std::vector<std::string> ndv_values = ndv_.values();
     const std::vector<std::string> mcv_values = mcv_.values(ndv_);
     write_parquet_footer(buf_, schema_cols_, (size_t)total_rows_, rg_meta_,
-                         all_rg_cols_, &ndv_values, runs_.chunk_bytes, &mcv_values);
+                         all_rg_cols_, &ndv_values, runs_.chunk_bytes, &mcv_values,
+                         &extra_kv_);
     return take_pending();
   }
 
+  // The caller's own file-level key_value_metadata entries, written verbatim in the
+  // footer after rugo's. A key under a prefix rugo writes itself, or given twice, is
+  // refused: the footer would carry two meanings for one key.
+  void set_key_value_metadata(const std::vector<std::pair<std::string, std::string>> &kv) {
+    for (size_t i = 0; i < kv.size(); i++) {
+      if (is_rugo_owned_kv_key(kv[i].first))
+        throw std::invalid_argument("key_value_metadata: '" + kv[i].first +
+                                    "' is under a prefix rugo writes itself (rugo., draken.)");
+      for (size_t j = 0; j < i; j++)
+        if (kv[j].first == kv[i].first)
+          throw std::invalid_argument("key_value_metadata: '" + kv[i].first + "' is given twice");
+    }
+    extra_kv_ = kv;
+  }
+
  private:
+  std::vector<std::pair<std::string, std::string>> extra_kv_;
+
   void flush_block() {
     if (runs_.enabled())
       runs_.place_block(buf_, abs_offset_, block_, rg_meta_.size(), rg_meta_);
@@ -4487,7 +4555,8 @@ class StreamingParquetWriter {
           a.is_unsigned == b.is_unsigned && a.int_bit_width == b.int_bit_width &&
           a.is_array == b.is_array && a.array_depth == b.array_depth &&
           a.elem_type == b.elem_type && a.elem_is_utf8 == b.elem_is_utf8 &&
-          a.path == b.path && a.max_def == b.max_def && a.leaf_required == b.leaf_required;
+          a.path == b.path && a.max_def == b.max_def && a.leaf_required == b.leaf_required &&
+          a.vector_dim == b.vector_dim;
       if (!same_type)
         throw std::invalid_argument(at + ": column '" + b.name +
                                     "' has a different type from the first row group's");

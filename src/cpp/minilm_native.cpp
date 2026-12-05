@@ -203,12 +203,6 @@ class MiniLMEmbedder {
 
     std::size_t dimensions() const { return hidden_size_; }
 
-    // Rows per call that keep this embedder busy: the CPU path is batch 1 (ruled: batching
-    // was the memory blow-up and no faster); CoreML wants several full batches per call.
-    std::size_t preferred_batch_rows() const {
-        return accelerator_ == Accelerator::cpu ? 1u : kCoreMLBatch * 4u;
-    }
-
     // Mean-pooled, L2-normalised fp32 rows, one per text. Thread-safe: OrtSession::Run is.
     std::vector<std::vector<float>> embed_texts(const std::vector<std::string>& texts) const {
         if (texts.empty()) return {};
@@ -664,7 +658,7 @@ NB_MODULE(minilm_native, m) {
                                          g_capability_model + "; one model per process");
             }
             return nb::make_tuple(reinterpret_cast<std::uintptr_t>(&draken_embed_minilm),
-                                  g_capability_dims, g_capability_embedder->preferred_batch_rows());
+                                  g_capability_dims);
         },
         nb::arg("library_path"), nb::arg("model_path"), nb::arg("vocab_path"),
         nb::arg("max_length"), nb::arg("accelerator"));

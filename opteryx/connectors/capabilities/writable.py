@@ -8,7 +8,7 @@ Marker mixin for connectors that support DDL/DML operations.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 @dataclass(frozen=True)
@@ -147,9 +147,14 @@ class Writable:
         write_profile: str = "fast",
         pending_schema=None,
         pending_location: Optional[str] = None,
+        key_value_metadata: Optional[Dict[str, str]] = None,
     ):
         """Open ONE new data file for `relation_name`, to be written a row
         group at a time and registered by a later commit.
+
+        `key_value_metadata` is written into the file's footer verbatim
+        (`opteryx.embedding.*` for a table with an embedding column, RAG design
+        §4.2); None writes none.
 
         Called before the relation is created/replaced in the store (see
         `create_relation`/`replace_relation`, deferred to EOS for atomicity) -
@@ -670,6 +675,58 @@ class Writable:
             f"{self.__class__.__name__} does not support ALTER TABLE ... SET TBLPROPERTIES"
         )
 
+    def unset_relation_property(
+        self, relation_name: str, name: str, author: Optional[str] = None
+    ) -> bool:
+        """Remove one named property of a relation (``ALTER TABLE ... UNSET TBLPROPERTIES``).
+
+        Returns True if the property was there and is now gone, False if it was
+        absent. The planner admits only the properties SET TBLPROPERTIES admits.
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support ALTER TABLE ... UNSET TBLPROPERTIES"
+        )
+
+    def relation_properties(self, relation_name: str) -> Dict[str, str]:
+        """The relation's table properties (``ALTER TABLE ... SET TBLPROPERTIES``):
+        `search_column`, `embedding_column`, `embedding_identity`. Empty when none
+        are set."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not keep table properties"
+        )
+
+    def declare_embedding_column(
+        self,
+        relation_name: str,
+        source_column: str,
+        column_name: str,
+        column_type: "ColumnType",
+        identity: str,
+        author: Optional[str] = None,
+    ) -> None:
+        """Declare the embedding column (``CREATE EMBEDDING INDEX <column_name> ON t
+        (<source_column>)``, docs/RAG_EMBEDDING_COLUMN_DESIGN.md).
+
+        Adds `column_name` (a VECTOR) to the schema with purpose
+        ``{"type": "vector_index", "describes": source_column}`` and sets the
+        properties `embedding_column` = `source_column` and `embedding_identity` =
+        `identity`, the embedder every later write must have. Schema only: no data
+        file is rewritten, and files written before read the column as NULL.
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support an embedding column"
+        )
+
+    def drop_embedding_column(
+        self, relation_name: str, column_name: str, author: Optional[str] = None
+    ) -> None:
+        """Remove the embedding column (``DROP EMBEDDING INDEX <column_name> ON t``): the
+        column and the properties `embedding_column` and `embedding_identity` go in ONE
+        snapshot, so no reader sees one without the others."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support an embedding column"
+        )
+
     def declare_relationship(
         self,
         relation_parts: "List[str]",
@@ -796,13 +853,11 @@ class Writable:
         author: Optional[str] = None,
         baseline_snapshot_id: Optional[int] = None,
         commit_message: Optional[str] = None,
-        index_files: Optional[dict] = None,
     ) -> None:
         """Retire whole data files and add their replacements as ONE snapshot.
 
         The commit half of OPTIMIZE. `rows` are outputs the caller has
-        already written; `retired_files` are the manifest paths they replace;
-        `index_files` the outputs' carried vector index files, if any.
+        already written; `retired_files` are the manifest paths they replace.
 
         Overriding this is what DECLARES a connector able to compact — the
         binder refuses OPTIMIZE for any connector still carrying this base

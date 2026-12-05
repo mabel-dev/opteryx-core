@@ -538,6 +538,7 @@ def visit_drop_column(self, node: PlanStep, context: BindingContext) -> Tuple[Pl
         )
 
     _reject_materialized_view_target(node, "**ALTER TABLE ... DROP COLUMN**")
+    _guard_embedding_source(node, "drop")
     _guard_relationships_through_dropped_column(node, context)
 
     node.columns = []
@@ -566,6 +567,7 @@ def visit_rename_column(self, node: PlanStep, context: BindingContext) -> Tuple[
         )
 
     _reject_materialized_view_target(node, "**ALTER TABLE ... RENAME COLUMN**")
+    _guard_embedding_source(node, "rename")
 
     node.columns = []
     return node, context
@@ -716,6 +718,7 @@ def visit_alter_column_type(
         )
 
     _reject_materialized_view_target(node, "**ALTER TABLE ... ALTER COLUMN ... TYPE**")
+    _guard_embedding_source(node, "change the type of")
 
     current_types = node.connector.relation_column_types(node.relation_name)
     if node.column_name not in current_types:
@@ -1651,74 +1654,6 @@ def _bind_snapshot_ddl(self, node: PlanStep, context: BindingContext, statement:
     return node, context
 
 
-_INDEX_OPTIONS = {"build", "clusters"}
-
-
-def visit_vector_index_ddl(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
-    """Bind CREATE / ALTER / DROP / REFRESH INDEX (a vector index, docs/VECTOR_INDEX_DESIGN.md §7).
-
-    Gated at the ALTER tier, like every other change to a relation's definition. CREATE
-    validates the column (it must exist and be text) and the options, and stamps the
-    ACTIVE embedding capability's identity and width: the index is defined against that
-    embedder, and a later query under a different one is refused rather than scored."""
-    from opteryx.connectors import connector_factory
-    from opteryx.connectors.capabilities import Writable
-    from opteryx.exceptions import ReadOnlyConnectorError
-    from opteryx.exceptions import UnsupportedSyntaxError
-    from opteryx.managers.permissions import can_perform_action
-
-    statement = {
-        "create": "**CREATE INDEX**",
-        "alter": "**ALTER INDEX**",
-        "drop": "**DROP INDEX**",
-        "refresh": "**REFRESH INDEX**",
-    }[node.operation]
-    node.connector = connector_factory(node.relation_name, telemetry=context.telemetry)
-    if not isinstance(node.connector, Writable) or not node.connector.supports_vector_indexes:
-        raise ReadOnlyConnectorError(
-            f"{statement} is not supported for {node.relation_name} - vector indexes are "
-            "available on Opteryx catalog tables."
-        )
-    if not can_perform_action(context.execution_context, node.relation_name, action="ALTER"):
-        raise PermissionError(f"User does not have permission to alter table {node.relation_name}")
-    _reject_materialized_view_target(node, statement)
-
-    if node.operation == "create":
-        from opteryx.types.logical_type import LogicalCategory
-        from opteryx.types.vectors.embedding_capability import active_embedding_capability
-        from opteryx.types.vectors.embedding_capability import embedding_dimensions
-
-        options = dict(node.index_options or {})
-        unknown = sorted(set(options) - _INDEX_OPTIONS)
-        if unknown:
-            raise UnsupportedSyntaxError(
-                f"Unknown index option(s) {unknown}; the options are {sorted(_INDEX_OPTIONS)}."
-            )
-        build = options.get("build", "async")
-        if type(build) is not str or build.lower() not in ("sync", "async"):
-            raise UnsupportedSyntaxError("Index option `build` is 'sync' or 'async'.")
-        options["build"] = build.lower()
-        if "clusters" in options and (type(options["clusters"]) is not int or options["clusters"] < 0):
-            raise UnsupportedSyntaxError("Index option `clusters` is a whole number >= 0.")
-        node.index_options = options
-
-        schema = node.connector.relation_schema(node.relation_name)
-        column = next((c for c in schema.columns if c.name.lower() == node.column_name.lower()), None)
-        if column is None:
-            raise UnsupportedSyntaxError(
-                f"{node.relation_name} has no column `{node.column_name}` to index."
-            )
-        if column.column_type.category not in (LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR):
-            raise UnsupportedSyntaxError(
-                f"A vector index embeds text: `{column.name}` is {column.column_type}, not VARCHAR."
-            )
-        node.column_name = column.name
-        node.embedding_dimensions = embedding_dimensions()
-        node.embedding_identity = active_embedding_capability().identity
-
-    node.columns = []
-    return node, context
-
 
 def visit_create_tag(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
     """Bind ALTER TABLE ... CREATE TAG."""
@@ -1740,9 +1675,7 @@ def visit_set_property(self, node: PlanStep, context: BindingContext) -> Tuple[P
     from opteryx.connectors import connector_factory
     from opteryx.connectors.capabilities import Writable
     from opteryx.exceptions import ReadOnlyConnectorError
-    from opteryx.exceptions import UnsupportedSyntaxError
     from opteryx.managers.permissions import can_perform_action
-    from opteryx.types.logical_type import LogicalCategory
 
     statement = "**ALTER TABLE ... SET TBLPROPERTIES**"
     node.connector = connector_factory(node.relation_name, telemetry=context.telemetry)
@@ -1753,19 +1686,150 @@ def visit_set_property(self, node: PlanStep, context: BindingContext) -> Tuple[P
     # Allowed on a materialized view: see `_reject_materialized_view_target`.
 
     schema = node.connector.relation_schema(node.relation_name)
-    column = next((c for c in schema.columns if c.name.lower() == node.property_value.lower()), None)
-    if column is None:
-        raise UnsupportedSyntaxError(
-            f"{node.relation_name} has no column `{node.property_value}` to search."
-        )
-    if column.column_type.category not in (LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR):
-        raise UnsupportedSyntaxError(
-            f"A search column holds text: `{column.name}` is {column.column_type}, not VARCHAR."
-        )
-    node.property_value = column.name
+    node.property_value = _text_column(node, schema, node.property_value, "search").name
 
     node.columns = []
     return node, context
+
+
+def _text_column(node: PlanStep, schema, name: str, purpose: str):
+    """The column `name` names in `schema`, which must hold text."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.types.logical_type import LogicalCategory
+
+    column = next((c for c in schema.columns if c.name.lower() == name.lower()), None)
+    if column is None:
+        raise UnsupportedSyntaxError(f"{node.relation_name} has no column `{name}` to {purpose}.")
+    if column.column_type.category not in (LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR):
+        raise UnsupportedSyntaxError(
+            f"A {purpose} column holds text: `{column.name}` is {column.column_type}, not VARCHAR."
+        )
+    return column
+
+
+def visit_unset_property(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    """Bind ALTER TABLE ... UNSET TBLPROPERTIES [IF EXISTS] ('<property>'): the same tier
+    and the same properties as SET."""
+    from opteryx.connectors import connector_factory
+    from opteryx.connectors.capabilities import Writable
+    from opteryx.exceptions import ReadOnlyConnectorError
+    from opteryx.managers.permissions import can_perform_action
+
+    statement = "**ALTER TABLE ... UNSET TBLPROPERTIES**"
+    node.connector = connector_factory(node.relation_name, telemetry=context.telemetry)
+    if not isinstance(node.connector, Writable):
+        raise ReadOnlyConnectorError(f"connector for {node.relation_name} does not support {statement}")
+    if not can_perform_action(context.execution_context, node.relation_name, action="ALTER"):
+        raise PermissionError(f"User does not have permission to alter table {node.relation_name}")
+
+    node.columns = []
+    return node, context
+
+
+def _bind_embedding_index(node: PlanStep, context: BindingContext, statement: str):
+    """Shared tier for CREATE / DROP EMBEDDING INDEX: the table's own ALTER permission, as
+    for every other schema change. Returns the table's schema."""
+    from opteryx.connectors import connector_factory
+    from opteryx.connectors.capabilities import Writable
+    from opteryx.exceptions import DatasetNotFoundError
+    from opteryx.exceptions import ReadOnlyConnectorError
+    from opteryx.managers.permissions import can_perform_action
+
+    node.connector = connector_factory(node.relation_name, telemetry=context.telemetry)
+    if not isinstance(node.connector, Writable):
+        raise ReadOnlyConnectorError(f"connector for {node.relation_name} does not support {statement}")
+    if not can_perform_action(context.execution_context, node.relation_name, action="ALTER"):
+        raise PermissionError(f"User does not have permission to alter table {node.relation_name}")
+    # Allowed on a materialized view, as SET TBLPROPERTIES ('embedding_column') was.
+    if not node.connector.relation_exists(node.relation_name):
+        raise DatasetNotFoundError(connector=node.connector.__class__.__name__, dataset=node.relation_name)
+    node.columns = []
+    return node.connector.relation_schema(node.relation_name)
+
+
+def visit_create_embedding_index(
+    self, node: PlanStep, context: BindingContext
+) -> Tuple[PlanStep, BindingContext]:
+    """Bind CREATE EMBEDDING INDEX <name> ON <table> (<text column>)
+    (docs/RAG_EMBEDDING_COLUMN_DESIGN.md §5.1). The index IS a column named <name>."""
+    schema = _bind_embedding_index(node, context, "**CREATE EMBEDDING INDEX**")
+    node.column_name = _text_column(node, schema, node.column_name, "embed").name
+    _check_embedding_declaration(node, schema, node.index_name)
+    return node, context
+
+
+def visit_drop_embedding_index(
+    self, node: PlanStep, context: BindingContext
+) -> Tuple[PlanStep, BindingContext]:
+    """Bind DROP [EMBEDDING] INDEX <name> ON <table>: <name> must be the table's embedding
+    index; the operator drops its column and properties in one step."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.types.schema import is_vector_index
+
+    schema = _bind_embedding_index(node, context, "**DROP INDEX**")
+    index = next(
+        (c for c in schema.columns if is_vector_index(c) and c.name.lower() == node.index_name.lower()),
+        None,
+    )
+    if index is None:
+        raise UnsupportedSyntaxError(f"{node.relation_name} has no embedding index `{node.index_name}`.")
+    node.index_name = index.name
+    return node, context
+
+
+def _check_embedding_declaration(node: PlanStep, schema, column_name: str) -> None:
+    """CREATE EMBEDDING INDEX (docs/RAG_EMBEDDING_COLUMN_DESIGN.md §5.1): the index pins the
+    embedder installed NOW, so it must be a real one, and the table must not already have one."""
+    from opteryx.exceptions import MissingDependencyError
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.types.schema import is_vector_index
+    from opteryx.types.vectors.embedding_capability import CORE_EMBEDDING_IDENTITY
+    from opteryx.types.vectors.embedding_capability import active_embedding_capability
+
+    declared = [c for c in schema.columns if is_vector_index(c)]
+    if declared:
+        raise UnsupportedSyntaxError(
+            f"{node.relation_name} already has an embedding index, `{declared[0].name}` "
+            f"(of `{declared[0].purpose['describes']}`); a table has one."
+        )
+    if any(c.name.lower() == column_name.lower() for c in schema.columns):
+        raise UnsupportedSyntaxError(
+            f"{node.relation_name} already has a column `{column_name}`; an embedding index "
+            "is a column, so its name must be free."
+        )
+    if active_embedding_capability().identity == CORE_EMBEDDING_IDENTITY:
+        raise MissingDependencyError(
+            "all-MiniLM-L6-v2",
+            hint="creating an embedding index pins the embedder installed in this "
+            "process, and only the static-hash core is installed - call "
+            "opteryx.types.vectors.embedding_capability.install_minilm_capability() at "
+            "startup (see OPTERYX_MINILM_MODEL_DIR).",
+        )
+
+
+def _guard_embedding_source(node: PlanStep, verb: str) -> None:
+    """Refuse DROP / RENAME / ALTER TYPE of the text an embedding index describes (RESTRICT),
+    and of the index's own column: the index owns that column and its properties, and only
+    DROP INDEX removes all of them together."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.types.schema import is_vector_index
+
+    if not node.connector.relation_exists(node.relation_name):
+        return  # IF EXISTS / not-found is the operator's to answer
+    for column in node.connector.relation_schema(node.relation_name).columns:
+        if not is_vector_index(column):
+            continue
+        drop_index = f"`DROP EMBEDDING INDEX {column.name} ON {node.relation_name}`"
+        if column.name.lower() == node.column_name.lower():
+            raise UnsupportedSyntaxError(
+                f"cannot {verb} `{node.column_name}` of {node.relation_name}: it is an embedding "
+                f"index. Remove it with {drop_index}."
+            )
+        if column.purpose["describes"].lower() == node.column_name.lower():
+            raise UnsupportedSyntaxError(
+                f"cannot {verb} `{node.column_name}` of {node.relation_name}: the embedding "
+                f"index `{column.name}` describes it. Drop it first with {drop_index}."
+            )
 
 
 def visit_rollback_relation(
@@ -1998,6 +2062,9 @@ def visit_compaction_commit(self, node: PlanStep, context: BindingContext) -> Tu
     # Bind-time capture, as visit_insert does: the sink reads it from its own
     # parameters rather than touching session variables mid-execution.
     node.write_coalesce_rows = context.execution_context.variables["write_coalesce_rows"]
+    node.embedding_fill = _embedding_fill(
+        node, node.connector.relation_schema(node.relation_name), context, carry=False, embeds=False
+    )
 
     node.columns = []
     return node, context
@@ -2589,6 +2656,7 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
     if create_target:
         node.is_replace = False
         existing_column_names = None
+        kept_embedding_columns = []
         if node.connector.relation_exists(node.relation_name):
             if if_not_exists:
                 node.is_noop = True
@@ -2628,7 +2696,15 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                     f"User does not have permission to replace table {node.relation_name}"
                 )
             node.is_replace = True
-            existing_column_names = node.connector.relation_column_names(node.relation_name)
+            # The embedding columns are the table's, not the SELECT's: a replace
+            # keeps them, filled again from their source (RAG design §5.2).
+            from opteryx.types.schema import is_vector_index
+
+            existing_schema = node.connector.relation_schema(node.relation_name)
+            existing_column_names = [
+                c.name for c in existing_schema.columns if not is_vector_index(c)
+            ]
+            kept_embedding_columns = [c for c in existing_schema.columns if is_vector_index(c)]
         elif not is_materialized_view and not can_perform_action(
             context.execution_context, node.relation_name, action="CREATE"
         ):
@@ -2718,13 +2794,28 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                     f"({existing_column_names}) - schema-changing REPLACE is not yet supported"
                 )
 
+        written_names = [c.name for c in target_columns]
+        for embedding in kept_embedding_columns:
+            if embedding.purpose["describes"] not in written_names:
+                raise UnsupportedSyntaxError(
+                    f"**CREATE OR REPLACE** {node.relation_name}: the **SELECT** has no column "
+                    f"`{embedding.purpose['describes']}`, the source of the embedding column "
+                    f"`{embedding.name}`."
+                )
+            if embedding.name in written_names:
+                raise UnsupportedSyntaxError(
+                    f"**CREATE OR REPLACE** {node.relation_name}: `{embedding.name}` is the "
+                    "embedding column; it is filled on every write and takes no value from "
+                    "the **SELECT**."
+                )
         target_schema = RelationDescriptor(
             name=node.relation_name,
-            columns=target_columns,
+            columns=target_columns + kept_embedding_columns,
         )
         node.target_schema = target_schema
         node.column_mapping = list(range(len(target_columns)))
-        node.target_column_names = [c.name for c in target_columns]
+        node.target_column_names = written_names
+        node.embedding_fill = _embedding_fill(node, target_schema, context, carry=True)
         node.columns = []
         return node, context
 
@@ -2792,13 +2883,26 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
         source_types = [c.schema_column.column_type for c in feeder.columns]
 
     # ---- 2. Target column order (schema order, or explicit list order) ----
+    # A table's embedding columns are the system's to fill (RAG design §9): they take
+    # no value from the statement, and naming one is refused.
+    from opteryx.types.schema import is_vector_index
+
+    written_columns = [c for c in target_schema.columns if not is_vector_index(c)]
     explicit_columns = node.explicit_columns
     if explicit_columns is None:
-        target_columns_in_order = list(target_schema.columns)
+        target_columns_in_order = list(written_columns)
     else:
-        schema_by_name = {c.name: c for c in target_schema.columns}
+        schema_by_name = {c.name: c for c in written_columns}
         target_columns_in_order = []
         for cname in explicit_columns:
+            embedding = next(
+                (c for c in target_schema.columns if is_vector_index(c) and c.name == cname), None
+            )
+            if embedding is not None:
+                raise UnsupportedSyntaxError(
+                    f"`{cname}` is the embedding column of `{embedding.purpose['describes']}`; "
+                    "it is filled on every write and takes no value from **INSERT**."
+                )
             if cname not in schema_by_name:
                 raise ColumnNotFoundError(
                     column=cname,
@@ -2806,10 +2910,10 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                     suggestion=suggest_alternative(cname, list(schema_by_name)),
                 )
             target_columns_in_order.append(schema_by_name[cname])
-        if len(target_columns_in_order) != len(target_schema.columns):
+        if len(target_columns_in_order) != len(written_columns):
             raise UnsupportedSyntaxError(
                 f"**INSERT** explicit column list must list all target columns "
-                f"(target has {len(target_schema.columns)}, got {len(target_columns_in_order)}). "
+                f"(target has {len(written_columns)}, got {len(target_columns_in_order)}). "
                 "Partial column inserts are not yet supported."
             )
 
@@ -2829,13 +2933,14 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
             )
 
     # ---- 4. Build column mapping (source idx → target schema idx) ----
-    schema_index_by_name = {c.name: i for i, c in enumerate(target_schema.columns)}
+    schema_index_by_name = {c.name: i for i, c in enumerate(written_columns)}
     column_mapping = [
         schema_index_by_name[target_columns_in_order[src_idx].name]
         for src_idx in range(source_column_count)
     ]
     node.column_mapping = column_mapping
-    node.target_column_names = [c.name for c in target_schema.columns]
+    node.target_column_names = [c.name for c in written_columns]
+    node.embedding_fill = _embedding_fill(node, target_schema, context, carry=False)
 
     # ---- 4b. SELECT source: write the DECLARED types, not the expression's ----
     # (the VALUES feeder is rebound to the target's columns in step 5 instead)
@@ -2897,6 +3002,83 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
     return node, context
 
 
+def _embedding_fill(
+    node: PlanStep, target_schema, context: BindingContext, carry: bool, embeds: bool = True
+):
+    """What a write to `target_schema` must fill (RAG_EMBEDDING_COLUMN_DESIGN.md §5.2), or None
+    when the table has no embedding column.
+
+    A tuple: (source column, embedding column, dimensions, identity, carry plan). The
+    installed embedder must be the one the table pinned (`embedding_identity`), else the
+    write is refused here - never NULL vectors, never another embedder's. `carry` says the
+    write replaces the relation's files, so their vectors are reused for unchanged text:
+    the carry plan is `SELECT <source>, <embedding> FROM <relation>`, planned here with the
+    statement and run natively before the write (serial_engine); None when nothing is
+    replaced (INSERT appends, a new table has no files).
+    `embeds` False is compaction: it carries every vector through and never embeds, so it
+    needs no embedder - only the pinned identity, for the files it writes.
+    """
+    from opteryx.exceptions import MissingDependencyError
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.types.schema import is_vector_index
+    from opteryx.types.vectors.embedding_capability import active_embedding_capability
+
+    embeddings = [c for c in target_schema.columns if is_vector_index(c)]
+    if not embeddings:
+        return None
+    if len(embeddings) != 1:
+        raise UnsupportedSyntaxError(
+            f"{node.relation_name} has {len(embeddings)} embedding columns; a table has one."
+        )
+    embedding = embeddings[0]
+    pinned = node.connector.relation_properties(node.relation_name).get("embedding_identity")
+    if pinned is None:
+        raise UnsupportedSyntaxError(
+            f"{node.relation_name} has the embedding column `{embedding.name}` but no "
+            "`embedding_identity` property; it cannot be written."
+        )
+    dimensions = embedding.column_type.logical.dimension
+    if not embeds:
+        return (embedding.purpose["describes"], embedding.name, dimensions, pinned, None)
+    installed = active_embedding_capability()
+    if installed.identity != pinned:
+        raise MissingDependencyError(
+            pinned,
+            hint=f"{node.relation_name} embeds `{embedding.purpose['describes']}` with "
+            f"`{pinned}`, and this process has `{installed.identity}` installed. A write "
+            "to it needs the same embedder: install it at startup "
+            "(install_minilm_capability, OPTERYX_MINILM_MODEL_DIR).",
+        )
+    if dimensions != installed.dimensions:
+        raise UnsupportedSyntaxError(
+            f"`{embedding.name}` is {embedding.column_type}, and `{pinned}` produces "
+            f"{installed.dimensions} dimensions."
+        )
+    carry_plan = None
+    if carry:
+        from opteryx.models.create_statement import quote_identifier
+        from opteryx.planner import query_planner
+
+        carry_plan = query_planner(
+            operation=(
+                f"SELECT {quote_identifier(embedding.purpose['describes'])}, "
+                f"{quote_identifier(embedding.name)} FROM {node.relation_name}"
+            ),
+            parameters=None,
+            visibility_filters=None,
+            execution_context=context.execution_context,
+            query_id=context.query_id,
+            telemetry=context.telemetry,
+        )
+    return (
+        embedding.purpose["describes"],
+        embedding.name,
+        installed.dimensions,
+        pinned,
+        carry_plan,
+    )
+
+
 def _target_row_identity_files(graph, relation_name: str) -> tuple:
     """The file list of the one Scan in `graph` asked for row identity - the MERGE /
     UPDATE / DELETE target (merge_desugar stamps exactly one). Its scan was bound
@@ -2936,6 +3118,7 @@ def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     from opteryx.planner.logical_planner.merge_desugar import MERGE_ACTION_COLUMN
     from opteryx.planner.logical_planner.merge_desugar import MERGE_FILE_COLUMN
     from opteryx.planner.logical_planner.merge_desugar import MERGE_ORDINAL_COLUMN
+    from opteryx.planner.logical_planner.merge_desugar import MERGE_EMBEDDING_TEXT_COLUMN
 
     node.connector = connector_factory(node.relation_name, telemetry=context.telemetry)
     if not isinstance(node.connector, Writable):
@@ -2984,6 +3167,12 @@ def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     table = node.connector.table_engine(node.relation_name, telemetry=context.telemetry)
     target_schema, _target_manifest = table.get_dataset_metadata()
     node.target_schema = target_schema
+    # The embedding column: merge_desugar projects each rewritten row's old vector and,
+    # after the control columns, its old text; the sink carries the one where the other
+    # is unchanged and embeds the rest. A DELETE appends no row: no embedder needed.
+    node.embedding_fill = _embedding_fill(
+        node, target_schema, context, carry=False, embeds=bool(node.target_column_names)
+    )
     # The ordered data-file list the sink maps `$merge_file` through. It IS the
     # target scan's own list (ScanStep.row_identity_files, recorded when the scan was
     # bound, before pruning) - not a second read of the manifest. A second read could
@@ -3011,6 +3200,8 @@ def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
         MERGE_FILE_COLUMN,
         MERGE_ORDINAL_COLUMN,
     ]
+    if node.embedding_fill is not None and node.target_column_names:
+        expected.append(MERGE_EMBEDDING_TEXT_COLUMN)
     if produced != expected:
         raise InvalidInternalStateError(
             "visit_merge: merge projection does not match the target's columns "

@@ -15,8 +15,9 @@ bool parse_int64(const uint8_t* buffer, uint32_t start, uint32_t end, int64_t& o
 bool parse_float64(const uint8_t* buffer, uint32_t start, uint32_t end, double& out);
 bool parse_bool(const uint8_t* buffer, uint32_t start, uint32_t end, bool& out);
 
-// Check if value is null
-bool is_null(const uint8_t* buffer, uint32_t start, uint32_t end);
+// Is this value JSON null: the unquoted literal `null`. A STRING's span is the text between
+// its quotes, so the string "null" has the same bytes; its type is what tells them apart.
+bool is_null(const uint8_t* buffer, const FieldSpan& span);
 
 // Parse bool with out parameter (Cython-friendly)
 bool parse_bool_wrapper(const uint8_t* buffer, uint32_t start, uint32_t end, bool& out);

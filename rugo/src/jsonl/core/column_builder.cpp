@@ -227,7 +227,7 @@ StringColumnResult extract_column(
                     resolved[row] = found;
                     key = true;
                     const bool val_null =
-                        is_null(buffer, found->value_start, found->value_start + found->value_width - 1);
+                        is_null(buffer, *found);
                     if (!val_null) {
                         seen = true;
                         if (may_have_escapes && !esc &&
@@ -264,7 +264,7 @@ StringColumnResult extract_column(
         for (size_t row = 0; row < num_rows; ++row) {
             const FieldSpan* f = resolved[row];
             if (f == nullptr) continue;
-            if (is_null(source.at(row), f->value_start, f->value_start + f->value_width - 1)) continue;
+            if (is_null(source.at(row), *f)) continue;
             vt = f->type;
             break;
         }
@@ -304,8 +304,7 @@ StringColumnResult extract_column(
     // (copy_bytes), or reference the original buffer (zero-copy).
     auto emit_value = [&](const FieldSpan& f, size_t row, const uint8_t* buffer) {
         if (record_types) result.value_types[row] = f.type;
-        const uint32_t vend = f.value_start + f.value_width - 1;
-        if (is_null(buffer, f.value_start, vend)) {
+        if (is_null(buffer, f)) {
             result.null_bitmap[row >> 3] &= ~(uint8_t(1u << (row & 7u)));
         } else if (do_unescape) {
             const uint32_t start = static_cast<uint32_t>(result.data.size());

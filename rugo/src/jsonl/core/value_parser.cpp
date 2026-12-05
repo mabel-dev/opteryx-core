@@ -47,9 +47,9 @@ bool parse_bool(const uint8_t* buffer, uint32_t start, uint32_t end, bool& out) 
     return false;
 }
 
-bool is_null(const uint8_t* buffer, uint32_t start, uint32_t end) {
-    size_t len = end - start + 1;
-    return (len == 4 && std::strncmp(reinterpret_cast<const char*>(buffer + start), "null", 4) == 0);
+bool is_null(const uint8_t* buffer, const FieldSpan& span) {
+    return span.type != static_cast<uint8_t>(ValueType::String) && span.value_width == 4 &&
+           std::memcmp(buffer + span.value_start, "null", 4) == 0;
 }
 
 namespace {
@@ -276,8 +276,7 @@ bool evaluate_predicate(
 
     if (value_span.slot != 0) return evaluate_nested_text(buffer, value_span, pred);
 
-    const bool value_is_null = is_null(
-        buffer, value_span.value_start, value_span.value_start + value_span.value_width - 1);
+    const bool value_is_null = is_null(buffer, value_span);
 
     switch (pred.op) {
         case 8: return value_is_null;    // IS NULL

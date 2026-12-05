@@ -81,9 +81,6 @@ def big_env(tmp_path):
                 raise KeyError(identifier)
             return datasets[identifier]
 
-        def list_vector_indexes(self, identifier):
-            return []
-
         def get_relation(self, identifier):
             if identifier in datasets:
                 return "dataset", datasets[identifier]

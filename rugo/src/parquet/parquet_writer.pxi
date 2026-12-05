@@ -60,7 +60,6 @@ from draken.core.buffers cimport (
     str_data,
     str_length,
 )
-from draken.core.fp16 cimport draken_fp16_to_fp32
 from draken.morsels.morsel cimport Morsel
 from draken.vectors.vector cimport Vector
 
@@ -91,6 +90,7 @@ from parquet_writer cimport (
     LK_TIME,
     LK_INTERVAL,
     LK_UUID,
+    LK_FLOAT16,
     TU_MILLIS,
     TU_MICROS,
     TU_NANOS,
@@ -523,6 +523,9 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
     cdef object unit, scale_obj, prec_obj, dim_obj, lk_obj
     cdef uint32_t dim
     cdef const uint16_t* fp16_data
+    cdef vector[uint8_t] fp16_elems
+    cdef size_t fp16_at
+    cdef int64_t fp16_bad_row
     # ARRAY locals
     cdef Vector child
     cdef const DrakenVector* cdv
@@ -1377,15 +1380,12 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
                 ci.num_elements = str_store.back().size()
 
         elif t == DRAKEN_VECTOR_FP16:
-            # No native Parquet vector type: emit as LIST<DOUBLE>, the same
-            # shape as the ARRAY-of-FLOAT64 branch above. VECTOR_FP16 storage
-            # is dense fixed-width (every non-null row has exactly `dimension`
-            # values, never a per-element null), so this is simpler than the
-            # general ARRAY case: no child vector, no variable row length.
-            # The VECTOR_FP16 tag itself does not survive — a rugo re-read of
-            # this column comes back as an ordinary ARRAY<FLOAT64>. Parquet
-            # has no vector type to preserve it as; accepted as a deliberate,
-            # one-way conversion rather than rejecting the column outright.
+            # Parquet FINITE_VECTOR(dimension) over a REQUIRED FLBA(2) FLOAT16
+            # element (ruling D-7; docs/RAG_EMBEDDING_COLUMN_DESIGN.md §4.1). The
+            # half bits are copied verbatim: draken and parquet both store them
+            # little-endian. A null row is a null vector (def 0); every other row
+            # is exactly `dimension` present elements (def 2), and the spec
+            # requires them finite, so a NaN or ±Inf is a hard write error.
             dim_obj = v._nb.logical_type_dimension
             if dim_obj is None:
                 raise ValueError(
@@ -1396,26 +1396,39 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
 
             rep_v = vector[uint8_t]()
             def_v = vector[uint8_t]()
-            elem_f64 = vector[double]()
+            fp16_elems = vector[uint8_t]()
             row_lvl_off = vector[uint32_t]()
             row_elem_off = vector[uint32_t]()
+            fp16_bad_row = -1
 
             with nogil:
                 for j in range(nrows):
                     row_lvl_off.push_back(<uint32_t>rep_v.size())
-                    row_elem_off.push_back(<uint32_t>elem_f64.size())
+                    row_elem_off.push_back(<uint32_t>(fp16_elems.size() // 2))
                     p = sel[j]
                     if dv.validity != NULL and not ((dv.validity[p >> 3] >> (p & 7)) & 1):
-                        rep_v.push_back(0); def_v.push_back(0)   # null vector -> null list
+                        rep_v.push_back(0); def_v.push_back(0)   # null vector
                         continue
                     for k in range(dim):
+                        if (fp16_data[<size_t>p * dim + <size_t>k] & 0x7C00) == 0x7C00:
+                            fp16_bad_row = j
+                            break
                         rlev = 0 if k == 0 else 1  # ternary-in-push_back miscompiles
                         rep_v.push_back(rlev)
-                        def_v.push_back(3)                       # present element
-                        elem_f64.push_back(
-                            <double>draken_fp16_to_fp32(fp16_data[<size_t>p * dim + <size_t>k]))
+                        def_v.push_back(2)                       # present element
+                    if fp16_bad_row >= 0:
+                        break
+                    fp16_at = fp16_elems.size()
+                    fp16_elems.resize(fp16_at + <size_t>dim * 2)
+                    memcpy(fp16_elems.data() + fp16_at,
+                           fp16_data + <size_t>p * dim, <size_t>dim * 2)
                 row_lvl_off.push_back(<uint32_t>rep_v.size())
-                row_elem_off.push_back(<uint32_t>elem_f64.size())
+                row_elem_off.push_back(<uint32_t>(fp16_elems.size() // 2))
+            if fp16_bad_row >= 0:
+                raise ValueError(
+                    "write_parquet: VECTOR_FP16 column %r row %d holds a NaN or "
+                    "infinite element; a parquet FINITE_VECTOR must be finite"
+                    % (names[i], fp16_bad_row))
 
             level_store.push_back(rep_v)
             ci.rep_levels = level_store.back().data()
@@ -1427,11 +1440,14 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
             row_offset_store.push_back(row_elem_off)
             ci.row_element_offsets = row_offset_store.back().data()
             ci.is_array = True
-            ci.type = PT_BYTE_ARRAY  # placeholder; element type drives output
-            ci.elem_type = PT_DOUBLE
-            f64_store.push_back(elem_f64)
-            ci.f64 = f64_store.back().data()
-            ci.num_elements = f64_store.back().size()
+            ci.vector_dim = <int32_t>dim
+            ci.type = PT_FLBA
+            ci.elem_type = PT_FLBA
+            ci.dec_width = 2
+            ci.logical = LK_FLOAT16
+            dec_store.push_back(fp16_elems)
+            ci.dec_raw = dec_store.back().data()
+            ci.num_elements = dec_store.back().size() // 2
 
         else:
             raise ValueError(
@@ -1608,7 +1624,8 @@ cdef class _StreamingParquetWriter:
                   Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
                   object alp=False, bint statistics=True,
                   Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
-                  Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None):
+                  Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
+                  dict key_value_metadata=None):
         if not callable(sink):
             raise TypeError("open_parquet_writer: sink must be a callable taking bytes")
         _check_layout_params("open_parquet_writer", 0, row_groups_per_block,
@@ -1644,6 +1661,12 @@ cdef class _StreamingParquetWriter:
                                              statistics, <size_t>narrow_chunk_bytes,
                                              <size_t>narrow_run_blocks,
                                              <size_t>narrow_held_budget_bytes)
+        cdef vector[pair[string, string]] kv
+        if key_value_metadata:
+            for key, value in key_value_metadata.items():
+                kv.push_back(pair[string, string](
+                    (<str>key).encode("utf-8"), (<str>value).encode("utf-8")))
+            self._w.set_key_value_metadata(kv)
 
     def __dealloc__(self):
         if self._w != NULL:
@@ -1747,7 +1770,8 @@ def open_parquet_writer(sink, str compression="zstd", bloom_filters=True,
                         Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
                         alp=False, bint statistics=True,
                         Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
-                        Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None):
+                        Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
+                        dict key_value_metadata=None):
     """Open a streaming, bounded-memory parquet writer.
 
     `sink` is a callable taking bytes; the writer calls it with each block of
@@ -1770,12 +1794,16 @@ def open_parquet_writer(sink, str compression="zstd", bloom_filters=True,
     group written by this writer. statistics: see write_parquet (False with an
     active page index raises ValueError). field_ids: see write_parquet; applied
     to every row group (checked against each batch's columns).
+    key_value_metadata: the caller's own file-level footer entries (str -> str),
+    written verbatim after rugo's; a key under rugo's own prefixes (rugo.,
+    draken.) raises ValueError.
     """
     return _StreamingParquetWriter(sink, compression, bloom_filters, dictionary,
                                    max_page_bytes, sorted_by, sorted_descending,
                                    profile, page_index, row_groups_per_block, alp,
                                    statistics, narrow_chunk_bytes, narrow_run_blocks,
-                                   narrow_held_budget_bytes, field_ids)
+                                   narrow_held_budget_bytes, field_ids,
+                                   key_value_metadata)
 
 
 def write_parquet_stream(morsel_iter, sink, str compression="zstd",

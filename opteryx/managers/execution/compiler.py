@@ -226,13 +226,6 @@ def _fold_skene_scan_facts(nplan, telemetry) -> None:
     facts = telemetry._reading.get("native_scan_facts")
     if not facts:
         return
-    # Approximate vector searches (vector_index_admission.hpp): what each search did -
-    # indexed vs exactly-searched (uncovered) files, clusters probed, candidates. The
-    # Source wrote them in make_global; the driver is finished, so they are final.
-    for identity, admission in nplan.vector_admission_scans:
-        entry = facts.get(identity)
-        if entry is not None:
-            entry.update(admission.counts())
     for plan in plans:
         identity = getattr(plan, "scan_identity", None)
         counts = getattr(plan, "row_group_counts", None)
@@ -672,6 +665,10 @@ _LC_IPV4 = 6
 # bits [4:8], as for TIMESTAMP). The file stores ms / us / ns per file, so the
 # native scan rescales from the file's own footer unit -- see ColumnOut::time_unit.
 _LC_TIMEOFDAY = 7
+# A parquet FINITE_VECTOR(n) of FLOAT16 -> VECTOR_FP16. The declared n rides bits
+# [8:31] (no unit / precision / scale); the native decoder refuses a file whose own
+# dimension differs (native_vector_pool_decode.hpp).
+_LC_VECTOR_FP16 = 8
 # Members of the three widening ladders (signed int / unsigned int / float). A
 # declared type outside these is never a widening target — see `_widen_target`.
 _WIDENABLE_PHYSICAL = frozenset((
@@ -1175,8 +1172,6 @@ class _Compiler:
         # (row_groups_read/files_read/…), harvested into telemetry and overlaid by
         # plan_telemetry.py — the ParquetReadNode plan node never executes.
         self.scan_facts: dict = {}
-        # Set when an approximate vector search's scan is compiled: its HeapSort (the
-        # plan's only one, VectorSearchStrategy) drops rows with no distance.
         # Per-scan residual-reason code, keyed by scan node identity: the stable
         # string for WHICH `_native_scan_plan` guard declined the scan. Named in
         # the refusal `_compile_scan` raises when neither native Source admits it.
@@ -2917,9 +2912,6 @@ class _Compiler:
             spec, emit, _ = self._narrow_sink_input(p, sink_layout, spec, emit)
             buf = self.nplan.new_buffer()
             self.nplan.set_sort_sink(p, spec, buf, emit)
-            if node.step.drops_unsearchable:
-                # Led by COSINE_DISTANCE: rows with no distance are never returned.
-                self.nplan.set_sort_drop_unsearchable(p)
             p2 = self.nplan.new_pipeline()
             self.nplan.set_buffer_source(p2, buf)
             # Order-sensitive from here to the queue: one worker preserves the
@@ -2940,10 +2932,6 @@ class _Compiler:
             self._arm_groupby_topk(in_edges[0][0], node.step.order_by, int(limit))
             buf = self.nplan.new_buffer()
             self.nplan.set_topn_sink(p, spec, int(limit), buf, emit)
-            if node.step.drops_unsearchable:
-                # Led by COSINE_DISTANCE: rows with no distance are never returned
-                # (ruled 2026-10-03), with or without a vector index.
-                self.nplan.set_sort_drop_unsearchable(p)
             self._arm_topn_boundary(p, in_edges[0][0], node, int(limit))
             p2 = self.nplan.new_pipeline()
             self.nplan.set_buffer_source(p2, buf)
@@ -3685,6 +3673,19 @@ class _Compiler:
                 widen_types.append(0)
                 decimal_columns.append(0)
                 logical_coerce.append(0)
+            elif pt == DrakenType.VECTOR_FP16:
+                # D-7: FINITE_VECTOR(n) of FLOAT16. Repetition levels route it to
+                # DK_POOL; rugo serializes it already in VECTOR_FP16 layout (wire tag
+                # 27). The footer gate admits only `vector_fp16(n)` at the declared n.
+                lg = sc.column_type.logical
+                dim = int(lg.dimension) if lg is not None and lg.dimension else 0
+                if dim <= 0 or dim > 0x7FFFFF:
+                    return kinds, string_types, decimal_columns, logical_coerce, widen_types, pt.name
+                kinds.append(f"vector_fp16:{dim}")
+                string_types.append(0)
+                widen_types.append(0)
+                decimal_columns.append(0)
+                logical_coerce.append(_LC_VECTOR_FP16 | (dim << 8))
             elif pt == DrakenType.ARRAY:
                 # R6: a parquet LIST column. It ALWAYS lands DK_POOL (repetition
                 # levels ⇒ direct_kind_for has no direct kind for it) and is
@@ -5145,14 +5146,6 @@ class _Compiler:
         # two-pass latmat Source has no admission, so it declines them.
         _scan_manifest = scan.manifest
         _scan_has_deletes = _scan_manifest is not None and _scan_manifest.has_deletes()
-        # An approximate vector search (VectorSearchStrategy) runs on the single-pass
-        # native Source with a row admission, which also excludes deleted rows - so
-        # deletes do not decline it, and the two-pass latmat path is never its shape.
-        # Only a table Scan carries the stamp; READ_PARQUET(...) also reaches here as
-        # a FunctionDataset step, which has no index and no `vector_search` field.
-        _vector_search = (
-            scan.step.vector_search if scan.step.node_type == LogicalPlanStepType.Scan else None
-        )
         # Row identity runs single-pass (constants/row_identity.py): the two-pass latmat
         # Source renumbers rows between its passes.
         _row_identity = (
@@ -5160,7 +5153,7 @@ class _Compiler:
         )
         # A pushed VARIANT path reads through the single-pass Source: the two-pass split
         # is made by chunk name, and a path is not one.
-        lat = (None if (_scan_has_deletes or _vector_search or _row_identity
+        lat = (None if (_scan_has_deletes or _row_identity
                         or _scan_path_names(scan))
                else self._latmat_scan_plan(scan))
         if lat is not None:
@@ -5193,14 +5186,6 @@ class _Compiler:
             # projection directly — no relocated ExprFilter, no trailing Select.
             return p, emit_ids
         splan = self._native_scan_plan(scan)
-        if _vector_search and splan is None:
-            from opteryx.exceptions import UnsupportedSyntaxError
-
-            raise UnsupportedSyntaxError(
-                f"The vector index search over {scan.relation} needs the native parquet "
-                "scan, and this scan's columns or files are outside what it reads "
-                f"({self.scan_residual_reasons.get(scan.identity, 'no reason recorded')})."
-            )
         if splan is not None:
             # Zero-Python Source: workers pull decoded row groups straight from
             # the rugo IO pipeline (no per-morsel attach).
@@ -5258,10 +5243,7 @@ class _Compiler:
                     [kind for _sc, kind in row_identity],
                     [sc.name for sc, _kind in row_identity],
                 )
-            if _vector_search:
-                # The vector admission excludes deleted rows itself.
-                self._arm_vector_admission(p, scan, splan)
-            elif _scan_has_deletes:
+            if _scan_has_deletes:
                 self._arm_delete_admission(p, splan, manifest)
             # RUNTIME MIN/MAX JOIN FILTER (parquet): same record, same purpose and
             # same refusal semantics as skene_scan_pipelines above. The projection
@@ -5294,12 +5276,10 @@ class _Compiler:
             # projection (drops role-3 filter-only columns). The identity Select is
             # elided when read-set == emit-set (need_select False).
             filter_bc, read_layout, emit_indices, emit_ids, need_select, read_scs = reloc
-            # A vector index search decodes through row masks; the worker prefilter's
-            # survivor gather assumes full-length predicate columns, so it is not armed
-            # there - the relocated filter runs as a native ExprFilter instead.
-            # Deletes decode through row masks the same way, so they keep the
-            # ExprFilter too.
-            if (_vector_search or _scan_has_deletes
+            # Deletes decode through row masks; the worker prefilter's survivor gather
+            # assumes full-length predicate columns, so it is not armed there - the
+            # relocated filter runs as a native ExprFilter instead.
+            if (_scan_has_deletes
                     or not self._arm_scan_prefilter(p, splan, filter_bc, read_layout, read_scs,
                                                     scan.identity, emit_indices)):
                 self.nplan.add_expr_filter(p, filter_bc, read_layout)
@@ -5324,124 +5304,6 @@ class _Compiler:
         ]
         handle = DeleteAdmissionHandle(files)
         self.nplan.set_native_scan_deletes(p, handle.address(), handle)
-
-    def _arm_vector_admission(self, p, scan, splan):
-        """Give a vector index search's native scan its row admission (D2,
-        vector_index_admission.hpp): built here from plan data - every scanned file with
-        its rows, deleted ordinals and (when the index covers it) index files, the query,
-        k and nprobe - and handed to the Source, which searches at execution start.
-
-        `nprobe`: the session's `SET nprobe`. 0 (the default) = exact, every stored vector
-        scored; >= 1 = approximate, that many clusters per file (ruled 2026-10-03)."""
-        from draken.ops.kernels._kernel_registry import lookup_kernel
-        from opteryx.operators._operators import VectorIndexAdmissionHandle
-        from opteryx.variables import resolve as _resolve_var
-
-        vs = scan.step.vector_search
-        nprobe = int(_resolve_var("nprobe", scan.properties.variables, 0))
-        if nprobe < 0:
-            from opteryx.exceptions import InvalidConfigurationError
-
-            raise InvalidConfigurationError(
-                config_item="nprobe", provided_value=str(nprobe),
-                valid_value_description="a whole number >= 0 (0 = exact)",
-            )
-        manifest = scan.manifest
-        indexed = scan.connector.vector_search_indexes(vs["index_id"])
-        deletes = manifest.delete_positions() if manifest.has_deletes() else {}
-        # A WHERE pushed into the scan is applied BEFORE the search (pass 1).
-        filter_parts = self._vector_filter_plan(scan) if scan.predicates else None
-        filter_paths = filter_parts[0].fetch_paths if filter_parts is not None else {}
-        # Covered files the planner's cost model chose to search exactly carry no index.
-        exact_by_cost = set(vs["exact_files"])
-        files = []
-        for path, rows in zip(manifest.get_file_paths(), manifest.record_counts()):
-            fetch = splan.fetch_paths.get(path, path)
-            files.append((
-                fetch, filter_paths.get(path, fetch) if filter_parts is not None else fetch,
-                int(rows), list(deletes.get(path, ())),
-                None if path in exact_by_cost else indexed.get(path),
-            ))
-        embed_fn, _ = lookup_kernel("draken_embed")
-        handle = VectorIndexAdmissionHandle(files, vs["query"], embed_fn, vs["dimensions"], vs["k"], nprobe)
-        if filter_parts is not None:
-            p1_plan, fn, ctx, pred_col_to_p1, resolver = filter_parts
-            handle.set_predicate(p1_plan, fn, ctx, pred_col_to_p1, resolver)
-            # The pass-1 plan's pipeline is torn down with the plan's others after the
-            # run; the resolver owns the predicate's literals the C ABI reads.
-            self.nplan.scan_plans.append(p1_plan)
-            self.nplan.held.append(resolver)
-        self.nplan.set_native_scan_admission(p, handle.address(), handle, scan.identity)
-        self.scan_facts[scan.identity]["vector_index"] = vs["index_name"]
-        self.scan_facts[scan.identity]["nprobe"] = nprobe
-
-    def _vector_filter_plan(self, scan):
-        """A vector index search's WHERE, as pass 1 (vector_index_admission.hpp): a
-        NativeScanPlan over the predicate columns and the predicate lowered to the
-        latmat pass-1 C ABI. Refused loudly when it cannot run natively - the search
-        never falls back to filtering its candidates afterwards."""
-        from opteryx.connectors.parquet_io.pool_reader import ScanFooters
-        from opteryx.connectors.parquet_io.pool_reader import native_scan_rejection
-        from opteryx.connectors.parquet_io.pool_reader import open_native_scan_plan
-        from opteryx.connectors.parquet_io.predicates import extract_predicate_stats
-        from opteryx.exceptions import UnsupportedSyntaxError
-        from opteryx.expression import get_all_nodes_of_type
-        from opteryx.expression.evaluator.evaluation import Pass1PredResolver
-        from opteryx.expression.evaluator.evaluation import get_pass1_eval_fn_ptr
-        from opteryx.operators._operators import bytecode_is_all_c_native
-        from opteryx.operators._operators import resolve_scan_filesystem
-        from opteryx.operators._operators import scan_footer_bytes_cache
-
-        refusal = (
-            "This **WHERE** cannot be applied natively before the vector index search, "
-            "and filtering the candidates afterwards could return fewer than LIMIT rows"
-        )
-        predicates = scan.predicates
-        filter_bc = self._lower_scan_predicate(predicates)
-        if not bytecode_is_all_c_native(filter_bc):
-            raise UnsupportedSyntaxError(f"{refusal}.")
-        p1_scs, seen = [], set()
-        for pred in predicates:
-            for ident in get_all_nodes_of_type(pred, select_nodes=(NodeType.IDENTIFIER,)):
-                sc = ident.schema_column
-                if sc is not None and sc.name not in seen:
-                    seen.add(sc.name)
-                    p1_scs.append(sc)
-        if not p1_scs:
-            raise UnsupportedSyntaxError(f"{refusal}: it reads no column.")
-        kinds, string_types, decimals, coerce, _widen, bad = self._classify_scan_columns(p1_scs)
-        if bad is not None:
-            raise UnsupportedSyntaxError(f"{refusal}: column kind {bad}.")
-        names = [sc.name for sc in p1_scs]
-        manifest = scan.manifest
-        paths = manifest.get_file_paths()
-        filesystem, _connector_type = resolve_scan_filesystem(scan.connector, paths)
-        footers = ScanFooters()
-        rejection = native_scan_rejection(paths, names, kinds, None, filesystem=filesystem,
-                                          footer_bytes_cache=scan_footer_bytes_cache(),
-                                          declared_shapes=self._declared_nested_shapes(scan, p1_scs),
-                                          footers=footers)
-        if rejection is not None:
-            raise UnsupportedSyntaxError(f"{refusal}: {rejection}.")
-        plan = open_native_scan_plan(
-            paths, names,
-            predicates=extract_predicate_stats(predicates) or None,
-            string_types=string_types, decimal_columns=decimals,
-            array_columns=[1 if _physical_type(sc) == DrakenType.ARRAY else 0 for sc in p1_scs],
-            logical_coerce=coerce, pool=None, filesystem=filesystem,
-            declared_shapes=self._declared_nested_shapes(scan, p1_scs),
-            footer_bytes_cache=scan_footer_bytes_cache(),
-            footers=footers,
-        )
-        self.footer_fetch_ns += plan.footer_fetch_ns
-        resolver = Pass1PredResolver(
-            filter_bc,
-            {sc.identity: sc.name for sc in p1_scs},
-            {sc.identity: sc.column_type.physical.value for sc in p1_scs},
-        )
-        index_by_name = {name: i for i, name in enumerate(names)}
-        pred_col_to_p1 = [index_by_name[n] for n in resolver.col_names]
-        return plan, get_pass1_eval_fn_ptr(), resolver.ctx_ptr(), pred_col_to_p1, resolver
 
     def _compile_join(self, nid, node):
         """Hash joins via the generalized native join (serialized multi-column keys

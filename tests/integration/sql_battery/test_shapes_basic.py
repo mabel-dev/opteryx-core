@@ -66,8 +66,7 @@ STATEMENTS = [
         ("SELECT * FROM $planets", 9, 20, None),
         ("SELECT * FROM testdata.astronauts", 357, 19, None),
         ("SELECT * FROM $one_row", 1, 1, None),
-        # READ_PARQUET is a FunctionDataset step compiled down the Parquet scan path;
-        # the scan compiler must not assume a table ScanStep (no `vector_search`).
+        # READ_PARQUET is a FunctionDataset step compiled down the Parquet scan path.
         ("SELECT * FROM READ_PARQUET('testdata/flat/formats/parquet/tweets.parquet')", 10000, 13, None),
         ("SELECT * FROM READ_PARQUET('testdata/flat/formats/parquet/tweets.parquet') LIMIT 1", 1, 13, None),
         # `$no_table` is the pre-Sep-2026 name for `$one_row`; still resolves.
@@ -82,7 +81,7 @@ STATEMENTS = [
         # +1 for `disable_topn_runtime_boundary` (Top-N runtime boundary switch, USER/UNRESTRICTED).
         # +1 for `disable_statistics_coverage` (statistics coverage switch, USER/UNRESTRICTED).
         # +2 for `slab_pool_budget_bytes` / `slab_pool_prefault_bytes` (slab pool, SERVER/UNRESTRICTED).
-        ("SHOW VARIABLES", 34, 5, None),
+        ("SHOW VARIABLES", 33, 5, None),
         ("SELECT * FROM $variables", None, None, UnsupportedSyntaxError),
         ("SELECT name FROM $variables", None, None, UnsupportedSyntaxError),
         ("SELECT * FROM $VARIABLES", None, None, UnsupportedSyntaxError),

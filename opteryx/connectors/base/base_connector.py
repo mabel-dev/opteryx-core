@@ -36,7 +36,6 @@ class BaseConnector:
     # Capability declarations - what the table readers created by this gateway support
     supports_diachronic = False  # Time-travel/temporal queries
     supports_version_travel = False  # VERSION AS OF <snapshot id / PREVIOUS>
-    supports_vector_indexes = False  # CREATE / ALTER / DROP INDEX (vector index)
     supports_predicate_pushdown = False  # Filter pushdown to storage
     supports_limit_pushdown = False  # Limit pushdown to storage
     # LIMIT pushed on top of a pushed predicate. Only a reader that counts the LIMIT
@@ -160,7 +159,6 @@ class BaseTable:
     # Capability declarations - what this table reader supports
     supports_diachronic = False  # Time-travel/temporal queries
     supports_version_travel = False  # VERSION AS OF <snapshot id / PREVIOUS>
-    supports_vector_indexes = False  # CREATE / ALTER / DROP INDEX (vector index)
     supports_predicate_pushdown = False  # Filter pushdown to storage
     supports_limit_pushdown = False  # Limit pushdown to storage
     # LIMIT pushed on top of a pushed predicate. Only a reader that counts the LIMIT

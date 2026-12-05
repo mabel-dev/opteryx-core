@@ -177,6 +177,9 @@ def local_catalog_class(root: str, disk_io: LocalDiskIO | None = None):
         open_pending_data_file_writer = OpteryxCatalog.open_pending_data_file_writer
         _initial_field_ids = OpteryxCatalog._initial_field_ids
         _schema_to_columns = OpteryxCatalog._schema_to_columns
+        # The real one: alter_columns(drop=...) with the two properties unset in the
+        # commit, over this stand-in's alter_dataset_schema and in-memory metadata.
+        drop_embedding_column = OpteryxCatalog.drop_embedding_column
 
         # CREATE TABLE ... CLONE runs the real `clone_dataset` and the name/entry
         # helpers it calls; only its metastore touches are stood in for below.
@@ -220,6 +223,77 @@ def local_catalog_class(root: str, disk_io: LocalDiskIO | None = None):
                 s for s in metadata.schemas if s["schema_id"] == metadata.current_schema_id
             ]
             return {"columns": current["columns"]}
+
+        def declare_embedding_column(
+            self, identifier, source_column, column_name, column_type, identity, author=None
+        ):
+            """The real one's metastore effect, on the dataset's own `schemas` list: a new
+            current schema with the column (purpose vector_index) appended, published with
+            the two properties by a snapshot over the same files - no data file written. Its refusals are tested in
+            opteryx-catalog; this stand-in exists so the engine half runs end to end."""
+            metadata = datasets[self._qualify(identifier)].metadata
+            (current,) = [
+                s for s in metadata.schemas if s["schema_id"] == metadata.current_schema_id
+            ]
+            column = {
+                "name": column_name,
+                "type": str(column_type),
+                "nullable": True,
+                "purpose": {"type": "vector_index", "describes": source_column},
+            }
+            if metadata.next_field_id is not None:
+                column["id"] = metadata.next_field_id
+                metadata.next_field_id += 1
+            sid = f"s{len(metadata.schemas) + 1}"
+            metadata.schemas.append({"schema_id": sid, "columns": current["columns"] + [column]})
+            metadata.current_schema_id = sid
+            # A snapshot taken before still names the schema it was written under, and a
+            # non-current schema is read from the schema documents, as on the real one.
+            collection, name = identifier.split(".")
+            for stored in metadata.schemas:
+                self._dataset_doc_ref(collection, name).collection("schemas").document(
+                    stored["schema_id"]
+                ).set(dict(stored))
+            # The real one publishes the schema with a snapshot over the same files (so a
+            # reader at the head sees the column at once) - the same dataset method here.
+            properties = {"embedding_column": source_column, "embedding_identity": identity}
+            dataset = datasets[self._qualify(identifier)]
+            if dataset.snapshot() is None:
+                metadata.properties.update(properties)
+            else:
+                dataset.commit_schema_only(sid, author, properties=properties)
+            return sid
+
+        def alter_dataset_schema(
+            self, identifier, add=None, drop=None, rename=None, retype=None, author=None
+        ):
+            """The real one's metastore effect for DROP COLUMN: a new current schema
+            without the columns, written to the schema documents as declare does."""
+            # shortcut: DROP only, the one change these tests make; add add/rename/retype
+            # when a catalog-stack test needs them.
+            if add or rename or retype:
+                raise NotImplementedError("LocalCatalog.alter_dataset_schema stands in for DROP only")
+            metadata = datasets[self._qualify(identifier)].metadata
+            (current,) = [
+                s for s in metadata.schemas if s["schema_id"] == metadata.current_schema_id
+            ]
+            sid = f"s{len(metadata.schemas) + 1}"
+            columns = [c for c in current["columns"] if c["name"] not in drop]
+            metadata.schemas.append({"schema_id": sid, "columns": columns})
+            metadata.current_schema_id = sid
+            collection, name = identifier.split(".")
+            for stored in metadata.schemas:
+                self._dataset_doc_ref(collection, name).collection("schemas").document(
+                    stored["schema_id"]
+                ).set(dict(stored))
+            return sid
+
+        def unset_dataset_property(self, identifier, name, author=None):
+            """The real one's metastore effect: drop the key, True if it was there. Its
+            refusal (embedding keys while a vector_index column exists) is tested in
+            opteryx-catalog."""
+            properties = datasets[self._qualify(identifier)].metadata.properties
+            return properties.pop(name, None) is not None
 
         # ---- the fork registry on the upstream (FORKS_DESIGN.md S5) ------------
         def register_fork(self, upstream_identifier, fork_identifier, pinned_snapshot_id, author=None):
@@ -386,10 +460,6 @@ def local_catalog_class(root: str, disk_io: LocalDiskIO | None = None):
             documents.pop(key, None)
             location = datasets.pop(key).metadata.location
             shutil.rmtree(location, ignore_errors=True)
-
-        # No vector indexes: writes build no index files, OPTIMIZE carries none.
-        def list_vector_indexes(self, identifier):
-            return []
 
         # No triggers: a commit fires none (opteryx_catalog.trigger_firing asks).
         def list_triggers(self, identifier=None):

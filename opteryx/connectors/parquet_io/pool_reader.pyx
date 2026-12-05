@@ -4754,17 +4754,21 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
         kind, _, declared_type = expected_kinds[k].partition(":")
         if kind not in ("int", "float32", "float64", "varchar", "bool",
                         "decimal64", "decimal128", "date", "timestamp", "array", "uuid",
-                        "interval", "path"):
+                        "interval", "path", "vector_fp16"):
             return f"column '{name}' has kind '{kind}', which the native scan has no decoder for"
         path_base.push_back(string())
         if kind == "path":
             if not parse_variant_path(wanted[<size_t>k], variant_path):
                 return f"column '{name}' has kind 'path' but is not a VARIANT path"
             path_base[<size_t>k] = variant_path.base
-        if declared_type and kind not in ("int", "decimal64", "decimal128"):
+        if declared_type and kind not in ("int", "decimal64", "decimal128", "vector_fp16"):
             return f"column '{name}' has kind '{expected_kinds[k]}', which cannot carry a declared type"
         if not declared_type and (kind == "decimal64" or kind == "decimal128"):
             return f"column '{name}' has kind '{kind}' with no declared precision and scale"
+        if kind == "vector_fp16":
+            if not declared_type.isdigit() or int(declared_type) <= 0:
+                return f"column '{name}' has kind 'vector_fp16' with no declared dimension"
+            declared_type = f"vector_fp16({declared_type})"
         kinds.append(kind)
         declared_types.append(declared_type)
         declared.push_back(<string>(<str>declared_type).encode("utf-8"))
@@ -4981,6 +4985,14 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                                 csp.physical_type != s_boolean and \
                                 csp.physical_type != s_byte_array:
                             return _footer_type_rejection(path, rg_i, wanted[<size_t>k], kinds[k], csp.physical_type, csp.logical_type)
+                    elif kind == "vector_fp16":
+                        # D-7: FINITE_VECTOR(n) of FLOAT16. rugo's footer names the leaf
+                        # "vector_fp16(n)"; only the declared n is admitted (the decoder
+                        # checks the same n again against the decoded rows).
+                        if csp.physical_type != s_flba or csp.max_repetition_level < 1:
+                            return _footer_type_rejection(path, rg_i, wanted[<size_t>k], kinds[k], csp.physical_type, csp.logical_type)
+                        if csp.logical_type != declared[<size_t>k]:
+                            return _footer_declared_mismatch(path, rg_i, wanted[<size_t>k], declared_types[k], csp.physical_type, csp.logical_type)
                     elif kind == "bool":
                         # WP-11: parquet BOOLEAN → DK_BOOL dense (1 byte/row). No
                         # logical annotation.

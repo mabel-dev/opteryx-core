@@ -1211,7 +1211,7 @@ template <typename Record>
 static const FieldSpan* head_value(const Record& rec, const uint8_t* buffer, const std::string& key) {
     for (const FieldSpan& s : rec)
         if (s.key_width == key.size() && std::memcmp(buffer + s.key_start, key.data(), s.key_width) == 0)
-            return is_null(buffer, s.value_start, s.value_start + s.value_width - 1) ? nullptr : &s;
+            return is_null(buffer, s) ? nullptr : &s;
     return nullptr;
 }
 
@@ -1323,7 +1323,7 @@ void check_predicate_literals(
     const size_t limit = std::min(want, head.num_records());
     for (size_t r = 0; r < limit; ++r) {
         for (const FieldSpan& f : head[r]) {
-            if (is_null(buffer, f.value_start, f.value_start + f.value_width - 1)) continue;
+            if (is_null(buffer, f)) continue;
             for (const Predicate* p : scalars) {
                 if (p->column.size() != f.key_width ||
                     std::memcmp(p->column.data(), buffer + f.key_start, f.key_width) != 0)

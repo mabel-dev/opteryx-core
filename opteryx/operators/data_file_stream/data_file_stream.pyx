@@ -52,9 +52,33 @@ class DataFileStream:
         sorted_by=None,
         write_profile="fast",
         pending_schema=None,
-        row_origins=False,
+        embedding=None,
+        embedder=None,
+        column_order=None,
+        carry_text_column=None,
     ):
         self.connector = connector
+        # A table with an embedding column (RAG_EMBEDDING_COLUMN_DESIGN.md): `embedding`
+        # is the binder's (source, column, dimensions, identity, carry plan), and every
+        # file this stream writes says in its footer which embedder made its vectors.
+        # `embedder` (an EmbeddingFill) fills the column for each row group, which is
+        # then put in `column_order`, the relation's; None when the rows already carry
+        # their vectors (compaction). `carry_text_column`: the rows arrive WITH the
+        # column holding each row's OLD vector, and this column holding its OLD text
+        # (MERGE / UPDATE); the pairs seed the carry map, then both are replaced.
+        self.key_value_metadata = None
+        self._embedder = embedder
+        self._column_order = column_order
+        self._carry_text_column = carry_text_column
+        self._embedding_source = None
+        self._embedding_column = None
+        if embedding is not None:
+            self._embedding_source, self._embedding_column, _, identity, _ = embedding
+            self.key_value_metadata = {
+                "opteryx.embedding.source": self._embedding_source,
+                "opteryx.embedding.identity": identity,
+                "opteryx.embedding.chunking": "none",
+            }
         self.relation_name = relation_name
         # The schema the target is ABOUT to be created with, for a sink whose
         # relation does not exist yet (CTAS) - None for every write to one that
@@ -82,12 +106,6 @@ class DataFileStream:
         self._batcher = MorselBatcher(self.coalesce_rows)
         self._writer = None
         self.rows = []   # one native file row per closed file
-        # Row origins (OPTIMIZE of a relation with a vector index, §5.6): every batch
-        # carries its rows' input file and ordinal, which a native recorder per output
-        # file takes out before the batch is written. `origins` aligns with `rows`.
-        self.row_origins = row_origins
-        self._recorder = None
-        self.origins = []
 
     def push(self, morsel):
         """Buffer a morsel by REFERENCE; write whole batches as they fill.
@@ -130,13 +148,20 @@ class DataFileStream:
         self.rows = []
 
     def _write_batch(self, batch):
-        if self.row_origins:
-            if self._recorder is None:
-                from opteryx.constants.row_identity import COMPACTION_ORIGIN_FILE
-                from opteryx.constants.row_identity import COMPACTION_ORIGIN_ORDINAL
-
-                self._recorder = RowOriginRecorder(COMPACTION_ORIGIN_FILE, COMPACTION_ORIGIN_ORDINAL)
-            batch = self._recorder.take(batch)
+        if self._embedder is not None:
+            if self._carry_text_column is not None:
+                self._embedder.carry(
+                    batch._cxx_column(self._carry_text_column),
+                    batch._cxx_column(self._embedding_column),
+                )
+                batch = batch.select(
+                    [n for n in self._column_order if n != self._embedding_column]
+                )
+            batch.append_vector(
+                self._embedding_column,
+                self._embedder.fill(batch._cxx_column(self._embedding_source)),
+            )
+            batch = batch.select(self._column_order)
         if self._writer is None:
             # Only sent once a writer has reported one: a connector written
             # before the parameter existed never sees it.
@@ -144,6 +169,8 @@ class DataFileStream:
                 {} if self.pending_location is None
                 else {"pending_location": self.pending_location}
             )
+            if self.key_value_metadata is not None:
+                located["key_value_metadata"] = self.key_value_metadata
             self._writer = self.connector.open_data_file_writer(
                 self.relation_name,
                 sorted_by=self.sorted_by,
@@ -163,6 +190,3 @@ class DataFileStream:
             return
         writer, self._writer = self._writer, None
         self.rows.append(writer.close())
-        if self.row_origins:
-            self.origins.append(self._recorder)
-            self._recorder = None

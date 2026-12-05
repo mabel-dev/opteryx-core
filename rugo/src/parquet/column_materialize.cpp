@@ -16,6 +16,7 @@
 #include "core/alloc.h"
 #include "core/string_slot.h"
 #include "ops/float_ops.h"   // draken::ops::fp_canon
+#include "vector_fp16_levels.hpp"
 
 namespace rugo::_parquet {
 
@@ -759,6 +760,18 @@ MaterializedColumn materialize_bool(const DecodedColumn& col, int32_t num_rows) 
     if (has_nulls && (n & 7u) != 0u && bm > 0u)
         validity[bm - 1u] &= (uint8_t)((1u << (n & 7u)) - 1u);
     return finish(DRAKEN_BOOL, n, data_owner, validity_owner, has_nulls);
+}
+
+MaterializedColumn materialize_vector_fp16(const DecodedColumn& col) {
+    const uint32_t dimension = vector_fp16_dimension(col);
+    const uint32_t n = vector_fp16_rows(col);
+    DrakenPtr<uint16_t> data = draken_alloc<uint16_t>(n > 0u ? (size_t)n * dimension : 1u);
+    DrakenPtr<uint8_t> validity = alloc_validity(n);
+    const bool has_nulls = fill_vector_fp16(col, dimension, n, reinterpret_cast<uint8_t*>(data.get()),
+                                            validity.get());
+    MaterializedColumn mc = finish(DRAKEN_VECTOR_FP16, n, data, validity, has_nulls);
+    mc.dimension = dimension;
+    return mc;
 }
 
 bool logical_is_string(const std::string& lt) {

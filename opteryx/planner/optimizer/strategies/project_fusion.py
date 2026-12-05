@@ -13,7 +13,7 @@ Order:
     After:  ProjectionPushdown (requires projection-pushed: it sees already-pruned
             column lists), RedundantOperations (Subquery boundaries between two
             Projects are gone, so the pair is adjacent), OperatorFusion.
-    Before: GroupJoin, VectorSearch, TopNScanPushdown, AggregateScanPushdown,
+    Before: GroupJoin, TopNScanPushdown, AggregateScanPushdown,
             DistinctScanPushdown, WindowTopKFusion (all declare requires
             project-fused: each needs the boundary nodes gone so the pair it reads
             is adjacent, or the operator reads DIRECTLY from the Scan).

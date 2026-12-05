@@ -949,6 +949,7 @@ cdef extern from "parquet/column_materialize.hpp" namespace "rugo::_parquet":
     MaterializedColumn materialize_float(parquet_reader.DecodedColumn& col, int32_t num_rows, bint from_float32) except +
     MaterializedColumn materialize_string(parquet_reader.DecodedColumn& col, int32_t num_rows, bint is_text) except +
     MaterializedColumn materialize_bool(parquet_reader.DecodedColumn& col, int32_t num_rows) except +
+    MaterializedColumn materialize_vector_fp16(parquet_reader.DecodedColumn& col) except +
 
 
 cdef extern from "parquet/_parquet_column_wrap.hpp" namespace "rugo::_parquet":
@@ -1464,6 +1465,11 @@ cdef list _array_leaf_values(parquet_reader.DecodedColumn& col, bint leaf_is_tex
 
 cdef Vector _make_array_vector(
         parquet_reader.DecodedColumn& decoded_col):
+    cdef MaterializedColumn mc
+    # FINITE_VECTOR(n) of FLOAT16 -> VECTOR_FP16 (ruling D-7), built natively.
+    if decoded_col.logical_type.rfind(b"vector_fp16(", 0) == 0:
+        mc = materialize_vector_fp16(decoded_col)
+        return Vector(_rugo_steal(wrap_parquet_column(mc)))
     cdef int32_t D = decoded_col.max_rep_level
     cdef int32_t max_def = decoded_col.max_def_level
     cdef Py_ssize_t n_levels = decoded_col.def_levels.size()

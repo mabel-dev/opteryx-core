@@ -5,8 +5,7 @@ Usage:
 
 Only `fp16/` (plus USearch's LICENSE and README) is vendored: draken's fp16 <-> fp32
 conversions (draken/core/fp16.h) use it. USearch's own index headers and SimSIMD are NOT
-vendored — the vector index is IVF-flat in draken/ops/ann (D-5, 2026-10-02), which needs
-neither.
+vendored.
 """
 
 from __future__ import annotations

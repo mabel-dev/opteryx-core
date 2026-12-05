@@ -79,7 +79,6 @@ from opteryx.compiled.structures.plan_steps import CompactionCommitStep
 from opteryx.compiled.structures.plan_steps import CreateCollectionStep
 from opteryx.compiled.structures.plan_steps import CreateRelationStep
 from opteryx.compiled.structures.plan_steps import CreateTagStep
-from opteryx.compiled.structures.plan_steps import VectorIndexDdlStep
 from opteryx.compiled.structures.plan_steps import CreateTaskStep
 from opteryx.compiled.structures.plan_steps import CreateTriggerStep
 from opteryx.compiled.structures.plan_steps import CreatePropertyGraphStep
@@ -93,6 +92,9 @@ from opteryx.compiled.structures.plan_steps import DropRelationshipStep
 from opteryx.compiled.structures.plan_steps import DropSecretStep
 from opteryx.compiled.structures.plan_steps import DropTagStep
 from opteryx.compiled.structures.plan_steps import SetPropertyStep
+from opteryx.compiled.structures.plan_steps import CreateEmbeddingIndexStep
+from opteryx.compiled.structures.plan_steps import DropEmbeddingIndexStep
+from opteryx.compiled.structures.plan_steps import UnsetPropertyStep
 from opteryx.compiled.structures.plan_steps import DropTaskStep
 from opteryx.compiled.structures.plan_steps import DropTriggerStep
 from opteryx.compiled.structures.plan_steps import DropPropertyGraphStep
@@ -230,9 +232,11 @@ class LogicalPlanStepType(int, Enum):
     CloneCollection = auto()  # CREATE COLLECTION <target> CLONE <source>
     ResyncRelation = auto()  # ALTER TABLE <fork> RESYNC [FORCE]
     DetachRelation = auto()  # ALTER TABLE <fork> DETACH
-    VectorIndexDdl = auto()  # CREATE / ALTER / DROP INDEX ... (vector index)
     DropSecret = auto()  # DROP SECRET [IF EXISTS] <name> IN <workspace>
     SetProperty = auto()  # ALTER TABLE <t> SET TBLPROPERTIES ('<settable property>' = '<value>')
+    UnsetProperty = auto()  # ALTER TABLE <t> UNSET TBLPROPERTIES [IF EXISTS] ('<settable property>')
+    CreateEmbeddingIndex = auto()  # CREATE EMBEDDING INDEX <name> ON <t> (<text column>)
+    DropEmbeddingIndex = auto()  # DROP [EMBEDDING] INDEX <name> ON <t>
 
 
 # The native plan graph counts steps per kind in a fixed number of slots
@@ -4509,26 +4513,6 @@ def plan_show_variables(statement, *, plan_context, **kwargs):
         # Original case preserved, as for SHOW MANIFEST FOR above.
         table_name = ".".join(part["value"] for part in parts[2:])
         return _plan_show_history(table_name, words[0], plan_context=plan_context)
-    if words[0] == "INDEXES" and len(words) >= 3 and words[1] == "FROM":
-        # `SHOW INDEXES FROM <table>` (D-15, MySQL's spelling - sqlparser has no SHOW
-        # INDEX statement and folds every form into ShowVariable). A table's vector
-        # indexes, answered from the catalog and the head manifest (§7A); gated as
-        # SHOW CREATE TABLE is, so it rides the same Show step.
-        show_step = ShowStep()
-        show_step.object_type = "INDEXES"
-        # Original case preserved, as for SHOW MANIFEST FOR above.
-        show_step.object_name = ".".join(part["value"] for part in parts[2:])
-        plan = LogicalPlan(plan_context)
-        plan.add_node(show_step)
-        return plan
-    if words[0] in ("INDEX", "INDEXES", "KEYS"):
-        # One spelling only (canonical spellings, §7A): `SHOW INDEX FROM t`,
-        # `SHOW INDEXES ON t`, `SHOW KEYS FROM t` and a bare `SHOW INDEXES` all
-        # name it.
-        raise UnsupportedSyntaxError(
-            f"Opteryx does not support 'SHOW {' '.join(words[:2])}'; a table's indexes "
-            "are listed by `SHOW INDEXES FROM <table>`."
-        )
     if words[0] == "TRIGGERS":
         if len(words) < 3 or words[1] != "FOR":
             # Bare SHOW TRIGGERS cannot be answered: triggers live in a
@@ -4546,7 +4530,7 @@ def plan_show_variables(statement, *, plan_context, **kwargs):
     raise UnsupportedSyntaxError(
         f"Opteryx does not support 'SHOW {' '.join(words)}'; "
         "supported forms are `SHOW VARIABLES`, `SHOW USER`, `SHOW GRANTS`, "
-        "`SHOW TRIGGERS FOR <table>`, `SHOW INDEXES FROM <table>`, `SHOW MANIFEST FOR <table>`, "
+        "`SHOW TRIGGERS FOR <table>`, `SHOW MANIFEST FOR <table>`, "
         "`SHOW SNAPSHOTS FOR <table>`, `SHOW ALL SNAPSHOTS FOR <table>`, "
         "`SHOW LINEAGE FOR <table>`, and `SHOW SOURCES FOR <table>`."
     )
@@ -5390,9 +5374,26 @@ _TAG_ACTION_KEY = "__opteryx.tag.action"
 _TAG_NAME_KEY = "__opteryx.tag.name"
 _TAG_VERSION_KEY = "__opteryx.tag.version"
 _ROLLBACK_VERSION_KEY = "__opteryx.rollback.version"
+_UNSET_PROPERTY_KEY = "__opteryx.unset.property"
+_UNSET_IF_EXISTS_KEY = "__opteryx.unset.if_exists"
+_EMBEDDING_INDEX_ACTION_KEY = "__opteryx.embedding_index.action"
+_EMBEDDING_INDEX_NAME_KEY = "__opteryx.embedding_index.name"
+_EMBEDDING_INDEX_COLUMN_KEY = "__opteryx.embedding_index.column"
 # The table properties a reader may set, each named here on purpose: a property
 # store that took any key would be one nothing reads and every typo lands in.
+# `embedding_column` / `embedding_identity` are written only by CREATE EMBEDDING INDEX.
 _SETTABLE_PROPERTIES = ("search_column",)
+
+
+def _refuse_embedding_property(name: str) -> None:
+    """The embedding index owns these two properties; naming the statement that does is
+    kinder than listing what TBLPROPERTIES does take."""
+    if name.lower() in ("embedding_column", "embedding_identity"):
+        raise UnsupportedSyntaxError(
+            f"'{name}' is set by an embedding index, not by TBLPROPERTIES. Write "
+            "`CREATE EMBEDDING INDEX <name> ON <table> (<text column>)`, or "
+            "`DROP EMBEDDING INDEX <name> ON <table>` to remove it."
+        )
 
 
 def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool, *, plan_context):
@@ -5442,6 +5443,7 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
                 "**ALTER TABLE ... SET TBLPROPERTIES** sets one property per statement."
             )
         (name, value), = settable
+        _refuse_embedding_property(name)
         if name.lower() not in _SETTABLE_PROPERTIES:
             raise UnsupportedSyntaxError(
                 f"'{name}' is not a property **ALTER TABLE ... SET TBLPROPERTIES** supports. Settable properties: "
@@ -5459,6 +5461,33 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
         node.if_exists = if_exists
         node.property_name = name.lower()
         node.property_value = literal["SingleQuotedString"]
+        plan.add_node(node)
+        return plan
+
+    if _UNSET_PROPERTY_KEY in values:
+        name = values[_UNSET_PROPERTY_KEY]
+        _refuse_embedding_property(name)
+        if name.lower() not in _SETTABLE_PROPERTIES:
+            raise UnsupportedSyntaxError(
+                f"'{name}' is not a property **ALTER TABLE ... UNSET TBLPROPERTIES** supports. "
+                "Properties: " + ", ".join(f"'{p}'" for p in _SETTABLE_PROPERTIES) + "."
+            )
+        node = UnsetPropertyStep()
+        node.relation_name = relation_name
+        node.if_exists = if_exists
+        node.property_name = name.lower()
+        node.property_if_exists = values[_UNSET_IF_EXISTS_KEY] == "true"
+        plan.add_node(node)
+        return plan
+
+    if _EMBEDDING_INDEX_ACTION_KEY in values:
+        if values[_EMBEDDING_INDEX_ACTION_KEY] == "create":
+            node = CreateEmbeddingIndexStep()
+            node.column_name = values[_EMBEDDING_INDEX_COLUMN_KEY]
+        else:
+            node = DropEmbeddingIndexStep()
+        node.relation_name = relation_name
+        node.index_name = values[_EMBEDDING_INDEX_NAME_KEY]
         plan.add_node(node)
         return plan
 
@@ -5781,24 +5810,6 @@ def plan_drop(statement, *, plan_context, **kwargs):
         drop_view_node.if_exists = drop_statement.get("if_exists", False)
 
         plan.add_node(drop_view_node)
-        return plan
-
-    elif object_type == "Index":
-        # DROP INDEX <name> ON <relation> — a vector index (docs/VECTOR_INDEX_DESIGN.md).
-        # An index is a property of its relation, so the relation is required.
-        if not drop_statement.get("table"):
-            raise UnsupportedSyntaxError(
-                "**DROP INDEX** needs the relation the index belongs to: "
-                "**DROP INDEX** <name> **ON** <relation>."
-            )
-        if len(drop_statement["names"]) != 1:
-            raise UnsupportedSyntaxError("**DROP INDEX** drops one index per statement.")
-        node = VectorIndexDdlStep()
-        node.operation = "drop"
-        node.index_name = _single_identifier(drop_statement["names"][0], "**DROP INDEX**")
-        node.relation_name = ".".join(_identifier_parts(drop_statement["table"]))
-        node.if_exists = bool(drop_statement.get("if_exists", False))
-        plan.add_node(node)
         return plan
 
     elif object_type == "Table":
@@ -6717,32 +6728,18 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
 
     target = _writable_target(relation_name, "OPTIMIZE", kwargs.get("telemetry"))
 
-    # A relation with a vector index compacts with ROW ORIGINS: compaction never embeds
-    # (D-14), so an indexed output's index is carried from its inputs' vectors, and that
-    # needs every written row's input file and ordinal (§5.6). Asked for here, in SQL, so
-    # the binder binds the row identity the way it binds MERGE's - never an optimizer
-    # adding columns to a bound scan. Whether a given pass carries is the sink's to learn
-    # from the files it retires; a relation with no index pays nothing.
-    row_origins = target.supports_vector_indexes and bool(target.list_vector_indexes(relation_name))
-    projection = [{"Wildcard": {}}]
-    if row_origins:
-        from opteryx.constants.row_identity import COMPACTION_ORIGIN_FILE
-        from opteryx.constants.row_identity import COMPACTION_ORIGIN_ORDINAL
-        from opteryx.constants.row_identity import ROW_IDENTITY_FILE
-        from opteryx.constants.row_identity import ROW_IDENTITY_ORDINAL
-        from opteryx.planner.logical_planner.merge_desugar import _aliased
-        from opteryx.planner.logical_planner.merge_desugar import _identifier
+    # A table's embedding column is invisible to `*`, and compaction must carry it: so a
+    # table that has one names every column, in schema order (RAG design §5.2).
+    from opteryx.types.schema import is_vector_index
 
-        # Every column by name (a wildcard cannot sit beside other columns), then the
-        # origins. Still every column: compaction rewrites whole rows.
+    _columns = target.relation_schema(relation_name).columns
+    if any(is_vector_index(c) for c in _columns):
         projection = [
-            _aliased(_identifier(column), column)
-            for column in target.relation_column_names(relation_name)
+            {"UnnamedExpr": {"Identifier": {"value": c.name}}}
+            for c in _columns
         ]
-        projection += [
-            _aliased(_identifier(ROW_IDENTITY_FILE), COMPACTION_ORIGIN_FILE),
-            _aliased(_identifier(ROW_IDENTITY_ORDINAL), COMPACTION_ORIGIN_ORDINAL),
-        ]
+    else:
+        projection = [{"Wildcard": {}}]
     query = _select_over(projection, table_factor, None, None)
 
     # ORDER BY the relation's clustering columns, when it has any. Emitted here,
@@ -6772,17 +6769,9 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
         }
 
     plan = plan_query(query, plan_context=plan_context)
-    if row_origins:
-        from opteryx.planner.logical_planner.merge_desugar import _stamp_target_scan
-        from opteryx.planner.logical_planner.merge_desugar import _target_alias
-
-        _stamp_target_scan(
-            plan, relation_name, _target_alias(table_factor, relation_name), "OPTIMIZE TABLE"
-        )
 
     sink = CompactionCommitStep()
     sink.relation_name = relation_name
-    sink.row_origins = row_origins
     sink.final = bool(optimize_stmt.get("include_final"))
     return _attach_sink(plan, sink)
 
@@ -7811,118 +7800,6 @@ def plan_call(statement, *, plan_context, **kwargs) -> LogicalPlan:
     return plan
 
 
-# --- vector index DDL (docs/VECTOR_INDEX_DESIGN.md §7) ------------------------------
-
-_INDEX_GRAMMAR = (
-    "**CREATE INDEX** [**IF NOT EXISTS**] <name> **ON** <relation> **USING IVF** (<text column>) "
-    "[**WITH** (<option> = <value>, ...)]"
-)
-
-
-def _identifier_parts(name_parts) -> list:
-    return [part["Identifier"]["value"] for part in name_parts]
-
-
-def _single_identifier(name_parts, statement: str) -> str:
-    parts = _identifier_parts(name_parts)
-    if len(parts) != 1:
-        raise UnsupportedSyntaxError(
-            f"{statement}: an index name is a single identifier - the relation it belongs to "
-            "is named with **ON**."
-        )
-    return parts[0]
-
-
-def _index_option_value(value):
-    """An option's value as written: a string, an integer, or a bare word."""
-    if "Value" in value:
-        literal = value["Value"]["value"]
-        if "SingleQuotedString" in literal:
-            return literal["SingleQuotedString"]
-        if "Number" in literal:
-            text = literal["Number"][0]
-            if not text.isdigit():
-                raise UnsupportedSyntaxError(f"Index option values are whole numbers or strings, not `{text}`.")
-            return int(text)
-    if "Identifier" in value:
-        return value["Identifier"]["value"]
-    raise UnsupportedSyntaxError("Index option values are whole numbers or strings.")
-
-
-def plan_create_index(statement, *, plan_context, **kwargs) -> LogicalPlan:
-    """CREATE INDEX <name> ON <relation> USING IVF (<column>) [WITH (...)] - a vector index.
-
-    The only index this engine has is a vector index over a text column. Everything a
-    general CREATE INDEX can say that this one cannot honour is refused, never ignored."""
-    ast = statement["CreateIndex"]
-    for flag, words in (("unique", "UNIQUE"), ("concurrently", "CONCURRENTLY"), ("async", "ASYNC")):
-        if ast.get(flag):
-            raise UnsupportedSyntaxError(f"**CREATE INDEX** does not support `{words}`. Expected: {_INDEX_GRAMMAR}")
-    if ast.get("predicate") is not None:
-        raise UnsupportedSyntaxError(f"A vector index covers the whole relation; partial indexes (**WHERE**) are not supported. Expected: {_INDEX_GRAMMAR}")
-    if ast.get("include") or ast.get("index_options") or ast.get("alter_options") or ast.get("nulls_distinct") is not None:
-        raise UnsupportedSyntaxError(f"**CREATE INDEX** options other than **WITH** (...) are not supported. Expected: {_INDEX_GRAMMAR}")
-    if not ast.get("name"):
-        raise UnsupportedSyntaxError(f"**CREATE INDEX** needs a name. Expected: {_INDEX_GRAMMAR}")
-    using = ast.get("using")
-    method = None
-    if isinstance(using, dict) and "Custom" in using:
-        method = using["Custom"]["value"].lower()
-    if method != "ivf":
-        raise UnsupportedSyntaxError(
-            f"The only index method is **IVF** (a vector index over a text column). Expected: {_INDEX_GRAMMAR}"
-        )
-    columns = ast.get("columns") or []
-    if len(columns) != 1 or "Identifier" not in columns[0]["column"]["expr"]:
-        raise UnsupportedSyntaxError(f"A vector index covers exactly one text column, named directly. Expected: {_INDEX_GRAMMAR}")
-    options = {}
-    for option in ast.get("with") or []:
-        binary = option.get("BinaryOp") if isinstance(option, dict) else None
-        if not binary or binary.get("op") != "Eq" or "Identifier" not in binary["left"]:
-            raise UnsupportedSyntaxError(f"**WITH** takes <option> = <value> pairs. Expected: {_INDEX_GRAMMAR}")
-        key = binary["left"]["Identifier"]["value"].lower()
-        if key in options:
-            raise UnsupportedSyntaxError(f"Index option `{key}` is given twice.")
-        options[key] = _index_option_value(binary["right"])
-
-    node = VectorIndexDdlStep()
-    node.operation = "create"
-    node.index_name = _single_identifier(ast["name"], "**CREATE INDEX**")
-    node.relation_name = ".".join(_identifier_parts(ast["table_name"]))
-    node.column_name = columns[0]["column"]["expr"]["Identifier"]["value"]
-    node.index_options = options
-    node.if_exists = bool(ast.get("if_not_exists", False))
-    plan = LogicalPlan(plan_context)
-    plan.add_node(node)
-    return plan
-
-
-def plan_alter_index_build(statement, *, plan_context, **kwargs) -> LogicalPlan:
-    """ALTER INDEX <name> ON <relation> SET (BUILD = 'sync' | 'async') - aside parser."""
-    root = statement["AlterIndexBuild"]
-    node = VectorIndexDdlStep()
-    node.operation = "alter"
-    node.index_name = root["name"]["value"]
-    node.relation_name = _aside_object_name(root["relation"])
-    node.index_options = {"build": root["build"]}
-    plan = LogicalPlan(plan_context)
-    plan.add_node(node)
-    return plan
-
-
-def plan_refresh_index(statement, *, plan_context, **kwargs) -> LogicalPlan:
-    """REFRESH INDEX <name> ON <relation> - aside parser. Indexes every live data file the
-    index does not cover yet (D-16)."""
-    root = statement["RefreshIndex"]
-    node = VectorIndexDdlStep()
-    node.operation = "refresh"
-    node.index_name = root["name"]["value"]
-    node.relation_name = _aside_object_name(root["relation"])
-    plan = LogicalPlan(plan_context)
-    plan.add_node(node)
-    return plan
-
-
 _SECRET_WORKSPACE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -7969,14 +7846,6 @@ def plan_show_secrets(statement, *, plan_context, **kwargs) -> LogicalPlan:
         _dialect="opteryx",
     )
     return plan_query(parsed[0], plan_context=plan_context)
-
-
-def plan_alter_index(statement, *, plan_context, **kwargs) -> LogicalPlan:
-    """sqlparser's own ALTER INDEX is RENAME, which a vector index does not support."""
-    raise UnsupportedSyntaxError(
-        "An index cannot be renamed. The only **ALTER INDEX** is "
-        "**ALTER INDEX** <name> **ON** <relation> **SET** (**BUILD** = 'sync' | 'async')."
-    )
 
 
 QUERY_BUILDERS = {
@@ -8050,12 +7919,6 @@ QUERY_BUILDERS = {
     "RevokeAccess": plan_revoke_access,
     "ShowGrantsOn": plan_show_grants_on,
     "ShowEffectiveGrantsOn": plan_show_effective_grants_on,
-    # vector index DDL; ALTER INDEX ... SET and REFRESH INDEX are the aside parser's,
-    # RENAME is sqlparser's
-    "CreateIndex": plan_create_index,
-    "AlterIndexBuild": plan_alter_index_build,
-    "AlterIndex": plan_alter_index,
-    "RefreshIndex": plan_refresh_index,
     # LOAD SAMPLE — synthesized pre-parse; the parser has no LOAD statement.
 }
 

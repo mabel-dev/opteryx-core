@@ -121,6 +121,15 @@ class NestedField:
         return out
 
 
+# ColumnDescriptor.purpose["type"] of an embedding column (RAG_EMBEDDING_COLUMN_DESIGN.md).
+VECTOR_INDEX_PURPOSE = "vector_index"
+
+
+def is_vector_index(column) -> bool:
+    """Whether `column` (a ColumnDescriptor) is a system-filled embedding column."""
+    return column.purpose is not None and column.purpose["type"] == VECTOR_INDEX_PURPOSE
+
+
 @dataclasses.dataclass
 class ColumnDescriptor:
     """What a SOURCE says about one of its columns — and nothing the engine owns.
@@ -144,6 +153,10 @@ class ColumnDescriptor:
     # A STRUCT / MAP / LIST column's declared shape, when the source states one (a catalog table).
     # Absent for READ_* and folder datasets: the file IS the schema there.
     nested: Optional[NestedField] = dataclasses.field(default=None, compare=False)
+    # What the column is FOR, when the system owns it: {"type": "vector_index",
+    # "describes": "<source column>"} marks an embedding column the system fills from
+    # its source on every write. A vector_index column is left out of `SELECT *`.
+    purpose: Optional[Dict[str, str]] = None
 
     @property
     def category(self):
@@ -172,6 +185,7 @@ class ColumnDescriptor:
             "default": self.default,
             "description": self.description,
             "disposition": self.disposition,
+            "purpose": self.purpose,
         }
 
     @classmethod
