@@ -14,7 +14,8 @@
 // Every function returns/uses owned draken_malloc buffers (VecResult) for the VM to
 // adopt into its frame arena; a VecResult with data == nullptr is an error and
 // carries error_msg. Unsupported operand types (ARRAY, VECTOR_FP16, NULL) fail
-// loud — never a silent fallback.
+// loud — never a silent fallback. (The VM narrows ARRAY and VECTOR_FP16 columns as
+// selection views itself; they never reach draken_lz_narrow.)
 
 #include <stdint.h>
 #include "core/buffers.h"

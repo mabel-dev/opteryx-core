@@ -1096,6 +1096,63 @@
                         "excludes": []
                     }
                 ]
+            },
+            {
+                "id": "COSINE_DISTANCE_INDEX",
+                "label": "COSINE_DISTANCE(index, query)",
+                "category": "Text Similarity Functions",
+                "documentation": "Embeds both texts with the active embedding provider and returns 1 - cosine similarity.",
+                "related_functions": [
+                    "COSINE_SIMILARITY"
+                ],
+                "return_type": "FLOAT",
+                "returns": {
+                    "type": "FLOAT",
+                    "documentation": "Returns the computed result as `FLOAT`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 1000.0
+                },
+                "parameters": [
+                    {
+                        "label": "index",
+                        "type": "vector",
+                        "documentation": "Input value of type `vector`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "query",
+                        "type": "varchar",
+                        "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
             }
         ]
     },
@@ -1159,6 +1216,63 @@
                         "label": "vec",
                         "type": "varchar",
                         "documentation": "Second text input.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            },
+            {
+                "id": "COSINE_SIMILARITY_INDEX",
+                "label": "COSINE_SIMILARITY(index, query)",
+                "category": "Text Similarity Functions",
+                "documentation": "Embeds both texts with the active embedding provider and returns their cosine similarity.",
+                "related_functions": [
+                    "COSINE_DISTANCE"
+                ],
+                "return_type": "FLOAT",
+                "returns": {
+                    "type": "FLOAT",
+                    "documentation": "Returns the computed result as `FLOAT`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 1000.0
+                },
+                "parameters": [
+                    {
+                        "label": "index",
+                        "type": "vector",
+                        "documentation": "Input value of type `vector`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "query",
+                        "type": "varchar",
+                        "documentation": "String input value.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -3616,10 +3730,10 @@
         },
         "overloads": [
             {
-                "id": "_MATCH_AGAINST_2",
+                "id": "_MATCH_AGAINST_INDEX",
                 "label": "MATCH(str) AGAINST(pattern)",
                 "category": "String Functions",
-                "documentation": "True when COSINE_SIMILARITY(column, query) >= the `match_threshold` session variable (default 0.5). Matching is only as semantic as the active embedding capability: the built-in embedder is a lexical hashed projection, so by default MATCH behaves as a case-insensitive exact match rather than a meaning-based one. Install a semantic embedding capability, and/or tune `match_threshold`, to change that. Empty or stopword-only text embeds to a zero vector, giving an undefined (NaN) similarity, which never matches.",
+                "documentation": "True when the cosine similarity of the column's stored embeddings and the query's >= the `match_threshold` session variable (default 0.5). The column must have an embedding index (CREATE EMBEDDING INDEX); its vectors are read, and only the query is embedded, by the installed embedder, which must be the one the index was built with. A row with no vector (NULL or empty text) never matches.",
                 "related_functions": [
                     "LENGTH",
                     "UPPER",
@@ -3641,13 +3755,13 @@
                 "execution": {
                     "kernel_id": "default",
                     "engine": "draken",
-                    "cost_us_per_million": 1500000.0
+                    "cost_us_per_million": 1000.0
                 },
                 "parameters": [
                     {
-                        "label": "string",
-                        "type": "varchar",
-                        "documentation": "String input value.",
+                        "label": "index",
+                        "type": "vector",
+                        "documentation": "Input value of type `vector`.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,

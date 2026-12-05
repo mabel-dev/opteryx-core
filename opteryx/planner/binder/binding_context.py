@@ -9,6 +9,7 @@ from typing import Any
 from typing import Dict
 from typing import List
 from typing import Set
+from typing import Tuple
 
 from opteryx.compiled.structures.plan_steps import steps_with
 from opteryx.managers.virtual_datasets import derived
@@ -133,6 +134,11 @@ class BindingContext:
     # since a derived relation that selected it by name holds it as an ordinary
     # column. Shared by reference with every context derived from this one.
     invisible_identities: Set[bytes] = field(default_factory=set)
+    # A text column's embedding index, by the TEXT column's identity: the index column
+    # (bound) and the scan's table reader, which names the embedder the index was built
+    # with. COSINE / MATCH over the text column bind to the index (RAG design §6.2).
+    # Added by the scan that binds one. Shared by reference like invisible_identities.
+    embedding_indexes: Dict[bytes, Tuple[Any, Any]] = field(default_factory=dict)
 
     def rebind_schema(self, old, new) -> None:
         """Replace schema `old` by `new` everywhere this bind shares it: this
@@ -235,6 +241,7 @@ class BindingContext:
             retained_columns=set(self.retained_columns),
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
+            embedding_indexes=self.embedding_indexes,
         )
 
     def open_correlated_scope(self) -> "BindingContext":
@@ -261,4 +268,5 @@ class BindingContext:
             schema_only=self.schema_only,
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
+            embedding_indexes=self.embedding_indexes,
         )

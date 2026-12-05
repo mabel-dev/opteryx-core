@@ -2379,6 +2379,12 @@ class LocalStoreTable(BaseTable):
         self.__type__ = "LOCAL_STORE"
         self.schema = None
         self.manifest = None
+        # The descriptor's table properties, read with the schema (get_dataset_metadata).
+        self._properties = None
+
+    def embedding_identity(self) -> str:
+        """The `embedding_identity` table property, read with the schema."""
+        return self._properties["embedding_identity"]
 
     def _relation_dir(self) -> str:
         parts = self.dataset.split(".")
@@ -2413,6 +2419,7 @@ class LocalStoreTable(BaseTable):
             descriptor_dict = json.load(f)
         descriptor = DatasetDescriptor.from_dict(descriptor_dict)
         self.schema = descriptor.schema
+        self._properties = descriptor.properties
 
         native = None
         if descriptor.current_snapshot is not None:

@@ -321,7 +321,7 @@ struct cosine_text_ctx {
 struct cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn);
 
 /**
- * Context for draken__match_against_2 (SQL `MATCH (col) AGAINST (str)`).
+ * Context for draken__match_against_index (SQL `MATCH (col) AGAINST (str)`).
  *
  * MATCH is defined as `cosine_similarity(col, str) >= threshold`, so the first two fields
  * are cosine_text_ctx's and carry the same meaning — the kernel builds a cosine_text_ctx

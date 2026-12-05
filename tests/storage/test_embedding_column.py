@@ -326,6 +326,20 @@ def test_show_create_emits_the_index_not_the_column(tmp_path, embedder):
     assert index == "CREATE EMBEDDING INDEX body_embedding ON ws.docs (body);"
 
 
+def test_show_create_materialized_view_emits_its_index(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "CREATE MATERIALIZED VIEW ws.mv AS SELECT id, body FROM ws.docs")
+    _run(session, "CREATE EMBEDDING INDEX body_embedding ON ws.mv (body)")
+    [statement] = (
+        _run(session, "SHOW CREATE MATERIALIZED VIEW ws.mv").column(b"create_statement").to_pylist()
+    )
+    view, index = statement.split(";\n\n")
+    assert view.startswith("CREATE MATERIALIZED VIEW ws.mv AS")
+    assert "body_embedding" not in view
+    assert index == "CREATE EMBEDDING INDEX body_embedding ON ws.mv (body);"
+
+
 # ── MERGE / UPDATE / DELETE ─────────────────────────────────────────────────
 # The local store has no `merge_commit` (MERGE commits through the catalog, whose
 # connector cannot declare an embedding column yet - see the hand-over note). So these

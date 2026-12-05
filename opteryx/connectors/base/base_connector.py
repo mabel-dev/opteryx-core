@@ -245,6 +245,9 @@ class BaseTable:
         self.schema: RelationDescriptor = None
         self.telemetry = telemetry
         self.pushed_predicates: list = []
+        # Embedding index columns this query SEARCHES (COSINE / MATCH bound to them):
+        # a file without one is then an error, not NULL (RAG design §6.3). Set by the binder.
+        self.searched_embedding_indexes: set = set()
 
     def get_dataset_schema(self) -> RelationDescriptor:  # pragma: no cover
         """
@@ -274,6 +277,15 @@ class BaseTable:
             A RelationDescriptor describing the relation's declared schema.
         """
         return self.get_dataset_schema()
+
+    def embedding_identity(self) -> str:
+        """The embedder that made this table's embedding index (its `embedding_identity`
+        table property).
+
+        Asked only of a table whose schema holds an embedding index column, so a reader
+        that can carry one must override this; any other reader reaching here is a bug.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot carry an embedding index.")
 
     def get_dataset_metadata(self) -> Tuple[RelationDescriptor, Optional[Any]]:
         """

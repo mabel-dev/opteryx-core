@@ -1,24 +1,22 @@
-"""Tests for `MATCH (column) AGAINST (string)`.
+"""Tests for `MATCH (column) AGAINST (string)` and COSINE over an embedding index.
 
-MATCH was declared in the catalog but never implemented — the callable raised
-NotImplementedError and the native engine refused the predicate outright. It is now
-`draken__match_against_2` (draken/ops/kernels/function_vector_distance.cpp), defined as::
+MATCH searches a column's embedding index (RAG design D-10): the binder puts the index
+column in place of the text column, and `draken__match_against_index`
+(draken/ops/kernels/function_vector_distance.cpp) reads the stored vectors and embeds only
+the query::
 
     COSINE_SIMILARITY(column, string) >= @@match_threshold
 
-The kernel runs the text-cosine body itself rather than scoring independently, so MATCH
-and COSINE_SIMILARITY cannot drift apart. `test_match_agrees_with_cosine_similarity`
-pins that: the same split-brain already happened once, when the text cosine overload had
-its own embedder and answered COSINE_SIMILARITY('dog','puppy') as 0.0 lexically while
-COSINE_SIMILARITY(EMBED('dog'),EMBED('puppy')) answered 0.80 under MiniLM.
+COSINE_SIMILARITY / COSINE_DISTANCE over an indexed column read the index the same way, so
+MATCH and COSINE_SIMILARITY run the same cosine body and cannot drift apart
+(`test_match_agrees_with_cosine_similarity`). A column without an index is refused by MATCH;
+COSINE over it still embeds both texts.
 
-The threshold is a session variable, not a constant, because a similarity score is only
-meaningful against the ACTIVE embedder. Under the core (lexical, static-hash) EMBED the
-scores are bimodal — measured against 'Earth' over $planets: Earth 1.0, Mars 0.043, the
-rest <= 0.018 and some negative — so at the 0.5 default MATCH is a case-insensitive exact
-match. Under a semantic capability the same 0.5 is a real similarity cut. These tests run
-on the core embedder and therefore assert the lexical behaviour, which is the honest
-description of what a default build does.
+The tables are on the local store with a test embedding capability: the core static-hash
+kernel under a non-core identity (an index cannot pin the core identity). Its scores are
+lexical and bimodal - against 'Earth' over the planets: Earth 1.0, Mars 0.043, the rest
+<= 0.018 - so at the 0.5 default MATCH is a case-insensitive exact match. What is under
+test is the plumbing and the relationship to the threshold, not the vectors' meaning.
 """
 
 import os
@@ -29,68 +27,118 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
 import opteryx
+from draken.ops.kernels._kernel_registry import lookup_kernel
+from opteryx.connectors import register_workspace
+from opteryx.connectors.local_store_connector import LocalStoreConnector
+from opteryx.exceptions import DatasetReadError
+from opteryx.exceptions import IncompatibleTypesError
+from opteryx.exceptions import MissingDependencyError
 from opteryx.exceptions import UnsupportedSyntaxError
+from opteryx.types.vectors.embedding_capability import CORE_EMBEDDING_IDENTITY
+from opteryx.types.vectors.embedding_capability import register_embedding_capability
+
+_TEST_IDENTITY = "test-hash:256"
+_OWNER_POLICY = [{"pattern": "*", "role": "owner"}]
+
+
+def _install(identity):
+    register_embedding_capability(
+        "test" if identity == _TEST_IDENTITY else "static-hash",
+        256,
+        lookup_kernel("draken_embed")[0],
+        identity,
+    )
+
+
+@pytest.fixture(scope="module")
+def store(tmp_path_factory):
+    """Local-store tables with an embedding index on `name`."""
+    root = tmp_path_factory.mktemp("match")
+    _install(_TEST_IDENTITY)
+    register_workspace("ws", LocalStoreConnector, store_root=str(root))
+    session = _session()
+    for sql in (
+        # Data first, index after: its file holds no vectors (the §6.3 error case).
+        "CREATE TABLE ws.planets AS SELECT id, name FROM $planets",
+        "CREATE EMBEDDING INDEX name_embedding ON ws.planets (name)",
+        # Index first, data after: every file carries vectors.
+        "CREATE TABLE ws.planets_v (id BIGINT, name VARCHAR)",
+        "CREATE EMBEDDING INDEX name_embedding ON ws.planets_v (name)",
+        "INSERT INTO ws.planets_v (id, name) SELECT id, name FROM $planets",
+        "CREATE TABLE ws.astronauts_v (name VARCHAR)",
+        "CREATE EMBEDDING INDEX name_embedding ON ws.astronauts_v (name)",
+        "INSERT INTO ws.astronauts_v (name) SELECT name FROM testdata.astronauts",
+    ):
+        for _ in session.execute_to_morsels(sql):
+            pass
+    yield root
+    _install(CORE_EMBEDDING_IDENTITY)
+
+
+def _session():
+    return opteryx.session(user="alice", access_policies=_OWNER_POLICY)
 
 
 def _rows(sql):
-    session = opteryx.session()
     out = []
-    for morsel in session.execute_to_morsels(sql):
+    for morsel in _session().execute_to_morsels(sql):
         for row in morsel:
             out.append(tuple(row))
     return out
 
 
-def test_match_runs_over_a_column():
-    """The headline case: MATCH is a working filter over a real column."""
-    rows = _rows("SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Earth')")
+def _threshold():
+    """The live default threshold: MATCH is defined RELATIVE to it, so never hardcode it."""
+    from opteryx.variables import SystemVariables
+
+    return SystemVariables["match_threshold"]
+
+
+def test_match_runs_over_an_indexed_column(store):
+    rows = _rows("SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Earth')")
     assert [r[0] for r in rows] == ["Earth"], rows
 
 
-def test_match_is_case_insensitive_under_the_lexical_embedder():
-    """The tokenizer lowercases, so 'earth' and 'Earth' embed identically (score 1.0)."""
-    rows = _rows("SELECT name FROM $planets WHERE MATCH (name) AGAINST ('earth')")
+def test_match_is_case_insensitive_under_the_lexical_embedder(store):
+    rows = _rows("SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('earth')")
     assert [r[0] for r in rows] == ["Earth"], rows
 
 
-def test_match_returns_no_rows_when_nothing_clears_the_threshold():
-    rows = _rows("SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Vulcan')")
-    assert rows == []
+@pytest.mark.parametrize(
+    "where",
+    [
+        "id <> 3 AND MATCH (name) AGAINST ('Earth')",
+        "MATCH (name) AGAINST ('Earth') AND id <> 3",
+        "id = 3 OR MATCH (name) AGAINST ('Earth')",
+    ],
+)
+def test_match_beside_another_predicate_reads_the_index_for_the_rows_it_guards(store, where):
+    """AND/OR evaluate MATCH lazily, on a narrowed view of the index column."""
+    rows = _rows(f"SET match_threshold = 0.04; SELECT name FROM ws.planets_v WHERE {where}")
+    expected = {"Mars"} if "<>" in where else {"Earth", "Mars"}
+    assert set(r[0] for r in rows) == expected, rows
 
 
-def test_match_is_a_boolean_expression_not_only_a_predicate():
-    """The catalog declares BOOLEAN; it must be selectable, not just filterable."""
-    rows = _rows("SELECT name, MATCH (name) AGAINST ('Earth') AS m FROM $planets")
+def test_match_returns_no_rows_when_nothing_clears_the_threshold(store):
+    assert _rows("SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Vulcan')") == []
+
+
+def test_match_is_a_boolean_expression_not_only_a_predicate(store):
+    rows = _rows("SELECT name, MATCH (name) AGAINST ('Earth') AS m FROM ws.planets_v")
     matched = {name: m for name, m in rows}
     assert matched["Earth"] is True
     assert matched["Mars"] is False
     assert len(matched) == 9
 
 
-def _threshold():
-    """The live default threshold — never hardcode it in an agreement assertion.
-
-    MATCH is defined RELATIVE to this value, so a test that hardcodes 0.5 is asserting
-    the default rather than the relationship, and silently stops testing the relationship
-    the moment the default moves.
-    """
-    from opteryx.variables import SystemVariables
-
-    return SystemVariables["match_threshold"]
-
-
-def test_match_agrees_with_cosine_similarity():
-    """MATCH must BE `COSINE_SIMILARITY >= threshold` — the split-brain guard.
-
-    Compares row-for-row against the function it is defined in terms of, rather than
-    against hardcoded scores, so this keeps holding if the embedder is ever replaced.
-    """
+def test_match_agrees_with_cosine_similarity(store):
+    """MATCH must BE `COSINE_SIMILARITY >= threshold`, both over the index."""
     threshold = _threshold()
     rows = _rows(
         """
-        SELECT MATCH (name) AGAINST ('Earth')          AS matched,
-               COSINE_SIMILARITY(name, 'Earth')        AS score
-          FROM $planets
+        SELECT MATCH (name) AGAINST ('Earth')   AS matched,
+               COSINE_SIMILARITY(name, 'Earth') AS score
+          FROM ws.planets_v
         """
     )
     assert len(rows) == 9
@@ -98,68 +146,66 @@ def test_match_agrees_with_cosine_similarity():
         assert matched == (score >= threshold), (matched, score, threshold)
 
 
-def test_match_honours_the_match_threshold_variable():
-    """The threshold is tunable, and tuning it must actually change the answer."""
+def test_cosine_over_the_index_matches_cosine_over_the_text(store):
+    """Reading the stored vectors answers what embedding the text at query time would."""
+    indexed = dict(_rows("SELECT name, COSINE_SIMILARITY(name, 'Earth') FROM ws.planets_v"))
+    text = dict(_rows("SELECT name, COSINE_SIMILARITY(name, 'Earth') FROM $planets"))
+    assert indexed.keys() == text.keys()
+    for name, score in text.items():
+        assert indexed[name] == pytest.approx(score, abs=1e-3), name
+
+
+def test_cosine_distance_ranks_over_the_index(store):
+    rows = _rows(
+        "SELECT name FROM ws.planets_v ORDER BY COSINE_DISTANCE(name, 'Earth') ASC LIMIT 1"
+    )
+    assert rows == [("Earth",)], rows
+
+
+def test_match_honours_the_match_threshold_variable(store):
     high = _rows(
         "SET match_threshold = 0.9;"
-        "SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Earth')"
+        "SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Earth')"
     )
     assert [r[0] for r in high] == ["Earth"]
-
-    # Below Mars' 0.043 lexical score against 'Earth', so Mars joins the result. This is
-    # the point: nothing about MATCH is a fixed constant.
+    # Below Mars' 0.043 lexical score against 'Earth', so Mars joins the result.
     low = _rows(
         "SET match_threshold = 0.04;"
-        "SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Earth')"
+        "SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Earth')"
     )
     assert set(r[0] for r in low) == {"Earth", "Mars"}, low
 
 
 def test_match_threshold_defaults():
-    """A session that never SETs it gets the configured default.
-
-    Read through the variables container rather than `SELECT @@match_threshold`: the
-    morsel shim builds a namedtuple from column names, and `@@match_threshold` is not a
-    valid Python identifier, so selecting a system variable raises regardless of MATCH.
-    """
     from opteryx.variables import SystemVariables
 
     assert SystemVariables["match_threshold"] == 0.5
 
 
 def test_match_threshold_rejects_a_non_float():
-    """The variable is FLOAT64; an INTEGER is refused rather than silently coerced."""
     with pytest.raises(Exception):
         _rows("SET match_threshold = 1; SELECT 1")
 
 
-def test_zero_magnitude_operand_does_not_match():
-    """Stopword-only/empty text embeds to a zero vector -> NaN similarity.
-
-    `NaN >= threshold` is false, so the row does not match. Intended: an undefined
-    direction is not a match. (Asserted through MATCH rather than by reading the NaN,
-    because 'does not match' is the contract.)
-    """
-    rows = _rows("SELECT name FROM $planets WHERE MATCH (name) AGAINST ('')")
-    assert rows == []
+def test_zero_magnitude_query_does_not_match(store):
+    """Empty text embeds to a zero vector -> NaN similarity, which never matches."""
+    assert _rows("SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('')") == []
 
 
-def test_match_over_a_larger_string_column():
-    """Not just $planets — 357 rows of multi-word values, off the virtual-dataset path."""
+def test_match_over_a_larger_string_column(store):
     rows = _rows(
-        "SELECT name FROM testdata.astronauts WHERE MATCH (name) AGAINST ('Neil A. Armstrong')"
+        "SELECT name FROM ws.astronauts_v WHERE MATCH (name) AGAINST ('Neil A. Armstrong')"
     )
     assert [r[0] for r in rows] == ["Neil A. Armstrong"], rows
 
 
-def test_match_agrees_with_cosine_similarity_over_a_real_column():
-    """The split-brain guard again, over 357 rows rather than 9."""
+def test_match_agrees_with_cosine_similarity_over_a_larger_column(store):
     threshold = _threshold()
     rows = _rows(
         """
-        SELECT MATCH (name) AGAINST ('Neil A. Armstrong')       AS matched,
-               COSINE_SIMILARITY(name, 'Neil A. Armstrong')     AS score
-          FROM testdata.astronauts
+        SELECT MATCH (name) AGAINST ('Neil A. Armstrong')   AS matched,
+               COSINE_SIMILARITY(name, 'Neil A. Armstrong') AS score
+          FROM ws.astronauts_v
         """
     )
     assert len(rows) == 357
@@ -168,48 +214,82 @@ def test_match_agrees_with_cosine_similarity_over_a_real_column():
         assert matched == (score >= threshold), (matched, score, threshold)
         seen_match |= matched
         seen_miss |= not matched
-    # Guard against the assertion passing vacuously (e.g. every row False): the
-    # relationship is only really exercised if both outcomes occur.
     assert seen_match and seen_miss
 
 
-def test_match_over_a_qualified_column():
-    """`p.name` used to bind the qualifier `p` as the column (ColumnNotFoundError)."""
-    rows = _rows("SELECT p.name FROM $planets AS p WHERE MATCH (p.name) AGAINST ('Earth')")
+def test_match_over_a_qualified_column(store):
+    rows = _rows("SELECT p.name FROM ws.planets_v AS p WHERE MATCH (p.name) AGAINST ('Earth')")
     assert [r[0] for r in rows] == ["Earth"], rows
 
 
-def test_match_qualifier_disambiguates_a_join():
-    """Both sides have `name`; the qualifier picks which one MATCH reads."""
-    join = "SELECT p.name, q.name FROM $planets AS p INNER JOIN $planets AS q ON q.id = p.id + 1"
-    rows = _rows(f"{join} WHERE MATCH (p.name) AGAINST ('Earth')")
-    assert rows == [("Earth", "Mars")], rows
-    rows = _rows(f"{join} WHERE MATCH (q.name) AGAINST ('Earth')")
-    assert rows == [("Venus", "Earth")], rows
+def test_match_qualifier_disambiguates_a_join(store):
+    """Both sides have `name` and an index on it; the qualifier picks which one is read."""
+    join = (
+        "SELECT p.name, q.name FROM ws.planets_v AS p "
+        "INNER JOIN ws.planets_v AS q ON q.id = p.id + 1"
+    )
+    assert _rows(f"{join} WHERE MATCH (p.name) AGAINST ('Earth')") == [("Earth", "Mars")]
+    assert _rows(f"{join} WHERE MATCH (q.name) AGAINST ('Earth')") == [("Venus", "Earth")]
 
 
-def test_match_against_a_non_string_column_is_refused():
-    from opteryx.exceptions import IncompatibleTypesError
+def test_match_without_an_index_is_refused():
+    with pytest.raises(UnsupportedSyntaxError, match="CREATE EMBEDDING INDEX"):
+        _rows("SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Earth')")
 
+
+def test_match_on_an_unindexed_column_of_an_indexed_table_is_refused(store):
+    with pytest.raises(UnsupportedSyntaxError, match="embedding index on `id`"):
+        _rows("SELECT name FROM ws.planets_v WHERE MATCH (id) AGAINST ('Earth')")
+
+
+def test_cosine_over_text_without_an_index_still_embeds_both_sides():
+    rows = _rows("SELECT name FROM $planets ORDER BY COSINE_DISTANCE(name, 'Earth') LIMIT 1")
+    assert rows == [("Earth",)], rows
+
+
+def test_cosine_against_a_non_string_column_is_refused():
     with pytest.raises(IncompatibleTypesError):
-        _rows("SELECT name FROM $planets WHERE MATCH (id) AGAINST ('Earth')")
+        _rows("SELECT COSINE_SIMILARITY(id, 'Earth') FROM $planets")
+
+
+def test_another_installed_embedder_is_refused(store):
+    """The query must be embedded by the embedder that made the index."""
+    _install("other-hash:256")
+    try:
+        with pytest.raises(MissingDependencyError, match="test-hash:256"):
+            _rows("SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Earth')")
+    finally:
+        _install(_TEST_IDENTITY)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT name FROM ws.planets WHERE MATCH (name) AGAINST ('Earth')",
+        "SELECT name FROM ws.planets ORDER BY COSINE_DISTANCE(name, 'Earth') LIMIT 1",
+        "SELECT COSINE_SIMILARITY(name, 'Earth') FROM ws.planets",
+    ],
+)
+def test_a_file_written_before_the_index_is_an_error(store, sql):
+    """ws.planets got its index after its first file was written: never NULL, an error,
+    whether the search filters, ranks or projects."""
+    with pytest.raises(DatasetReadError, match="written before the embedding index"):
+        _rows(sql)
+
+
+def test_selecting_the_index_of_a_file_written_before_it_reads_null(store):
+    """Only a search is refused: naming the index column reads the file's rows as NULL."""
+    rows = _rows("SELECT name_embedding FROM ws.planets")
+    assert len(rows) == 9 and all(r[0] is None for r in rows)
 
 
 def test_multi_column_match_is_refused_not_silently_dropped():
-    """Pre-existing: only columns[0] was ever read, so `b` vanished silently.
-
-    _MATCH_AGAINST's arity is 2, so a second column cannot reach the kernel at all.
-    """
     with pytest.raises(UnsupportedSyntaxError):
         _rows("SELECT name FROM $planets WHERE MATCH (name, id) AGAINST ('Earth')")
 
 
 @pytest.mark.parametrize("modifier", ["IN BOOLEAN MODE", "IN NATURAL LANGUAGE MODE"])
 def test_search_modifiers_are_refused_not_silently_dropped(modifier):
-    """MySQL's full-text strategies have no counterpart in cosine similarity.
-
-    They used to parse and be ignored — a silently different query from the one written.
-    """
     with pytest.raises(UnsupportedSyntaxError):
         _rows(f"SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Earth' {modifier})")
 

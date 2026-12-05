@@ -1658,11 +1658,16 @@ def visit_function_dataset(
     return node, context
 
 
-def _mark_invisible(schema, described, context: BindingContext) -> None:
-    """A table's embedding (vector_index) columns are invisible: out of `*`, selectable by name."""
+def _mark_invisible(schema, described, context: BindingContext, table) -> None:
+    """A table's embedding (vector_index) columns are invisible: out of `*`, selectable by
+    name. Each is also recorded against the text column it describes, so COSINE / MATCH
+    over that column read it (RAG design §6.2); `table` names the embedder that made it."""
     for described_column in described.columns:
         if is_vector_index(described_column):
-            context.invisible_identities.add(schema.column(described_column.name).identity)
+            index_column = schema.column(described_column.name)
+            context.invisible_identities.add(index_column.identity)
+            source = schema.column(described_column.purpose["describes"])
+            context.embedding_indexes[source.identity] = (index_column, table)
 
 
 def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
@@ -1882,13 +1887,13 @@ def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
             described = node.connector.get_dataset_schema()
             node.schema = context.plan_context.columns.bind_relation(described, node.alias)
             node.manifest = None
-            _mark_invisible(node.schema, described, context)
+            _mark_invisible(node.schema, described, context, node.connector)
         else:
             # A reader with no manifest returns (schema, None) - see
             # BaseTable.get_dataset_metadata.
             described, node.manifest = node.connector.get_dataset_metadata()
             node.schema = context.plan_context.columns.bind_relation_lazily(described, node.alias)
-            _mark_invisible(node.schema, described, context)
+            _mark_invisible(node.schema, described, context, node.connector)
             if node.manifest is not None:
                 # The manifest was built over the source's DESCRIPTION; its
                 # statistics are keyed by BOUND column identity and projection

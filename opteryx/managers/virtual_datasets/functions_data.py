@@ -52,7 +52,10 @@ PLANNER_FUNCTIONS = {
         "aggregate",
         "1 when the GROUP BY column was rolled up to produce the row's subtotal, 0 when it holds a real group value.",
     ),
-    "MATCH": ("scalar", "Text matching by embedding cosine similarity, written MATCH (column) AGAINST (text)."),
+    "MATCH": (
+        "scalar",
+        "Text matching against a column's embedding index by cosine similarity, written MATCH (column) AGAINST (text).",
+    ),
 }
 
 

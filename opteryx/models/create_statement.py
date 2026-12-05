@@ -122,14 +122,22 @@ def render_create_table(
         columns = ", ".join(quote_identifier(column) for column in cluster_columns)
         statements.append(f"ALTER TABLE {name} CLUSTER BY ({columns})")
 
-    statements.extend(
+    statements.extend(_embedding_index_statements(name, schema))
+
+    return ";\n\n".join(statements) + ";"
+
+
+def _embedding_index_statements(name: str, schema) -> List[str]:
+    """A CREATE EMBEDDING INDEX per embedding index column: the system fills the column, so
+    it is never declared as one."""
+    from opteryx.types.schema import is_vector_index
+
+    return [
         f"CREATE EMBEDDING INDEX {quote_identifier(column.name)} ON {name} "
         f"({quote_identifier(column.purpose['describes'])})"
         for column in schema.columns
         if is_vector_index(column)
-    )
-
-    return ";\n\n".join(statements) + ";"
+    ]
 
 
 def render_create_view(view_name: str, statement: str) -> str:
@@ -142,17 +150,18 @@ def render_create_view(view_name: str, statement: str) -> str:
     return f"CREATE VIEW {quote_qualified_name(view_name)} AS\n{statement.strip().rstrip(';')};"
 
 
-def render_create_materialized_view(relation_name: str, statement: str) -> str:
-    """The stored defining SELECT, in the statement that defines it.
+def render_create_materialized_view(relation_name: str, statement: str, schema) -> str:
+    """The stored defining SELECT, in the statement that defines it, then its embedding indexes.
 
     Unlike a table's, this really was kept: CREATE MATERIALIZED VIEW is CTAS
     plus registration, and the registration records the defining query so a
-    refresh can re-run it.
+    refresh can re-run it. An embedding index is not part of that query, so it
+    follows as its own statement, as on a table.
     """
-    return (
-        f"CREATE MATERIALIZED VIEW {quote_qualified_name(relation_name)} AS\n"
-        f"{statement.strip().rstrip(';')};"
-    )
+    name = quote_qualified_name(relation_name)
+    statements = [f"CREATE MATERIALIZED VIEW {name} AS\n{statement.strip().rstrip(';')}"]
+    statements.extend(_embedding_index_statements(name, schema))
+    return ";\n\n".join(statements) + ";"
 
 
 def render_create_task(task_name: str, statement: str) -> str:

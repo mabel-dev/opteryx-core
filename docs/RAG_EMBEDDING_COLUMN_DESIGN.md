@@ -239,44 +239,50 @@ This needs a decision (D-4). Either:
 
 ## 6. Read path
 
-### 6.1 The prompt
+### 6.1 The prompt (D-10)
 
-OData receives `$search=…`, asks a worker's embedding endpoint for the prompt's vector, and gets
-back `{identity, vector}`. The hop stays inside GCP. If the worker cannot be reached, the request
-fails with a clear error. There is no static-hash fallback: it would rank with a different
-embedder (D-5).
+The process that plans the query embeds the literal, with the embedder installed in it. There is
+no worker endpoint and no vector literal: OData installs MiniLM in its image (the worker's
+onnxruntime + pinned `model.onnx`/`vocab.txt` stage), so `$search` stays one in-process query. A
+process whose installed embedder is not the table's `embedding_identity` fails with an error naming
+both (§6.3); there is no static-hash fallback.
 
-When OData moves to a long-lived server (a known future step, deferred for cost), the endpoint call
-becomes an in-process embed. Nothing else in this design changes.
+`$search` requires an embedding index and searches the text column the index describes;
+`search_column` is not consulted. `MATCH` on a column with no embedding index is refused.
 
 ### 6.2 The plan
 
-OData already plans `$search` as `COSINE_DISTANCE(body, '<prompt>')` (rank) and
-`MATCH (body) AGAINST ('<prompt>')` (filter). The change is in the engine's binder:
+OData plans `$search` as `COSINE_DISTANCE(body, '<prompt>')` (rank) and
+`MATCH (body) AGAINST ('<prompt>')` (filter). The change is in the engine's binder
+(`_bind_embedding_index`, `opteryx/planner/binder/binder.py`):
 
-- When the relation declares `embedding_column = body` **and** the call carries a prompt vector
-  constant, `COSINE_DISTANCE(body, <vector>)` binds to
-  `COSINE_DISTANCE(body_embedding, <vector>)`. The scan then reads the embedding column instead of
-  the text, and the existing `VECTOR_FP16` kernel scores it. The skene path already scores stored
-  `VECTOR_FP16` bit-identically to `EMBED`.
-- MATCH binds the same way, because MATCH is similarity ≥ threshold.
-- `SELECT *` leaves the embedding column out; naming it selects it. The binder already drops
-  plan-level `hidden_columns` from `*` (`opteryx/planner/binder/project`); an invisible column
-  declared on a table is new and reuses that expansion.
-
-The vector constant needs a literal form the planner accepts: a `VECTOR_FP16` constant tagged with
-its identity. Planning stays in Python; the scoring is native.
+- Binding the table records each embedding index against the identity of the column it
+  describes (`BindingContext.embedding_indexes`).
+- `MATCH`, `COSINE_SIMILARITY` and `COSINE_DISTANCE` whose first argument is an indexed column
+  bind with the index column in its place. The `*_INDEX` overloads (`vector`, `string`) take it,
+  and their kernels (`draken_cosine_similarity_index`, `draken_cosine_distance_index`,
+  `draken__match_against_index`) read the stored vectors and embed only the prompt. The scan
+  reads the index column instead of the text.
+- No vector constant: the prompt stays a string, embedded where the plan is made (D-10).
+- MATCH on a column with no index is refused and names `CREATE EMBEDDING INDEX`. COSINE over an
+  unindexed text column still embeds both sides.
+- `SELECT *` leaves the index column out; naming it selects it.
+- Anything that reads the index must sit before a projection that drops it: no projection
+  carries it. OData ranks, pages and MATCHes before `$select` projects.
+- AND/OR evaluate MATCH lazily on a narrowed selection view of the index column, as they do
+  for ARRAY.
 
 ### 6.3 Mismatches are errors
 
 | situation                                                   | result                          |
 |-------------------------------------------------------------|---------------------------------|
-| prompt identity ≠ file identity                             | error, names both identities    |
-| a file in the scan has no embedding column (written before the property) | error, names the file and says to rewrite it |
+| the installed embedder's identity ≠ the index's `embedding_identity` | error at bind, names both identities |
+| a file in a scan that searches the index has no index column (written before the index) | error, names the file and says to rewrite it |
 | a row's vector is NULL (source text NULL/empty)             | similarity NULL ⇒ does not match, ranks last |
 
 The second row is strict on purpose: answering from some files and not others is a silent partial
-answer. The cure is a rewrite, which a refresh of a view does anyway.
+answer. The cure is a rewrite, which a refresh of a view does anyway. A scan that only selects the
+index column by name reads such a file's rows as NULL; only a search is refused.
 
 ### 6.4 Expected cost
 
@@ -328,15 +334,15 @@ Which to do is D-6, decided by measuring recall, not by preference.
   invisible columns (out of `*`, nameable).
 - The write-path fill and carry-forward (§5.2), in native code: hashing, map lookup, column build.
   The embedder call already crosses into native code through the capability.
-- Binder substitution and identity checks (§6.2, §6.3), and a literal form for the prompt vector.
+- Binder substitution and identity checks (§6.2, §6.3). The prompt stays a string (D-10).
 
 **Worker (`worker.opteryx`).**
-- MiniLM in the image. There is no MiniLM reference in that repo today.
-- An embedding endpoint returning `{identity, vector}`.
+- MiniLM in the image, for the write-path fill.
 
 **OData (`odata.opteryx`).**
-- Call the endpoint and pass the vector constant into the plan built by
-  `odata_to_logical_plan.py`.
+- MiniLM in the image, installed at startup: OData plans `$search`, so it embeds the prompt
+  (D-10). No endpoint.
+- `$search` reads the `embedding_column` property and is refused without an index.
 
 **tarchia.**
 - `match_threshold` 0.2 was tuned for static-hash similarity. MiniLM scores differ, so it has to be
@@ -379,11 +385,12 @@ The purpose is RAG retrieval that stays fast as tables grow. Done means:
 | D-2 | Column name `<source>_embedding`; no stored hash column | RULED 2026-12-04: approved |
 | D-3 | Element type `FLOAT16` (= `VECTOR_FP16`, half size) vs `FLOAT` (wider reader support) | RULED 2026-12-04: FLOAT16 |
 | D-4 | Who writes vectors: (a) worker, upload and xb500 all have MiniLM, (b) only worker-written tables declare the column (§5.3) | RULED 2026-12-04: (a), all writers embed |
-| D-5 | Prompt embedded by a worker endpoint, failing hard if the worker is unreachable | Yes |
+| D-5 | Prompt embedded by a worker endpoint, failing hard if the worker is unreachable | SUPERSEDED 2026-12-05 by D-10 |
 | D-6 | v1 without chunking, then a chunk view if measured recall needs it | Yes |
 | D-7 | rugo reads and writes `FINITE_VECTOR`; `VECTOR_FP16` is written as `FINITE_VECTOR`, replacing the `LIST<DOUBLE>` downgrade | RULED 2026-12-04: reads and writes |
 | D-8 | Delete the shelved index programme's code | RULED 2026-12-04: delete it now; it was an experiment and it failed. Not gated on this design landing |
 | D-9 | Declared with `CREATE EMBEDDING INDEX <name> ON t (<text>)` / `DROP [EMBEDDING] INDEX <name> ON t`, the column takes the index name, `SHOW CREATE` emits it, and the `embedding_column` TBLPROPERTIES route is removed with no alias | RULED 2026-12-05 |
+| D-10 | The process that plans the query embeds the literal with its installed embedder (no worker endpoint, no vector literal): OData installs MiniLM in its image. `$search` requires an embedding index and finds its column through it (not `search_column`); `MATCH` without an embedding index is refused | RULED 2026-12-05 |
 
 Stages, each usable on its own:
 

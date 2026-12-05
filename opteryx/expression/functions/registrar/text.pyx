@@ -834,27 +834,27 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             lifecycle=LifecycleSpec(status="active"),
             summary="Text matching by embedding cosine similarity.",
             documentation=(
-                "True when COSINE_SIMILARITY(column, query) >= the `match_threshold` "
-                "session variable (default 0.5). Matching is only as semantic as the "
-                "active embedding capability: the built-in embedder is a lexical hashed "
-                "projection, so by default MATCH behaves as a case-insensitive exact "
-                "match rather than a meaning-based one. Install a semantic embedding "
-                "capability, and/or tune `match_threshold`, to change that. Empty or "
-                "stopword-only text embeds to a zero vector, giving an undefined (NaN) "
-                "similarity, which never matches."
+                "True when the cosine similarity of the column's stored embeddings and "
+                "the query's >= the `match_threshold` session variable (default 0.5). "
+                "The column must have an embedding index (CREATE EMBEDDING INDEX); its "
+                "vectors are read, and only the query is embedded, by the installed "
+                "embedder, which must be the one the index was built with. A row with no "
+                "vector (NULL or empty text) never matches."
             ),
             overloads=(
+                # MATCH has only this form: the binder puts the column's embedding index
+                # in place of the column and refuses a column without one (RAG design D-10).
                 FunctionOverload(
-                    id="_MATCH_AGAINST_2",
+                    id="_MATCH_AGAINST_INDEX",
                     parameters=(
-                        _string,
+                        ParameterSpec(name="index", type_family="vector"),
                         ParameterSpec(name="query", type_family="string"),
                     ),
                     return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_BOOLEAN),
                     kernel=KernelSpec(
                         engine="draken",
                         id="default",
-                        cost_us_per_million=1_500_000.0,
+                        cost_us_per_million=1_000.0,
                     ),
                 ),
             ),

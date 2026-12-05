@@ -4,7 +4,13 @@
 //   draken_embed                      VARCHAR            -> VECTOR_FP16(ctx dimension)
 //   draken_cosine_similarity_text     (VARCHAR, VARCHAR)   -> FLOAT64
 //   draken_cosine_distance_text       (VARCHAR, VARCHAR)   -> FLOAT64
-//   draken__match_against_2           (VARCHAR, VARCHAR)   -> BOOL
+//   draken_cosine_similarity_index    (VECTOR_FP16, VARCHAR) -> FLOAT64
+//   draken_cosine_distance_index      (VECTOR_FP16, VARCHAR) -> FLOAT64
+//   draken__match_against_index       (VECTOR_FP16, VARCHAR) -> BOOL
+//
+// The _index kernels read a text column's embedding index (operand 0, put there by the
+// binder) and embed only the literal. MATCH has only that form: a column without an
+// embedding index is refused at bind (RAG design D-10).
 //
 // MATCH (col) AGAINST (str) is `COSINE_SIMILARITY(col, str) >= match_threshold` and runs
 // the text cosine body itself to guarantee it. The threshold is the `match_threshold`
@@ -390,7 +396,11 @@ VecResult cosine_over_embedded(const uint16_t* pa, const uint32_t* sel_a,
     return r;
 }
 
-// Shared body for the two text overloads.
+// Shared body for the text overloads and the embedding-index overloads.
+//
+// `a_embedded`: operand a is an embedding index column (VECTOR_FP16, already embedded on
+// write by the same embedder — the binder checked the identity), so only b, the literal,
+// is embedded. That is the whole point of the index: the column is read, not re-embedded.
 //
 // Delegates BOTH sides to the bind-time-resolved `draken_embed` (ctx->embed_fn) rather
 // than embedding here. COSINE_SIMILARITY(a, b) over strings and
@@ -399,7 +409,7 @@ VecResult cosine_over_embedded(const uint16_t* pa, const uint32_t* sel_a,
 // embedding implementation of its own here was duplicated logic that agreed with EMBED
 // only by coincidence, and stopped the moment MiniLM was installed.
 VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_t nargs,
-                             bool as_distance, const char* who) {
+                             bool as_distance, bool a_embedded, const char* who) {
     if (nargs != 2u) return draken_error_sentinel_fmt("%s: expected 2 arguments", who);
     if (ctx == nullptr)
         return draken_error_sentinel_fmt("%s: missing embedding context", who);
@@ -411,8 +421,12 @@ VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_
 
     const DrakenVector* a = args[0];
     const DrakenVector* b = args[1];
-    if (!vd_is_string(a->type) || !vd_is_string(b->type))
+    if (a_embedded) {
+        if (a->type != DRAKEN_VECTOR_FP16 || !vd_is_string(b->type))
+            return draken_error_sentinel_fmt("%s: expected an embedding index and a string", who);
+    } else if (!vd_is_string(a->type) || !vd_is_string(b->type)) {
         return draken_error_sentinel_fmt("%s: both operands must be string", who);
+    }
     if (a->length != b->length)
         return draken_error_sentinel_fmt("%s: operand lengths must match", who);
 
@@ -425,15 +439,31 @@ VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_
     // EMBED keeps each operand's encoding (draken_embed): one fp16 row per VALUE,
     // reached through the result's selection — which it OWNS for a dictionary, so
     // the selection is freed with the rest.
+    // An embedding index operand is BORROWED: its buffers belong to the column, so it
+    // is wrapped with owns=false and never freed here.
     auto release = [](VecResult& v) {
+        if (v.data == nullptr) return;   // borrowed (embedding index operand)
         draken_free(v.data);
         draken_free(v.validity);
         if (v.owns_selection) draken_free(const_cast<uint32_t*>(v.selection));
     };
-    VecResult va = embed(&ectx, &a, 1u);
-    if (va.data == nullptr) return va;   // propagate the embed kernel's error verbatim
+    VecResult va{};
+    const void* a_data = nullptr;
+    const uint32_t* a_sel = nullptr;
+    if (a_embedded) {
+        a_data = a->data;
+        a_sel  = a->selection;
+    } else {
+        va = embed(&ectx, &a, 1u);
+        if (va.data == nullptr) return va;   // propagate the embed kernel's error verbatim
+        a_data = va.data;
+        a_sel  = va.selection;
+    }
     VecResult vb = embed(&ectx, &b, 1u);
     if (vb.data == nullptr) { release(va); return vb; }
+    VecResult a_view{};
+    a_view.data = const_cast<void*>(a_data);
+    a_view.selection = a_sel;
 
     uint8_t* val = nullptr;
     try {
@@ -443,9 +473,9 @@ VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_
         const VecResult* ex = nullptr;   // the compressed side's embedding
         const VecResult* ec = nullptr;   // the constant side's embedding
         if (draken_is_constant(b) && b->validity == nullptr && draken_is_compressed(a)) {
-            xv = a; ex = &va; ec = &vb;
+            xv = a; ex = &a_view; ec = &vb;
         } else if (draken_is_constant(a) && a->validity == nullptr && draken_is_compressed(b)) {
-            xv = b; ex = &vb; ec = &va;
+            xv = b; ex = &vb; ec = &a_view;
         }
         if (xv != nullptr) {
             const uint32_t k = xv->data_length;
@@ -465,7 +495,7 @@ VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_
         const uint32_t n = a->length;
         val = merged_validity(a, b, n);
         VecResult r = cosine_over_embedded(
-            static_cast<const uint16_t*>(va.data), va.selection,
+            static_cast<const uint16_t*>(a_data), a_sel,
             static_cast<const uint16_t*>(vb.data), vb.selection,
             n, c->dimension, val, as_distance);
         release(va); release(vb);
@@ -495,7 +525,8 @@ VecResult match_against_kernel(void* ctx, const DrakenVector* const* args, uint3
     cctx.dimension = m->dimension;
     cctx.embed_fn  = m->embed_fn;
     // Validates arity/types/lengths and propagates any error sentinel verbatim.
-    VecResult sim = cosine_text_kernel(&cctx, args, nargs, /*as_distance=*/false, who);
+    VecResult sim = cosine_text_kernel(&cctx, args, nargs, /*as_distance=*/false,
+                                       /*a_embedded=*/true, who);
     if (sim.data == nullptr) return sim;
 
     const uint32_t n      = sim.length;
@@ -605,20 +636,35 @@ VecResult draken_embed(void* ctx, const DrakenVector* const* args, uint32_t narg
 
 VecResult draken_cosine_similarity_text(void* ctx, const DrakenVector* const* args,
                                         uint32_t nargs) {
-    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/false,
+    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/false, /*a_embedded=*/false,
                               "draken_cosine_similarity");
 }
 
 VecResult draken_cosine_distance_text(void* ctx, const DrakenVector* const* args,
                                       uint32_t nargs) {
-    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/true,
+    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/true, /*a_embedded=*/false,
                               "draken_cosine_distance");
 }
 
-// `_match_against_2` is the catalog OVERLOAD ID lowercased (_MATCH_AGAINST_2), so the
-// registry name carries the leading underscore: draken + _match_against_2.
-VecResult draken__match_against_2(void* ctx, const DrakenVector* const* args,
-                                  uint32_t nargs) {
+// The embedding-index overloads (catalog ids *_INDEX): operand a is the table's embedding
+// index column, bound there by the binder in place of the text column it describes
+// (RAG design §6.2), so only the literal is embedded.
+VecResult draken_cosine_similarity_index(void* ctx, const DrakenVector* const* args,
+                                         uint32_t nargs) {
+    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/false, /*a_embedded=*/true,
+                              "draken_cosine_similarity");
+}
+
+VecResult draken_cosine_distance_index(void* ctx, const DrakenVector* const* args,
+                                       uint32_t nargs) {
+    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/true, /*a_embedded=*/true,
+                              "draken_cosine_distance");
+}
+
+// `_match_against_index` is the catalog OVERLOAD ID lowercased (_MATCH_AGAINST_INDEX), so
+// the registry name carries the leading underscore.
+VecResult draken__match_against_index(void* ctx, const DrakenVector* const* args,
+                                      uint32_t nargs) {
     return match_against_kernel(ctx, args, nargs, "draken_match_against");
 }
 

@@ -184,6 +184,8 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         self.dataset_committed_at = None
         self.schema = None
         self.manifest = None
+        # Not set by BaseTable.__init__, which this class does not run: see BaseTable.
+        self.searched_embedding_indexes: set = set()
 
         # Load table from catalog
         from opteryx_catalog.exceptions import DatasetNotFound
@@ -869,6 +871,10 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
             # commit timestamp against a snapshot that does not exist.
             self.snapshot = self.table.snapshot()
             self.snapshot_id = None if self.snapshot is None else self.snapshot.snapshot_id
+
+    def embedding_identity(self) -> str:
+        """The `embedding_identity` table property, off the dataset already loaded."""
+        return self.table.metadata.properties["embedding_identity"]
 
     def get_dataset_metadata(self) -> Tuple[RelationDescriptor, Manifest]:
         """

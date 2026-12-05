@@ -45,6 +45,7 @@ from opteryx.types.type_unification import NOT_LITERAL, compute_selection_result
 from opteryx.types.literal_values import native_literal_value
 from opteryx.compiled.structures.expressions import Cast
 from opteryx.compiled.structures.expressions import Literal
+from opteryx.compiled.structures.expressions import LogicalColumn
 # The binder's per-node core is compiled (architect plan P2, 2026-10-25): the names
 # below live there and are re-exported here, where every visitor imports them from.
 from opteryx.compiled.planner.binder_core import _append_derived  # noqa: F401
@@ -355,6 +356,62 @@ def _aggregate_return_type(node: Expression) -> Optional[_ColumnType]:
     return None
 
 
+# The functions that compare a text column with a query by embedding. Over a column with an
+# embedding index they read the index (RAG design §6.2); MATCH needs one (D-10).
+_EMBEDDING_FUNCTIONS = ("_MATCH_AGAINST", "COSINE_SIMILARITY", "COSINE_DISTANCE")
+
+
+def _bind_embedding_index(node: Expression, context: Any) -> None:
+    """Point COSINE / MATCH over a text column at the column's embedding index.
+
+    The stored vectors are read in place of the text, and only the query is embedded, by
+    the embedder installed in this process, which must be the one the index was built
+    with. MATCH over anything without an index is refused: the index is what makes a
+    column searchable. COSINE over text without one keeps embedding both sides.
+    """
+    from opteryx.exceptions import MissingDependencyError
+    from opteryx.exceptions import UnsupportedSyntaxError
+    from opteryx.types.vectors.embedding_capability import active_embedding_capability
+
+    column = node.parameters[0]
+    index = None
+    if column.node_type == NodeType.IDENTIFIER and column.schema_column is not None:
+        index = context.embedding_indexes.get(column.schema_column.identity)
+    if index is None:
+        if node.value == "_MATCH_AGAINST":
+            if column.node_type != NodeType.IDENTIFIER:
+                raise UnsupportedSyntaxError(
+                    "MATCH searches a column's embedding index, so it takes a column."
+                )
+            raise UnsupportedSyntaxError(
+                f"MATCH needs an embedding index on `{column.query_column}`. Create one with "
+                f"`CREATE EMBEDDING INDEX <name> ON <table> ({column.query_column})`."
+            )
+        return
+    index_column, table = index
+    pinned = table.embedding_identity()
+    installed = active_embedding_capability().identity
+    if installed != pinned:
+        raise MissingDependencyError(
+            pinned,
+            hint=f"`{index_column.name}` holds embeddings of `{column.query_column}` made by "
+            f"`{pinned}`, and this process has `{installed}` installed. Searching it needs the "
+            "same embedder: install it at startup (install_minilm_capability, "
+            "OPTERYX_MINILM_MODEL_DIR).",
+        )
+    table.searched_embedding_indexes.add(index_column.name)
+    parameters = list(node.parameters)
+    parameters[0] = LogicalColumn(
+        NodeType.IDENTIFIER,
+        index_column.name,
+        source=column.source,
+        schema_column=index_column,
+        query_column=index_column.name,
+        arena=column.arena,
+    )
+    node.parameters = parameters
+
+
 def _bind_function_reference(node: Expression, context: Any):
     """Resolve a FUNCTION node against the catalog and attach what execution needs.
 
@@ -365,6 +422,8 @@ def _bind_function_reference(node: Expression, context: Any):
     of the same expression already registered. Returns the resolution (None when
     the catalog does not know the name, e.g. an AGGREGATOR).
     """
+    if node.value in _EMBEDDING_FUNCTIONS:
+        _bind_embedding_index(node, context)
     try:
         resolved = _get_function_catalog().resolve(node.value, list(node.parameters))
     except TypeError as type_err:

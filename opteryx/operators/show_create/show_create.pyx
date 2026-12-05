@@ -99,7 +99,9 @@ class ShowCreateNode(BasePlanNode):
         if not self.connector.is_materialized_view(self.object_name):
             raise DatasetNotFoundError(dataset=self.object_name, connector="MATERIALIZED VIEW")
         return render_create_materialized_view(
-            self.object_name, self.connector.materialized_view_definition(self.object_name)
+            self.object_name,
+            self.connector.materialized_view_definition(self.object_name),
+            self.connector.relation_schema(self.object_name),
         )
 
     def _task_statement(self):

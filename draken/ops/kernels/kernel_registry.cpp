@@ -582,7 +582,7 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     //       (CONCAT_WS's 2-arg form is now rewritten too — predicate_rewriter.py.)
     //   SPLIT          — returns ARRAY; VecResult has no array-ownership contract.
     //   REGEXP_REPLACE — needs RE2, which is not compiled into draken/rugo.
-    //   MATCH          — LANDED, but as draken__match_against_2 on the vector/distance
+    //   MATCH          — LANDED, but as draken__match_against_index on the vector/distance
     //                    path (function_vector_distance.cpp), not here: it is embedding
     //                    cosine similarity, not string manipulation.
     // Each is explained in function_string_extra.cpp's header and was raised with
@@ -690,9 +690,11 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_embed", (kernel_fn_t)&draken_embed},
     {"draken_cosine_similarity_text", (kernel_fn_t)&draken_cosine_similarity_text},
     {"draken_cosine_distance_text", (kernel_fn_t)&draken_cosine_distance_text},
-    // MATCH (col) AGAINST (str) — the overload id _MATCH_AGAINST_2 lowercased, hence the
-    // doubled underscore. Runs the text cosine body and thresholds it (match_ctx).
-    {"draken__match_against_2", (kernel_fn_t)&draken__match_against_2},
+    // The embedding-index overloads (*_INDEX): operand 0 is the stored vectors. MATCH has
+    // only this form (_MATCH_AGAINST_INDEX lowercased, hence the doubled underscore).
+    {"draken_cosine_similarity_index", (kernel_fn_t)&draken_cosine_similarity_index},
+    {"draken_cosine_distance_index", (kernel_fn_t)&draken_cosine_distance_index},
+    {"draken__match_against_index", (kernel_fn_t)&draken__match_against_index},
 };
 
 // ---------------------------------------------------------------------------

@@ -93,10 +93,16 @@ VecResult draken_cosine_similarity_text(void* ctx, const DrakenVector* const* ar
                                         uint32_t nargs);
 VecResult draken_cosine_distance_text(void* ctx, const DrakenVector* const* args,
                                       uint32_t nargs);
-// MATCH (col) AGAINST (str) -> BOOL. `COSINE_SIMILARITY(col, str) >= ctx->threshold`,
-// running the text cosine body itself so the two cannot disagree. ctx is a match_ctx.
-VecResult draken__match_against_2(void* ctx, const DrakenVector* const* args,
-                                  uint32_t nargs);
+// The embedding-index overloads: operand 0 is a VECTOR_FP16 embedding index column, so
+// only operand 1 (the literal) is embedded. ctx as for the text overloads above, except
+// MATCH, whose ctx is a match_ctx: `COSINE_SIMILARITY(index, str) >= ctx->threshold`,
+// running the same cosine body so the two cannot disagree.
+VecResult draken_cosine_similarity_index(void* ctx, const DrakenVector* const* args,
+                                         uint32_t nargs);
+VecResult draken_cosine_distance_index(void* ctx, const DrakenVector* const* args,
+                                       uint32_t nargs);
+VecResult draken__match_against_index(void* ctx, const DrakenVector* const* args,
+                                      uint32_t nargs);
 // Allocate context for the TEXT cosine overloads (width + the resolved EMBED kernel
 // they delegate both operands to).
 cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn);

@@ -348,6 +348,21 @@ def get_builtin_array_misc_functions() -> List[FunctionDefinition]:
                         cost_us_per_million=893647.14,
                     ),
                 ),
+                # The text column's embedding index, put there by the binder (RAG design
+                # §6.2): the stored vectors are read and only the query is embedded.
+                FunctionOverload(
+                    id="COSINE_SIMILARITY_INDEX",
+                    parameters=(
+                        ParameterSpec(name="index", type_family="vector"),
+                        ParameterSpec(name="query", type_family="string"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_FLOAT64),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="default",
+                        cost_us_per_million=1_000.0,
+                    ),
+                ),
             ),
         ),
         FunctionDefinition(
@@ -374,6 +389,19 @@ def get_builtin_array_misc_functions() -> List[FunctionDefinition]:
                         engine="draken",
                         id="default",
                         cost_us_per_million=884934.76,
+                    ),
+                ),
+                FunctionOverload(
+                    id="COSINE_DISTANCE_INDEX",
+                    parameters=(
+                        ParameterSpec(name="index", type_family="vector"),
+                        ParameterSpec(name="query", type_family="string"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_FLOAT64),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="default",
+                        cost_us_per_million=1_000.0,
                     ),
                 ),
             ),

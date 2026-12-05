@@ -52,11 +52,14 @@ def test_embed_is_not_a_sql_function(sql):
     [
         "SELECT COSINE_SIMILARITY('quick brown fox', 'brown fox')",
         "SELECT name, COSINE_DISTANCE(name, 'mars') AS d FROM $planets ORDER BY d LIMIT 3",
-        "SELECT name FROM $planets WHERE MATCH(name) AGAINST('earth')",
     ],
 )
 def test_text_similarity_surface_stays(sql):
     _run(sql)
+
+
+# MATCH over a column with no embedding index is refused (RAG design D-10); MATCH over an
+# indexed column is tests/unit/functions/test_match_against.py.
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -3307,7 +3307,8 @@ cdef Py_ssize_t _linearize(
             # embedder of their own would silently diverge the moment a capability
             # replaces the core one.
             if (func_name in ("COSINE_SIMILARITY", "COSINE_DISTANCE")
-                    and _fn_overload_id is not None and _fn_overload_id.endswith("_TEXT")):
+                    and _fn_overload_id is not None
+                    and (_fn_overload_id.endswith("_TEXT") or _fn_overload_id.endswith("_INDEX"))):
                 from draken.ops.kernels._kernel_registry import (
                     alloc_cosine_text_ctx, lookup_kernel as _lk_embed)
                 from opteryx.types.vectors.embedding_capability import embedding_dimensions
@@ -3385,7 +3386,7 @@ cdef Py_ssize_t _linearize(
                 # Function kernels generally don't need context structs
                 slot.flags |= BC_INSTR_C_NATIVE
                 if func_name == "_MATCH_AGAINST":
-                    # draken__match_against_2 returns a BOOL mask, and a bool-returning
+                    # draken__match_against_index returns a BOOL mask, and a bool-returning
                     # C-ABI kernel must say so at bind time or the filter's admission gate
                     # (bytecode_is_c_native_predicate) rejects the whole predicate. The
                     # flag-setting above only marks the nb-callable path; every other

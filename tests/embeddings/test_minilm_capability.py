@@ -46,9 +46,32 @@ def test_text_cosine_is_semantic():
     assert related > 0.7 and unrelated < 0.4 and related > unrelated, out
 
 
-def test_match_uses_the_same_embedder():
+def test_match_searches_an_embedding_index(tmp_path):
+    """The read path with the real model: the index holds MiniLM vectors written at INSERT,
+    MATCH and COSINE_DISTANCE read them and embed only the prompt, and the stored vectors
+    score what embedding the text at query time would."""
     out = _run(
-        "s = one(\"SELECT COSINE_SIMILARITY('red planet', 'Mars') AS s\").column('s').to_pylist()[0]\n"
-        "print(s)"
+        "from opteryx.connectors import register_workspace\n"
+        "from opteryx.connectors.local_store_connector import LocalStoreConnector\n"
+        f"register_workspace('ws', LocalStoreConnector, store_root={str(tmp_path)!r})\n"
+        "s = opteryx.session(user='a', access_policies=[{'pattern': '*', 'role': 'owner'}])\n"
+        "def q(sql):\n"
+        "    return Morsel.combine(list(s.execute_to_morsels(sql)))\n"
+        "q('CREATE TABLE ws.w (name VARCHAR)')\n"
+        "q('CREATE EMBEDDING INDEX name_embedding ON ws.w (name)')\n"
+        "q(\"INSERT INTO ws.w (name) VALUES ('puppy'), ('spreadsheet'), ('invoice')\")\n"
+        "print(q(\"SELECT name FROM ws.w ORDER BY COSINE_DISTANCE(name, 'dog') LIMIT 1\")"
+        ".column('name').to_pylist()[0])\n"
+        "print(q(\"SET match_threshold = 0.5; SELECT name FROM ws.w WHERE MATCH (name) AGAINST ('dog')\")"
+        ".column('name').to_pylist())\n"
+        "i = q(\"SELECT name, COSINE_SIMILARITY(name, 'dog') AS s FROM ws.w\")\n"
+        "ti = {n: one(f\"SELECT COSINE_SIMILARITY('{n}', 'dog') AS s\").column('s').to_pylist()[0]"
+        " for n in i.column('name').to_pylist()}\n"
+        "print(max(abs(a - ti[n]) for n, a in zip(i.column('name').to_pylist(), i.column('s').to_pylist())))\n"
     )
-    assert float(out) > 0.3, out
+    nearest, matched, drift = out.strip().splitlines()
+    # dog/puppy > 0.7 and dog/spreadsheet < 0.4 (test_text_cosine_is_semantic).
+    assert nearest == "puppy", out
+    assert matched == "['puppy']", out
+    # fp16 storage of the index against the query-time embedding: equal to ~3 decimals.
+    assert float(drift) < 1e-3, out

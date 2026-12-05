@@ -30,6 +30,7 @@ from draken.draken_native import LogicalKind
 from opteryx.compiled.platform import cpu_count  # HOST_CPU_COUNT-aware (draken/core/host_cpus.h)
 from opteryx.constants import ResultType
 from opteryx.exceptions import CidrAggTypeError
+from opteryx.exceptions import DatasetReadError
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import NativeScanRefusedError
@@ -4428,6 +4429,19 @@ class _Compiler:
                                           absent=absent,
                                           declared_shapes=self._declared_nested_shapes(scan, read_scs),
                                           footers=footers)
+        # A file written before the table's embedding index existed holds no vectors. When
+        # the query SEARCHES the index that is an error naming the file, never NULL: a search
+        # answering from some files and not others is a silent partial answer (RAG design
+        # §6.3). Any other read (a write carrying vectors forward, a SELECT) reads NULL.
+        if absent and scan.connector is not None and scan.connector.searched_embedding_indexes:
+            for path, missing in absent.items():
+                for k in missing:
+                    if read_scs[k].name in scan.connector.searched_embedding_indexes:
+                        raise DatasetReadError(
+                            f"{path} has no `{read_scs[k].name}`: it was written before the "
+                            "embedding index was created. Rewrite its rows to embed them (a "
+                            "materialized view's REFRESH does)."
+                        )
         if rejection is not None:
             # R7b: the footer gate (native_scan_rejection) rejected the scan — a row
             # group whose types are not all eligible, or a remote path the filesystem
