@@ -164,6 +164,11 @@ class _UncommittedConnector(BaseConnector, Writable):
     def relation_column_names(self, relation_name):
         return [column["name"] for column in _COLUMNS]
 
+    def relation_schema(self, relation_name):
+        return OpteryxTable._normalize_schema(
+            _UncommittedCatalog().load_dataset(_DATASET).schema(), relation_name=relation_name
+        )
+
     def table_engine(self, name, **kwargs):
         return OpteryxTable(
             dataset=_DATASET,

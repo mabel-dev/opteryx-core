@@ -182,6 +182,7 @@ def _normalized(*columns):
         def __init__(self, **kw):
             self.__dict__.update(kw)
             self.element_type = kw.get("element_type")
+            self.purpose = kw.get("purpose")
 
     class _Schema:
         name = "t"

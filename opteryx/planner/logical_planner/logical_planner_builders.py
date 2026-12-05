@@ -962,7 +962,7 @@ def _normalize_cast_type(data_type: str, *, refused_as: str) -> str:
     if lower_type == "vector":
         raise SqlError(
             f"{md_code('VECTOR')} is not a type {refused_as} — vectors are made by the "
-            "system, never typed. A table embeds a text column with an embedding index: "
+            "system, never typed. A table's embedding column is declared with an embedding index: "
             "`CREATE EMBEDDING INDEX <name> ON t (<text column>)`."
         )
 

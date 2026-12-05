@@ -44,6 +44,12 @@ def test_each_mark_is_the_one_the_renderer_draws():
     assert md_cause("boom") == "__boom__"
 
 
+def test_a_cause_with_no_message_is_named_by_its_type():
+    """`__` + `` + `__` renders as a literal `____` - the reader learns nothing."""
+    assert md_cause(NotImplementedError()) == "__NotImplementedError__"
+    assert md_cause(ValueError("bad")) == "__bad__"
+
+
 def test_a_lone_underscore_is_never_escaped():
     """snake_case is the common case; a backslash in front of every `user_id`
     would be the defect, not the protection."""

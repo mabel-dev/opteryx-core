@@ -135,6 +135,7 @@ def test_normalize_external_schema_to_relation_descriptor():
             self.nullable = True
             self.precision = None
             self.scale = None
+            self.purpose = None
 
     class ExternalSchema:
         def __init__(self):

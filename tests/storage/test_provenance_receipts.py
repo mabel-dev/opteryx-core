@@ -175,6 +175,12 @@ class _Connector(BaseConnector, Writable):
     def relation_column_names(self, relation_name):
         return [column["name"] for column in _COLUMNS]
 
+    def relation_schema(self, relation_name):
+        _, relative = relation_name.split(".", 1)
+        return OpteryxTable._normalize_schema(
+            _Catalog().load_dataset(relative).schema(), relation_name=relation_name
+        )
+
     def table_engine(self, name, **kwargs):
         _, relative = name.split(".", 1)
         return OpteryxTable(

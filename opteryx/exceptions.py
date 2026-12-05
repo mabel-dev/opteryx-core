@@ -144,8 +144,9 @@ def md_table(name: Any) -> str:
 
 
 def md_cause(text: Any) -> str:
-    """The underlying error, underlined."""
-    return f"__{_escape_emphasis(text)}__"
+    """The underlying error, underlined. Every caller passes an exception; one raised
+    without a message (a bare `NotImplementedError`) is named by its type instead."""
+    return f"__{_escape_emphasis(str(text) or type(text).__name__)}__"
 
 
 def md_list(values: Iterable[Any], style=md_code) -> str:
