@@ -262,6 +262,19 @@ def test_another_installed_embedder_is_refused(store):
         _install(_TEST_IDENTITY)
 
 
+def test_binding_a_search_needs_no_embedder(store):
+    """Only the process that runs a search embeds, so binding (jobs' check) passes under
+    another embedder; the refusal comes when the scan is compiled."""
+    _install("other-hash:256")
+    try:
+        result = _session().check(
+            "SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Earth')"
+        )
+        assert result.ok, result.error
+    finally:
+        _install(_TEST_IDENTITY)
+
+
 @pytest.mark.parametrize(
     "sql",
     [

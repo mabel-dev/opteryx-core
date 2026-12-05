@@ -33,6 +33,7 @@ from opteryx.exceptions import CidrAggTypeError
 from opteryx.exceptions import DatasetReadError
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import InvalidInternalStateError
+from opteryx.exceptions import MissingDependencyError
 from opteryx.exceptions import NativeScanRefusedError
 from opteryx.exceptions import NotSupportedError
 from opteryx.exceptions import VariantKeyError
@@ -5158,6 +5159,21 @@ class _Compiler:
         # Merge-on-read deletes: the single-pass native Source applies them as a
         # row admission (DeleteAdmission — deleted rows are never decoded). The
         # two-pass latmat Source has no admission, so it declines them.
+        # A search of an embedding index embeds the query here, in the process that runs
+        # it, so this process's embedder must be the one the index was built with. Checked
+        # at compile, not bind: a process that only binds (jobs' check) embeds nothing.
+        if scan.connector is not None and scan.connector.searched_embedding_indexes:
+            from opteryx.types.vectors.embedding_capability import active_embedding_capability
+
+            pinned = scan.connector.embedding_identity()
+            installed = active_embedding_capability().identity
+            if installed != pinned:
+                raise MissingDependencyError(
+                    pinned,
+                    hint=f"{scan.relation}'s embedding index was made by `{pinned}`, and this "
+                    f"process has `{installed}` installed. Searching it needs the same embedder: "
+                    "install it at startup (install_minilm_capability, OPTERYX_MINILM_MODEL_DIR).",
+                )
         _scan_manifest = scan.manifest
         _scan_has_deletes = _scan_manifest is not None and _scan_manifest.has_deletes()
         # Row identity runs single-pass (constants/row_identity.py): the two-pass latmat

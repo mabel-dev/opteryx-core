@@ -364,14 +364,13 @@ _EMBEDDING_FUNCTIONS = ("_MATCH_AGAINST", "COSINE_SIMILARITY", "COSINE_DISTANCE"
 def _bind_embedding_index(node: Expression, context: Any) -> None:
     """Point COSINE / MATCH over a text column at the column's embedding index.
 
-    The stored vectors are read in place of the text, and only the query is embedded, by
-    the embedder installed in this process, which must be the one the index was built
-    with. MATCH over anything without an index is refused: the index is what makes a
-    column searchable. COSINE over text without one keeps embedding both sides.
+    The stored vectors are read in place of the text, and only the query is embedded.
+    MATCH over anything without an index is refused: the index is what makes a column
+    searchable. COSINE over text without one keeps embedding both sides. Binding needs no
+    embedder: the process that compiles the scan checks it embeds as the index was built
+    (compiler `_compile_scan`), so a process that only binds (jobs' check) needs none.
     """
-    from opteryx.exceptions import MissingDependencyError
     from opteryx.exceptions import UnsupportedSyntaxError
-    from opteryx.types.vectors.embedding_capability import active_embedding_capability
 
     column = node.parameters[0]
     index = None
@@ -389,16 +388,6 @@ def _bind_embedding_index(node: Expression, context: Any) -> None:
             )
         return
     index_column, table = index
-    pinned = table.embedding_identity()
-    installed = active_embedding_capability().identity
-    if installed != pinned:
-        raise MissingDependencyError(
-            pinned,
-            hint=f"`{index_column.name}` holds embeddings of `{column.query_column}` made by "
-            f"`{pinned}`, and this process has `{installed}` installed. Searching it needs the "
-            "same embedder: install it at startup (install_minilm_capability, "
-            "OPTERYX_MINILM_MODEL_DIR).",
-        )
     table.searched_embedding_indexes.add(index_column.name)
     parameters = list(node.parameters)
     parameters[0] = LogicalColumn(
