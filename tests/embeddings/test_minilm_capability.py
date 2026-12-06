@@ -75,3 +75,56 @@ def test_match_searches_an_embedding_index(tmp_path):
     assert matched == "['puppy']", out
     # fp16 storage of the index against the query-time embedding: equal to ~3 decimals.
     assert float(drift) < 1e-3, out
+
+
+def _run_cpu(body: str) -> str:
+    """`body` in a fresh interpreter with MiniLM installed on the CPU - the production path
+    (Linux workers have no CoreML), whatever platform the test runs on."""
+    code = (
+        f"import sys; sys.path.insert(1, {ROOT!r})\n"
+        "from opteryx.types.vectors.embedding_capability import install_minilm_capability\n"
+        "install_minilm_capability(accelerator='cpu')\n"
+        "from opteryx.compiled.nanobind import minilm_native\n"
+        "import math, resource, struct\n"
+        "def embed(texts):\n"
+        "    raw = minilm_native.embed_to_fp16_bytes(texts)\n"
+        "    rows = struct.unpack(f'<{len(raw) // 2}e', raw)\n"
+        "    return [rows[i * 384:(i + 1) * 384] for i in range(len(texts))]\n" + body
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_cpu_batches_return_every_row_in_place():
+    """More texts than one CPU batch, of mixed lengths, in one call: each row comes back at
+    its own position and equal to embedding that text alone. The rows are taken in length
+    order internally, so a misplaced row would show here as a large difference."""
+    out = _run_cpu(
+        "words = 'the quick brown fox jumps over a lazy dog near quiet river banks'.split()\n"
+        "texts = [' '.join(words[: 1 + i % len(words)] * (1 + i % 9)) + f' item {i}' for i in range(100)]\n"
+        "together = embed(texts)\n"
+        "alone = [embed([t])[0] for t in texts]\n"
+        "print(max(abs(a - b) for x, y in zip(together, alone) for a, b in zip(x, y)))\n"
+    )
+    # fp16 rows; batch composition changes only the float summation order.
+    assert float(out) < 2e-3, out
+
+
+def test_cpu_memory_is_bounded_by_the_batch_not_the_call():
+    """Regression for 2026-12-06: a materialized-view refresh embedded 10,587 ~200-token
+    misses in ONE forward pass and the worker container (14.5 GB) was OOM-killed, losing its
+    lease. 2,000 texts of 256 tokens in one call would need ~6 GB of attention scores alone
+    in a single pass; batched, the peak stays a few hundred MB above the warm process."""
+    out = _run_cpu(
+        "def peak():\n"
+        "    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "    return r if sys.platform == 'darwin' else r * 1024\n"
+        "long = ' '.join(['memory'] * 300)\n"
+        "embed([long] * 64)\n"
+        "before = peak()\n"
+        "rows = embed([long + f' {i}' for i in range(2000)])\n"
+        "assert len(rows) == 2000 and all(math.isfinite(v) for v in rows[-1])\n"
+        "print((peak() - before) / 2**20)\n"
+    )
+    assert float(out) < 1024, f"peak grew {out} MiB"

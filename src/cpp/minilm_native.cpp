@@ -151,7 +151,8 @@ std::vector<std::string> basic_tokenize(std::string_view text) {
 class MiniLMEmbedder {
   public:
     // How a batch is run.
-    //   cpu:    one session, variable shapes, every batch padded only to its own longest row.
+    //   cpu:    one session, variable shapes, kCpuBatch rows at a time in token-length order,
+    //           every batch padded only to its own longest row.
     //   coreml: Apple's CoreML execution provider (the Mac GPU; ruled 2026-10-05). CoreML
     //           needs fixed input shapes, so there is one session per sequence-length bucket,
     //           each pinned to kCoreMLBatch rows by ONNX Runtime's free-dimension overrides
@@ -163,6 +164,9 @@ class MiniLMEmbedder {
     //           1.00000); the Neural Engine alone was slower (372) - CoreML picks the GPU.
     enum class Accelerator { cpu, coreml };
     static constexpr std::size_t kCoreMLBatch = 32;
+    // The CPU's batch bound: peak activations stay ~200 MB at 256 tokens however many texts
+    // one call embeds (see embed_texts).
+    static constexpr std::size_t kCpuBatch = 32;
 
     MiniLMEmbedder(const std::string& model_path, const std::string& vocab_path,
                    std::size_t max_length, Accelerator accelerator)
@@ -212,13 +216,26 @@ class MiniLMEmbedder {
         std::vector<std::vector<float>> embeddings(texts.size());
 
         if (accelerator_ == Accelerator::cpu) {
-            std::vector<std::size_t> rows(texts.size());
-            std::size_t longest = 0;
-            for (std::size_t i = 0; i < rows.size(); ++i) {
-                rows[i] = i;
-                longest = std::max(longest, encoded[i].size());
+            // At most kCpuBatch rows per forward pass, whatever the caller hands in. One pass
+            // over every text at once sized ONNX Runtime's activations by the whole input:
+            // the attention scores alone are rows x 12 heads x seq^2 fp32, so a 10,587-row
+            // materialized-view refresh at 256 tokens asked for ~33 GB and the worker's
+            // container (14.5 GB) was OOM-killed mid-refresh (2026-12-06, lease lost at
+            // ~138 s). Rows are taken in token-length order so each batch pads only to rows
+            // of about its own length; results go back to their original positions.
+            std::vector<std::size_t> order(texts.size());
+            for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                return encoded[a].size() < encoded[b].size();
+            });
+            for (std::size_t at = 0; at < order.size(); at += kCpuBatch) {
+                const std::vector<std::size_t> chunk(
+                    order.begin() + static_cast<std::ptrdiff_t>(at),
+                    order.begin() + static_cast<std::ptrdiff_t>(std::min(at + kCpuBatch, order.size())));
+                std::size_t longest = 0;
+                for (std::size_t row : chunk) longest = std::max(longest, encoded[row].size());
+                forward(session_.get(), encoded, chunk, chunk.size(), longest, embeddings);
             }
-            forward(session_.get(), encoded, rows, rows.size(), longest, embeddings);
             return embeddings;
         }
 
