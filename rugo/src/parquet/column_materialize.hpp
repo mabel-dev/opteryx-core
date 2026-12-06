@@ -58,8 +58,12 @@ MaterializedColumn materialize_bool(const DecodedColumn& col, int32_t num_rows);
 
 // True when a BYTE_ARRAY column's logical-type annotation declares TEXT (VARCHAR), false
 // for opaque binary. C++ twin of parquet_reader.pxi's `_logical_is_string`; keep the two
-// in step (tests/rugo/test_parquet_parallel_read.py checks they agree).
-bool logical_is_string(const std::string& logical_type);
+// in step (tests/rugo/test_parquet_parallel_read.py checks they agree). Inline so the
+// IPC serializer (ipc_serialize.hpp, built into another extension) uses the same verdict.
+inline bool logical_is_string(const std::string& lt) {
+    return lt == "varchar" || lt == "UTF8" || lt == "JSON" || lt == "BSON" || lt == "ENUM" ||
+           lt.rfind("array<string", 0) == 0 || lt.rfind("array<varchar", 0) == 0;
+}
 
 // The scalar materializer the Python edge would pick for this column: the same type
 // dispatch as `_morsel_from_row_group` (uuid, decimal, int64, int32, byte_array,

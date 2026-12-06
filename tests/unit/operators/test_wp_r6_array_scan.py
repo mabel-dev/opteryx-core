@@ -331,6 +331,18 @@ def test_long_string_elements(tmp_path):
                             for i in range(50)])})
 
 
+@pytest.mark.parametrize("use_dictionary", [False, True])
+def test_binary_elements(tmp_path, use_dictionary):
+    """list<binary> (no String annotation) is CHILD_BINARY on the wire and reads back
+    as bytes — it used to ride CHILD_STRING and failed UTF-8 decode on 0xff."""
+    _assert_written(str(tmp_path / "bin"),
+                    {"n": (pa.int64(), list(range(50))),
+                     "a": (pa.list_(pa.binary()),
+                           [[b"\xff\x00", b"\x80" * 30, None, b""] if i % 3 else None
+                            for i in range(50)])},
+                    use_dictionary=use_dictionary)
+
+
 def test_deeply_nested_array(tmp_path):
     """Three levels: the recursive CHILD_ARRAY path has to chain ownership all the
     way down and keep each level's own validity."""

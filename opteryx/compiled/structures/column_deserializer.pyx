@@ -39,7 +39,7 @@ from cpython.object cimport PyObject
 from opteryx.compiled.structures.memory_pool cimport MemoryPool, ReadResult, CppMemoryPool
 
 from draken.core.buffers cimport DrakenVector, DrakenType
-from draken.core.buffers cimport DRAKEN_INT32, DRAKEN_INT64, DRAKEN_FLOAT32, DRAKEN_FLOAT64, DRAKEN_BOOL, DRAKEN_VARCHAR, DRAKEN_DECIMAL128
+from draken.core.buffers cimport DRAKEN_INT32, DRAKEN_INT64, DRAKEN_FLOAT32, DRAKEN_FLOAT64, DRAKEN_BOOL, DRAKEN_VARCHAR, DRAKEN_VARBINARY, DRAKEN_DECIMAL128
 from draken.core.buffers cimport DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32, DRAKEN_UINT64
 from draken.core.buffers cimport DRAKEN_INT8, DRAKEN_INT16
 from draken.vectors.vector cimport Vector, from_decoded as _vector_from_decoded
@@ -175,6 +175,7 @@ DEF CHILD_INT16   = 10
 DEF CHILD_UINT8   = 11
 DEF CHILD_UINT16  = 12
 DEF CHILD_UINT32  = 13
+DEF CHILD_BINARY  = 14  # opaque BYTE_ARRAY leaf: CHILD_STRING's body, read as VARBINARY
 
 # sizeof(DrakenStringSlot) == 16 always (16-byte fixed-width slot, documented in string_slot.h).
 DEF SLOT_BYTES = 16
@@ -868,7 +869,9 @@ cdef object _build_array_vector(const uint8_t* p, uint32_t num_rows,
     cdef uint8_t child_type_tag = p[0]
     p += 1
     if child_type_tag == CHILD_STRING:
-        return _build_array_vector_string(p, num_rows, list_null_bmap, list_null_bmap_len)
+        return _build_array_vector_string(p, num_rows, list_null_bmap, list_null_bmap_len, DRAKEN_VARCHAR)
+    if child_type_tag == CHILD_BINARY:
+        return _build_array_vector_string(p, num_rows, list_null_bmap, list_null_bmap_len, DRAKEN_VARBINARY)
     if child_type_tag == CHILD_ARRAY:
         return _build_array_vector_nested(p, num_rows, list_null_bmap, list_null_bmap_len)
     return _build_array_vector_numeric(p, num_rows, list_null_bmap, list_null_bmap_len, child_type_tag)
@@ -933,8 +936,10 @@ cdef object _build_array_vector_nested(const uint8_t* p, uint32_t num_rows,
 
 
 cdef object _build_array_vector_string(const uint8_t* p, uint32_t num_rows,
-                                const uint8_t* list_null_bmap, uint32_t list_null_bmap_len):
-    """Deserialize a CHILD_STRING TAG_ARRAY (11) into a DRAKEN_ARRAY[VARCHAR] Vector.
+                                const uint8_t* list_null_bmap, uint32_t list_null_bmap_len,
+                                DrakenType child_type):
+    """Deserialize a CHILD_STRING / CHILD_BINARY TAG_ARRAY (11) into a
+    DRAKEN_ARRAY[VARCHAR] / DRAKEN_ARRAY[VARBINARY] Vector (`child_type`).
 
     Wire layout after child_type_tag:
       uint32_t  child_count
@@ -1041,7 +1046,7 @@ cdef object _build_array_vector_string(const uint8_t* p, uint32_t num_rows,
         parent_offsets,
         <DrakenStringSlot*>child_slots_buf,
         child_arena, child_arena_len,
-        child_count, DRAKEN_VARCHAR,
+        child_count, child_type,
         child_validity,
         parent_validity, num_rows)
     if raw == NULL:

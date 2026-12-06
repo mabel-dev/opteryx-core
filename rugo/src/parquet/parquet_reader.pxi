@@ -239,11 +239,11 @@ cdef inline str _logical_str(string logical_type):
 cdef inline bint _logical_is_string(str logical_str):
     """True when the annotation declares TEXT, false for opaque binary.
 
-    THE single string/binary discriminator for BYTE_ARRAY data — the statistics
-    path (`decode_value`), the array leaf path (`_array_leaf_values` /
-    `_make_array_vector`) and the scalar path (`_make_string_vector`, which all
-    three byte_array shapes route through) all consult it; do not open-code a
-    second copy.
+    The Python string/binary discriminator for BYTE_ARRAY data — the statistics
+    path (`decode_value`) and the scalar path (`_make_string_vector`, which all
+    three byte_array shapes route through) consult it; its C++ twin
+    `logical_is_string` (column_materialize.hpp) decides list leaves. Do not
+    open-code a third copy.
 
     Parquet stores VARCHAR and BINARY identically on the wire, as BYTE_ARRAY;
     only the String/UTF8 annotation tells them apart, and for a LIST column the

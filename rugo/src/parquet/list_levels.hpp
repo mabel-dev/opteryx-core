@@ -42,7 +42,7 @@ struct ListLayout {
     int32_t depth = 0;  // D == max_rep_level
     // Leaf element type at its DECLARED width. DRAKEN_VARBINARY stands for the
     // whole byte-string family: whether it is text is the caller's to decide from
-    // the logical type (the IPC wire does not carry it).
+    // the logical type (logical_is_string).
     DrakenType leaf_type = DRAKEN_INT64;
     uint32_t elem_size = 0;  // bytes per fixed-width leaf; 0 for BOOL and strings
 

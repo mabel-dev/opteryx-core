@@ -23,7 +23,7 @@
 //       CHILD_INT64(1) CHILD_INT32(2) CHILD_FLOAT32(3) CHILD_FLOAT64(4)
 //       CHILD_BOOL(5)  CHILD_STRING(6) CHILD_UINT64(7)  CHILD_ARRAY(8, nested)
 //       CHILD_INT8(9)  CHILD_INT16(10) CHILD_UINT8(11)  CHILD_UINT16(12)
-//       CHILD_UINT32(13)
+//       CHILD_UINT32(13) CHILD_BINARY(14)
 //     CHILD_ARRAY recurses, so list<list<...>> of arbitrary depth is handled the
 //     same way the Cython `_build_array_vector_nested` handles it.
 //   - Element types rugo CANNOT serialize (int96, fixed_len_byte_array/int128
@@ -83,6 +83,8 @@ enum : uint8_t {
     ARR_CHILD_UINT8   = 11,
     ARR_CHILD_UINT16  = 12,
     ARR_CHILD_UINT32  = 13,
+    // Opaque BYTE_ARRAY leaf: ARR_CHILD_STRING's body, built as VARBINARY.
+    ARR_CHILD_BINARY  = 14,
 };
 
 // Cheap structural bound check. The Cython reference does none of this — it trusts
@@ -160,7 +162,8 @@ inline std::unique_ptr<VectorOwner> build_array_level(const uint8_t*& p, const u
         const uint8_t* child_bmap_src = p;
         p += child_bmap_len;
 
-        if (child_tag == ARR_CHILD_STRING) {
+        if (child_tag == ARR_CHILD_STRING || child_tag == ARR_CHILD_BINARY) {
+            const DrakenType str_type = child_tag == ARR_CHILD_STRING ? DRAKEN_VARCHAR : DRAKEN_VARBINARY;
             // Body: child_count records of [u32 len][len bytes]. Null elements are
             // written as a zero-length record (they still occupy a slot) and are
             // masked by child_bmap.
@@ -209,7 +212,7 @@ inline std::unique_ptr<VectorOwner> build_array_level(const uint8_t*& p, const u
             // waste of exactly the bytes the note above calls dead weight.
             DrakenStringArena* sa = nullptr;
             uint8_t* block = string_arena_block(slots, child_count, arena, total_arena,
-                                                DRAKEN_VARCHAR, &sa);
+                                                str_type, &sa);
             draken_free(slots);
             // `arena` is NOT freed: the child vector points into it for its lifetime.
             // A zero-length arena still hands its one-byte placeholder over, so that
@@ -219,7 +222,7 @@ inline std::unique_ptr<VectorOwner> build_array_level(const uint8_t*& p, const u
             // is right for a top-level string column but not for an array child) —
             // keep the two paths' output identical.
             sa->null_bitmap = child_validity;
-            DrakenVector child_vec = draken_vector_from_dense(sa, child_count, DRAKEN_VARCHAR,
+            DrakenVector child_vec = draken_vector_from_dense(sa, child_count, str_type,
                                                              child_validity);
             child = std::make_unique<VectorOwner>(child_vec, OwnedBuffer<void>(block),
                                                   OwnedBuffer<uint8_t>(child_validity),

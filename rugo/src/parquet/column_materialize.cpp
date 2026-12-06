@@ -775,10 +775,6 @@ MaterializedColumn materialize_vector_fp16(const DecodedColumn& col) {
     return mc;
 }
 
-bool logical_is_string(const std::string& lt) {
-    return lt == "varchar" || lt == "UTF8" || lt == "JSON" || lt == "BSON" || lt == "ENUM" ||
-           lt.rfind("array<string", 0) == 0 || lt.rfind("array<varchar", 0) == 0;
-}
 
 bool materialize_scalar(const DecodedColumn& col, int32_t num_rows, MaterializedColumn& out) {
     // Lists route on the schema: a zero-row chunk decodes no levels at all.

@@ -1,4 +1,5 @@
 #pragma once
+#include "column_materialize.hpp"  // logical_is_string
 #include "decode.hpp"
 #include "list_levels.hpp"
 #include "vector_fp16_levels.hpp"
@@ -628,13 +629,13 @@ static void serialize_string_plain(ByteSink& out, const DecodedColumn& col) {
 //                                 CHILD_FLOAT64=4, CHILD_BOOL=5, CHILD_STRING=6,
 //                                 CHILD_UINT64=7, CHILD_ARRAY=8, CHILD_INT8=9,
 //                                 CHILD_INT16=10, CHILD_UINT8=11, CHILD_UINT16=12,
-//                                 CHILD_UINT32=13)
+//                                 CHILD_UINT32=13, CHILD_BINARY=14)
 //   uint32_t  child_count       (total child slots, e.g. 869)
 //   int32_t[(num_rows+1)]       offsets         (Arrow-style child start indices)
 //   uint32_t  child_null_bmap_len (0 if no null child elements)
 //   uint8_t[child_null_bmap_len]  child_null_bmap
 //   child body, shape depends on child_type_tag:
-//     CHILD_STRING: for each child slot i in 0..child_count-1:
+//     CHILD_STRING / CHILD_BINARY: for each child slot i in 0..child_count-1:
 //                     uint32_t len; uint8_t[len] bytes (0 bytes for null elements)
 //     CHILD_BOOL:   uint8_t[(child_count+7)/8]  bit-packed values, LSB-first
 //                     (matches DRAKEN_BOOL's in-memory contract directly; null
@@ -663,6 +664,9 @@ static const uint8_t CHILD_INT16   = 10;
 static const uint8_t CHILD_UINT8   = 11;
 static const uint8_t CHILD_UINT16  = 12;
 static const uint8_t CHILD_UINT32  = 13;
+// Opaque BYTE_ARRAY leaf (no String annotation): same body as CHILD_STRING, read
+// back as VARBINARY. Without it list<binary> was read as VARCHAR and failed UTF-8.
+static const uint8_t CHILD_BINARY  = 14;
 
 // Write the first `n` entries of a list_levels.hpp validity bitmap as
 // [u32 byte-length][bytes] (bit set = valid; bits past `n` are already clear).
@@ -684,7 +688,9 @@ static void serialize_list_column(ByteSink& out, const DecodedColumn& col) {
     const int32_t D = L.depth;
     uint8_t leaf_tag;
     switch (L.leaf_type) {
-        case DRAKEN_VARBINARY: leaf_tag = CHILD_STRING;  break;
+        case DRAKEN_VARBINARY:
+            leaf_tag = _parquet::logical_is_string(col.logical_type) ? CHILD_STRING : CHILD_BINARY;
+            break;
         case DRAKEN_BOOL:      leaf_tag = CHILD_BOOL;    break;
         case DRAKEN_INT8:      leaf_tag = CHILD_INT8;    break;
         case DRAKEN_INT16:     leaf_tag = CHILD_INT16;   break;
@@ -722,7 +728,7 @@ static void serialize_list_column(ByteSink& out, const DecodedColumn& col) {
             // Leaf child null bitmap only when there are null leaf elements.
             if (L.leaf_has_nulls) write_validity_bmap(out, L.leaf_validity, leaf_count);
             else write_u32(out, 0);
-            if (leaf_tag == CHILD_STRING) {
+            if (leaf_tag == CHILD_STRING || leaf_tag == CHILD_BINARY) {
                 for (uint32_t i = 0; i < leaf_count; ++i) {
                     write_u32(out, L.strings[i].len);
                     if (L.strings[i].len > 0) write_bytes(out, L.strings[i].ptr, L.strings[i].len);
