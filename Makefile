@@ -1635,6 +1635,9 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 # hand-written sources only: Cython-generated C does not map back to .pyx lines, and
 # third_party/ is not ours. Rust (setuptools-rust) is not instrumented. A process
 # killed before exit writes no profile. Exits non-zero if the build or a suite failed.
+# The instrumented extensions are checksummed after the build and checked before the report:
+# another build in this tree mid-run swaps in uninstrumented ones, and the run then fails
+# without a report rather than reporting their code as missing.
 # Output lives in .native-coverage/ because `make compile` wipes build/ and htmlcov/.
 NATIVE_COV_DIR := .native-coverage
 NATIVE_COV_SUITES := q slt dt rt st nt fuzz-native ct
@@ -1653,13 +1656,24 @@ native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (ins
 	fail() { status=1; failed="$$failed $$1"; echo "native-coverage: $$1 FAILED" >&2; }; \
 	OPTERYX_ENABLE_COVERAGE=1 $(MAKE) --no-print-directory compile || { fail instrumented-compile; built=0; }; \
 	if [ $$built = 1 ]; then \
+	  find draken rugo skene opteryx -name '*.so' -type f | xargs grep -l --binary-files=text __llvm_covmap | sort \
+	    | xargs cksum > $(NATIVE_COV_DIR)/instrumented.cksum; \
+	  [ -s $(NATIVE_COV_DIR)/instrumented.cksum ] || { fail no-instrumented-extensions; built=0; }; \
+	fi; \
+	if [ $$built = 1 ]; then \
 	  for suite in $(NATIVE_COV_SUITES); do \
 	    mkdir -p $(NATIVE_COV_DIR)/profraw/$$suite; \
 	    LLVM_PROFILE_FILE="$(CURDIR)/$(NATIVE_COV_DIR)/profraw/$$suite/%p-%m.profraw" \
 	      $(MAKE) --no-print-directory $$suite NATIVE_TEST_DIR=$(CURDIR)/$(NATIVE_COV_DIR)/bin \
-	      NATIVE_COV_FLAGS='-fprofile-instr-generate -fcoverage-mapping' || fail $$suite; \
+	      NATIVE_COV_FLAGS='-fprofile-instr-generate -fcoverage-mapping -fprofile-update=atomic' || fail $$suite; \
 	  done; \
 	  suites_passed=$$((1 - status)); \
+	  awk '{print $$3}' $(NATIVE_COV_DIR)/instrumented.cksum | xargs cksum > $(NATIVE_COV_DIR)/instrumented.after; \
+	  if ! cmp -s $(NATIVE_COV_DIR)/instrumented.cksum $(NATIVE_COV_DIR)/instrumented.after; then \
+	    echo "native-coverage: extensions changed during the run (another build in this tree?) - no report:" >&2; \
+	    diff $(NATIVE_COV_DIR)/instrumented.cksum $(NATIVE_COV_DIR)/instrumented.after | grep '^>' | awk '{print "  " $$4}' >&2; \
+	    fail extensions-rebuilt-during-run; \
+	  else \
 	  for suite in $(NATIVE_COV_SUITES); do \
 	    find $(NATIVE_COV_DIR)/profraw/$$suite -name '*.profraw' > $(NATIVE_COV_DIR)/profraw/$$suite.list; \
 	    if [ -s $(NATIVE_COV_DIR)/profraw/$$suite.list ]; then \
@@ -1668,8 +1682,9 @@ native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (ins
 	    else fail no-profiles-$$suite; fi; \
 	  done; \
 	  $(LLVM_PROFDATA) merge -sparse $(NATIVE_COV_DIR)/profdata/*.profdata -o $(NATIVE_COV_DIR)/merged.profdata || fail profdata-merge; \
-	  { find draken rugo skene opteryx -name '*.so' -type f; find $(NATIVE_COV_DIR)/bin -type f -perm -u+x; } \
-	    | xargs grep -l --binary-files=text __llvm_covmap > $(NATIVE_COV_DIR)/objects.list; \
+	  { awk '{print $$3}' $(NATIVE_COV_DIR)/instrumented.cksum; \
+	    find $(NATIVE_COV_DIR)/bin -type f -perm -u+x | xargs grep -l --binary-files=text __llvm_covmap; } \
+	    > $(NATIVE_COV_DIR)/objects.list; \
 	  objs=$$(sed '2,$$ s/^/-object=/' $(NATIVE_COV_DIR)/objects.list); \
 	  find draken rugo skene src opteryx -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
 	    -not -path '*/third_party/*' -not -path '*/build/*' \
@@ -1688,6 +1703,7 @@ native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (ins
 	    --out $(NATIVE_COV_DIR)/coverage_components.parquet \
 	    --files-out $(NATIVE_COV_DIR)/coverage_files.parquet || fail coverage-rows; \
 	  echo "Per-file: $(NATIVE_COV_DIR)/report.txt   HTML: $(NATIVE_COV_DIR)/html/index.html"; \
+	  fi; \
 	fi; \
 	echo "Rebuilding without instrumentation..."; \
 	$(MAKE) --no-print-directory compile || fail rebuild; \

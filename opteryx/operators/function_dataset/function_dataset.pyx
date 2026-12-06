@@ -220,6 +220,17 @@ def _values(step):
             vectors.append(_temporal_vector(column, literals))
             continue
         values = [literal.value for literal in literals]
+        if column_types[index] == _draken_native.DrakenType.ARRAY:
+            # String literals are held as bytes, which the ARRAY builder would infer
+            # as VARBINARY; build the child at the column's declared leaf type.
+            leaf = column.schema_column.column_type.element
+            depth = 1
+            while leaf.physical == _draken_native.DrakenType.ARRAY:
+                leaf = leaf.element
+                depth += 1
+            vectors.append(_draken_native.vector_array_from_sequence(
+                values, element_type=leaf.physical, nesting_depth=depth))
+            continue
         dtype = _resolve_column_dtype(column_types[index], values)
         # A DECIMAL column is built at its own precision/scale (`logical`).
         vectors.append(vector_from_sequence(values, dtype=dtype, logical=column_logicals[index]))

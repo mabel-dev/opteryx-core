@@ -50,7 +50,7 @@ cdef object _EPOCH_DATE = _datetime.date(1970, 1, 1)
 
 cdef Vector _materialise_constant_literal(object value, int physical_type,
                                            int precision=-1, int scale=-1,
-                                           object logical=None):
+                                           object logical=None, object array_type=None):
     """Materialise a scalar literal into a constant-shape Draken Vector ONCE at
     bind time (data_length==1, length==1). The executor re-stamps only the
     logical length per morsel — no per-morsel Python object, isinstance, or
@@ -303,7 +303,15 @@ cdef Vector _materialise_constant_literal(object value, int physical_type,
         # constant-shape contract as every other constant here). This is what lets
         # a folded ARRAY-literal argument (GREATEST([1,5,3])) reach a reducer as a
         # Vector rather than a bare Python list.
-        return Vector(_draken_native.vector_array_from_sequence([list(value)]))
+        # String elements are held as bytes, which the builder would infer as
+        # VARBINARY; the literal's declared ARRAY ColumnType decides the child.
+        leaf = array_type.element
+        depth = 1
+        while leaf.physical == _draken_native.DrakenType.ARRAY:
+            leaf = leaf.element
+            depth += 1
+        return Vector(_draken_native.vector_array_from_sequence(
+            [list(value)], element_type=leaf.physical, nesting_depth=depth))
     if isinstance(value, _datetime.date) and not isinstance(value, _datetime.datetime):
         ordinal = (value - _EPOCH_DATE).days
         int_vec = _draken_native.vector_from_constant(ordinal, 1)
@@ -1556,7 +1564,9 @@ cdef Py_ssize_t _linearize(
                 # was the un-materialized operand the nb trampoline used to
                 # unchecked-cast to Vector → SIGSEGV). Must precede the generic
                 # list/tuple in-list branch below, exactly as INTERVAL does.
-                const_lit = _materialise_constant_literal(value_obj, node.physical_type)
+                const_lit = _materialise_constant_literal(
+                    value_obj, node.physical_type, -1, -1, None,
+                    (<object>node.source_node).type)
                 slot.opcode = BC_LOAD_LIT_CONST
                 bc._hold(const_lit)
                 slot.literal_obj = <PyObject*>const_lit

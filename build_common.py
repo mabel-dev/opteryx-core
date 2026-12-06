@@ -429,7 +429,9 @@ if OPTERYX_ENABLE_TSAN and not OPTERYX_ENABLE_ASAN and not is_win():
 # normally afterwards. Link flag is added per extension in build_extension.
 OPTERYX_ENABLE_COVERAGE = os.environ.get("OPTERYX_ENABLE_COVERAGE", "0").lower() in ("1", "true", "yes")
 if OPTERYX_ENABLE_COVERAGE and not is_win():
-    _coverage_flags = ["-fprofile-instr-generate", "-fcoverage-mapping"]
+    # Atomic counter updates: worker threads otherwise race on the same counter and
+    # leave impossible (negative, shown as 18.4E) counts that read as uncovered.
+    _coverage_flags = ["-fprofile-instr-generate", "-fcoverage-mapping", "-fprofile-update=atomic"]
     CPP_FLAGS.extend(_coverage_flags)
     C_FLAGS.extend(_coverage_flags)
 

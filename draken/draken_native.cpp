@@ -4540,6 +4540,7 @@ static nb::object row_array_to_pylist(const VectorOwner& v, uint32_t row_idx) {
 // Child type inferred from first non-null, non-empty element:
 //   int   → DRAKEN_INT64 (or DRAKEN_UINT64 at the leaf level — see below)
 //   str   → DRAKEN_VARCHAR
+//   bytes → DRAKEN_VARBINARY
 //   list  → DRAKEN_ARRAY (recursive)
 //
 // When a level carries no inferable child (every row null or empty), the child
@@ -4562,6 +4563,11 @@ static nb::object row_array_to_pylist(const VectorOwner& v, uint32_t row_idx) {
 // parquet became a list<int64>, values identical and type a lie.) Values must
 // still fit the declared width; the narrow constructors raise OverflowError
 // otherwise, exactly as their scalar entry points do.
+//
+// The same holds for the string family: str vs bytes cannot say VARCHAR vs
+// VARBINARY when the caller holds text as bytes (SQL string literals), so a
+// declared VARCHAR/NVARCHAR/VARBINARY leaf OVERRIDES that inference too. A
+// VARCHAR leaf accepts bytes or str; a VARBINARY leaf accepts bytes only.
 // ---------------------------------------------------------------------------
 // Defined below (VARBINARY ingestion); needed here for the CT_BINARY child.
 static VectorOwner make_bytes_from_sequence(nb::list seq);
@@ -4597,9 +4603,10 @@ static VectorOwner make_array_from_sequence(
                      CT_ARRAY };
     ChildType child_type = CT_UNKNOWN;
     const bool leaf_is_uint64 = (nesting_depth == 1) && (element_type == DRAKEN_UINT64);
-    // Declared leaf width wins over inference. Only at the leaf level, and only
-    // for the widths inference cannot reach — INT64/FLOAT64 are exactly what it
-    // already produces, and everything non-numeric still infers as before.
+    // Declared leaf type wins over inference. Only at the leaf level, and only
+    // for what inference cannot reach — narrow widths/signedness (INT64/FLOAT64
+    // are exactly what it already produces) and the string family; every other
+    // type still infers as before.
     if (nesting_depth == 1) {
         switch (element_type) {
             case DRAKEN_INT8:    child_type = CT_INT8;    break;
@@ -4609,6 +4616,11 @@ static VectorOwner make_array_from_sequence(
             case DRAKEN_UINT16:  child_type = CT_UINT16;  break;
             case DRAKEN_UINT32:  child_type = CT_UINT32;  break;
             case DRAKEN_FLOAT32: child_type = CT_FLOAT32; break;
+            // str vs bytes cannot say VARCHAR vs VARBINARY when the caller holds
+            // text as bytes (SQL string literals): the declared tag decides.
+            case DRAKEN_VARCHAR:
+            case DRAKEN_NVARCHAR:  child_type = CT_STRING; break;
+            case DRAKEN_VARBINARY: child_type = CT_BINARY; break;
             default: break;
         }
     }
@@ -9426,16 +9438,19 @@ NB_MODULE(draken_native, m) {
         "child is opaque binary, never decoded or validated as UTF-8.\n"
         "NOTE — this str/bytes convention differs DELIBERATELY from the scalar\n"
         "string factories (vector_from_string_sequence et al), which are BYTES-ONLY\n"
-        "and reject str. The two are not in conflict: here the element type is not\n"
-        "yet known and str vs bytes is the only signal that SELECTS it (VARCHAR vs\n"
+        "and reject str. The two are not in conflict: here, when element_type is not\n"
+        "supplied, str vs bytes is the signal that SELECTS the child (VARCHAR vs\n"
         "VARBINARY), so both must be accepted. There, the type is already fixed at\n"
         "VARCHAR, so a str would carry no type information and would only push an\n"
         "implicit encode into the native edge. A str child is encoded UTF-8 by the\n"
         "ARRAY builder itself; the scalar edge never encodes.\n"
-        "When a level has no inferable child (all rows null/empty), the child type\n"
-        "is taken from the schema: element_type is the leaf scalar DrakenType and\n"
-        "nesting_depth is the list nesting depth (>=2 forces an ARRAY child, the\n"
-        "leaf type threading down the recursion). element_type<0/nesting_depth<=0\n"
+        "element_type is the leaf scalar DrakenType and nesting_depth the list\n"
+        "nesting depth (>=2 forces an ARRAY child, the leaf type threading down the\n"
+        "recursion). At the leaf (nesting_depth==1) a declared integer/float width or\n"
+        "signedness, or a declared VARCHAR/NVARCHAR/VARBINARY, OVERRIDES the type\n"
+        "inferred from the values (a VARCHAR leaf accepts bytes or str, a VARBINARY\n"
+        "leaf bytes only); for other types it is used only when a level has no\n"
+        "inferable child (all rows null/empty). element_type<0/nesting_depth<=0\n"
         "keeps the legacy value-only behaviour (default INT64 leaf).\n"
         "element_type accepts a DrakenType member (dn.DrakenType.VARCHAR), its raw\n"
         "int value, or None/-1 for \"not supplied\".\n"

@@ -6,7 +6,8 @@ contract the docstrings now state explicitly:
 1. The scalar string factories are BYTES-ONLY and must keep rejecting `str` —
    a Python str must not reach the native edge (engineering contract §1).
 2. The ARRAY factory accepts BOTH `str` and `bytes` children, deliberately,
-   because there str/bytes is what SELECTS the child type (VARCHAR vs VARBINARY).
+   because there str/bytes is what SELECTS the child type (VARCHAR vs VARBINARY)
+   — unless `element_type` declares it, which wins over the inference.
 3. `element_type` accepts draken's own `DrakenType` enum as well as a raw int.
 
 Plus the wrapper that reconciles (1) for list[str] callers is importable from
@@ -79,6 +80,20 @@ def test_array_element_type_omitted_is_still_inferred():
     """Default must keep the legacy 'not supplied' behaviour."""
     assert Vector(dn.vector_array_from_sequence([[1, 2]])).to_pylist() == [[1, 2]]
     assert Vector(dn.vector_array_from_sequence([[1, 2]], element_type=-1)).to_pylist() == [[1, 2]]
+
+
+def test_array_declared_string_leaf_wins_over_bytes_inference():
+    """SQL string literals are held as bytes; a declared VARCHAR leaf must not
+    come back VARBINARY, nor a declared VARBINARY leaf VARCHAR."""
+    as_text = dn.vector_array_from_sequence(
+        [[b"a", b"b"]], element_type=dn.DrakenType.VARCHAR, nesting_depth=1
+    )
+    assert as_text.array_child_type == dn.DrakenType.VARCHAR
+    assert Vector(as_text).to_pylist() == [["a", "b"]]
+    as_binary = dn.vector_array_from_sequence(
+        [[b"a"]], element_type=dn.DrakenType.VARBINARY, nesting_depth=1
+    )
+    assert as_binary.array_child_type == dn.DrakenType.VARBINARY
 
 
 def test_array_element_type_rejects_nonsense():
