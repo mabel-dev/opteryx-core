@@ -1542,12 +1542,21 @@ class PredicatePushdownStrategy(OptimizationStrategy):
 
                     def _needs_to_stay_above(predicate):
                         """A WHERE predicate that names the null-supplying side, or
-                        anything outside this join, cannot move below it."""
-                        return any(
-                            i.source in node.right_relation_names
-                            or i.source not in node.all_relations
-                            for i in get_all_nodes_of_type(predicate.condition, (NodeType.IDENTIFIER,))
-                        )
+                        anything outside this join, cannot move below it.
+
+                        A column is placed by its source AND its schema column's
+                        origin: a CTE/view column (`d_year AS yr`, read as `x.yr`) has
+                        the CTE name as its source and the relation it really comes
+                        from only in its origin. Source alone pinned `yr = 2000` above
+                        every LEFT OUTER/SEMI/ANTI join, off its leg (TPC-DS Q78)."""
+                        right = set(node.right_relation_names)
+                        for i in get_all_nodes_of_type(predicate.condition, (NodeType.IDENTIFIER,)):
+                            names = {i.source}
+                            if i.schema_column is not None:
+                                names.update(i.schema_column.origin or ())
+                            if names & right or not names & node.all_relations:
+                                return True
+                        return False
 
                     # 1887 - a predicate that can't be pushed past this (outer) join stays
                     # above it if the join emits its columns, otherwise it falls through

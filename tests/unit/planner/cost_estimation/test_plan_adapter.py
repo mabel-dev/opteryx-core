@@ -6,7 +6,7 @@
 """
 Tests for the LogicalPlan -> JoinGraph adapter.
 
-The adapter consumes a chain shape produced by ``cross_join_chain_reorder``'s
+The adapter consumes a chain shape produced by ``join_planning``'s
 helpers. We capture its inputs at runtime by intercepting the call inside the
 strategy, then assert on the resulting graph. End-to-end driving keeps the
 test honest — hand-built mock plans drift from binder output.

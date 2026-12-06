@@ -39,7 +39,11 @@ which is the shape a comma join already has.
 
 Scope: a chain of at least three relations (two joins), every join a plain
 ``INNER JOIN ... ON`` whose conjuncts are all column = column. Each refusal is recorded.
-A chain of one join has no order to choose and records nothing. An outer join, a
+A chain of one join has no order to choose and records nothing — unless it is the LEFT
+leg of a comma join (``FROM ss JOIN sr ON .., reason``, TPC-DS Q93): then it is lowered
+with the comma join's cross joins and its Filters go above that spine's top, so the
+orderer sees one chain of all the relations. A chain on a comma join's RIGHT leg is
+lowered on its own, as before. An outer join, a
 semi/anti join, a USING / ASOF / band join, or a join with a residual bounds the chain;
 a chain with a theta (non-equality) conjunct is declined, because lowered it would be
 a Filter over joined rows rather than a per-pair residual.
@@ -59,6 +63,7 @@ from opteryx.planner.logical_planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner.logical_planner import PlanStep
 
+from .join_planning import _is_unconverted_cross_join
 from .optimization_strategy import OptimizationStrategy
 from .optimization_strategy import OptimizerContext
 from .optimization_strategy import filter_referenced_columns
@@ -93,6 +98,23 @@ def _is_left_child_of_explicit_join(plan: LogicalPlan, nid: str) -> bool:
         role == EdgeRole.LEFT and _is_explicit_inner_join(plan[parent_id])
         for _, parent_id, role in plan.outgoing_edges(nid)
     )
+
+
+def _comma_spine_above(plan: LogicalPlan, top_id: str) -> Tuple[str, int]:
+    """``(anchor, cross_joins)``: the chain top is the LEFT child of a comma join's spine
+    (``FROM a JOIN b ON .., c, d``) when its parent is a cross join; walk that spine's
+    LEFT edges up to its top. ``anchor`` is where the lowered Filters go, so the lowered
+    shells and the comma join's cross joins form ONE chain for JoinPlanning — a Filter
+    between them would end its chain there. ``(top_id, 0)`` when there is no such spine."""
+    anchor, cross_joins = top_id, 0
+    while True:
+        parents = list(plan.outgoing_edges(anchor))
+        if len(parents) != 1:
+            return anchor, cross_joins
+        _, parent_id, role = parents[0]
+        if role != EdgeRole.LEFT or not _is_unconverted_cross_join(plan[parent_id]):
+            return anchor, cross_joins
+        anchor, cross_joins = parent_id, cross_joins + 1
 
 
 def _collect_chain_top_down(plan: LogicalPlan, top_id: str) -> List[Tuple[str, PlanStep]]:
@@ -150,10 +172,11 @@ def _to_cross_shell(join: PlanStep) -> None:
 
 
 def _filter_above(plan: LogicalPlan, top_id: str, condition) -> None:
-    """A Filter for one lowered conjunct, directly above the chain top where
-    SplitConjunctivePredicates leaves a WHERE conjunct over a comma-join chain. Directly
-    above the top, not at WHERE level: a chain under an outer join keeps the conjunct on
-    the inner side of it. Built as JoinConditionHoist builds its hoisted Filter."""
+    """A Filter for one lowered conjunct, directly above ``top_id`` (the chain top, or
+    the top of the comma-join spine it sits on) where SplitConjunctivePredicates leaves a
+    WHERE conjunct over a comma-join chain. Directly above it, not at WHERE level: a
+    chain under an outer join keeps the conjunct on the inner side of it. Built as
+    JoinConditionHoist builds its hoisted Filter."""
     filter_node = FilterStep()
     filter_node.condition = condition
     filter_node.columns = filter_referenced_columns(condition)
@@ -182,7 +205,10 @@ class ExplicitJoinChainLoweringStrategy(OptimizationStrategy):
         ]
         for top_id in tops:
             chain = _collect_chain_top_down(plan, top_id)
-            if len(chain) < _MIN_CHAIN_JOINS:
+            # A chain on a comma join's spine is ordered WITH that spine's cross joins:
+            # `ss JOIN sr ON .., reason` is one join here and three relations to order.
+            anchor, cross_joins = _comma_spine_above(plan, top_id)
+            if len(chain) + cross_joins < _MIN_CHAIN_JOINS:
                 continue
             label = f"explicit join chain lowering ({top_id})"
             conjuncts, refusal = _chain_equalities(chain)
@@ -196,14 +222,17 @@ class ExplicitJoinChainLoweringStrategy(OptimizationStrategy):
                 _to_cross_shell(join)
                 plan[join_id] = join
             for conjunct in conjuncts:
-                _filter_above(plan, top_id, conjunct)
+                _filter_above(plan, anchor, conjunct)
             self.record_decision(
-                label, f"lowered to cross joins plus {len(conjuncts)} filter(s): {len(chain) + 1} relations"
+                label,
+                f"lowered to cross joins plus {len(conjuncts)} filter(s): {len(chain) + 1} relations"
+                + (f", merged with {cross_joins} comma join(s) above" if cross_joins else ""),
             )
         return plan
 
     def should_i_run(self, plan: LogicalPlan) -> bool:
         return any(
-            _is_explicit_inner_join(node) and _is_left_child_of_explicit_join(plan, nid)
+            _is_explicit_inner_join(node)
+            and (_is_left_child_of_explicit_join(plan, nid) or _comma_spine_above(plan, nid)[1])
             for nid, node in plan.steps_of((LogicalPlanStepType.Join,))
         )

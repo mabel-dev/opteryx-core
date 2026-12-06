@@ -3931,7 +3931,7 @@ def test_comma_join_equality_buried_in_or():
     inspected whether a Filter's WHOLE condition was an OR, so it silently
     no-opped whenever the OR sat inside a top-level AND instead (as it does
     here, and in Q13/Q48). The join-key equality then stayed invisible to
-    every downstream join-key-detection site (`cross_join_chain_reorder`,
+    every downstream join-key-detection site (`join_planning`,
     the DPccp adapter, `cross_join_filter_pushdown`), and the comma join fell
     back to a genuine, unfiltered cross join — a 20+ minute hang on TPC-DS
     Q13 at SF1 (see tests/performance/tpcds/runner.py's docstring).

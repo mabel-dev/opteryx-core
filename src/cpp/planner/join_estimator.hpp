@@ -213,6 +213,37 @@ inline bool match_fraction(const KeyPair* keys, size_t n, double* out) {
     return true;
 }
 
+// A COMPOSITE key's columns can each be almost fully covered by the right while
+// their combinations are not (returns are ~10% of sales line items, yet nearly
+// every item and ticket has some return), so match_fraction's per-column product
+// says ~everything matches. The right can match at most the distinct combinations
+// it holds: cap the fraction at right_combos / left_combos, each side's combos
+// bounded by its rows and its NDV product. Only ever lowers the fraction.
+inline double composite_match_cap(double left_rows, double right_rows, const KeyPair* keys,
+                                  size_t n) {
+    double left_product = 1.0;
+    double right_product = 1.0;
+    bool left_known = true;
+    for (size_t i = 0; i < n; ++i) {
+        const KeyStats& l = keys[i].left;
+        if (l.has_live_ndv) {
+            left_product *= static_cast<double>(std::max<int64_t>(1, l.live_ndv));
+        } else if (l.has_ndv) {
+            left_product *= static_cast<double>(std::max<int64_t>(1, l.ndv));
+        } else {
+            left_known = false;
+        }
+        // match_fraction already required every right live_ndv
+        right_product *= static_cast<double>(std::max<int64_t>(1, keys[i].right.live_ndv));
+    }
+    const double left_combos = left_known ? std::min(left_rows, left_product) : left_rows;
+    const double right_combos = std::min(right_rows, right_product);
+    if (left_combos <= 0.0) {
+        return 1.0;
+    }
+    return std::min(1.0, right_combos / left_combos);
+}
+
 // Callers validate arguments first (the Cython entry point raises ValueError
 // on negative rows / selectivity); the enumerators call inner_estimate directly.
 inline int64_t estimate_join_cardinality(int64_t left_rows, int64_t right_rows, JoinType join_type,
@@ -250,8 +281,13 @@ inline int64_t estimate_join_cardinality(int64_t left_rows, int64_t right_rows, 
             const bool not_distinct =
                 join_type == JT_SEMI_NOT_DISTINCT || join_type == JT_ANTI_NOT_DISTINCT;
             double rows = static_cast<double>(left_rows);
+            double right_present = static_cast<double>(right_rows);
             if (!not_distinct) {
                 rows = effective_rows(left_rows, keys, n, 0);
+                right_present = effective_rows(right_rows, keys, n, 1);
+            }
+            if (n >= 2) {
+                fraction = std::min(fraction, composite_match_cap(rows, right_present, keys, n));
             }
             // Truncated ONCE so semi + anti == left_rows exactly.
             const double semi = static_cast<double>(cap_i64(rows * fraction));

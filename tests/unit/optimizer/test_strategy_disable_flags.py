@@ -12,10 +12,9 @@ checked centrally in `OptimizerVisitor.optimize()` before a strategy's own
 for A/B testing a strategy against the rest of the pipeline, not a permanent
 behaviour switch.
 
-The completeness test below is the guard against drift: it would have caught
-`CrossJoinChainReorderStrategy` being imported but never added to
-`OptimizerVisitor.strategies` (found 2026-07-28, reported separately — not
-fixed here, out of scope for this change) had it been mapped to a flag.
+The completeness test below is the guard against drift: a strategy imported
+but never added to `OptimizerVisitor.strategies` (or a flag left for a removed
+one) fails it.
 """
 
 import os

@@ -8,7 +8,7 @@ make clickbench-avro                     140630ms    (12-OCT) [3-runs only]
 make clickbench-orc                        6486ms    (29-OCT)
 make clickbench-iceberg                    4280ms    (04-DEC)
 make tpch-sf1                             265.4ms    (07-NOV) [0.76x]
-make tpch-sf10                           1440.1ms    (07-NOV) [0.39x]
+make tpch-sf10                           1427.9ms    (06-DEC) [0.39x]
 make tpch-sf100                         18973.5ms    (07-NOV) [0.79x]
 make tpcds-sf001                          697.9ms    (07-NOV) [1.22x]
 make tpcds-sf1                           1844.7ms    (07-NOV) [1.15x]
@@ -16,18 +16,18 @@ make ssb-sf1                              103.4ms    (07-NOV) [0.88x]
 make ssb-sf10                             560.4ms    (06-NOV) [0.66x]
 make ssb-sf100                           5404.4ms    (06-NOV) [0.69x]
 make medicare1                            114.1ms    (27-OCT) [0.66x]
-make job                                 3491.3ms    (07-NOV) [0.54x]
+make job                                 3491.2ms    (06-DEC) [0.54x]
 make h2o                                 9682.6ms    (06-NOV) [0.76x] [MEDIUM]
 make jsonbench-10-jsonl                   848.6ms    (23-NOV) [0.28x] [0.9.187 @ 954.0ms last JSONBench]
 make jsonbench-10-variant                  43.4ms    (04-DEC) [0.02x] [0.10.2 @ 68.6ms latest]
 make dash                                  71.6ms    (01-NOV) [0.82x]
-make signals                              168.1ms    (18-OCT)
+make signals                              166.1ms    (06-DEC)
 
-make tpch-sf10-aistor                      2655ms    (07-NOV) [0.72x]
+make tpch-sf10-aistor                    2577.0ms    (06-DEC) [0.70x]
 make tpcds-sf10-aistor                    14672ms    (07-NOV)
 make clickbench-aistor-canon-split         6638ms    (07-NOV) [0.65x]
 make clickbench-aistor-canon-single        7207ms    (07-NOV) [0.71x]
-make clickbench-aistor-rugo-split          7056ms    (07-NOV) [0.69x]
+make clickbench-aistor-rugo-split          6959ms    (06-DEC) [0.68x]
 make h2o-aistor                           11020ms    (07-NOV) [0.87x] [medium]
 make job-aistor                           16760ms    (07-NOV) [2.59x]
 make tpch-sf01-aistor                       651ms    (07-NOV) [5.75x]

@@ -173,7 +173,7 @@ def split_and_conditions(node: Optional[Expression]) -> List[Expression]:
     and carries no extractable equi key, which is the correct answer for it.
 
     Shared with `cross_join_filter_pushdown` rather than copied into it. Three
-    walkers of this shape already exist in the tree (here, `cross_join_chain_reorder`,
+    walkers of this shape already exist in the tree (here, `join_planning`,
     and `compiler._and_conjuncts`) and a divergent fourth is how a conjunct starts
     being read by one consumer and missed by another.
     """

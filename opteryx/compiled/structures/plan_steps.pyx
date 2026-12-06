@@ -6137,6 +6137,7 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef dict _jsonl_physical_by_identity
     cdef tuple _jsonl_physical_columns
     cdef str _jsonl_whole_record
+    cdef object _limit
     cdef object _manifest
     cdef dict _named_args
     cdef dict _parquet_physical_by_identity
@@ -6154,7 +6155,7 @@ cdef class FunctionDatasetStep(PlanStep):
         _row_str(self._relation, self._row.relation)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_infer_schema=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, unnest_target=None, values=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_infer_schema=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, unnest_target=None, values=None):
         self.node_type = _step_types().FunctionDataset
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -6188,6 +6189,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self.jsonl_physical_by_identity = jsonl_physical_by_identity
         self.jsonl_physical_columns = jsonl_physical_columns
         self.jsonl_whole_record = jsonl_whole_record
+        self.limit = limit
         self.manifest = manifest
         self.named_args = named_args
         self.parquet_physical_by_identity = parquet_physical_by_identity
@@ -6486,6 +6488,16 @@ cdef class FunctionDatasetStep(PlanStep):
         self._jsonl_physical_columns = _frozen_list("FunctionDatasetStep.jsonl_physical_columns", value)
 
     @property
+    def limit(self):
+        return self._limit
+
+    @limit.setter
+    def limit(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        _require_optional_int("FunctionDatasetStep.limit", value)
+        self._limit = value
+
+    @property
     def manifest(self):
         return self._manifest
 
@@ -6637,6 +6649,7 @@ cdef class FunctionDatasetStep(PlanStep):
         out["jsonl_physical_by_identity"] = self._jsonl_physical_by_identity
         out["jsonl_physical_columns"] = self._jsonl_physical_columns
         out["jsonl_whole_record"] = self._jsonl_whole_record
+        out["limit"] = self._limit
         out["manifest"] = self._manifest
         out["named_args"] = self._named_args
         out["parquet_physical_by_identity"] = self._parquet_physical_by_identity
@@ -6691,6 +6704,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._jsonl_physical_by_identity = _copy_field(self._jsonl_physical_by_identity, memo)
         new._jsonl_physical_columns = _copy_field(self._jsonl_physical_columns, memo)
         new._jsonl_whole_record = _copy_field(self._jsonl_whole_record, memo)
+        new._limit = _copy_field(self._limit, memo)
         new._manifest = _copy_field(self._manifest, memo)
         new._named_args = _copy_field(self._named_args, memo)
         new._parquet_physical_by_identity = _copy_field(self._parquet_physical_by_identity, memo)
@@ -6740,6 +6754,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._jsonl_physical_by_identity = self._jsonl_physical_by_identity
         new._jsonl_physical_columns = self._jsonl_physical_columns
         new._jsonl_whole_record = self._jsonl_whole_record
+        new._limit = self._limit
         new._manifest = self._manifest
         new._named_args = self._named_args
         new._parquet_physical_by_identity = self._parquet_physical_by_identity
@@ -11880,7 +11895,7 @@ cpdef frozenset steps_with(str field):
             "left_readers": frozenset({T.Join}),
             "left_relation_names": frozenset({T.Except, T.Intersect, T.Join, T.Union}),
             "length_only_columns": frozenset({T.Scan}),
-            "limit": frozenset({T.HeapSort, T.Limit, T.Scan}),
+            "limit": frozenset({T.FunctionDataset, T.HeapSort, T.Limit, T.Scan}),
             "lineage": frozenset({T.ShowLineage}),
             "manifest": frozenset({T.FunctionDataset, T.Scan, T.ShowManifest}),
             "minimum_interval_seconds": frozenset({T.AlterTriggerMinimumInterval}),

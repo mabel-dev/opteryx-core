@@ -43,7 +43,6 @@ from opteryx.planner.optimizer.strategies import (
     CorrelatedFiltersStrategy,
     SemiJoinPushdownStrategy,
     SemiJoinReducerStrategy,
-    CrossJoinChainReorderStrategy,
     DecorrelateSubqueryStrategy,
     CrossJoinFilterPushdownStrategy,
     DisjunctionSimplificationStrategy,
@@ -64,6 +63,7 @@ from opteryx.planner.optimizer.strategies import (
     JoinDisjunctTaggingStrategy,
     JoinAlgorithmStrategy,
     ExplicitJoinChainLoweringStrategy,
+    OuterJoinSimplificationStrategy,
     JoinPlanningStrategy,
     JoinRewriteStrategy,
     LengthOnlyColumnStrategy,
@@ -130,6 +130,7 @@ _STRATEGY_DISABLE_FLAGS = {
     "JoinDisjunctTaggingStrategy": lambda: config.features.disable_join_disjunct_tagging,
     "JoinAlgorithmStrategy": lambda: config.features.disable_join_algorithm,
     "ExplicitJoinChainLoweringStrategy": lambda: config.features.disable_explicit_join_chain_lowering,
+    "OuterJoinSimplificationStrategy": lambda: config.features.disable_outer_join_simplification,
     "JoinPlanningStrategy": lambda: config.features.disable_join_planning,
     "JoinRewriteStrategy": lambda: config.features.disable_join_rewrite,
     "LengthOnlyColumnStrategy": lambda: config.features.disable_length_only_column,
@@ -284,6 +285,9 @@ class OptimizerVisitor:
             # after the expression simplifiers, so a cast or arithmetic that folds
             # away is never materialised as a column in the first place.
             JoinKeyMaterializationStrategy(telemetry),
+            # LEFT/RIGHT OUTER joins whose null-extended rows a WHERE conjunct rejects become
+            # INNER, so the join lowering and the orderer below can see them.
+            OuterJoinSimplificationStrategy(telemetry),
             # Explicit INNER JOIN ... ON chains of 3+ relations become cross joins plus Filters,
             # the shape JoinPlanning orders. Before it, so the statistics refresh it triggers
             # sees the WHERE filters through the cross joins (inner joins are opaque to it).

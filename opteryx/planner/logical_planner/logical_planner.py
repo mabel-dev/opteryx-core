@@ -3723,6 +3723,16 @@ def create_node_relation(relation: dict, *, plan_context):
 
     relation_name = None
     if "Table" in relation["relation"]:
+        # Planner-synthesized relations (no FROM, rewrites) carry no `sample` key.
+        sample = relation["relation"]["Table"].get("sample")
+        if sample is not None:
+            # Parsed but never planned: refuse it rather than silently return every row.
+            keyword = "SAMPLE" if next(iter(sample.values()))["modifier"] == "Sample" else "TABLESAMPLE"
+            raise UnsupportedSyntaxError(
+                f"**{keyword}** is not supported. For a fixed number of random rows use "
+                "`ORDER BY RANDOM() LIMIT n`; for roughly a fraction of rows use "
+                "`WHERE RANDOM() < fraction`."
+            )
         relation_name = ".".join(
             logical_planner_builders.build(p, plan_context=plan_context).value for p in relation["relation"]["Table"]["name"]
         )

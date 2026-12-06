@@ -7365,6 +7365,10 @@ class _Compiler:
         child = self.plan[child_nid]
         if child is None or child.identity != scan_identity:
             return
+        # Only a Scan carries the stamp; a FunctionDataset (READ_PARQUET) sourcing a
+        # parquet pipeline was never offered one by TopNScanPushdownStrategy.
+        if child.step.node_type != LogicalPlanStepType.Scan:
+            return
         key = child.step.topn_boundary_key
         if key is None:
             return

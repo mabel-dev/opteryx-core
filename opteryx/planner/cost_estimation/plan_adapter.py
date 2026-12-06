@@ -12,7 +12,7 @@ them into the framework-free ``JoinGraph`` that DPccp consumes. Lives in
 and unit-tested without dragging in the full optimizer pipeline.
 
 The chain shape and leaf descriptors come from
-``cross_join_chain_reorder``; this module only consumes them.
+``join_planning``; this module only consumes them.
 """
 
 from collections import defaultdict
@@ -382,7 +382,7 @@ def build_join_graph(
     """Build a JoinGraph from a leaf list and the predicates above the chain.
 
     ``leaves`` are the ``_Leaf`` objects from
-    ``cross_join_chain_reorder._gather_leaves`` — each carries
+    ``join_planning._gather_leaves`` — each carries
     ``subplan_id`` and ``rel_names``.
 
     Returns ``(graph, None)`` on success, or ``(None, reason)`` when the graph

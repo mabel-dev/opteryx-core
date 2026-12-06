@@ -29,7 +29,7 @@ Rewrite:
         -- until CrossJoinFilterPushdown keys them
 
 For each chain of unconverted cross joins:
-  1. Identify the chain (reusing helpers from `cross_join_chain_reorder`).
+  1. Identify the chain (`_collect_chain_top_down` / `_gather_leaves` below).
   2. Build a JoinGraph from the leaves and the predicates above the chain.
   3. Run `enumerate_join_tree` (DPccp / greedy fallback) to pick a join tree.
   4. Rewrite the chain's internal nodes to match the chosen tree, which may
@@ -50,10 +50,14 @@ the strategy is a no-op.
 
 from typing import List
 from typing import Optional
+from typing import Set
 from typing import Tuple
 
 from opteryx.compiled.planner.plan_graph import EdgeRole
+from opteryx.compiled.structures.expressions import Expression
+from opteryx.compiled.structures.plan_steps import steps_with
 from opteryx.config import features
+from opteryx.expression import NodeType
 from opteryx.planner.cost_estimation import JoinTree
 from opteryx.planner.cost_estimation import JoinTreeLeaf
 from opteryx.planner.cost_estimation import JoinTreeNode
@@ -63,13 +67,287 @@ from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner.logical_planner import PlanStep
 
-from .cross_join_chain_reorder import _Leaf
-from .cross_join_chain_reorder import _collect_chain_top_down
-from .cross_join_chain_reorder import _collect_predicates_above
-from .cross_join_chain_reorder import _gather_leaves
-from .cross_join_chain_reorder import _is_unconverted_cross_join
 from .optimization_strategy import OptimizationStrategy
 from .optimization_strategy import OptimizerContext
+
+
+# ---- chain collection -------------------------------------------------------
+# Identify a chain of unconverted cross joins, its leaves in FROM order, and the
+# predicates above it that supply the join graph's edges.
+
+
+def _split_and_conditions(node: Optional[Expression]) -> List[Expression]:
+    if node is None:
+        return []
+    if node.node_type != NodeType.AND:
+        return [node]
+    return _split_and_conditions(node.left) + _split_and_conditions(node.right)
+
+
+def _is_unconverted_cross_join(node: PlanStep) -> bool:
+    # A window join (`agg OVER ()`, window_to_join.py) is a cross join with no ON, so it
+    # matches everything below — but it is not part of a `FROM a, b, c` chain and must not
+    # be reordered into one. Its legs are labelled and its right leg is a synthetic one-row
+    # aggregate that the Project above the chain reads by alias; moving it changes which
+    # relation that Project is expanding. Excluded by intent, not by accident.
+    return (
+        node.node_type == LogicalPlanStepType.Join
+        and node.type == "cross join"
+        and not node.on
+        and not node.using
+        and not node.is_window_join
+    )
+
+
+def _subplan_relation_names(
+    plan: LogicalPlan, root_id: str, visited: Optional[Set[str]] = None
+) -> Set[str]:
+    """
+    Walk the subplan rooted at root_id and return the set of relation names it
+    exposes. Subqueries are opaque — their alias is included but their interior
+    is not descended into.
+    """
+    if visited is None:
+        visited = set()
+    if root_id in visited:
+        return set()
+    visited.add(root_id)
+
+    node = plan[root_id]
+    names: Set[str] = set()
+    alias = node.alias if node.node_type in steps_with("alias") else None
+    if alias:
+        names.add(alias)
+
+    if node.node_type == LogicalPlanStepType.Subquery:
+        return names
+
+    for child_id, _, _ in plan.ingoing_edges(root_id):
+        names |= _subplan_relation_names(plan, child_id, visited)
+    return names
+
+
+def _collect_chain_top_down(
+    plan: LogicalPlan, root_id: str
+) -> List[Tuple[str, PlanStep]]:
+    """
+    Starting at root_id (the topmost cross join), walk down the chain of
+    unconverted cross joins where each step has exactly one cross-join child.
+    Returns the chain top-down. The bottom join in the returned list has both
+    children as leaves.
+    """
+    chain: List[Tuple[str, PlanStep]] = []
+    current_id = root_id
+    while True:
+        node = plan[current_id]
+        if not _is_unconverted_cross_join(node):
+            break
+        chain.append((current_id, node))
+
+        cross_children = [
+            child_id
+            for child_id, _, _ in plan.ingoing_edges(current_id)
+            if _is_unconverted_cross_join(plan[child_id])
+        ]
+        # A well-formed left-deep chain has 0 or 1 cross-join children.
+        # Anything else is an unusual shape we leave alone.
+        if len(cross_children) != 1:
+            break
+        current_id = cross_children[0]
+
+    return chain
+
+
+class _Leaf:
+    __slots__ = ("subplan_id", "rel_names", "readers", "original_index")
+
+    def __init__(
+        self,
+        subplan_id: str,
+        rel_names: List[str],
+        readers: Optional[List[str]],
+        original_index: int,
+    ) -> None:
+        self.subplan_id = subplan_id
+        self.rel_names = list(rel_names)
+        self.readers = list(readers) if readers else []
+        self.original_index = original_index
+
+
+def _gather_leaves(
+    plan: LogicalPlan, chain: List[Tuple[str, PlanStep]]
+) -> Optional[List[_Leaf]]:
+    """
+    Walk the chain bottom-up and collect every leaf relation in user-written
+    FROM order. Returns None if the chain has any shape we don't recognise
+    (defensive: the strategy must be a no-op rather than corrupt the plan).
+
+    User-written order:
+        FROM A, B, C, D  ->  ((A x B) x C) x D
+        leaves[0] = A (bottom-left)
+        leaves[1] = B (bottom-right)
+        leaves[2] = C (J2's right)
+        leaves[3] = D (J3's right)
+    """
+    if not chain:
+        return None
+
+    leaves: List[_Leaf] = []
+    chain_ids = {jid for jid, _ in chain}
+
+    bottom_id, bottom_node = chain[-1]
+
+    # Bottom: both children must be non-chain leaves.
+    bottom_children = [
+        child_id
+        for child_id, _, _ in plan.ingoing_edges(bottom_id)
+        if child_id not in chain_ids
+    ]
+    if len(bottom_children) != 2:
+        return None
+
+    left_target = set(bottom_node.left_relation_names or [])
+    right_target = set(bottom_node.right_relation_names or [])
+
+    # Match each child to left/right by walking its subplan's relation names.
+    bottom_left_id: Optional[str] = None
+    bottom_right_id: Optional[str] = None
+    for child_id in bottom_children:
+        child_names = _subplan_relation_names(plan, child_id)
+        if left_target and child_names == left_target and bottom_left_id is None:
+            bottom_left_id = child_id
+        elif right_target and child_names == right_target and bottom_right_id is None:
+            bottom_right_id = child_id
+
+    # If matching failed (e.g. metadata stale), fall back to original order.
+    if bottom_left_id is None or bottom_right_id is None:
+        # Defensive bail — don't reorder if we can't be sure of left/right.
+        return None
+
+    leaves.append(
+        _Leaf(
+            subplan_id=bottom_left_id,
+            rel_names=list(bottom_node.left_relation_names or []),
+            readers=bottom_node.left_readers,
+            original_index=0,
+        )
+    )
+    leaves.append(
+        _Leaf(
+            subplan_id=bottom_right_id,
+            rel_names=list(bottom_node.right_relation_names or []),
+            readers=bottom_node.right_readers,
+            original_index=1,
+        )
+    )
+
+    # Walk chain bottom-up (skip bottom, already handled).
+    # chain is top-down, so reversed(chain[:-1]) goes bottom-up.
+    next_index = 2
+    for jid, jnode in reversed(chain[:-1]):
+        leaf_children = [
+            child_id
+            for child_id, _, _ in plan.ingoing_edges(jid)
+            if child_id not in chain_ids
+        ]
+        if len(leaf_children) != 1:
+            return None
+        leaves.append(
+            _Leaf(
+                subplan_id=leaf_children[0],
+                rel_names=list(jnode.right_relation_names or []),
+                readers=jnode.right_readers,
+                original_index=next_index,
+            )
+        )
+        next_index += 1
+
+    return leaves
+
+
+def _collect_predicates_above(plan: LogicalPlan, chain_top_id: str) -> List[Expression]:
+    """
+    Walk up from chain_top_id collecting predicates from every Filter node that
+    sits above the chain, traversing THROUGH Join parents on the way. Stops at
+    any other parent (Project, Aggregate, Subquery, ...) — predicates above
+    those don't constrain operands of this chain.
+
+    SplitConjunctivePredicatesStrategy runs before us and explodes one WHERE
+    into many Filter nodes (one predicate each), so we must collect across all
+    of them.
+
+    Join parents are TRAVERSED but contribute NOTHING themselves: a join's own
+    ON condition lives on the Join node, is already enforced there, and is not
+    a constraint the caller may treat as a free-standing chain predicate.
+
+    Why traversing joins is sound
+    -----------------------------
+    ``DecorrelateSubqueryStrategy`` is optimizer position 1 and lowers
+    EXISTS / NOT EXISTS into semi/anti Join nodes, which land BETWEEN the cross
+    join chain and the WHERE filters. Stopping at the first non-Filter parent
+    therefore returned ZERO predicates for TPC-H Q21, and
+    ``JoinPlanningStrategy`` declined (``no predicates above the chain``) so
+    DPccp never ran — the chain kept FROM order and a 25-row filtered dimension
+    was joined last, on top of a 379M-row intermediate.
+
+    Three properties make traversal safe, and all three are load-bearing:
+
+    1. **The result is a HINT, never an attachment.** Callers feed these
+       predicates to a join-graph builder purely to decide an ORDER.
+       ``build_join_graph`` (plan_adapter) never attaches, moves or consumes a
+       predicate; every Filter node stays exactly
+       where it was. A predicate collected from "too far up" can only produce a
+       worse ordering decision, never a different answer.
+
+    2. **Off-chain relations cannot fabricate edges.** The graph builder
+       resolves each identifier's source through a ``rel_to_leaf`` map built from
+       the chain leaves and skips the predicate when either endpoint is absent.
+       A predicate referencing the quantified side of the semi join (Q21's
+       ``l2`` / ``l3``) is dropped, not turned into an edge to a relation the
+       chain does not contain.
+
+    3. **We never see a predicate the attacher isn't already acting on.**
+       ``CrossJoinFilterPushdownStrategy`` — the strategy that actually converts
+       a cross join to an inner join by sinking a Filter equality into it — runs
+       ``_collect_cross_joins`` DOWN from every Filter through any node type
+       except ``Subquery``, semi/anti/outer joins included. So every Filter this
+       upward walk reaches through Join parents is a Filter that strategy
+       already descends from into this same chain. The predicate set here is a
+       strict SUBSET of the set already in use by the code with the power to
+       change the plan's semantics.
+
+    Property 3 is why the traversal does not discriminate by join type. Ruled
+    with the architect 2026-09-13: align with the pushdown rather than maintain
+    a second, narrower notion of which joins are transparent — two strategies
+    rewriting the same chain from different predicate views is its own trap.
+
+    What this does NOT do: the rewrite the callers perform reuses the chain's
+    own node ids and preserves the chain top's id as the new root, removing only
+    the INGOING edges of chain joins. The Join parents walked through here are
+    never re-parented, re-typed or moved — a semi/anti join above the chain
+    stays exactly where it is.
+    """
+    predicates: List[Expression] = []
+    seen: Set[str] = set()
+    frontier = [chain_top_id]
+
+    while frontier:
+        nid = frontier.pop()
+        for _, parent_id, _ in plan.outgoing_edges(nid):
+            if parent_id in seen:
+                continue
+            seen.add(parent_id)
+            parent = plan[parent_id]
+            if parent.node_type == LogicalPlanStepType.Filter:
+                if parent.condition is not None:
+                    predicates.extend(_split_and_conditions(parent.condition))
+                frontier.append(parent_id)
+            elif parent.node_type == LogicalPlanStepType.Join:
+                # Traversed, contributes nothing. See "Why traversing joins is
+                # sound" above.
+                frontier.append(parent_id)
+    return predicates
+
 
 
 def _tree_is_left_deep_in_leaf_order(

@@ -1,6 +1,9 @@
 # Reading and writing Vortex files
 
-Status: PROPOSAL — awaiting ratification. Nothing is built.
+Status: PARKED — ruled 2026-12-06: no Vortex support. Nothing is built. Revisit only if
+(1) Iceberg accepts Vortex into the table spec, (2) a DuckDB, ClickHouse or DataFusion Vortex
+reader beats Opteryx's Parquet reader on the same data and box, or (3) there is real user
+demand. D0–D7 below stay unruled until then.
 Date: 2026-10-23
 Sources: vortex-data/vortex `develop` (pushed 2026-10-23), Apache-2.0 —
 `vortex-file/flatbuffers/vortex-file/footer.fbs`, `vortex-layout/flatbuffers/vortex-layout/layout.fbs`,

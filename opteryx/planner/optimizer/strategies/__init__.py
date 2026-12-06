@@ -5,7 +5,6 @@ from .correlated_filters import CorrelatedFiltersStrategy
 from .semi_join_pushdown import SemiJoinPushdownStrategy
 from .semi_join_reducer import SemiJoinReducerStrategy
 from .decorrelate_subquery import DecorrelateSubqueryStrategy
-from .cross_join_chain_reorder import CrossJoinChainReorderStrategy
 from .cross_join_filter_pushdown import CrossJoinFilterPushdownStrategy
 from .disjunction_simplification import DisjunctionSimplificationStrategy
 from .disjunctive_domain_pushdown import DisjunctiveDomainPushdownStrategy
@@ -18,6 +17,7 @@ from .join_key_materialization import JoinKeyMaterializationStrategy
 from .join_disjunct_tagging import JoinDisjunctTaggingStrategy
 from .join_algorithm import JoinAlgorithmStrategy
 from .explicit_join_chain_lowering import ExplicitJoinChainLoweringStrategy
+from .outer_join_simplification import OuterJoinSimplificationStrategy
 from .join_planning import JoinPlanningStrategy
 from .join_rewriter import JoinRewriteStrategy
 from .limit_elimination import LimitEliminationStrategy
@@ -57,7 +57,6 @@ __all__ = [
     "SemiJoinPushdownStrategy",
     "SemiJoinReducerStrategy",
     "DecorrelateSubqueryStrategy",
-    "CrossJoinChainReorderStrategy",
     "CrossJoinFilterPushdownStrategy",
     "DisjunctionSimplificationStrategy",
     "DisjunctiveDomainPushdownStrategy",
@@ -69,6 +68,7 @@ __all__ = [
     "JoinDisjunctTaggingStrategy",
     "JoinAlgorithmStrategy",
     "ExplicitJoinChainLoweringStrategy",
+    "OuterJoinSimplificationStrategy",
     "JoinPlanningStrategy",
     "JoinRewriteStrategy",
     "LimitEliminationStrategy",

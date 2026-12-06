@@ -933,6 +933,9 @@ class Features:
         "FEATURE_DISABLE_EXPLICIT_JOIN_CHAIN_LOWERING", False
     )
     disable_join_planning = get_bool("FEATURE_DISABLE_JOIN_PLANNING", False)
+    disable_outer_join_simplification = get_bool(
+        "FEATURE_DISABLE_OUTER_JOIN_SIMPLIFICATION", False
+    )
     disable_join_rewrite = get_bool("FEATURE_DISABLE_JOIN_REWRITE", False)
     disable_jsonl_nested_extraction = get_bool("FEATURE_DISABLE_JSONL_NESTED_EXTRACTION", False)
     # EXPERIMENT 2026-10-02: build a nested `->>` JSONL column Dict-shaped in rugo's scan

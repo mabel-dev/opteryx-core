@@ -944,3 +944,19 @@ SELECT mass FROM $planets WHERE mass NOT IN (0.330, 4.87, 5.97)
 
 query shape 9 2
 SELECT mass % 1, mass FROM $planets
+
+# TABLESAMPLE / SAMPLE parse but are not planned: refused, never silently ignored
+statement error UnsupportedSyntaxError
+SELECT * FROM $planets TABLESAMPLE SYSTEM (10)
+
+statement error UnsupportedSyntaxError
+SELECT * FROM $planets AS p TABLESAMPLE BERNOULLI (50) REPEATABLE (1)
+
+statement error UnsupportedSyntaxError
+SELECT * FROM $planets SAMPLE 10
+
+statement error UnsupportedSyntaxError
+SELECT * FROM READ_PARQUET('testdata/planets/planets.parquet') TABLESAMPLE SYSTEM (10)
+
+statement error UnsupportedSyntaxError
+SELECT * FROM $planets AS p CROSS JOIN $satellites AS s TABLESAMPLE SYSTEM (5)

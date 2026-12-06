@@ -42,6 +42,19 @@ def test_limit_above_an_aggregate_is_relocated():
     assert tel.get("optimization_limit_relocated") == 1
 
 
+
+def test_limit_reaching_read_parquet_is_a_pushdown():
+    # READ_PARQUET compiles to the native parquet scan, so it takes the LIMIT a Scan would.
+    tel = _telemetry("SELECT * FROM READ_PARQUET('testdata/planets/planets.parquet') LIMIT 3")
+    assert tel.get("optimization_limit_pushdown") == 1
+    assert tel.get("optimization_limit_relocated") is None
+
+
+def test_limit_above_other_function_datasets_is_relocated():
+    tel = _telemetry("SELECT * FROM GENERATE_SERIES(1, 100) LIMIT 3")
+    assert tel.get("optimization_limit_pushdown") is None
+    assert tel.get("optimization_limit_relocated") == 1
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 

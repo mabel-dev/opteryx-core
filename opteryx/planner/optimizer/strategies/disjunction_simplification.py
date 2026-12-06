@@ -234,7 +234,7 @@ class DisjunctionSimplificationStrategy(OptimizationStrategy):
     every top-level-AND conjunct looking for an OR to work on — this strategy
     must do the same, or a common equi-join key ANDed into every branch of a
     non-top-level OR is invisible to every join-key-detection site downstream
-    (`cross_join_chain_reorder`, the DPccp adapter, `cross_join_filter_pushdown`),
+    (`join_planning`, the DPccp adapter, `cross_join_filter_pushdown`),
     silently degrading the comma join into a real, unfiltered cross join — a
     20+ minute hang on TPC-DS Q13 at SF1 (see runner.py's TPC-DS smoke suite
     docstring).

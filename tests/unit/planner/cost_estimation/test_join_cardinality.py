@@ -306,6 +306,30 @@ def test_the_right_side_is_measured_against_the_domain_not_the_left():
     assert 250_000 < anti < 500_000, anti
 
 
+def test_composite_key_matches_no_more_combinations_than_the_right_holds():
+    """TPC-DS Q78's NOT EXISTS of returns against sales on (ticket, item) at SF1.
+    Each column is almost fully covered by the returns, so the per-column product
+    said every sales row matched (anti = 1 vs an actual 2,592,537). 287,867 return
+    rows can match at most that many of the 2,880,404 distinct line items."""
+    keys = [
+        (_stats(240_000, live_ndv=240_000), _stats(240_000, live_ndv=230_000)),
+        (_stats(18_000, live_ndv=18_000), _stats(18_000, live_ndv=18_000)),
+    ]
+    anti = estimate_join_cardinality(2_880_404, 287_867, "anti", keys)
+    assert 2_500_000 < anti < 2_700_000, anti
+    semi = estimate_join_cardinality(2_880_404, 287_867, "semi", keys)
+    assert semi + anti == 2_880_404
+
+
+def test_composite_cap_does_not_raise_the_fraction():
+    """A right side holding every combination leaves the product's answer alone."""
+    keys = [
+        (_stats(100, live_ndv=100), _stats(100, live_ndv=50)),
+        (_stats(10, live_ndv=10), _stats(10, live_ndv=10)),
+    ]
+    assert estimate_join_cardinality(1000, 1_000_000, "semi", keys) == 500
+
+
 def test_null_left_keys_survive_anti_and_never_match_semi():
     """A NULL key matches nothing, so it is excluded from semi and MUST come
     back in anti. The complement is what puts it back; writing anti directly as

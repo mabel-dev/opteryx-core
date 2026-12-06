@@ -24,3 +24,20 @@ SELECT name FROM (SELECT * FROM testdata.planets) AS S LIMIT 3
 query shape 9
 SELECT name FROM testdata.planets
 
+
+# READ_PARQUET takes a pushed LIMIT like a parquet Scan
+query shape 3 20
+SELECT * FROM READ_PARQUET('testdata/planets/planets.parquet') LIMIT 3
+
+query shape 2 20
+SELECT * FROM READ_PARQUET('testdata/planets/planets.parquet') LIMIT 3 OFFSET 7
+
+query shape 1
+SELECT name FROM READ_PARQUET('testdata/planets/planets.parquet') WHERE gravity > 1 LIMIT 1
+
+# a HeapSort directly over READ_PARQUET (the Top-N boundary is a Scan's only)
+query shape 3 20
+SELECT * FROM READ_PARQUET('testdata/planets/planets.parquet') ORDER BY RANDOM() LIMIT 3
+
+query shape 3 20
+SELECT * FROM READ_PARQUET('testdata/planets/planets.parquet') ORDER BY name LIMIT 3

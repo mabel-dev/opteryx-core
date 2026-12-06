@@ -4,18 +4,17 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
 """
-Regression tests for CrossJoinChainReorderStrategy.
+Regression tests for cross-join chain ordering (JoinPlanningStrategy, DPccp).
 
-The strategy reshapes a chain of implicit cross joins (`FROM A, B, C, D`) so
-that adjacent operands share an equality edge in the join graph. Without it,
-patterns like `FROM A, B, C WHERE A.x = C.x AND B.y = C.y` leave the bottom
-`A x B` as a Cartesian — A and B have no direct predicate.
+A chain of implicit cross joins (`FROM A, B, C, D`) must come out with every
+adjacent pair sharing an equality edge. Without that, patterns like
+`FROM A, B, C WHERE A.x = C.x AND B.y = C.y` leave the bottom `A x B` as a
+Cartesian — A and B have no direct predicate.
 
-The original repro that motivated this strategy was TPC-H Q02 at SF=1 where
-the bottom `part x supplier` Cartesian produced 40M rows of strings and blew
-Draken's int32 string-offset limit. That repro lives in the TPC-H battery —
-these tests exercise the strategy in isolation against the in-built `$planets`
-dataset (with self-joins) so they are fast and self-contained.
+The original repro was TPC-H Q02 at SF=1, where the bottom `part x supplier`
+Cartesian produced 40M rows of strings and blew Draken's int32 string-offset
+limit. That repro lives in the TPC-H battery — these tests use the in-built
+`$planets` dataset (with self-joins) so they are fast and self-contained.
 """
 
 import os

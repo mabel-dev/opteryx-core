@@ -122,7 +122,7 @@ cdef class ReaderNode(BasePlanNode):
         self.relation = step.relation
         self.connector = step.connector
         self.predicates = step.predicates or []
-        # A LIMIT pushed into the scan — a Scan step's only.
+        # A LIMIT pushed into the scan — a Scan's, or READ_PARQUET's FunctionDataset.
         self.limit = step.limit if step_type in steps_with("limit") else None
         self.schema = step.schema
 

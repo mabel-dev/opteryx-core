@@ -11,7 +11,9 @@ Goal: Apply the LIMIT as close to the scan as it is sound to
 
 A LIMIT with no OFFSET walks down through Project nodes and lands on a Scan whose
 connector accepts a pushed limit (the scan then reads at most n rows and the Limit
-node is removed); otherwise it stops directly above the first barrier. A barrier is
+node is removed); otherwise it stops directly above the first barrier. READ_PARQUET is
+a FunctionDataset compiled to the same native parquet scan, so it is a scan target too;
+every other FunctionDataset is a barrier. A barrier is
 any node whose output is not a row-prefix of its input: Aggregate and
 AggregateAndGroup, Distinct, Filter, FunctionDataset, HeapSort, another Limit,
 Order, Set, Union, Unnest, Window, FramedWindow, and every Join (any join can
@@ -99,7 +101,10 @@ class LimitPushdownStrategy(OptimizationStrategy):
                 remaining_limits.append(limit_node)
                 continue
 
-            if node.node_type == LogicalPlanStepType.Scan:
+            if node.node_type == LogicalPlanStepType.Scan or (
+                node.node_type == LogicalPlanStepType.FunctionDataset
+                and node.function == "READ_PARQUET"
+            ):
                 outcome = self._apply_to_scan(limit_node, node, context)
                 if outcome is True:
                     continue
