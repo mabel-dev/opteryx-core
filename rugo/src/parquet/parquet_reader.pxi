@@ -217,29 +217,8 @@ cdef extern from "type_widening_wrappers.hpp":
 from draken.vectors.vector cimport Vector
 from draken.morsels.morsel cimport Morsel
 
-# E.28 reconstruction: the simple read_parquet path rebuilds Draken vectors from
-# decoded column values via the native sequence constructors (null-safe; None =
-# null). This is the SERIAL utility path — the parallel execution scan path
-# (pool_reader) uses zero-copy buffer construction and is unaffected.
+# Native draken entry points the read path still calls through Python (the IPV4 retag).
 import draken.draken_native as _dn
-
-# Leaf-element DrakenType codes, resolved once from the native enum, used to tell
-# the array constructor the child type when a list column carries no inferable
-# leaf value (every row null or empty) — see _make_array_vector.
-cdef int _DK_EL_VARCHAR = int(_dn.VARCHAR.value)
-cdef int _DK_EL_VARBINARY = int(_dn.VARBINARY.value)
-cdef int _DK_EL_INT8 = int(_dn.INT8.value)
-cdef int _DK_EL_INT16 = int(_dn.INT16.value)
-cdef int _DK_EL_INT32 = int(_dn.INT32.value)
-cdef int _DK_EL_INT64 = int(_dn.INT64.value)
-cdef int _DK_EL_UINT8 = int(_dn.UINT8.value)
-cdef int _DK_EL_UINT16 = int(_dn.UINT16.value)
-cdef int _DK_EL_UINT32 = int(_dn.UINT32.value)
-cdef int _DK_EL_UINT64 = int(_dn.UINT64.value)
-cdef int _DK_EL_FLOAT32 = int(_dn.FLOAT32.value)
-cdef int _DK_EL_FLOAT64 = int(_dn.FLOAT64.value)
-cdef int _DK_EL_BOOL = int(_dn.BOOL.value)
-
 
 # --- value decoder ---
 cdef inline bint _text_is_printable(str text):
@@ -855,31 +834,6 @@ cdef inline bint _row_valid(parquet_reader.DecodedColumn& col, Py_ssize_t i) noe
     return ((col.valid_bits[i >> 3] >> (i & 7)) & 1) != 0
 
 
-cdef inline uint32_t _read_code(parquet_reader.AppendBuffer[uint8_t]& arr, Py_ssize_t i, uint8_t width) noexcept:
-    cdef Py_ssize_t off = i * width
-    if width == 1:
-        return arr[off]
-    if width == 2:
-        return arr[off] | (<uint32_t>arr[off + 1] << 8)
-    return (arr[off] | (<uint32_t>arr[off + 1] << 8)
-            | (<uint32_t>arr[off + 2] << 16) | (<uint32_t>arr[off + 3] << 24))
-
-
-cdef inline bytes _dict_str_at(parquet_reader.DecodedColumn& col, Py_ssize_t idx):
-    cdef uint32_t start = col.string_dict_offsets[idx]
-    cdef int32_t ln = col.string_dict_lens[idx]
-    cdef const uint8_t* base = col.string_dict_arena.data()
-    return (<char*>(base + start))[:ln]
-
-
-cdef inline bytes _dense_str_at(parquet_reader.DecodedColumn& col, Py_ssize_t idx):
-    cdef uint32_t start = col.string_offsets[idx]
-    cdef int32_t ln = col.string_lens[idx]
-    cdef const uint8_t* base = col.string_arena.data()
-    return (<char*>(base + start))[:ln]
-
-
-
 
 # _DRAKEN_LK_IPV4 is defined once for the whole extension in rugo_native.pyx
 # (the parquet reader and writer are two .pxi in ONE translation unit).
@@ -951,9 +905,15 @@ cdef extern from "parquet/column_materialize.hpp" namespace "rugo::_parquet":
     MaterializedColumn materialize_bool(parquet_reader.DecodedColumn& col, int32_t num_rows) except +
     MaterializedColumn materialize_vector_fp16(parquet_reader.DecodedColumn& col) except +
 
+    cppclass MaterializedArray:
+        pass
+
+    MaterializedArray materialize_array(parquet_reader.DecodedColumn& col) except +
+
 
 cdef extern from "parquet/_parquet_column_wrap.hpp" namespace "rugo::_parquet":
     PyObject* wrap_parquet_column(MaterializedColumn& mc) except NULL
+    PyObject* wrap_parquet_array(MaterializedArray& ma) except NULL
     PyObject* wrap_prematerialized(parquet_reader.PreMaterialized& pm) except NULL
 
 
@@ -1321,270 +1281,22 @@ cdef Vector _make_bool_vector(
 
 # --- list / array reconstruction ---------------------------------------------
 # A repeated (LIST) column is decoded by C++ into parallel rep_levels/def_levels
-# (one entry per leaf position) plus the present leaf values (compact, in order).
-# The definition levels that mark each nesting depth depend on WHICH schema nodes
-# are OPTIONAL, so they are derived from the schema by metadata.cpp's WalkLeaves
-# and carried on the column as `list_def_thresholds` (index 0 unused, depth k at
-# [k]); see ColumnStats::list_def_thresholds. For a list nested D deep
-# (D == max_rep_level), writing T[k] for that threshold:
-#   * list k is non-null       when def >= T[k]
-#   * list k has a child entry when def >= T[k] + 1   (a REPEATED node is +1 def)
-#   * the leaf element exists  when def == max_def_level; a def in
-#     [T[D] + 1, max_def_level) is a NULL element
-# The all-OPTIONAL case (rugo's writer, and pyarrow's default) gives the familiar
-# T[k] == 2k - 1 and max_def_level == 2*D + 1, but that is one shape among several:
-# a `required` element (pyarrow writes `list<item: T not null>` happily) lowers
-# max_def_level to 2*D and makes the null-element case unreachable, a `required`
-# LIST group gives T[k] == 0 (a list that can never be null), and the legacy
-# 2-level `repeated <leaf>` encoding gives T[1] == 0 with max_def_level == 1.
-# ⛔ Do NOT open-code 2k-1 / 2k here or in ipc_serialize.hpp's serialize_list_column.
-# Repetition level r means list levels 1..r continue the previous record;
-# a fresh sub-structure begins at depth r+1. A value is consumed from the leaf
-# stream only when def == max_def_level (present element).
-#
-# Element types: int32/int64 and their unsigned/narrow annotations, float32/
-# float64, bool, and byte_array (-> VARCHAR str when the leaf carries a String
-# annotation, else VARBINARY bytes) — each kept at its DECLARED width, never
-# widened (see `_make_array_vector`). Leaf VALUES are materialized as plain
-# Python scalars (int / float / bool / str / bytes); the width is carried by
-# the `el_type` handed to `vector_array_from_sequence`, not inferred from them.
-
-
-cdef list _array_leaf_values(parquet_reader.DecodedColumn& col, bint leaf_is_text):
-    """Present leaf values, in stream order, as a Python list.
-
-    Mirrors the per-type/per-encoding accessors used by the scalar
-    materializers (plain dense, dict via packed per-level codes, dict via
-    compact present-order indices).
-
-    `leaf_is_text` comes from `_logical_is_string` and governs the BYTE_ARRAY
-    branch ONLY: text leaves are decoded to `str`, binary leaves handed back as
-    opaque `bytes`. The caller must derive it from the same predicate it uses to
-    pick `el_type`, so the values and the declared child type cannot disagree."""
-    cdef bytes col_type = col.type
-    cdef Py_ssize_t n_levels = col.def_levels.size()
-    cdef int32_t max_def = col.max_def_level
-    cdef Py_ssize_t i, vi = 0
-    cdef bint has_dict = _decoded_has_dictionary(col)
-    cdef bint use_codes = has_dict and (not col.dict_codes_array.empty())
-    cdef uint8_t cw = col.code_width if col.code_width in (1, 2, 4) else 1
-    cdef list vals = []
-    # Unsigned leaf (Parquet INTEGER(width, isSigned=false)): the physical bits
-    # are read as signed then reinterpreted so values above INT64_MAX come back
-    # as the correct non-negative Python int (draken's UINT64 constructor rejects
-    # negatives). Mirrors decode_column.cpp's is_unsigned tagging.
-    cdef bint uns = col.is_unsigned
-    cdef int64_t iraw
-
-    if col_type == b"int64":
-        for i in range(n_levels):
-            if col.def_levels[i] != max_def:
-                continue
-            if use_codes:
-                iraw = col.dict_int64_values[_read_code(col.dict_codes_array, i, cw)]
-            elif has_dict:
-                iraw = col.dict_int64_values[col.dict_indices[vi]]; vi += 1
-            else:
-                iraw = col.int64_values[vi]; vi += 1
-            if uns:
-                vals.append(<uint64_t>iraw)
-            else:
-                vals.append(iraw)
-    elif col_type == b"int32":
-        for i in range(n_levels):
-            if col.def_levels[i] != max_def:
-                continue
-            if use_codes:
-                iraw = <int64_t>col.dict_int32_values[_read_code(col.dict_codes_array, i, cw)]
-            elif has_dict:
-                iraw = <int64_t>col.dict_int32_values[col.dict_indices[vi]]; vi += 1
-            else:
-                iraw = <int64_t>col.int32_values[vi]; vi += 1
-            if uns:
-                vals.append(<uint64_t>(<uint32_t>iraw))
-            else:
-                vals.append(iraw)
-    elif col_type == b"byte_array":
-        # Draken's array constructor discriminates the child by the Python type
-        # of the leaf: PyUnicode -> VARCHAR, PyBytes -> VARBINARY. So the leaf's
-        # String annotation, not its physical type, decides which we emit — an
-        # unannotated BYTE_ARRAY leaf is opaque binary and decoding it would both
-        # lie about the type and raise on any value that is not valid UTF-8.
-        if leaf_is_text:
-            for i in range(n_levels):
-                if col.def_levels[i] != max_def:
-                    continue
-                if use_codes:
-                    vals.append(_dict_str_at(col, _read_code(col.dict_codes_array, i, cw)).decode("utf-8"))
-                elif has_dict:
-                    vals.append(_dict_str_at(col, col.dict_indices[vi]).decode("utf-8")); vi += 1
-                else:
-                    vals.append(_dense_str_at(col, vi).decode("utf-8")); vi += 1
-        else:
-            for i in range(n_levels):
-                if col.def_levels[i] != max_def:
-                    continue
-                if use_codes:
-                    vals.append(_dict_str_at(col, _read_code(col.dict_codes_array, i, cw)))
-                elif has_dict:
-                    vals.append(_dict_str_at(col, col.dict_indices[vi])); vi += 1
-                else:
-                    vals.append(_dense_str_at(col, vi)); vi += 1
-    elif col_type == b"float64":
-        for i in range(n_levels):
-            if col.def_levels[i] != max_def:
-                continue
-            if use_codes:
-                vals.append(col.dict_float64_values[_read_code(col.dict_codes_array, i, cw)])
-            elif has_dict:
-                vals.append(col.dict_float64_values[col.dict_indices[vi]]); vi += 1
-            else:
-                vals.append(col.float64_values[vi]); vi += 1
-    elif col_type == b"float32":
-        for i in range(n_levels):
-            if col.def_levels[i] != max_def:
-                continue
-            if use_codes:
-                vals.append(<double>col.dict_float32_values[_read_code(col.dict_codes_array, i, cw)])
-            elif has_dict:
-                vals.append(<double>col.dict_float32_values[col.dict_indices[vi]]); vi += 1
-            else:
-                vals.append(<double>col.float32_values[vi]); vi += 1
-    elif col_type == b"boolean":
-        # boolean is never dictionary-encoded by the decoder.
-        for i in range(n_levels):
-            if col.def_levels[i] != max_def:
-                continue
-            vals.append(col.boolean_values[vi] != 0); vi += 1
-    else:
-        raise NotImplementedError(
-            "rugo array reader: unsupported list element physical type %r" % col_type
-        )
-    return vals
+# plus the present leaf values; column_materialize.cpp's materialize_array turns
+# those into draken ARRAY buffers with no Python object per row or element (the
+# level walk, the per-depth thresholds and the leaf typing are list_levels.hpp's,
+# shared with the IPC serializer), and wrap_parquet_array builds the Vector.
+# FINITE_VECTOR(n) of FLOAT16 -> VECTOR_FP16 (ruling D-7) is its own materializer.
 
 
 cdef Vector _make_array_vector(
         parquet_reader.DecodedColumn& decoded_col):
     cdef MaterializedColumn mc
-    # FINITE_VECTOR(n) of FLOAT16 -> VECTOR_FP16 (ruling D-7), built natively.
+    cdef MaterializedArray ma
     if decoded_col.logical_type.rfind(b"vector_fp16(", 0) == 0:
         mc = materialize_vector_fp16(decoded_col)
         return Vector(_rugo_steal(wrap_parquet_column(mc)))
-    cdef int32_t D = decoded_col.max_rep_level
-    cdef int32_t max_def = decoded_col.max_def_level
-    cdef Py_ssize_t n_levels = decoded_col.def_levels.size()
-    cdef Py_ssize_t i, li = 0
-    cdef int32_t r, d, k
-
-    if D < 1:
-        raise NotImplementedError(
-            "rugo array reader: column has max_rep_level=%d but was routed to the "
-            "array path" % D
-        )
-    if decoded_col.list_def_thresholds.size() != <size_t>(D + 1):
-        raise RuntimeError(
-            "rugo array reader: column is missing its per-depth list level "
-            "thresholds (max_rep_level=%d, got %d entries, expected %d) - the "
-            "schema walk did not populate them."
-            % (D, decoded_col.list_def_thresholds.size(), D + 1)
-        )
-    # Smallest def at which a leaf slot exists under the innermost list.
-    cdef int32_t leaf_slot_def = decoded_col.list_def_thresholds[D] + 1
-    if max_def < leaf_slot_def:
-        raise RuntimeError(
-            "rugo array reader: inconsistent list level scheme (max_rep_level=%d, "
-            "max_def_level=%d, innermost list threshold=%d)."
-            % (D, max_def, decoded_col.list_def_thresholds[D])
-        )
-
-    # ONE derivation of the leaf's text/binary character, shared by the value
-    # materialization below and the `el_type` it is tagged with.
-    cdef bint leaf_is_text = _logical_is_string(_logical_str(decoded_col.logical_type))
-    cdef list leaf_vals = _array_leaf_values(decoded_col, leaf_is_text)
-    cdef list out = []
-    # open_lists[k] is the currently-open list at depth k (1..D); index 0 unused.
-    cdef list open_lists = [None] * (D + 1)
-    cdef list parent
-    cdef list new
-    cdef bint has_leaf
-
-    for i in range(n_levels):
-        r = decoded_col.rep_levels[i]
-        d = decoded_col.def_levels[i]
-        has_leaf = True
-        # Open new sub-lists from depth r+1 down as deep as `d` defines them.
-        k = r + 1
-        while k <= D:
-            parent = out if k == 1 else open_lists[k - 1]
-            if d >= decoded_col.list_def_thresholds[k]:   # list k is non-null
-                new = []
-                parent.append(new)
-                open_lists[k] = new
-                if d < decoded_col.list_def_thresholds[k] + 1:   # present but EMPTY
-                    has_leaf = False
-                    break
-            else:                            # list k is null
-                parent.append(None)
-                has_leaf = False
-                break
-            k += 1
-        if not has_leaf:
-            continue
-        # The innermost open list receives the leaf element.
-        if d == max_def:                     # present element
-            open_lists[D].append(leaf_vals[li]); li += 1
-        else:                                # leaf_slot_def <= d < max_def -> null element
-            open_lists[D].append(None)
-
-    # Leaf element type comes from the schema, not value inference: an all-null
-    # or all-empty list column (e.g. manifest min/max_values_display over numeric
-    # columns) has no leaf value to infer from. D is the list nesting depth, so
-    # the constructor knows to build ARRAY children above the leaf level.
-    cdef bytes col_type = decoded_col.type
-    cdef int el_type
-    # The element keeps its DECLARED width, exactly like a scalar column. The
-    # physical type alone does not carry it: parquet stores every integer
-    # narrower than 64 bits on physical int32/int64 plus an INTEGER(bitWidth,
-    # isSigned) annotation, which the decoder surfaces as
-    # `int_bit_width`/`is_unsigned`. Reading the annotation is what stops a
-    # list<int32> coming back as a list<int64> (values identical, type a lie).
-    cdef int32_t leaf_bits = decoded_col.int_bit_width
-    if col_type == b"byte_array":
-        # BYTE_ARRAY carries both VARCHAR and opaque BINARY; only the String
-        # annotation separates them (see `_logical_is_string`). This must agree
-        # with what `_array_leaf_values` emitted above — it is the same `bint`,
-        # so it cannot drift — and it is what types an all-null/all-empty list
-        # column, where there is no leaf value for draken to infer from.
-        el_type = _DK_EL_VARCHAR if leaf_is_text else _DK_EL_VARBINARY
-    elif col_type == b"int32":
-        if decoded_col.is_unsigned:
-            if leaf_bits == 8:
-                el_type = _DK_EL_UINT8
-            elif leaf_bits == 16:
-                el_type = _DK_EL_UINT16
-            else:
-                el_type = _DK_EL_UINT32
-        elif leaf_bits == 8:
-            el_type = _DK_EL_INT8
-        elif leaf_bits == 16:
-            el_type = _DK_EL_INT16
-        else:
-            # A bare physical int32 IS a 32-bit signed column — never widen it.
-            el_type = _DK_EL_INT32
-    elif col_type == b"int64":
-        el_type = _DK_EL_UINT64 if decoded_col.is_unsigned else _DK_EL_INT64
-    elif col_type == b"float32":
-        el_type = _DK_EL_FLOAT32
-    elif col_type == b"float64":
-        el_type = _DK_EL_FLOAT64
-    elif col_type == b"boolean":
-        el_type = _DK_EL_BOOL
-    else:
-        raise NotImplementedError(
-            "rugo array reader: unsupported list element physical type %r" % col_type
-        )
-
-    return Vector(_dn.vector_array_from_sequence(out, el_type, D))
+    ma = materialize_array(decoded_col)
+    return Vector(_rugo_steal(wrap_parquet_array(ma)))
 
 
 cdef object _morsel_from_row_group(vector[parquet_reader.DecodedColumn]& row_group_columns, list col_names,

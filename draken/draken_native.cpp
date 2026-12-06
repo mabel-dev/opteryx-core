@@ -2939,12 +2939,15 @@ extern "C" PyObject* draken_vector_own_array_numeric(
     OwnedBuffer<uint8_t> pval_guard(parent_validity);
 
     try {
-        if (child_type != DRAKEN_INT32 && child_type != DRAKEN_INT64 &&
+        if (child_type != DRAKEN_INT8 && child_type != DRAKEN_INT16 &&
+            child_type != DRAKEN_INT32 && child_type != DRAKEN_INT64 &&
+            child_type != DRAKEN_UINT8 && child_type != DRAKEN_UINT16 &&
+            child_type != DRAKEN_UINT32 && child_type != DRAKEN_UINT64 &&
             child_type != DRAKEN_FLOAT32 && child_type != DRAKEN_FLOAT64 &&
-            child_type != DRAKEN_BOOL && child_type != DRAKEN_UINT64) {
+            child_type != DRAKEN_BOOL) {
             PyErr_SetString(PyExc_ValueError,
-                "draken_vector_own_array_numeric: child_type must be DRAKEN_INT32, "
-                "DRAKEN_INT64, DRAKEN_UINT64, DRAKEN_FLOAT32, DRAKEN_FLOAT64, or DRAKEN_BOOL");
+                "draken_vector_own_array_numeric: child_type must be a fixed-width "
+                "integer (INT8..INT64, UINT8..UINT64), FLOAT32, FLOAT64, or BOOL");
             return nullptr;
         }
         if (child_length > 0u && !child_data) {

@@ -30,6 +30,35 @@ PyObject* wrap_parquet_column(MaterializedColumn& mc) {
     }
 }
 
+PyObject* wrap_parquet_array(MaterializedArray& ma) {
+    const int32_t D = ma.depth;
+    MaterializedColumn& lf = ma.leaf;
+    PyObject* cur;
+    // The own_array* bridges take their buffers unconditionally, so each is
+    // forgotten here the moment it is passed.
+    if (lf.type == DRAKEN_VARCHAR || lf.type == DRAKEN_VARBINARY)
+        cur = draken_vector_own_array(ma.offsets[D], (DrakenStringSlot*)lf.data, lf.arena,
+                                      lf.arena_len, lf.length, lf.type, lf.validity,
+                                      ma.validity[D], ma.length[D]);
+    else
+        cur = draken_vector_own_array_numeric(ma.offsets[D], lf.data, lf.validity, lf.length,
+                                              lf.type, ma.validity[D], ma.length[D]);
+    lf = MaterializedColumn{};
+    ma.offsets[D] = nullptr;
+    ma.validity[D] = nullptr;
+    for (int32_t k = D - 1; k >= 1; --k) {
+        if (cur == nullptr) break;
+        PyObject* parent = draken_vector_own_array_child(ma.offsets[k], cur, ma.validity[k],
+                                                         ma.length[k]);
+        ma.offsets[k] = nullptr;
+        ma.validity[k] = nullptr;
+        Py_DECREF(cur);  // the moved-from husk
+        cur = parent;
+    }
+    release_materialized_array(ma);  // whatever a failure left unconsumed
+    return cur;
+}
+
 PyObject* wrap_prematerialized(rugo::PreMaterialized& pm) {
     pm.valid = false;
     return wrap_parquet_column(pm.mc);

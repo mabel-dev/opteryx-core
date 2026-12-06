@@ -1,5 +1,6 @@
 #pragma once
 #include "decode.hpp"
+#include "list_levels.hpp"
 #include "vector_fp16_levels.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -663,25 +664,12 @@ static const uint8_t CHILD_UINT8   = 11;
 static const uint8_t CHILD_UINT16  = 12;
 static const uint8_t CHILD_UINT32  = 13;
 
-static inline int32_t _decode_packed_parquet_code(const uint8_t* arr, size_t idx, uint8_t width) {
-    if (width == 1) return static_cast<int32_t>(arr[idx]);
-    if (width == 2) return static_cast<int32_t>(arr[2*idx] | (static_cast<uint32_t>(arr[2*idx+1]) << 8));
-    return static_cast<int32_t>(arr[4*idx] | (static_cast<uint32_t>(arr[4*idx+1]) << 8) |
-                                (static_cast<uint32_t>(arr[4*idx+2]) << 16) |
-                                (static_cast<uint32_t>(arr[4*idx+3]) << 24));
-}
-
-// Pack a 0/1-per-entry validity vector into an Arrow bitmap (bit set = valid)
-// and write it as [u32 byte-length][bytes]. Used for every list level's own
-// row/list validity.
-static inline void write_validity_bmap(ByteSink& out, const std::vector<uint8_t>& valid) {
-    uint32_t n     = static_cast<uint32_t>(valid.size());
-    uint32_t bytes = (n + 7) / 8;
-    std::vector<uint8_t> bmap(bytes, 0);
-    for (uint32_t i = 0; i < n; ++i)
-        if (valid[i]) bmap[i >> 3] |= static_cast<uint8_t>(1 << (i & 7));
+// Write the first `n` entries of a list_levels.hpp validity bitmap as
+// [u32 byte-length][bytes] (bit set = valid; bits past `n` are already clear).
+static inline void write_validity_bmap(ByteSink& out, const draken::AppendBuffer<uint8_t>& bm, uint32_t n) {
+    const uint32_t bytes = (n + 7) / 8;
     write_u32(out, bytes);
-    if (bytes) write_bytes(out, bmap.data(), bytes);
+    if (bytes) write_bytes(out, bm.data(), bytes);
 }
 
 // Serialize a list column of arbitrary nesting depth D (= max_rep_level) into
@@ -689,304 +677,64 @@ static inline void write_validity_bmap(ByteSink& out, const std::vector<uint8_t>
 // its own validity + offsets; a level whose children are themselves lists uses
 // CHILD_ARRAY and is followed by the child level's block (its num_rows equals
 // this level's child_count). The innermost level uses a scalar child tag and
-// carries the leaf body. Unsigned int leaves are widened to CHILD_UINT64.
+// carries the leaf body. The level walk is list_levels.hpp's, shared with rugo's
+// own reader.
 static void serialize_list_column(ByteSink& out, const DecodedColumn& col) {
-    const int32_t D        = col.max_rep_level;
-    const int32_t max_def  = col.max_def_level;
-    const size_t  n_levels = col.rep_levels.size();
-
-    // Leaf (innermost element) wire tag from the element's DECLARED type: the
-    // physical type plus the INTEGER(bitWidth, isSigned) annotation, exactly as a
-    // scalar column resolves it. A bare physical int32/int64 (int_bit_width == 0)
-    // IS a 32/64-bit signed leaf and must not be widened.
+    const _parquet::ListLayout L = _parquet::build_list_layout(col);
+    const int32_t D = L.depth;
     uint8_t leaf_tag;
-    const int32_t leaf_bits = col.int_bit_width;
-    if (col.type == "string" || col.type == "byte_array") {
-        leaf_tag = CHILD_STRING;
-    } else if ((col.type == "int64" || col.type == "int32") && col.is_unsigned) {
-        if (leaf_bits == 8)       leaf_tag = CHILD_UINT8;
-        else if (leaf_bits == 16) leaf_tag = CHILD_UINT16;
-        else if (leaf_bits == 32) leaf_tag = CHILD_UINT32;
-        else                      leaf_tag = CHILD_UINT64;
-    } else if (col.type == "int64") {
-        leaf_tag = CHILD_INT64;
-    } else if (col.type == "int32") {
-        if (leaf_bits == 8)       leaf_tag = CHILD_INT8;
-        else if (leaf_bits == 16) leaf_tag = CHILD_INT16;
-        else                      leaf_tag = CHILD_INT32;
-    } else if (col.type == "float32") {
-        leaf_tag = CHILD_FLOAT32;
-    } else if (col.type == "float64") {
-        leaf_tag = CHILD_FLOAT64;
-    } else if (col.type == "boolean") {
-        leaf_tag = CHILD_BOOL;
-    } else {
-        throw std::runtime_error(
-            "ARRAY column with element type '" + col.type +
-            "' is not supported (only string / (u)int32 / (u)int64 / float32 / "
-            "float64 / boolean list elements can be read)");
+    switch (L.leaf_type) {
+        case DRAKEN_VARBINARY: leaf_tag = CHILD_STRING;  break;
+        case DRAKEN_BOOL:      leaf_tag = CHILD_BOOL;    break;
+        case DRAKEN_INT8:      leaf_tag = CHILD_INT8;    break;
+        case DRAKEN_INT16:     leaf_tag = CHILD_INT16;   break;
+        case DRAKEN_INT32:     leaf_tag = CHILD_INT32;   break;
+        case DRAKEN_INT64:     leaf_tag = CHILD_INT64;   break;
+        case DRAKEN_UINT8:     leaf_tag = CHILD_UINT8;   break;
+        case DRAKEN_UINT16:    leaf_tag = CHILD_UINT16;  break;
+        case DRAKEN_UINT32:    leaf_tag = CHILD_UINT32;  break;
+        case DRAKEN_UINT64:    leaf_tag = CHILD_UINT64;  break;
+        case DRAKEN_FLOAT32:   leaf_tag = CHILD_FLOAT32; break;
+        case DRAKEN_FLOAT64:   leaf_tag = CHILD_FLOAT64; break;
+        default:
+            throw std::runtime_error("ARRAY column: list_levels produced an unexpected leaf type");
     }
-
-    if (D < 1) {
-        throw std::runtime_error(
-            "ARRAY column has max_rep_level=" + std::to_string(D) +
-            " (expected >= 1 for a list column)");
-    }
-    // Per-depth definition-level thresholds, derived from the schema's actual
-    // repetition types (see ColumnStats::list_def_thresholds). `list_present[k]`
-    // is the smallest def at which the depth-k list is non-null; one more than
-    // that is the smallest at which it holds an entry, because a REPEATED node
-    // always contributes exactly one def level. This is NOT recoverable from
-    // max_def_level, so an absent vector is a decoder bug, not a file shape.
-    if (static_cast<int32_t>(col.list_def_thresholds.size()) != D + 1) {
-        throw std::runtime_error(
-            "ARRAY column is missing its per-depth list level thresholds "
-            "(max_rep_level=" + std::to_string(D) + ", got " +
-            std::to_string(col.list_def_thresholds.size()) + " entries, expected " +
-            std::to_string(D + 1) + ") — the schema walk did not populate them");
-    }
-    const std::vector<int32_t>& list_present = col.list_def_thresholds;
-    // Smallest def at which a leaf slot exists under the innermost list.
-    const int32_t leaf_slot_def = list_present[D] + 1;
-    if (max_def < leaf_slot_def) {
-        throw std::runtime_error(
-            "ARRAY column has an inconsistent list level scheme (max_rep_level=" +
-            std::to_string(D) + ", max_def_level=" + std::to_string(max_def) +
-            ", innermost list threshold=" + std::to_string(list_present[D]) + ")");
-    }
-
-    const bool use_codes = !col.dict_codes_array.empty();
-    const bool use_arena = !col.string_dict_arena.empty();
-    const bool use_dix   = !col.dict_indices.empty();
-
-    if (leaf_tag == CHILD_BOOL && (use_codes || use_dix)) {
-        throw std::runtime_error("ARRAY<boolean> with dictionary-encoded child values is not supported");
-    }
-
-    // Per-level structural state (levels 1..D). level_offsets[k][p] is the start
-    // index of level-k entry p's children (into level k+1, or the leaf for k==D);
-    // level_valid[k][p] is 1 if that entry is a non-null list. level_valid[k].size()
-    // doubles as the running count of level-k entries created so far.
-    std::vector<std::vector<int32_t>> level_offsets(D + 1);
-    std::vector<std::vector<uint8_t>> level_valid(D + 1);
-
-    // Leaf value buffers (extraction identical to the flat/D==1 path).
-    struct ChildEntry { const uint8_t* ptr; uint32_t len; bool valid; };
-    std::vector<ChildEntry> children;    // CHILD_STRING
-    std::vector<uint8_t>    num_bytes;   // fixed-width numeric (incl widened uint64)
-    std::vector<uint8_t>    bool_flags;  // CHILD_BOOL
-    std::vector<uint8_t>    leaf_valid;  // 0/1 per leaf slot
-
-    const uint32_t elem_size = (leaf_tag == CHILD_INT64 || leaf_tag == CHILD_FLOAT64 ||
-                                leaf_tag == CHILD_UINT64) ? 8
-                             : (leaf_tag == CHILD_INT32 || leaf_tag == CHILD_FLOAT32 ||
-                                leaf_tag == CHILD_UINT32) ? 4
-                             : (leaf_tag == CHILD_INT16 || leaf_tag == CHILD_UINT16) ? 2
-                             : (leaf_tag == CHILD_INT8  || leaf_tag == CHILD_UINT8)  ? 1
-                             : 0;
-
-    // Load one fixed-width leaf value into raw[0..elem_size). `idx` indexes the
-    // plain value stream (from_dict=false) or the dict value stream (true).
-    auto load_numeric = [&](uint8_t* raw, int32_t idx, bool from_dict) {
-        switch (leaf_tag) {
-            case CHILD_INT64:
-                std::memcpy(raw, from_dict ? &col.dict_int64_values[idx] : &col.int64_values[idx], 8);
-                break;
-            case CHILD_INT32:
-            case CHILD_UINT32:
-                std::memcpy(raw, from_dict ? &col.dict_int32_values[idx] : &col.int32_values[idx], 4);
-                break;
-            case CHILD_INT8:
-            case CHILD_INT16:
-            case CHILD_UINT8:
-            case CHILD_UINT16: {
-                // Narrow leaves ride physical int32 — signed values are
-                // sign-extended in the slot, unsigned ones zero-extended, so on a
-                // little-endian wire the declared value is exactly the low
-                // `elem_size` bytes of that slot either way.
-                const int32_t v = from_dict ? col.dict_int32_values[idx]
-                                            : col.int32_values[idx];
-                std::memcpy(raw, &v, elem_size);
-                break;
-            }
-            case CHILD_FLOAT32:
-                std::memcpy(raw, from_dict ? &col.dict_float32_values[idx] : &col.float32_values[idx], 4);
-                break;
-            case CHILD_UINT64: {
-                uint64_t u;
-                if (col.type == "int64") {
-                    int64_t v = from_dict ? col.dict_int64_values[idx] : col.int64_values[idx];
-                    std::memcpy(&u, &v, 8);          // reinterpret the 64 bits as unsigned
-                } else {                              // int32 physical → zero-extend
-                    int32_t v = from_dict ? col.dict_int32_values[idx] : col.int32_values[idx];
-                    u = static_cast<uint64_t>(static_cast<uint32_t>(v));
-                }
-                std::memcpy(raw, &u, 8);
-                break;
-            }
-            default: // CHILD_FLOAT64
-                std::memcpy(raw, from_dict ? &col.dict_float64_values[idx] : &col.float64_values[idx], 8);
-                break;
-        }
-    };
-
-    int32_t val_idx = 0;    // index into dict_indices / string / plain numeric streams
-    int32_t leaf_n  = 0;    // running count of leaf slots (present or null), all leaf types
-
-    for (size_t i = 0; i < n_levels; ++i) {
-        const int32_t rep = col.rep_levels[i];
-        const int32_t def = col.def_levels[i];
-
-        // Structural: open a new list at each depth from rep+1 downward, as deep
-        // as `def` defines. Record each new entry's child-start offset + validity.
-        bool has_leaf = true;
-        for (int32_t k = rep + 1; k <= D; ++k) {
-            const int32_t child_start =
-                (k < D) ? static_cast<int32_t>(level_valid[k + 1].size())
-                        : leaf_n;
-            level_offsets[k].push_back(child_start);
-            if (def >= list_present[k]) {    // list k present
-                level_valid[k].push_back(1);
-                if (def < list_present[k] + 1) { has_leaf = false; break; }  // present but empty
-            } else {                          // list k null
-                level_valid[k].push_back(0);
-                has_leaf = false;
-                break;
-            }
-        }
-        if (!has_leaf) continue;
-
-        // Leaf element under the innermost (level-D) list: def==max_def present,
-        // anything lower null. (has_leaf implies def >= leaf_slot_def; when every
-        // level below the innermost list is REQUIRED, leaf_slot_def == max_def and
-        // the null branch is simply unreachable — a non-nullable element.)
-        if (def == max_def) {
-            if (leaf_tag == CHILD_STRING) {
-                ChildEntry ce;
-                ce.valid = true;
-                if (use_codes) {
-                    int32_t code = _decode_packed_parquet_code(col.dict_codes_array.data(), i, col.code_width);
-                    ce.ptr = col.string_dict_arena.data() + col.string_dict_offsets[code];
-                    ce.len = static_cast<uint32_t>(col.string_dict_lens[code]);
-                } else if (use_dix && use_arena) {
-                    int32_t code = col.dict_indices[val_idx++];
-                    ce.ptr = col.string_dict_arena.data() + col.string_dict_offsets[code];
-                    ce.len = static_cast<uint32_t>(col.string_dict_lens[code]);
-                } else if (use_dix) {
-                    const int32_t code = col.dict_indices[val_idx++];
-                    ce.ptr = col.string_arena.data() + col.string_offsets[code];
-                    ce.len = static_cast<uint32_t>(col.string_lens[code]);
-                } else {
-                    ce.ptr = col.string_arena.data() + col.string_offsets[val_idx];
-                    ce.len = static_cast<uint32_t>(col.string_lens[val_idx]);
-                    ++val_idx;
-                }
-                children.push_back(ce);
-            } else if (leaf_tag == CHILD_BOOL) {
-                bool_flags.push_back(col.boolean_values[val_idx++] & 1);
-                leaf_valid.push_back(1);
-            } else {
-                uint8_t raw[8];
-                if (use_codes) {
-                    int32_t code = _decode_packed_parquet_code(col.dict_codes_array.data(), i, col.code_width);
-                    load_numeric(raw, code, true);
-                } else if (use_dix) {
-                    load_numeric(raw, col.dict_indices[val_idx++], true);
-                } else {
-                    load_numeric(raw, val_idx++, false);
-                }
-                num_bytes.insert(num_bytes.end(), raw, raw + elem_size);
-                leaf_valid.push_back(1);
-            }
-        } else {   // leaf_slot_def <= def < max_def : null leaf element within a present list
-            // A null leaf has NO slot in any decoded value stream — Parquet stores
-            // only defined values, so the string arena / dict_indices / the numeric
-            // buffers contain non-null values only. val_idx must NOT advance here;
-            // advancing it consumes the next defined value's slot, shifting every
-            // subsequent element in the list.
-            if (leaf_tag == CHILD_STRING) {
-                children.push_back({nullptr, 0, false});
-            } else if (leaf_tag == CHILD_BOOL) {
-                bool_flags.push_back(0);
-                leaf_valid.push_back(0);
-            } else {
-                num_bytes.insert(num_bytes.end(), elem_size, 0);
-                leaf_valid.push_back(0);
-            }
-        }
-        ++leaf_n;   // exactly one leaf slot (present or null) was appended above
-    }
-
-    // Terminal offset per level.
-    for (int32_t k = 1; k <= D; ++k)
-        level_offsets[k].push_back(
-            (k < D) ? static_cast<int32_t>(level_valid[k + 1].size())
-                    : leaf_n);
-
-    const uint32_t leaf_count = static_cast<uint32_t>(
-        leaf_tag == CHILD_STRING ? children.size() : leaf_valid.size());
-
-    // Leaf child null bitmap only when there are null leaf elements.
-    bool has_null_children = false;
-    if (leaf_tag == CHILD_STRING) {
-        for (const auto& ce : children) if (!ce.valid) { has_null_children = true; break; }
-    } else {
-        for (uint8_t v : leaf_valid) if (!v) { has_null_children = true; break; }
-    }
+    const uint32_t leaf_count = L.leaf_count;
 
     // Emit: outer generic header, then one block per nesting level.
     write_u8(out, 11);  // TAG_ARRAY
-    write_u32(out, static_cast<uint32_t>(level_valid[1].size()));   // num_rows
-    write_validity_bmap(out, level_valid[1]);                       // list_null_bmap
+    write_u32(out, L.count[1]);                          // num_rows
+    write_validity_bmap(out, L.validity[1], L.count[1]); // list_null_bmap
 
     for (int32_t k = 1; k <= D; ++k) {
         if (k < D) {
             // This level's entries each hold a nested child list.
             write_u8(out, CHILD_ARRAY);
-            write_u32(out, static_cast<uint32_t>(level_valid[k + 1].size()));   // child_count
-            write_bytes(out, level_offsets[k].data(), level_offsets[k].size() * sizeof(int32_t));
+            write_u32(out, L.count[k + 1]);   // child_count
+            write_bytes(out, L.offsets[k].data(), L.offsets[k].size() * sizeof(int32_t));
             // Inner block header (its num_rows == child_count, known to the reader).
-            write_validity_bmap(out, level_valid[k + 1]);
+            write_validity_bmap(out, L.validity[k + 1], L.count[k + 1]);
         } else {
             // Innermost (leaf) level.
             write_u8(out, leaf_tag);
-            write_u32(out, leaf_count);                                         // child_count
-            write_bytes(out, level_offsets[k].data(), level_offsets[k].size() * sizeof(int32_t));
-            if (has_null_children) {
-                uint32_t bmap_bytes = (leaf_count + 7) / 8;
-                std::vector<uint8_t> child_bmap(bmap_bytes, 0);
-                if (leaf_tag == CHILD_STRING) {
-                    for (uint32_t i = 0; i < leaf_count; ++i)
-                        if (children[i].valid) child_bmap[i >> 3] |= static_cast<uint8_t>(1 << (i & 7));
-                } else {
-                    for (uint32_t i = 0; i < leaf_count; ++i)
-                        if (leaf_valid[i]) child_bmap[i >> 3] |= static_cast<uint8_t>(1 << (i & 7));
-                }
-                write_u32(out, bmap_bytes);
-                write_bytes(out, child_bmap.data(), bmap_bytes);
-            } else {
-                write_u32(out, 0);
-            }
+            write_u32(out, leaf_count);       // child_count
+            write_bytes(out, L.offsets[k].data(), L.offsets[k].size() * sizeof(int32_t));
+            // Leaf child null bitmap only when there are null leaf elements.
+            if (L.leaf_has_nulls) write_validity_bmap(out, L.leaf_validity, leaf_count);
+            else write_u32(out, 0);
             if (leaf_tag == CHILD_STRING) {
-                for (const auto& ce : children) {
-                    write_u32(out, ce.len);
-                    if (ce.len > 0) write_bytes(out, ce.ptr, ce.len);
+                for (uint32_t i = 0; i < leaf_count; ++i) {
+                    write_u32(out, L.strings[i].len);
+                    if (L.strings[i].len > 0) write_bytes(out, L.strings[i].ptr, L.strings[i].len);
                 }
             } else if (leaf_tag == CHILD_BOOL) {
-                uint32_t packed_bytes = (leaf_count + 7) / 8;
-                uint8_t* dst = out.advance(packed_bytes);
-                if (dst) {
-                    std::memset(dst, 0, packed_bytes);
-                    for (uint32_t i = 0; i < leaf_count; ++i)
-                        if (bool_flags[i]) dst[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
-                }
+                write_bytes(out, L.leaf_data.data(), (leaf_count + 7) / 8);
             } else {
-                write_bytes(out, num_bytes.data(), num_bytes.size());
+                write_bytes(out, L.leaf_data.data(), (size_t)leaf_count * L.elem_size);
             }
         }
     }
 }
-
 // ── VECTOR_FP16 serializer ──────────────────────────────────────────────────
 // TAG_VECTOR_FP16 = 27: a FINITE_VECTOR(n) of FLOAT16 as draken VECTOR_FP16 storage.
 //

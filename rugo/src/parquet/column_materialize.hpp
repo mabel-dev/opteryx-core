@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "decode.hpp"           // DecodedColumn
 #include "core/buffers.h"       // DrakenType
@@ -77,5 +78,23 @@ MaterializedColumn materialize_vector_fp16(const DecodedColumn& col);
 
 // Free buffers that were materialized but never handed to wrap_parquet_column.
 void release_materialized(MaterializedColumn& mc) noexcept;
+
+// A LIST column (max_rep_level >= 1) as draken ARRAY buffers: per nesting depth
+// k in 1..D an int32 offsets[length[k] + 1] and a validity bitmap (nullptr = all
+// valid), plus the flat leaf at its declared width (BOOL bit-packed, strings as
+// slots + arena, floats canonicalised as on every rugo float path). The level walk
+// is list_levels.hpp's, shared with the IPC serializer. Throws as the scalar
+// materializers do.
+struct MaterializedArray {
+    int32_t depth = 0;
+    std::vector<int32_t*> offsets;    // [1..D]; index 0 unused
+    std::vector<uint8_t*> validity;   // [1..D]
+    std::vector<uint32_t> length;     // [1..D]
+    MaterializedColumn leaf;
+};
+MaterializedArray materialize_array(const DecodedColumn& col);
+
+// Free buffers of a MaterializedArray that were never handed to wrap_parquet_array.
+void release_materialized_array(MaterializedArray& ma) noexcept;
 
 }  // namespace rugo::_parquet

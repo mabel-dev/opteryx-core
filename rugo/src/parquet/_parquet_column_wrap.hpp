@@ -18,6 +18,11 @@ namespace rugo::_parquet {
 // NEW reference, or NULL with an exception set on failure.
 PyObject* wrap_parquet_column(MaterializedColumn& mc);
 
+// Wrap a MaterializedArray into an owned Draken ARRAY Vector, innermost level
+// first (the leaf), then one enclosing ARRAY per remaining depth. Every buffer is
+// consumed, on success or failure. GIL; NEW reference, or NULL with an exception set.
+PyObject* wrap_parquet_array(MaterializedArray& ma);
+
 // Wrap a column a worker already materialized. Marks `pm` consumed (the buffers belong to
 // the Vector from here, or are freed on failure), then as wrap_parquet_column.
 PyObject* wrap_prematerialized(rugo::PreMaterialized& pm);

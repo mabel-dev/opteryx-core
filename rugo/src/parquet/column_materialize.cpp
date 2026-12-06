@@ -16,6 +16,7 @@
 #include "core/alloc.h"
 #include "core/string_slot.h"
 #include "ops/float_ops.h"   // draken::ops::fp_canon
+#include "list_levels.hpp"
 #include "vector_fp16_levels.hpp"
 
 namespace rugo::_parquet {
@@ -794,6 +795,88 @@ bool materialize_scalar(const DecodedColumn& col, int32_t num_rows, Materialized
     else if (col.type == "float64") out = materialize_float(col, num_rows, false);
     else return false;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// ARRAY (parquet LIST)
+//
+// Replaces a per-element Python round trip (every leaf a Python object, every row
+// a Python list, then draken's sequence constructor reading them back). MEASURED
+// 2026-12-06, 100k rows x 384 list<double> zstd: 74% of the read was that round
+// trip, 1% the level decode.
+// ---------------------------------------------------------------------------
+MaterializedArray materialize_array(const DecodedColumn& col) {
+    ListLayout L = build_list_layout(col);
+    const int32_t D = L.depth;
+    MaterializedArray ma;
+    ma.depth = D;
+    ma.offsets.assign(D + 1, nullptr);
+    ma.validity.assign(D + 1, nullptr);
+    ma.length.assign(D + 1, 0u);
+    MaterializedColumn& leaf = ma.leaf;
+    leaf.length = L.leaf_count;
+    try {
+        if (L.leaf_type == DRAKEN_VARBINARY) {
+            const uint32_t n = L.leaf_count;
+            size_t total_extern = 0;
+            for (uint32_t i = 0; i < n; ++i)
+                if (L.strings[i].len > (uint32_t)STR_INLINE_MAX) total_extern += L.strings[i].len;
+            // Arena offsets are u32 — the same 4 GB cap the scalar string path enforces.
+            if (total_extern > (size_t)UINT32_MAX)
+                throw std::overflow_error(
+                    "parquet byte_array list column: total arena bytes exceed 4 GB limit");
+            DrakenPtr<DrakenStringSlot> slots = draken_alloc<DrakenStringSlot>(n > 0u ? n : 1u);
+            DrakenPtr<uint8_t> arena;
+            if (total_extern > 0u) arena = draken_alloc<uint8_t>(total_extern);
+            DrakenStringSlot* sl = slots.get();
+            uint8_t* ar = arena.get();
+            const uint8_t* vb = L.leaf_validity.data();
+            uint32_t apos = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (!((vb[i >> 3] >> (i & 7)) & 1)) { str_init_null(&sl[i]); continue; }
+                const ListLayout::Str s = L.strings[i];
+                if (s.len > (uint32_t)STR_INLINE_MAX) {
+                    std::memcpy(ar + apos, s.ptr, s.len);
+                    draken_build_string_slot(&sl[i], ar + apos, s.len, apos);
+                    apos += s.len;
+                } else {
+                    draken_build_string_slot(&sl[i], s.ptr, s.len, 0u);
+                }
+            }
+            leaf.type = logical_is_string(col.logical_type) ? DRAKEN_VARCHAR : DRAKEN_VARBINARY;
+            leaf.data = slots.release();
+            leaf.arena = arena.release();
+            leaf.arena_len = total_extern;
+        } else {
+            if (L.leaf_type == DRAKEN_FLOAT64) {
+                double* v = reinterpret_cast<double*>(L.leaf_data.data());
+                for (uint32_t i = 0; i < L.leaf_count; ++i) v[i] = draken::ops::fp_canon(v[i]);
+            } else if (L.leaf_type == DRAKEN_FLOAT32) {
+                float* v = reinterpret_cast<float*>(L.leaf_data.data());
+                for (uint32_t i = 0; i < L.leaf_count; ++i) v[i] = draken::ops::fp_canon(v[i]);
+            }
+            leaf.type = L.leaf_type;
+            leaf.data = L.leaf_data.release();
+        }
+        if (L.leaf_has_nulls) leaf.validity = L.leaf_validity.release();
+        for (int32_t k = 1; k <= D; ++k) {
+            ma.length[k] = L.count[k];
+            ma.offsets[k] = L.offsets[k].release();
+            if (L.has_nulls[k]) ma.validity[k] = L.validity[k].release();
+        }
+    } catch (...) {
+        release_materialized_array(ma);
+        throw;
+    }
+    return ma;
+}
+
+void release_materialized_array(MaterializedArray& ma) noexcept {
+    for (int32_t* p : ma.offsets) draken_free(p);
+    for (uint8_t* p : ma.validity) draken_free(p);
+    ma.offsets.clear();
+    ma.validity.clear();
+    release_materialized(ma.leaf);
 }
 
 void release_materialized(MaterializedColumn& mc) noexcept {

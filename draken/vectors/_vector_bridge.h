@@ -351,8 +351,8 @@ PyObject* draken_vector_own_array(
 //   child_validity  — 1-bit-per-child-element null bitmap (Arrow convention: bit
 //                      set = valid), or NULL if all child elements are valid.
 //   child_length    — total number of child elements across all parent rows.
-//   child_type      — DRAKEN_INT32, DRAKEN_INT64, DRAKEN_FLOAT32, DRAKEN_FLOAT64,
-//                      or DRAKEN_BOOL; ValueError otherwise.
+//   child_type      — a fixed-width integer (INT8..INT64, UINT8..UINT64), FLOAT32,
+//                      FLOAT64, or BOOL; ValueError otherwise.
 //   parent_validity — 1-bit-per-row null bitmap for the parent, or NULL if all
 //                      parent rows are valid.
 //   length          — parent logical row count.
