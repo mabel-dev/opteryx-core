@@ -7365,10 +7365,14 @@ class _Compiler:
         child = self.plan[child_nid]
         if child is None or child.identity != scan_identity:
             return
-        # Only a Scan carries the stamp; a FunctionDataset (READ_PARQUET) sourcing a
-        # parquet pipeline was never offered one by TopNScanPushdownStrategy.
-        if child.step.node_type != LogicalPlanStepType.Scan:
-            return
+        # A Scan or a READ_PARQUET FunctionDataset carries the stamp (the only kinds
+        # that source a parquet pipeline); anything else sourcing it is a planner bug.
+        if child.step.node_type not in (LogicalPlanStepType.Scan,
+                                        LogicalPlanStepType.FunctionDataset):
+            raise InvalidInternalStateError(
+                "Top-N runtime boundary: a parquet pipeline sourced by neither a Scan "
+                "nor a FunctionDataset"
+            )
         key = child.step.topn_boundary_key
         if key is None:
             return

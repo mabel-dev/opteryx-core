@@ -114,10 +114,11 @@ def _scan_reading(telemetry):
     return readings[0]
 
 
-def _assert_oracle(path, sql_tail, key="k", window=WINDOW):
+def _assert_oracle(path, sql_tail, key="k", window=WINDOW, dataset=None):
     """Boundary on vs off: same count, same sort-key multiset, every row real.
-    Returns (source, on_telemetry, off_telemetry)."""
-    sql = "SELECT " + sql_tail.format(DATASET=_ds(path, window))
+    `dataset` replaces the relation text (READ_PARQUET). Returns (source,
+    on_telemetry, off_telemetry)."""
+    sql = "SELECT " + sql_tail.format(DATASET=dataset or _ds(path, window))
     on_rows, on_names, on_tel = _run(sql, True)
     off_rows, off_names, off_tel = _run(sql, False)
     assert on_names == off_names, "output layout differs"
@@ -366,6 +367,26 @@ def test_positive_control_default_window(tmp_path, label, template, source):
     WINDOW, so only a lower bound is asserted)."""
     path = _write(str(tmp_path / "default_window"), _columns(list(range(N))))
     _src, on, _off = _assert_oracle(path, _shape(template), window=None)
+    assert _scan_reading(on).get("row_groups_pruned_topn", 0) > 0
+
+
+@pytest.mark.parametrize("label,template,source",
+                         [(label, template, "NativeParquetScanSource")
+                          for label, template, _ in SHAPES])
+@pytest.mark.parametrize("direction", ["", " DESC"])
+def test_read_parquet_arms_and_skips(tmp_path, label, template, source, direction):
+    """READ_PARQUET compiles to the single-pass native scan, so it arms the same
+    boundary (the Project over it is dropped as redundant, leaving the Top-N reading
+    directly from it). It gets the boundary stamp only, not the connector's sort spec
+    the two-pass scan is planned from, so the two-pass shape runs single-pass too.
+    Default window: READ_PARQUET takes no WITH hints."""
+    keys = list(range(N)) if direction == "" else [N - i for i in range(N)]
+    path = _write(str(tmp_path / "read_parquet"), _columns(keys))
+    dataset = f"READ_PARQUET('{os.path.join(path, 'part.parquet')}')"
+    got, on, off = _assert_oracle(path, _shape(template, direction), dataset=dataset)
+    assert got == source, f"{label}: expected {source}, got {got}"
+    assert _armed(on) == 1, f"{label}: the boundary did not arm on READ_PARQUET"
+    assert _armed(off) == 0
     assert _scan_reading(on).get("row_groups_pruned_topn", 0) > 0
 
 

@@ -43,7 +43,9 @@ spec. So the spec is an optimisation, never the answer.
 
 Whether a scan can take the spec is the CONNECTOR's decision
 (`supports_topn_pushdown` + `can_push_topn`, see TopNPushable): the parquet
-reader sorts on one physical column, a SQL server takes any key list. This
+reader sorts on one physical column, a SQL server takes any key list. A
+READ_PARQUET FunctionDataset in the Scan's place gets the runtime boundary stamp
+(`topn_boundary_key`) only. This
 strategy only checks the plan shape — HeapSort directly over a single Scan
 (no intervening node; a Filter or Join between them would make the spec
 describe a different row set), positive LIMIT, no OFFSET (fusion already
@@ -82,7 +84,19 @@ class TopNScanPushdownStrategy(OptimizationStrategy):
             return context
         source_nid = ingoing[0][0]
         source_node = context.optimized_plan[source_nid]
-        if source_node is None or source_node.node_type != LogicalPlanStepType.Scan:
+        if source_node is None:
+            return context
+        # READ_PARQUET compiles to the same native parquet scan: it takes the runtime
+        # boundary stamp only — it has no connector to honour the reader's sort spec.
+        if (source_node.node_type == LogicalPlanStepType.FunctionDataset
+                and source_node.function == "READ_PARQUET"):
+            leading, leading_ascending, leading_nulls_first = order_by[0]
+            if leading.node_type == NodeType.IDENTIFIER and leading.schema_column is not None:
+                source_node.topn_boundary_key = (
+                    leading.schema_column, bool(leading_ascending), bool(leading_nulls_first))
+                context.optimized_plan[source_nid] = source_node
+            return context
+        if source_node.node_type != LogicalPlanStepType.Scan:
             return context
         # A scan that already absorbed an aggregate or DISTINCT emits rows that
         # are not the relation's rows; its connector's `can_push_topn` reasons

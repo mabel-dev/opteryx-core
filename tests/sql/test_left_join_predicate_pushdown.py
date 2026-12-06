@@ -33,6 +33,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", ".."))
 import pytest
 
 import opteryx
+from opteryx import config
 
 
 def rows(statement):
@@ -91,9 +92,12 @@ def test_left_conjunct_flows_down_and_right_one_stays_above(on):
     assert len(legs) == 2 and all(i > join for i in legs), operators  # one per leg, both BELOW the join
 
 
-def test_right_side_predicate_alone_is_not_pushed_or_derived():
+def test_right_side_predicate_alone_is_not_pushed_or_derived(monkeypatch):
     """Only a PRESERVED-side predicate is derived onto the right leg. A WHERE predicate
     that names the right side must stay above the join, and derives nothing."""
+    # `b.id > 5` rejects null-extended rows, so OuterJoinSimplification would make this
+    # join INNER; switch it off to keep an outer join for this guard to test.
+    monkeypatch.setattr(config.features, "disable_outer_join_simplification", True)
     statement = (
         "SELECT a.id, b.mass FROM $planets AS a LEFT JOIN $planets AS b ON a.id = b.id "
         "WHERE b.id > 5"

@@ -6147,6 +6147,7 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef str _relation_name
     cdef object _schema
     cdef str _series_column
+    cdef tuple _topn_boundary_key
     cdef str _unnest_target
     cdef tuple _values
 
@@ -6155,7 +6156,7 @@ cdef class FunctionDatasetStep(PlanStep):
         _row_str(self._relation, self._row.relation)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_infer_schema=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, unnest_target=None, values=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_infer_schema=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None):
         self.node_type = _step_types().FunctionDataset
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -6199,6 +6200,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self.relation_name = relation_name
         self.schema = schema
         self.series_column = series_column
+        self.topn_boundary_key = topn_boundary_key
         self.unnest_target = unnest_target
         self.values = values
 
@@ -6498,6 +6500,22 @@ cdef class FunctionDatasetStep(PlanStep):
         self._limit = value
 
     @property
+    def topn_boundary_key(self):
+        return self._topn_boundary_key
+
+    @topn_boundary_key.setter
+    def topn_boundary_key(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        # READ_PARQUET's copy of ScanStep.topn_boundary_key: the leading key of a
+        # Top-N that reads directly from this read (TopNScanPushdownStrategy).
+        frozen = _frozen_list("FunctionDatasetStep.topn_boundary_key", value)
+        if frozen is not None and (len(frozen) != 3 or type(frozen[1]) is not bool
+                                   or type(frozen[2]) is not bool):
+            raise TypeError(
+                "FunctionDatasetStep.topn_boundary_key must be (schema_column, ascending, nulls_first)")
+        self._topn_boundary_key = frozen
+
+    @property
     def manifest(self):
         return self._manifest
 
@@ -6650,6 +6668,7 @@ cdef class FunctionDatasetStep(PlanStep):
         out["jsonl_physical_columns"] = self._jsonl_physical_columns
         out["jsonl_whole_record"] = self._jsonl_whole_record
         out["limit"] = self._limit
+        out["topn_boundary_key"] = self._topn_boundary_key
         out["manifest"] = self._manifest
         out["named_args"] = self._named_args
         out["parquet_physical_by_identity"] = self._parquet_physical_by_identity
@@ -6705,6 +6724,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._jsonl_physical_columns = _copy_field(self._jsonl_physical_columns, memo)
         new._jsonl_whole_record = _copy_field(self._jsonl_whole_record, memo)
         new._limit = _copy_field(self._limit, memo)
+        new._topn_boundary_key = _copy_field(self._topn_boundary_key, memo)
         new._manifest = _copy_field(self._manifest, memo)
         new._named_args = _copy_field(self._named_args, memo)
         new._parquet_physical_by_identity = _copy_field(self._parquet_physical_by_identity, memo)
@@ -6755,6 +6775,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._jsonl_physical_columns = self._jsonl_physical_columns
         new._jsonl_whole_record = self._jsonl_whole_record
         new._limit = self._limit
+        new._topn_boundary_key = self._topn_boundary_key
         new._manifest = self._manifest
         new._named_args = self._named_args
         new._parquet_physical_by_identity = self._parquet_physical_by_identity
@@ -11999,7 +12020,7 @@ cpdef frozenset steps_with(str field):
             "task_name": frozenset({T.AlterTask, T.CreateTask, T.CreateTrigger, T.DropTask, T.Listen, T.Unlisten}),
             "time_zone": frozenset({T.CreateTrigger}),
             "top_k": frozenset({T.Window}),
-            "topn_boundary_key": frozenset({T.Scan}),
+            "topn_boundary_key": frozenset({T.FunctionDataset, T.Scan}),
             "topn_descending": frozenset({T.Scan}),
             "topn_nulls_first": frozenset({T.Scan}),
             "topn_limit": frozenset({T.Scan}),

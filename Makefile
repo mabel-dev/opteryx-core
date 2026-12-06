@@ -1638,6 +1638,8 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 # The instrumented extensions are checksummed after the build and checked before the report:
 # another build in this tree mid-run swaps in uninstrumented ones, and the run then fails
 # without a report rather than reporting their code as missing.
+# The instrumented extensions are kept in $(NATIVE_COV_DIR)/objects/ (the report reads them
+# there), so llvm-cov can be re-run against the profile after the normal rebuild.
 # Output lives in .native-coverage/ because `make compile` wipes build/ and htmlcov/.
 NATIVE_COV_DIR := .native-coverage
 NATIVE_COV_SUITES := q slt dt rt st nt fuzz-native ct
@@ -1682,7 +1684,9 @@ native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (ins
 	    else fail no-profiles-$$suite; fi; \
 	  done; \
 	  $(LLVM_PROFDATA) merge -sparse $(NATIVE_COV_DIR)/profdata/*.profdata -o $(NATIVE_COV_DIR)/merged.profdata || fail profdata-merge; \
-	  { awk '{print $$3}' $(NATIVE_COV_DIR)/instrumented.cksum; \
+	  awk '{print $$3}' $(NATIVE_COV_DIR)/instrumented.cksum | tar -cf - -T - | { mkdir -p $(NATIVE_COV_DIR)/objects && tar -xf - -C $(NATIVE_COV_DIR)/objects; } \
+	    || fail keep-instrumented-objects; \
+	  { awk '{print "$(NATIVE_COV_DIR)/objects/" $$3}' $(NATIVE_COV_DIR)/instrumented.cksum; \
 	    find $(NATIVE_COV_DIR)/bin -type f -perm -u+x | xargs grep -l --binary-files=text __llvm_covmap; } \
 	    > $(NATIVE_COV_DIR)/objects.list; \
 	  objs=$$(sed '2,$$ s/^/-object=/' $(NATIVE_COV_DIR)/objects.list); \

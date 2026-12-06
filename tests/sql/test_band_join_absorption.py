@@ -276,7 +276,10 @@ def test_cross_join_theta_with_no_equality_has_no_filter_above_it():
     assert not any("Cross Join" in tree for tree, _ in plan), plan
 
 
-def test_theta_is_not_absorbed_into_an_outer_join(unoptimized):
+def test_theta_is_not_absorbed_into_an_outer_join(unoptimized, monkeypatch):
+    # The WHERE band rejects null-extended rows, so OuterJoinSimplification would make
+    # this join INNER; switch it off to keep an outer join for this guard to test.
+    monkeypatch.setattr(config.features, "disable_outer_join_simplification", True)
     # Only INNER has a residual channel. A theta conjunct written into a LEFT OUTER
     # join's ON is silently dropped by the compiler, which would return the
     # equi-only answer — here, every unmatched flow row as well.

@@ -284,10 +284,13 @@ def test_an_inexact_offset_declines_rather_than_rounds():
         assert pushes == 0, sql
 
 
-def test_an_outer_join_gets_no_correlated_filter():
+def test_an_outer_join_gets_no_correlated_filter(monkeypatch):
     """The pushed range is a necessary condition for a MATCH. An outer join emits its
     non-matching preserved rows NULL-extended, so narrowing either leg by it would
     delete rows that must survive. `visit` admits inner / nested loop only."""
+    # The WHERE band rejects null-extended rows, so OuterJoinSimplification would make
+    # this join INNER; switch it off to keep an outer join for this guard to test.
+    monkeypatch.setattr(config.features, "disable_outer_join_simplification", True)
     _, pushes = rows_and_pushes(OUTER_BAND)
     assert pushes == 0
 

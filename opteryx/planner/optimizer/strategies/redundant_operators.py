@@ -64,7 +64,12 @@ def _output_identities(plan: LogicalPlan, nid) -> set | None:
     while node.node_type in _PASS_THROUGH:
         nid = plan.ingoing_edges(nid)[0][0]
         node = plan[nid]
-    if node.node_type == LogicalPlanStepType.Scan:
+    # READ_PARQUET's columns are pruned by projection pushdown exactly as a Scan's
+    # and its native parquet read emits exactly them; other FunctionDatasets stay denied.
+    if node.node_type == LogicalPlanStepType.Scan or (
+        node.node_type == LogicalPlanStepType.FunctionDataset
+        and node.function == "READ_PARQUET"
+    ):
         return {c.schema_column.identity for c in node.columns}
     if node.node_type == LogicalPlanStepType.Project:
         # A Project at runtime emits `columns ∪ passthrough_columns` (see
