@@ -102,7 +102,7 @@ int main() {
         check(target.size() == oracle.size(), "drain preserves entry count");
         for (auto& kv : oracle) {
             int64_t got = -1;
-            check(target.lookup(kv.first, got) && got == kv.second, "drain preserves id");
+            check(target.lookup_fast(kv.first, got) && got == kv.second, "drain preserves id");
         }
         std::printf("  promotion: %zu entries drained intact\n", oracle.size());
     }

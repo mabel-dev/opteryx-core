@@ -451,7 +451,10 @@ medius-test: ## Build and run the Medius bounded middle-tier tests
 	    -I$(CURDIR)/draken/simd \
 	    -I$(CURDIR)/third_party/mabel/carchar \
 	    -I$(CURDIR)/third_party/mabel/medius \
-	    -o medius_test $(CURDIR)/third_party/mabel/medius/medius_test.cpp
+	    -I$(CURDIR)/draken/core \
+	    -o medius_test $(CURDIR)/third_party/mabel/medius/medius_test.cpp \
+	    $(CURDIR)/draken/core/mem_account.cpp \
+	    $(CURDIR)/draken/core/slab_pool.cpp
 	@$(NATIVE_TEST_DIR)/medius_test
 
 CARCHAR_CONTEST_CXX = clang++ -std=c++20 -O2 -Wall -Wextra -DNDEBUG -DCONTEST_WITH_PROD \
