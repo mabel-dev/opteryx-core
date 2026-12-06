@@ -1,9 +1,10 @@
 name: Native Coverage
 
-# Nightly native (C/C++) line + branch coverage of make q, slt, dt, rt and st on
-# main, measured on ARM (the production worker architecture) with clang
-# source-based coverage. `make native-coverage` does the work: instrumented build,
-# suites, report + per-component rows, then a normal rebuild. Coverage is per
+# Nightly native (C/C++) line + branch coverage of every suite in the Makefile's
+# NATIVE_COV_SUITES (q, slt, dt, rt, st, nt, fuzz-native, ct) on main, measured on ARM
+# (the production worker architecture) with clang source-based coverage.
+# `make native-coverage` does the work: instrumented build, suites, report +
+# per-component and per-file-per-suite rows, then a normal rebuild. Coverage is per
 # architecture: NEON paths count here, AVX2 paths do not.
 on:
   schedule:
@@ -114,6 +115,7 @@ jobs:
           name: native-coverage-aarch64
           path: |
             .native-coverage/coverage_components.parquet
+            .native-coverage/coverage_files.parquet
             .native-coverage/report.txt
             .native-coverage/html
           if-no-files-found: ignore
@@ -147,6 +149,41 @@ jobs:
             mismatched_functions:INTEGER
             component:VARCHAR
             files:INTEGER
+            lines_total:INTEGER
+            lines_hit:INTEGER
+            branches_total:INTEGER
+            branches_hit:INTEGER
+            functions_total:INTEGER
+            functions_hit:INTEGER
+            regions_total:INTEGER
+            regions_hit:INTEGER
+
+      # One row per source file per suite (suite ALL = every suite merged), from the
+      # same run as the component rows above. No `mode`: the first run creates the
+      # dataset, later runs append to it.
+      - name: Upload per-file coverage rows to Opteryx
+        if: always() && hashFiles('.native-coverage/coverage_files.parquet') != ''
+        uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+        with:
+          files: .native-coverage/coverage_files.parquet
+          to: opteryx.coverage.native_files
+          auth: oidc
+          version: "0.7.0"
+          declare: |
+            run_id:VARCHAR
+            run_date:TIMESTAMP
+            engine_version:VARCHAR
+            engine_build:INTEGER
+            git_sha:VARCHAR
+            arch:VARCHAR
+            os:VARCHAR
+            compiler:VARCHAR
+            suites:VARCHAR
+            suites_passed:BOOLEAN
+            mismatched_functions:INTEGER
+            suite:VARCHAR
+            component:VARCHAR
+            file:VARCHAR
             lines_total:INTEGER
             lines_hit:INTEGER
             branches_total:INTEGER

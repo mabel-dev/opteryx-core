@@ -262,9 +262,11 @@ def test_patch_refuses_finite_vector_of_another_element_type():
 
 
 def test_pyarrow_cannot_open_finite_vector():
-    """pyarrow 25 rejects an unknown logical type on a group rather than falling
-    back to its ConvertedType LIST. Reported, not worked around (D-7): the file
-    is what the spec defines. This fails, deliberately, once pyarrow reads it."""
+    """Tripwire: pyarrow 25 doesn't know FINITE_VECTOR. It decodes it as Undefined
+    and refuses the group instead of falling back to the ConvertedType LIST. The file
+    is what the spec defines, so rugo doesn't work around it (D-7). When this fails,
+    pyarrow reads FINITE_VECTOR: make it a direct oracle (read rugo's file straight
+    into pyarrow) and delete the footer-swap tests."""
     data = rp.write_parquet(_morsel("v", dn.vector_fp16_from_sequence(VALUES, 3)))
     with pytest.raises(OSError, match="Logical type Undefined cannot be applied to group node"):
         pq.ParquetFile(io.BytesIO(data))

@@ -71,7 +71,7 @@ define print_red
 	@echo -e "\033[0;31m$(1)\033[0m"
 endef
 
-.PHONY: help lint format check test test-battery coverage mypy compile compile-quick draken clean distclean update dev-install all check-python dt rt st et q ft wide rugo-floor reference function-costs publish-reference page-index-test err-latch-test worker-exception-test pipeline-latch-test bench-is-null carchar-contest-check carchar-contest-build carchar-set-test
+.PHONY: help lint format check test test-battery coverage mypy compile compile-quick draken clean distclean update dev-install all check-python dt rt st nt ct et q ft wide rugo-floor reference function-costs publish-reference page-index-test err-latch-test worker-exception-test pipeline-latch-test bench-is-null carchar-contest-check carchar-contest-build carchar-set-test
 
 # Default target
 .DEFAULT_GOAL := help
@@ -256,6 +256,11 @@ wide: ## Release floor at 190-vCPU widths (HOST_CPU_COUNT=190): override proof, 
 bench-is-null: check-python ## Benchmark c-native IS NULL / IS NOT NULL bytecode evaluation
 	@$(PYTHON) dev/bench_is_null.py $(BENCH_ARGS)
 
+# Native C++ test binaries are built into NATIVE_TEST_DIR. `make native-coverage` points it
+# at its own directory and sets NATIVE_COV_FLAGS, so those binaries' hits are counted too.
+NATIVE_TEST_DIR ?= /tmp/opteryx-tests
+NATIVE_COV_FLAGS ?=
+
 ORC_RLE_BENCH_ARGS ?= 7 128
 ORC_RLE_TEST_FLAGS ?= -O2
 # Override for sanitizers, e.g. -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer.
@@ -270,40 +275,40 @@ endif
 
 .PHONY: bench-orc-fixed bench-orc-present bench-orc-rle orc-rle-test orc-present-test orc-timestamp-test orc-test
 bench-orc-fixed: ## Benchmark native ORC fixed-width stripe decoding (ORC_FIXED_ARGS="--rounds ... --iterations ...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -O3 -std=c++20 -Wall -Wextra -fPIC $(ORC_FIXED_LINK_FLAGS) -I$(CURDIR)/rugo/src -I$(CURDIR)/draken -I$(CURDIR)/third_party/cyan4973 $(CURDIR)/dev/bench_orc_fixed.cpp -o /tmp/opteryx-tests/bench_orc_fixed.so
-	@TZ=UTC $(PYTHON) dev/bench_orc_fixed.py /tmp/opteryx-tests/bench_orc_fixed.so $(ORC_FIXED_ARGS)
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ -O3 -std=c++20 -Wall -Wextra -fPIC $(ORC_FIXED_LINK_FLAGS) -I$(CURDIR)/rugo/src -I$(CURDIR)/draken -I$(CURDIR)/third_party/cyan4973 $(CURDIR)/dev/bench_orc_fixed.cpp -o $(NATIVE_TEST_DIR)/bench_orc_fixed.so
+	@TZ=UTC $(PYTHON) dev/bench_orc_fixed.py $(NATIVE_TEST_DIR)/bench_orc_fixed.so $(ORC_FIXED_ARGS)
 
 ORC_PRESENT_ARGS ?=
 bench-orc-present: ## Benchmark native ORC PRESENT/null decode (ORC_PRESENT_ARGS="...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -O3 -std=c++20 -Wall -Wextra -fPIC $(ORC_FIXED_LINK_FLAGS) -I$(CURDIR)/rugo/src -I$(CURDIR)/draken -I$(CURDIR)/third_party/cyan4973 $(CURDIR)/dev/bench_orc_fixed.cpp -o /tmp/opteryx-tests/bench_orc_fixed.so
-	@TZ=UTC $(PYTHON) dev/bench_orc_present.py /tmp/opteryx-tests/bench_orc_fixed.so $(ORC_PRESENT_ARGS)
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ -O3 -std=c++20 -Wall -Wextra -fPIC $(ORC_FIXED_LINK_FLAGS) -I$(CURDIR)/rugo/src -I$(CURDIR)/draken -I$(CURDIR)/third_party/cyan4973 $(CURDIR)/dev/bench_orc_fixed.cpp -o $(NATIVE_TEST_DIR)/bench_orc_fixed.so
+	@TZ=UTC $(PYTHON) dev/bench_orc_present.py $(NATIVE_TEST_DIR)/bench_orc_fixed.so $(ORC_PRESENT_ARGS)
 
 bench-orc-rle: ## Benchmark native ORC RLEv2 decoding (ORC_RLE_BENCH_ARGS="rounds iterations")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -O3 -std=c++20 -Wall -Wextra -I$(CURDIR) $(CURDIR)/dev/bench_orc_intrle.cpp -o /tmp/opteryx-tests/bench_orc_intrle
-	@/tmp/opteryx-tests/bench_orc_intrle $(ORC_RLE_BENCH_ARGS)
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ -O3 -std=c++20 -Wall -Wextra -I$(CURDIR) $(CURDIR)/dev/bench_orc_intrle.cpp -o $(NATIVE_TEST_DIR)/bench_orc_intrle
+	@$(NATIVE_TEST_DIR)/bench_orc_intrle $(ORC_RLE_BENCH_ARGS)
 
 orc-rle-test: ## Build and run the native ORC RLEv2 correctness tests
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 $(ORC_RLE_TEST_FLAGS) -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_rlev2_test.cpp -o /tmp/opteryx-tests/orc_rlev2_test
-	@/tmp/opteryx-tests/orc_rlev2_test
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 $(ORC_RLE_TEST_FLAGS) -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_rlev2_test.cpp -o $(NATIVE_TEST_DIR)/orc_rlev2_test
+	@$(NATIVE_TEST_DIR)/orc_rlev2_test
 
 orc-present-test: ## Build and run the native ORC PRESENT bitmap correctness tests
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 $(ORC_PRESENT_TEST_FLAGS) -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_present_test.cpp -o /tmp/opteryx-tests/orc_present_test
-	@/tmp/opteryx-tests/orc_present_test
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 $(ORC_PRESENT_TEST_FLAGS) -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_present_test.cpp -o $(NATIVE_TEST_DIR)/orc_present_test
+	@$(NATIVE_TEST_DIR)/orc_present_test
 
 orc-timestamp-test: ## Build and run the native ORC timestamp conversion tests
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O2 -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_timestamp_test.cpp -o /tmp/opteryx-tests/orc_timestamp_test
-	@/tmp/opteryx-tests/orc_timestamp_test
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra -I$(CURDIR) $(CURDIR)/tests/rugo/orc_timestamp_test.cpp -o $(NATIVE_TEST_DIR)/orc_timestamp_test
+	@$(NATIVE_TEST_DIR)/orc_timestamp_test
 
 i128-checked-test: ## Build and run the signed int128 overflow-multiply check against the builtin
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O2 -Wall -Wextra -I$(CURDIR)/src/cpp $(CURDIR)/tests/compiled/i128_checked_test.cpp -o /tmp/opteryx-tests/i128_checked_test
-	@/tmp/opteryx-tests/i128_checked_test
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra -I$(CURDIR)/src/cpp $(CURDIR)/tests/compiled/i128_checked_test.cpp -o $(NATIVE_TEST_DIR)/i128_checked_test
+	@$(NATIVE_TEST_DIR)/i128_checked_test
 
 orc-test: ## Run ORC reader and native scan tests
 	@$(PYTEST) tests/rugo/test_orc*.py tests/unit/connectors/test_orc_folder_dataset.py tests/unit/connectors/test_read_orc.py -q
@@ -335,11 +340,31 @@ rt: ## Run rugo unit tests
 st: ## Run skene regression suite (native C++ suite + Python binding/scan/dispatch tests)
 	$(call print_blue,"Running skene native test suite...")
 	@clear || true
-	@$(MAKE) -C skene test
+	@$(MAKE) -C skene test $(if $(NATIVE_COV_FLAGS),BUILD=$(NATIVE_TEST_DIR)/skene DRAKEN_ROOT=$(CURDIR) OPT='-O2 $(NATIVE_COV_FLAGS)')
 	$(call print_blue,"Running skene Python binding tests...")
 	@$(PYTEST) tests/unit/skene/ tests/unit/operators/test_skene_latmat_scan.py \
 	  tests/sql/test_dataset_formats.py tests/unit/planner/test_dataset_format.py \
 	  -v --tb=short
+
+NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-test err-latch-test \
+	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
+	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
+	variant-encode-test page-index-test rle-dict-test
+
+nt: ## Run every native C++ test binary (runs them all; fails if any failed)
+	@status=0; failed=''; \
+	for t in $(NATIVE_TESTS); do $(MAKE) --no-print-directory $$t || { status=1; failed="$$failed $$t"; }; done; \
+	if [ $$status != 0 ]; then echo "nt FAILED:$$failed" >&2; fi; \
+	exit $$status
+
+# The connector unit tests are offline by design. opteryx loads .env from the cwd, so the
+# live-service settings are blanked to keep a local run off live GCS, Postgres and Valkey.
+OFFLINE_ENV := GOOGLE_APPLICATION_CREDENTIALS= CLOUDSDK_CONFIG=/nonexistent-gcloud-config TOKEN= \
+	DATA_CATALOG_CONNECTION= DATA_CATALOG_STORAGE= VALKEY_CONNECTION= KVSTORE_LOCATION= KVSTORE_LAYERS= \
+	AISTOR_ENDPOINT= GCS_BUCKET= FIRESTORE_DATABASE= SECRET_MANAGER_USERNAME= SECRET_MANAGER_PASSWORD=
+
+ct: ## Run the connector unit tests offline (live-service settings blanked)
+	@$(OFFLINE_ENV) $(PYTEST) tests/unit/connectors -q
 
 et: compile ## Run expression engine tests (value-checked gates)
 	$(call print_blue,"Running expression engine tests...")
@@ -348,9 +373,9 @@ et: compile ## Run expression engine tests (value-checked gates)
 
 err-latch-test: ## Build (ASan) and run the executor ErrCtx message-lifetime test
 	$(call print_blue,"Building and running executor error-latch test under ASan...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O1 -g -fsanitize=address -fno-omit-frame-pointer -pthread \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -fsanitize=address -fno-omit-frame-pointer -pthread \
 	    -I$(CURDIR) \
 	    -I$(CURDIR)/draken \
 	    -I$(CURDIR)/third_party/ankerl \
@@ -364,14 +389,14 @@ err-latch-test: ## Build (ASan) and run the executor ErrCtx message-lifetime tes
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
 	    -o test_err_latch
-	@/tmp/opteryx-tests/test_err_latch
+	@$(NATIVE_TEST_DIR)/test_err_latch
 	$(call print_green,"✓ Executor error-latch test passed")
 
 worker-exception-test: ## Build (ASan) and run the executor worker C++-exception -> ErrCtx test
 	$(call print_blue,"Building and running executor worker-exception test under ASan...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O1 -g -fsanitize=address -fno-omit-frame-pointer -pthread \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -fsanitize=address -fno-omit-frame-pointer -pthread \
 	    -I$(CURDIR) \
 	    -I$(CURDIR)/draken \
 	    -I$(CURDIR)/third_party/ankerl \
@@ -387,14 +412,14 @@ worker-exception-test: ## Build (ASan) and run the executor worker C++-exception
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
 	    -o test_worker_exception
-	@/tmp/opteryx-tests/test_worker_exception
+	@$(NATIVE_TEST_DIR)/test_worker_exception
 	$(call print_green,"✓ Executor worker-exception test passed")
 
 pipeline-latch-test: ## Build (ASan) and run the per-pipeline completion latch test (pipelines on different threads share the pool)
 	$(call print_blue,"Building and running pipeline latch test under ASan...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O1 -g -fsanitize=address -fno-omit-frame-pointer -pthread \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -fsanitize=address -fno-omit-frame-pointer -pthread \
 	    -I$(CURDIR) \
 	    -I$(CURDIR)/draken \
 	    -I$(CURDIR)/third_party/ankerl \
@@ -412,14 +437,14 @@ pipeline-latch-test: ## Build (ASan) and run the per-pipeline completion latch t
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
 	    -o test_pipeline_latch
-	@/tmp/opteryx-tests/test_pipeline_latch
+	@$(NATIVE_TEST_DIR)/test_pipeline_latch
 	$(call print_green,"✓ Pipeline latch test passed")
 
 medius-test: ## Build and run the Medius bounded middle-tier tests
 	$(call print_blue,"Building and running Medius tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O2 -DNDEBUG \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -DNDEBUG \
 	    -I$(CURDIR) \
 	    -I$(CURDIR)/draken \
 	    -I$(CURDIR)/third_party/ankerl \
@@ -427,7 +452,7 @@ medius-test: ## Build and run the Medius bounded middle-tier tests
 	    -I$(CURDIR)/third_party/mabel/carchar \
 	    -I$(CURDIR)/third_party/mabel/medius \
 	    -o medius_test $(CURDIR)/third_party/mabel/medius/medius_test.cpp
-	@/tmp/opteryx-tests/medius_test
+	@$(NATIVE_TEST_DIR)/medius_test
 
 CARCHAR_CONTEST_CXX = clang++ -std=c++20 -O2 -Wall -Wextra -DNDEBUG -DCONTEST_WITH_PROD \
 	    -I$(CURDIR) -I$(CURDIR)/draken -I$(CURDIR)/draken/simd \
@@ -436,20 +461,20 @@ CARCHAR_CONTEST_CXX = clang++ -std=c++20 -O2 -Wall -Wextra -DNDEBUG -DCONTEST_WI
 
 carchar-contest-check: ## Build and run the carchar beauty-contest correctness check (light; no timing)
 	$(call print_blue,"Building and running carchar contest correctness check...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && $(CARCHAR_CONTEST_CXX) -o carchar_contest
-	@/tmp/opteryx-tests/carchar_contest check
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && $(CARCHAR_CONTEST_CXX) -o carchar_contest
+	@$(NATIVE_TEST_DIR)/carchar_contest check
 
 carchar-contest-build: ## Build the carchar beauty-contest bench binary only (does not run it)
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && $(CARCHAR_CONTEST_CXX) -o carchar_contest
-	@echo "built /tmp/opteryx-tests/carchar_contest (run: see scratch/carchar_contest/RUNBOOK.md)"
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && $(CARCHAR_CONTEST_CXX) -o carchar_contest
+	@echo "built $(NATIVE_TEST_DIR)/carchar_contest (run: see scratch/carchar_contest/RUNBOOK.md)"
 
 decoded-column-reset-test: ## Build and run the DecodedColumn::reset() completeness test
 	$(call print_blue,"Building and running DecodedColumn reset completeness test...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O2 -Wall -Wextra \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra \
 	    -I$(CURDIR)/rugo/src/parquet \
 	    -I$(CURDIR)/draken \
 	    -I$(CURDIR)/third_party/ankerl \
@@ -457,31 +482,31 @@ decoded-column-reset-test: ## Build and run the DecodedColumn::reset() completen
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
 	    -o decoded_column_reset_test
-	@/tmp/opteryx-tests/decoded_column_reset_test
+	@$(NATIVE_TEST_DIR)/decoded_column_reset_test
 	$(call print_green,"✓ DecodedColumn reset completeness test passed")
 
 chunk-cache-test: ## Build and run the chunk cache policy tests (S3-FIFO admission, cost-weighted CLOCK)
 	$(call print_blue,"Building and running chunk cache policy tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O1 -Wall -Wextra \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -Wall -Wextra \
 	    -I$(CURDIR)/draken/core \
 	    $(CURDIR)/draken/core/chunk_cache_test.cpp \
 	    $(CURDIR)/draken/core/chunk_cache.cpp \
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
 	    -o chunk_cache_test
-	@/tmp/opteryx-tests/chunk_cache_test
+	@$(NATIVE_TEST_DIR)/chunk_cache_test
 	$(call print_green,"✓ chunk cache policy tests passed")
 
 simd-find-test: ## Build and run the substring-search (simd_find.h) + parquet page-search oracle test under ASan/UBSan
 	$(call print_blue,"Building and running simd_find / page search oracle tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -I$(CURDIR)/draken/simd -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/third_party/utf8h \
 	    $(CURDIR)/draken/simd/simd_find_test.cpp \
-	    -o /tmp/opteryx-tests/simd_find_test
-	@/tmp/opteryx-tests/simd_find_test
+	    -o $(NATIVE_TEST_DIR)/simd_find_test
+	@$(NATIVE_TEST_DIR)/simd_find_test
 	$(call print_green,"✓ simd_find / page search oracle tests passed")
 
 FLOAT_TEXT_INCLUDES = -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/third_party/cyan4973 \
@@ -489,67 +514,67 @@ FLOAT_TEXT_INCLUDES = -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/thi
 
 float-text-test: ## Reference gate: dragonbox float/double text vs std::to_chars + a plain repr layout, under ASan/UBSan (sampled)
 	$(call print_blue,"Building and running float text reference gate...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
-	    $(FLOAT_TEXT_INCLUDES) $(CURDIR)/draken/interop/float_text_test.cpp -o /tmp/opteryx-tests/float_text_test
-	@/tmp/opteryx-tests/float_text_test
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    $(FLOAT_TEXT_INCLUDES) $(CURDIR)/draken/interop/float_text_test.cpp -o $(NATIVE_TEST_DIR)/float_text_test
+	@$(NATIVE_TEST_DIR)/float_text_test
 	$(call print_green,"✓ float text reference gate passed")
 
 float-text-exhaustive: ## Same gate over all 2^32 float32 patterns + 100M doubles, optimised, all cores (minutes)
 	$(call print_blue,"Building and running the exhaustive float text reference gate...")
-	@mkdir -p /tmp/opteryx-tests
+	@mkdir -p $(NATIVE_TEST_DIR)
 	@clang++ -std=c++20 -O2 -Wall -Wextra $(FLOAT_TEXT_INCLUDES) $(CURDIR)/draken/interop/float_text_test.cpp \
-	    -o /tmp/opteryx-tests/float_text_exhaustive
-	@/tmp/opteryx-tests/float_text_exhaustive --exhaustive
+	    -o $(NATIVE_TEST_DIR)/float_text_exhaustive
+	@$(NATIVE_TEST_DIR)/float_text_exhaustive --exhaustive
 	$(call print_green,"✓ exhaustive float text reference gate passed")
 
 carchar-set-test: ## Build and run the CarcharSet batched-probe (mark_new) oracle test under ASan/UBSan
 	$(call print_blue,"Building and running CarcharSet batched-probe tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -I$(CURDIR)/third_party/mabel/carchar -I$(CURDIR)/draken/simd \
 	    -I$(CURDIR)/draken -I$(CURDIR)/draken/core \
 	    $(CURDIR)/src/cpp/engine/test_carchar_set_batch.cpp \
 	    $(CURDIR)/draken/core/mem_account.cpp \
-	    -o /tmp/opteryx-tests/test_carchar_set_batch
-	@/tmp/opteryx-tests/test_carchar_set_batch
+	    -o $(NATIVE_TEST_DIR)/test_carchar_set_batch
+	@$(NATIVE_TEST_DIR)/test_carchar_set_batch
 
 gb-block-store-test: ## Build and run the GROUP BY block store tests (pool, segmented arrays, arena) under ASan
 	$(call print_blue,"Building and running GROUP BY block store tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/src/cpp/engine \
 	    $(CURDIR)/src/cpp/engine/test_gb_block_store.cpp \
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
-	    -o /tmp/opteryx-tests/test_gb_block_store
-	@/tmp/opteryx-tests/test_gb_block_store
+	    -o $(NATIVE_TEST_DIR)/test_gb_block_store
+	@$(NATIVE_TEST_DIR)/test_gb_block_store
 	$(call print_green,"✓ GROUP BY block store tests passed")
 
 slab-pool-test: ## Build and run the draken slab pool tests (tiers, classes, runs, budget, threads) under ASan/UBSan
 	$(call print_blue,"Building and running slab pool tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
 	    -I$(CURDIR)/draken -I$(CURDIR)/draken/core \
 	    $(CURDIR)/draken/core/test_slab_pool.cpp \
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
-	    -o /tmp/opteryx-tests/test_slab_pool
-	@/tmp/opteryx-tests/test_slab_pool
+	    -o $(NATIVE_TEST_DIR)/test_slab_pool
+	@$(NATIVE_TEST_DIR)/test_slab_pool
 	$(call print_green,"✓ slab pool tests passed")
 
 packed-codes-test: ## Build and run the one-pass packed dictionary code decoder tests under ASan/UBSan
 	$(call print_blue,"Building and running packed dictionary code tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/src/cpp -I$(CURDIR)/draken/simd \
 	    -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR) \
 	    $(CURDIR)/rugo/src/parquet/packed_codes_test.cpp \
 	    $(CURDIR)/rugo/src/parquet/decode_encodings.cpp \
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
-	    -o /tmp/opteryx-tests/packed_codes_test
-	@/tmp/opteryx-tests/packed_codes_test
+	    -o $(NATIVE_TEST_DIR)/packed_codes_test
+	@$(NATIVE_TEST_DIR)/packed_codes_test
 	$(call print_green,"✓ packed dictionary code tests passed")
 
 VARIANT_ENCODE_INCLUDES = -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/draken -I$(CURDIR)/draken/core \
@@ -560,46 +585,46 @@ VARIANT_ENCODE_INCLUDES = -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/draken -I$(CU
 
 variant-encode-test: ## Build and run the JSON -> Variant encoder / shredder tests under ASan/UBSan
 	$(call print_blue,"Building and running Variant encoder tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@clang -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
-	    $(CURDIR)/third_party/yyjson/src/yyjson.c -o /tmp/opteryx-tests/variant_encode_yyjson.o
-	@clang -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
-	    $(CURDIR)/third_party/mabel/base64/_base64.c -o /tmp/opteryx-tests/variant_encode_b64.o
-	@clang -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
-	    $(CURDIR)/third_party/mabel/base64/_base64_dispatch.c -o /tmp/opteryx-tests/variant_encode_b64_dispatch.o
-	@clang -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
-	    $(CURDIR)/third_party/mabel/base64/_base64_neon.c -o /tmp/opteryx-tests/variant_encode_b64_neon.o
-	@clang -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
-	    $(CURDIR)/third_party/mabel/base64/_base64_avx2.c -o /tmp/opteryx-tests/variant_encode_b64_avx2.o
-	@clang -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
-	    $(CURDIR)/third_party/mabel/base64/_base64_rvv.c -o /tmp/opteryx-tests/variant_encode_b64_rvv.o
-	@clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
+	    $(CURDIR)/third_party/yyjson/src/yyjson.c -o $(NATIVE_TEST_DIR)/variant_encode_yyjson.o
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
+	    $(CURDIR)/third_party/mabel/base64/_base64.c -o $(NATIVE_TEST_DIR)/variant_encode_b64.o
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
+	    $(CURDIR)/third_party/mabel/base64/_base64_dispatch.c -o $(NATIVE_TEST_DIR)/variant_encode_b64_dispatch.o
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
+	    $(CURDIR)/third_party/mabel/base64/_base64_neon.c -o $(NATIVE_TEST_DIR)/variant_encode_b64_neon.o
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
+	    $(CURDIR)/third_party/mabel/base64/_base64_avx2.c -o $(NATIVE_TEST_DIR)/variant_encode_b64_avx2.o
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined $(VARIANT_ENCODE_INCLUDES) -c \
+	    $(CURDIR)/third_party/mabel/base64/_base64_rvv.c -o $(NATIVE_TEST_DIR)/variant_encode_b64_rvv.o
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    $(VARIANT_ENCODE_INCLUDES) $(CURDIR)/rugo/src/parquet/variant_encode_test.cpp \
-	    /tmp/opteryx-tests/variant_encode_yyjson.o /tmp/opteryx-tests/variant_encode_b64.o \
-	    /tmp/opteryx-tests/variant_encode_b64_dispatch.o /tmp/opteryx-tests/variant_encode_b64_neon.o \
-	    /tmp/opteryx-tests/variant_encode_b64_avx2.o /tmp/opteryx-tests/variant_encode_b64_rvv.o \
-	    -o /tmp/opteryx-tests/variant_encode_test
-	@/tmp/opteryx-tests/variant_encode_test
+	    $(NATIVE_TEST_DIR)/variant_encode_yyjson.o $(NATIVE_TEST_DIR)/variant_encode_b64.o \
+	    $(NATIVE_TEST_DIR)/variant_encode_b64_dispatch.o $(NATIVE_TEST_DIR)/variant_encode_b64_neon.o \
+	    $(NATIVE_TEST_DIR)/variant_encode_b64_avx2.o $(NATIVE_TEST_DIR)/variant_encode_b64_rvv.o \
+	    -o $(NATIVE_TEST_DIR)/variant_encode_test
+	@$(NATIVE_TEST_DIR)/variant_encode_test
 	$(call print_green,"✓ Variant encoder tests passed")
 
 page-index-test: ## Build and run the PageIndex (ColumnIndex/OffsetIndex) parse + page-predicate tests
 	$(call print_blue,"Building and running PageIndex tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O1 -Wall -Wextra \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -Wall -Wextra \
 	    -I$(CURDIR)/rugo/src/parquet \
 	    -I$(CURDIR)/third_party/ankerl \
 	    $(CURDIR)/rugo/src/parquet/page_index.cpp \
 	    $(CURDIR)/rugo/src/parquet/page_index_test.cpp \
 	    -o page_index_test
-	@/tmp/opteryx-tests/page_index_test
+	@$(NATIVE_TEST_DIR)/page_index_test
 	$(call print_green,"✓ PageIndex tests passed")
 
 rle-dict-test: ## Build and run the RLE skip-dense -> Dict direct-builder tests
 	$(call print_blue,"Building and running RLE direct-dict tests...")
-	@mkdir -p /tmp/opteryx-tests
-	@cd /tmp/opteryx-tests && \
-	  clang++ -std=c++20 -O1 -DNDEBUG \
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -DNDEBUG \
 	    -DHAVE_SNAPPY=1 -DHAVE_ZSTD=1 -DZSTD_STATIC_LINKING_ONLY=1 -DHAVE_CONFIG_H=1 \
 	    -I$(CURDIR)/rugo/src/parquet \
 	    -I$(CURDIR)/third_party/ankerl \
@@ -640,21 +665,21 @@ rle-dict-test: ## Build and run the RLE skip-dense -> Dict direct-builder tests
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp \
 	    -o rle_direct_dict_test
-	@/tmp/opteryx-tests/rle_direct_dict_test
+	@$(NATIVE_TEST_DIR)/rle_direct_dict_test
 	$(call print_green,"✓ RLE direct-dict tests passed")
 
 kernel-parity: compile ## Build and run Phase 9a C ABI parity test
 	$(call print_blue,"Building and running C ABI parity test...")
-	@mkdir -p /tmp/opteryx-tests/kernel-parity
-	@cd /tmp/opteryx-tests/kernel-parity && \
+	@mkdir -p $(NATIVE_TEST_DIR)/kernel-parity
+	@cd $(NATIVE_TEST_DIR)/kernel-parity && \
 	  clang -std=c11 -O3 -w $(DRAKEN_KERNEL_INCLUDES) -c $(DRAKEN_KERNEL_C_SRCS)
-	@cd /tmp/opteryx-tests/kernel-parity && \
+	@cd $(NATIVE_TEST_DIR)/kernel-parity && \
 	  clang++ -std=c++20 -O3 -w $(DRAKEN_KERNEL_INCLUDES) \
 	    $(CURDIR)/draken/ops/kernels/c_abi_test.cpp \
 	    $(DRAKEN_KERNEL_SRCS) \
-	    /tmp/opteryx-tests/kernel-parity/*.o \
+	    $(NATIVE_TEST_DIR)/kernel-parity/*.o \
 	    -o c_abi_test
-	@/tmp/opteryx-tests/kernel-parity/c_abi_test
+	@$(NATIVE_TEST_DIR)/kernel-parity/c_abi_test
 	$(call print_green,"✓ C ABI parity test passed")
 
 # The draken C-ABI kernel TUs. kernel_registry.cpp's registry table names every
@@ -746,7 +771,7 @@ DRAKEN_KERNEL_INCLUDES := \
 # JSON_BENCH_ARGS is passed straight through, e.g.
 #   make json-extract-bench JSON_BENCH_ARGS="--rows 500000 --csv /tmp/je.csv --label after"
 JSON_BENCH_ARGS ?=
-JSON_BENCH_DIR := /tmp/opteryx-tests/json-extract-bench
+JSON_BENCH_DIR := $(NATIVE_TEST_DIR)/json-extract-bench
 
 json-extract-bench: ## Build + run the draken `->`/`->>` kernel microbenchmark (JSON_BENCH_ARGS="...")
 	$(call print_blue,"Building JSON extraction microbenchmark...")
@@ -764,7 +789,7 @@ json-extract-bench: ## Build + run the draken `->`/`->>` kernel microbenchmark (
 # JSON_VALIDATE_BENCH_ARGS is passed straight through, e.g.
 #   make json-validate-bench JSON_VALIDATE_BENCH_ARGS="--shape object --trunc 0,10"
 JSON_VALIDATE_BENCH_ARGS ?=
-JSON_VALIDATE_BENCH_DIR := /tmp/opteryx-tests/json-validate-bench
+JSON_VALIDATE_BENCH_DIR := $(NATIVE_TEST_DIR)/json-validate-bench
 
 json-validate-bench: ## Build + run the draken `IS [NOT] JSON` kernel microbenchmark (JSON_VALIDATE_BENCH_ARGS="...")
 	$(call print_blue,"Building IS JSON microbenchmark...")
@@ -1437,13 +1462,17 @@ fuzz: check-python dev-install ## Run the fuzzing suite (TEST_ITERATIONS=N for a
 	@TEST_ITERATIONS=$${TEST_ITERATIONS:-1000} $(PYTHON) -m pytest tests/fuzzing/ --color=yes
 	$(call print_green,"Fuzzing complete!")
 
+# A variable, not inline: its comma would split the $(if) arguments in fuzz-native.
+FUZZ_SAN := -fsanitize=address,undefined -fno-omit-frame-pointer
+
 # The file parsers are fuzzed separately from the SQL surface: different inputs
 # (bytes we did not write), different oracle (ASan/UBSan rather than a result
 # comparison), and a different toolchain (clang, no Python). See
 # tests/fuzzing/native/README.md.
 fuzz-native: ## Replay the native parser corpus under ASan/UBSan
 	$(call print_blue,"Replaying native parser corpus...")
-	@$(MAKE) -C tests/fuzzing/native replay
+	@$(MAKE) -C tests/fuzzing/native replay $(if $(NATIVE_COV_FLAGS),BUILD=$(NATIVE_TEST_DIR)/fuzz ROOT=$(CURDIR) \
+	  SAN='$(FUZZ_SAN) $(NATIVE_COV_FLAGS)')
 	$(call print_green,"Native corpus clean!")
 
 fuzz-native-run: ## Search for new parser crashes (FUZZ_SECONDS=N per target)
@@ -1592,9 +1621,12 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 	COVERAGE_FILE=.coverage.slt $(COVERAGE) html --fail-under=0 --directory=htmlcov/slt --quiet || status=1; \
 	exit $$status
 
-# Native (C/C++) line + branch coverage of `make q`, `slt`, `dt`, `rt` and `st`, clang
-# source-based. Standalone C++ test binaries (skene's `make -C skene test`, the q-chain
-# native checks) build with their own flags and are not measured.
+# Native (C/C++) line + branch coverage, clang source-based, of every suite in
+# NATIVE_COV_SUITES: the Python suites drive the instrumented extensions, and the standalone
+# C++ binaries (nt, skene's native suite under st, the fuzz corpus replay) are built
+# instrumented into $(NATIVE_COV_DIR)/bin and counted alongside them. Test and bench
+# sources themselves are left out of the report: they are not the code under test.
+# Each suite writes its own profiles, so every file is also reported per suite.
 # Builds the tree instrumented in place, runs the suites, reports, then ALWAYS rebuilds
 # normally so no instrumented (~1.5-3x slower) .so outlives the target. Reports
 # hand-written sources only: Cython-generated C does not map back to .pyx lines, and
@@ -1602,6 +1634,7 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 # killed before exit writes no profile. Exits non-zero if the build or a suite failed.
 # Output lives in .native-coverage/ because `make compile` wipes build/ and htmlcov/.
 NATIVE_COV_DIR := .native-coverage
+NATIVE_COV_SUITES := q slt dt rt st nt fuzz-native ct
 ifeq ($(shell uname),Darwin)
 LLVM_PROFDATA ?= xcrun llvm-profdata
 LLVM_COV ?= xcrun llvm-cov
@@ -1611,35 +1644,46 @@ LLVM_COV ?= llvm-cov
 endif
 
 .PHONY: native-coverage
-native-coverage: check-python ## Native C/C++ coverage of make q, slt, dt, rt, st (instrumented build, then normal rebuild)
-	@rm -rf $(NATIVE_COV_DIR) && mkdir -p $(NATIVE_COV_DIR)/profraw
+native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (instrumented build, then normal rebuild)
+	@rm -rf $(NATIVE_COV_DIR) && mkdir -p $(NATIVE_COV_DIR)/profraw $(NATIVE_COV_DIR)/profdata $(NATIVE_COV_DIR)/bin
 	@status=0; built=1; failed=''; \
 	fail() { status=1; failed="$$failed $$1"; echo "native-coverage: $$1 FAILED" >&2; }; \
 	OPTERYX_ENABLE_COVERAGE=1 $(MAKE) --no-print-directory compile || { fail instrumented-compile; built=0; }; \
 	if [ $$built = 1 ]; then \
-	  export LLVM_PROFILE_FILE="$(CURDIR)/$(NATIVE_COV_DIR)/profraw/%p-%m.profraw"; \
-	  $(MAKE) --no-print-directory q || fail q; \
-	  $(MAKE) --no-print-directory slt || fail slt; \
-	  $(MAKE) --no-print-directory dt || fail dt; \
-	  $(MAKE) --no-print-directory rt || fail rt; \
-	  $(MAKE) --no-print-directory st || fail st; \
+	  for suite in $(NATIVE_COV_SUITES); do \
+	    mkdir -p $(NATIVE_COV_DIR)/profraw/$$suite; \
+	    LLVM_PROFILE_FILE="$(CURDIR)/$(NATIVE_COV_DIR)/profraw/$$suite/%p-%m.profraw" \
+	      $(MAKE) --no-print-directory $$suite NATIVE_TEST_DIR=$(CURDIR)/$(NATIVE_COV_DIR)/bin \
+	      NATIVE_COV_FLAGS='-fprofile-instr-generate -fcoverage-mapping' || fail $$suite; \
+	  done; \
 	  suites_passed=$$((1 - status)); \
-	  unset LLVM_PROFILE_FILE; \
-	  find $(NATIVE_COV_DIR)/profraw -name '*.profraw' > $(NATIVE_COV_DIR)/profraw.list; \
-	  $(LLVM_PROFDATA) merge -sparse -f $(NATIVE_COV_DIR)/profraw.list -o $(NATIVE_COV_DIR)/merged.profdata || fail profdata-merge; \
-	  find draken rugo skene opteryx -name '*.so' -type f | xargs grep -l --binary-files=text __llvm_covmap > $(NATIVE_COV_DIR)/objects.list; \
+	  for suite in $(NATIVE_COV_SUITES); do \
+	    find $(NATIVE_COV_DIR)/profraw/$$suite -name '*.profraw' > $(NATIVE_COV_DIR)/profraw/$$suite.list; \
+	    if [ -s $(NATIVE_COV_DIR)/profraw/$$suite.list ]; then \
+	      $(LLVM_PROFDATA) merge -sparse -f $(NATIVE_COV_DIR)/profraw/$$suite.list \
+	        -o $(NATIVE_COV_DIR)/profdata/$$suite.profdata || fail profdata-merge-$$suite; \
+	    else fail no-profiles-$$suite; fi; \
+	  done; \
+	  $(LLVM_PROFDATA) merge -sparse $(NATIVE_COV_DIR)/profdata/*.profdata -o $(NATIVE_COV_DIR)/merged.profdata || fail profdata-merge; \
+	  { find draken rugo skene opteryx -name '*.so' -type f; find $(NATIVE_COV_DIR)/bin -type f -perm -u+x; } \
+	    | xargs grep -l --binary-files=text __llvm_covmap > $(NATIVE_COV_DIR)/objects.list; \
 	  objs=$$(sed '2,$$ s/^/-object=/' $(NATIVE_COV_DIR)/objects.list); \
 	  find draken rugo skene src opteryx -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
-	    -not -path '*/third_party/*' -not -path '*/build/*' | xargs grep -L 'Generated by Cython' > $(NATIVE_COV_DIR)/sources.list; \
+	    -not -path '*/third_party/*' -not -path '*/build/*' \
+	    -not -name '*_test.cpp' -not -name 'test_*.cpp' -not -name '*_bench.cpp' -not -name 'bench_*.cpp' \
+	    -not -path 'skene/tests/*' -not -path 'skene/bench/*' -not -path 'draken/tests/*' \
+	    | xargs grep -L 'Generated by Cython' > $(NATIVE_COV_DIR)/sources.list; \
 	  $(LLVM_COV) report -instr-profile=$(NATIVE_COV_DIR)/merged.profdata $$objs $$(cat $(NATIVE_COV_DIR)/sources.list) \
 	    > $(NATIVE_COV_DIR)/report.txt || fail llvm-cov-report; \
 	  $(LLVM_COV) show -format=html -output-dir=$(NATIVE_COV_DIR)/html -instr-profile=$(NATIVE_COV_DIR)/merged.profdata \
 	    $$objs $$(cat $(NATIVE_COV_DIR)/sources.list) || fail llvm-cov-html; \
 	  echo "== Native coverage by component =="; \
 	  LLVM_PROFILE_FILE=/dev/null $(PYTHON) dev/native_coverage_rows.py --llvm-cov "$(LLVM_COV)" \
-	    --profdata $(NATIVE_COV_DIR)/merged.profdata --objects $(NATIVE_COV_DIR)/objects.list \
-	    --sources $(NATIVE_COV_DIR)/sources.list --suites q,slt,dt,rt,st --suites-passed $$suites_passed \
-	    --out $(NATIVE_COV_DIR)/coverage_components.parquet || fail coverage-rows; \
+	    --profdata $(NATIVE_COV_DIR)/merged.profdata --suite-profdata $(NATIVE_COV_DIR)/profdata \
+	    --objects $(NATIVE_COV_DIR)/objects.list --sources $(NATIVE_COV_DIR)/sources.list \
+	    --suites $$(echo $(NATIVE_COV_SUITES) | tr ' ' ,) --suites-passed $$suites_passed \
+	    --out $(NATIVE_COV_DIR)/coverage_components.parquet \
+	    --files-out $(NATIVE_COV_DIR)/coverage_files.parquet || fail coverage-rows; \
 	  echo "Per-file: $(NATIVE_COV_DIR)/report.txt   HTML: $(NATIVE_COV_DIR)/html/index.html"; \
 	fi; \
 	echo "Rebuilding without instrumentation..."; \
