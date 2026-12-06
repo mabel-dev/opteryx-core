@@ -117,8 +117,11 @@ MATCH_THRESHOLD: float = float(get("MATCH_THRESHOLD", 0.5))
 Meaningful only relative to the ACTIVE EMBED capability — the score distributions of two
 embedders are not comparable. Under the core static-hash EMBED (lexical, not semantic)
 scores are bimodal at 1.0 and ~0, so any value in (0.3, 1.0] makes MATCH a case-insensitive
-exact match; under a semantic capability (MiniLM) 0.5 separates related from unrelated
-text. Tune per embedder with `SET match_threshold`.
+exact match. Under a semantic capability (MiniLM) no value separates related from
+unrelated text - their scores overlap (measured 2026-12-05 over 980 tarchia facts: relevant
+p10 0.47 / p50 0.63, best irrelevant p50 0.55) - so rank by similarity and use the threshold
+only as a floor; the worker and OData images set 0.3. Tune per embedder with
+`SET match_threshold`.
 """
 
 WRITE_COALESCE_ROWS: int = int(get("WRITE_COALESCE_ROWS", 65536))
