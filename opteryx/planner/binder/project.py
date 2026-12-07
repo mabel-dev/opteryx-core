@@ -485,8 +485,20 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
     # We always have a $derived schema, even if it's empty
     if "$derived" in context.schemas:
         derived_schema = context.schemas.pop("$derived")
+        # A Project stacked on another (the OData service plans `compute(...)` then
+        # `groupby` then a Project of its outputs) finds the first one's `$project`
+        # here, already trimmed to what this Project keeps by the loop above. MERGE
+        # into it: assigning replaced it, and a column the first Project computed and
+        # this one kept could no longer be named above it (ORDER BY, the EXIT).
+        earlier_project = context.schemas.pop("$project", None)
+        project_columns = derived_schema.columns
+        if earlier_project is not None:
+            derived_identities = {column.identity for column in derived_schema.columns}
+            project_columns = tuple(
+                column for column in earlier_project.columns if column.identity not in derived_identities
+            ) + tuple(derived_schema.columns)
         context.schemas["$project"] = derived_schema
-        context.rebind_schema(derived_schema, derived_schema.replace(name="$project"))
+        context.rebind_schema(derived_schema, derived_schema.replace(name="$project", columns=project_columns))
     if "$derived" not in context.schemas:
         context.schemas["$derived"] = derived.schema()
 
