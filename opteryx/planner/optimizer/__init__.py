@@ -149,6 +149,7 @@ _STRATEGY_DISABLE_FLAGS = {
     "RedundantCastEliminationStrategy": lambda: config.features.disable_redundant_cast_elimination,
     "RedundantOperationsStrategy": lambda: config.features.disable_redundant_operations,
     "RedundantSortEliminationStrategy": lambda: config.features.disable_redundant_sort_elimination,
+    "ScalarSubqueryFoldStrategy": lambda: config.features.disable_scalar_subquery_fold,
     "SplitConjunctivePredicatesStrategy": lambda: config.features.disable_split_conjunctive_predicates,
     "StatisticsOnlyResponseStrategy": lambda: config.features.disable_statistics_only_response,
     "TimestampCastSinkStrategy": lambda: config.features.disable_timestamp_cast_sink,

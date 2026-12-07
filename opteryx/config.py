@@ -964,6 +964,7 @@ class Features:
     disable_redundant_cast_elimination = get_bool("FEATURE_DISABLE_REDUNDANT_CAST_ELIMINATION", False)
     disable_redundant_operations = get_bool("FEATURE_DISABLE_REDUNDANT_OPERATIONS", False)
     disable_redundant_sort_elimination = get_bool("FEATURE_DISABLE_REDUNDANT_SORT_ELIMINATION", False)
+    disable_scalar_subquery_fold = get_bool("FEATURE_DISABLE_SCALAR_SUBQUERY_FOLD", False)
     disable_split_conjunctive_predicates = get_bool("FEATURE_DISABLE_SPLIT_CONJUNCTIVE_PREDICATES", False)
     disable_statistics_only_response = get_bool("FEATURE_DISABLE_STATISTICS_ONLY_RESPONSE", False)
     disable_timestamp_cast_sink = get_bool("FEATURE_DISABLE_TIMESTAMP_CAST_SINK", False)

@@ -180,7 +180,7 @@ strategy docstring and in xb500's task docs, not in a runtime check (D7).
 | D8 | Target snapshot id in the EXPLAIN decision line | yes, if the connector exposes it / no | **yes** if available without new plumbing; otherwise file count only |
 | D9 | Target's bill and relation list once the scan is gone | (a) target bills nothing and leaves `relations`; (b) record folded relations on the plan context: each bills `MINIMUM_BILLED_BYTES` and is listed in `plan_relations` | **(b)** — matches the direct `SELECT MAX` (which bills the floor) and keeps the relation list honest. NOTE: the direct statistics-only answer already drops the relation from `plan_relations` (scan renamed `$one_row`) — pre-existing, reported, not fixed here unless you say so |
 | D10 | Aggregates beyond MIN/MAX | MIN/MAX only / every aggregate stats-only answers (COUNT, SUM, AVG) | **every aggregate stats-only answers** — reusing its gate is less code than narrowing it |
-| D11 | Kill switch variable | none / add one | **none** — refusal is the safety; no knob nobody asked for |
+| D11 | Kill switch variable | none / add one | ~~none~~ **REVERSED 2026-12-07: add one** — every optimizer strategy has an entry in `_STRATEGY_DISABLE_FLAGS`; `FEATURE_DISABLE_SCALAR_SUBQUERY_FOLD` |
 | D12 | Connectors | catalog datasets only / any scan with an authoritative manifest | **any authoritative manifest** — correctness is the manifest's property, not the connector's |
 
 ## 11. Pre-existing issues found (reported, not fixed)

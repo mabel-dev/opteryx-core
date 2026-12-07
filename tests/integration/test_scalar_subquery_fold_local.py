@@ -20,6 +20,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", ".."))
 import pytest
 
 import opteryx
+from opteryx import config
 from opteryx.connectors import OpteryxConnector
 from opteryx.connectors import register_workspace
 from tests.tools.local_catalog import local_catalog_class
@@ -111,3 +112,11 @@ def test_refusals_do_not_fold_and_stay_exact(sub, expected, reason):
         assert rows == [(expected,)]
     assert not telemetry.get("optimization_scalar_subquery_folded")
     assert any(reason in d for d in _decisions(telemetry)), _decisions(telemetry)
+
+
+def test_disable_flag_stops_the_fold(monkeypatch):
+    monkeypatch.setattr(config.features, "disable_scalar_subquery_fold", True)
+    rows, telemetry = _exec(WATERMARK.format(sub=f"SELECT COALESCE(MAX(ingest_ms), 0) FROM {TGT}"))
+    assert rows == [(500,)]
+    assert not telemetry.get("optimization_scalar_subquery_folded")
+    assert not _decisions(telemetry)
