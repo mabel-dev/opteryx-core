@@ -10,8 +10,8 @@ Lines are counted as `llvm-cov show` draws the file (llvm's LineCoverageStats ov
 segments); `llvm-cov report` adds lines up per function instead, counting a lambda's lines again
 in its enclosing function. Functions, branches and code regions are counted as llvm-cov
 counts them, each function's in its own file, macro expansions included; their totals are
-checked against llvm-cov for every object. A template's branch outcome or region counts as hit
-if any instantiation reached it, where llvm-cov takes the best single instantiation.
+checked against llvm-cov for every object. A template counts every branch and region any of its
+instantiations holds, hit if any reached it; llvm-cov counts it from one instantiation.
 
 Three outputs, the Parquet files written through rugo's writer:
   --out        one row per component (draken, rugo, skene, src, opteryx) plus a TOTAL
@@ -94,14 +94,46 @@ def line_counts(segments: list) -> dict[int, int]:
     return counts
 
 
-def object_counts(llvm_cov: list[str], profdata: str, obj: str, sources: list[str]) -> tuple[dict, int]:
-    """Per source file, the counts one object's coverage mapping gives under the profile."""
+BRANCH = re.compile(r"Branch \((\d+):(\d+)\): \[(.*?), (.*?)\]")
+
+
+def object_folds(llvm_cov: list[str], profdata: str, obj: str, sources: list[str]) -> set:
+    """(file, line, col, outcome) of the branch outcomes the compiler folded in every appearance.
+
+    llvm-cov leaves a folded outcome (a constant condition) out of its branch counts, and only
+    `show` marks it; folding is fixed at compile time, so any profile will do. A branch in a
+    macro expansion is listed under the file of the function using it, as the export counts it.
+    """
+    args = llvm_cov + ["show", "-show-branches=count", "-show-expansions", f"-instr-profile={profdata}", obj] + sources
+    done = subprocess.run(args, capture_output=True, text=True, check=True)
+    seen: dict = {}
+    name = sources[0] if len(sources) == 1 else None
+    for line in done.stdout.splitlines():
+        if line.startswith("/") and line.endswith(":"):
+            name = line[:-1]
+            continue
+        found = BRANCH.search(line)
+        if found:
+            for outcome, text in enumerate(found.groups()[2:]):
+                key = (name, int(found[1]), int(found[2]), outcome)
+                seen[key] = seen.get(key, True) and text == "Folded"
+    return {key for key, folded in seen.items() if folded}
+
+
+def object_counts(llvm_cov: list[str], profdata: str, obj: str, sources: list[str], folds: set) -> tuple[dict, int]:
+    """Per source file, the counts one object's coverage mapping gives under the profile.
+
+    A branch is (true count, false count); a folded outcome is -1, so the max of a merge keeps
+    any copy that was not folded.
+    """
     args = llvm_cov + ["export", f"-instr-profile={profdata}", obj] + sources
     done = subprocess.run(args, capture_output=True, text=True, check=True)
     mismatch = MISMATCH.search(done.stderr)
     data = json.loads(done.stdout)["data"][0]
     wanted = set(sources)
-    files = {f["filename"]: {"lines": line_counts(f["segments"]), "branches": {}, "functions": {}, "regions": {}} for f in data["files"]}
+    # llvm-cov also lists files outside `sources` (e.g. Python's headers) that the sources expand.
+    entries = [f for f in data["files"] if f["filename"] in wanted]
+    files = {f["filename"]: {"lines": line_counts(f["segments"]), "branches": {}, "functions": {}, "regions": {}} for f in entries}
     for fn in data["functions"]:
         if fn["filenames"][0] not in wanted:
             continue
@@ -110,34 +142,47 @@ def object_counts(llvm_cov: list[str], profdata: str, obj: str, sources: list[st
         counts = files[fn["filenames"][0]]
         start = tuple(fn["regions"][0][:2])
         counts["functions"][start] = max(counts["functions"].get(start, 0), fn["count"])
-        # region = [line_start, col_start, line_end, col_end, count, file_id, expanded_file_id, kind]
+        # A function can hold two regions or branches at one position; the occurrence number
+        # keeps them apart. region = [line_start, col_start, line_end, col_end, count, file_id,
+        # expanded_file_id, kind]; branch = [..., true_count, false_count, file_id, ...]
+        seen: dict = {}
         for r in fn["regions"]:
             if r[7] == 0:
-                key = (start, r[5], *r[:4])
+                at = (start, r[5], *r[:4])
+                key = (*at, seen.setdefault(at, [0])[0])
+                seen[at][0] += 1
                 counts["regions"][key] = max(counts["regions"].get(key, 0), r[4])
-        # branch = [line_start, col_start, line_end, col_end, true_count, false_count, file_id, ...]
+        seen = {}
         for b in fn["branches"]:
-            key = (start, b[6], *b[:4])
-            true, false = counts["branches"].get(key, (0, 0))
-            counts["branches"][key] = (max(true, b[4]), max(false, b[5]))
-    for entry in data["files"]:
-        # Self-check against llvm-cov's own count for this object: same totals, and never fewer
-        # hits (llvm-cov takes a template's best instantiation; here an outcome or region is hit if
-        # any instantiation reached it).
+            at = (start, b[6], *b[:4])
+            key = (*at, seen.setdefault(at, [0])[0])
+            seen[at][0] += 1
+            name = fn["filenames"][0]
+            true = -1 if (name, b[0], b[1], 0) in folds else b[4]
+            false = -1 if (name, b[0], b[1], 1) in folds else b[5]
+            have = counts["branches"].get(key, (-1, -1))
+            counts["branches"][key] = (max(have[0], true), max(have[1], false))
+    for entry in entries:
+        # Self-check against llvm-cov's own count for this object. With one instantiation per
+        # function the counts must be equal. llvm-cov counts a template from one instantiation
+        # (totals from the first, hits from the best), and `if constexpr` can give instantiations
+        # different branches and regions: here everything any instantiation holds or reached is
+        # counted, so totals and hits may only be higher.
         got = summary(files[entry["filename"]])
+        single = entry["summary"]["instantiations"]["count"] == entry["summary"]["functions"]["count"]
         for metric in ("branches", "functions", "regions"):
-            total, hit = entry["summary"][metric]["count"], entry["summary"][metric]["covered"]
-            if got[metric][0] != total or got[metric][1] < hit:
-                raise AssertionError(f"{obj}: {entry['filename']} {metric} {got[metric]} vs llvm-cov {(total, hit)}")
+            want = (entry["summary"][metric]["count"], entry["summary"][metric]["covered"])
+            if got[metric] != want if single else (got[metric][0] < want[0] or got[metric][1] < want[1]):
+                raise AssertionError(f"{obj}: {entry['filename']} {metric} {got[metric]} vs llvm-cov {want}")
     return files, int(mismatch.group(1)) if mismatch else 0
 
 
 def summary(counts: dict) -> dict[str, tuple[int, int]]:
-    """(total, hit) per metric; a branch is two outcomes, as llvm-cov counts it."""
-    branches = counts["branches"].values()
+    """(total, hit) per metric; a branch is two outcomes, less any folded (-1), as llvm-cov counts it."""
+    outcomes = [c for pair in counts["branches"].values() for c in pair if c >= 0]
     return {
         "lines": (len(counts["lines"]), sum(1 for c in counts["lines"].values() if c)),
-        "branches": (2 * len(branches), sum((t > 0) + (f > 0) for t, f in branches)),
+        "branches": (len(outcomes), sum(1 for c in outcomes if c)),
         "functions": (len(counts["functions"]), sum(1 for c in counts["functions"].values() if c)),
         "regions": (len(counts["regions"]), sum(1 for c in counts["regions"].values() if c)),
     }
@@ -152,17 +197,15 @@ def merge(into: dict, files: dict) -> None:
                 mine[key] = max(mine.get(key, 0), count)
         mine = target["branches"]
         for key, (true, false) in counts["branches"].items():
-            have = mine.get(key, (0, 0))
+            have = mine.get(key, (-1, -1))
             mine[key] = (max(have[0], true), max(have[1], false))
 
 
-def export(pool, llvm_cov: list[str], profdata: str, objects: list[str], sources: list[str]) -> tuple[dict, int]:
+def export(pool, llvm_cov: list[str], profdata: str, objects: list[str], sources: list[str], folds: list[set]) -> tuple[dict, int]:
     """Per source file (relative path), the (total, hit) of each metric across all objects."""
-    if not objects:
-        raise ValueError("no instrumented objects: run this before the normal rebuild")
     merged: dict = {}
     mismatched = 0
-    for files, mismatch in pool.map(object_counts, *zip(*[(llvm_cov, profdata, o, sources) for o in objects])):
+    for files, mismatch in pool.map(object_counts, *zip(*[(llvm_cov, profdata, o, sources, f) for o, f in zip(objects, folds)])):
         merge(merged, files)
         # shortcut: summed per object, so a header function compiled differently in N objects counts N times.
         mismatched += mismatch
@@ -248,11 +291,14 @@ def main() -> None:
     suites = sorted(name[: -len(".profdata")] for name in os.listdir(args.suite_profdata) if name.endswith(".profdata"))
     if not suites:
         raise ValueError(f"no <suite>.profdata in {args.suite_profdata}")
+    if not objects:
+        raise ValueError("no instrumented objects")
     with concurrent.futures.ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
-        data, mismatched = export(pool, llvm_cov, args.profdata, objects, sources)
+        folds = list(pool.map(object_folds, *zip(*[(llvm_cov, args.profdata, o, sources) for o in objects])))
+        data, mismatched = export(pool, llvm_cov, args.profdata, objects, sources, folds)
         per_file = file_rows("ALL", data)
         for suite in suites:
-            per_file += file_rows(suite, export(pool, llvm_cov, os.path.join(args.suite_profdata, f"{suite}.profdata"), objects, sources)[0])
+            per_file += file_rows(suite, export(pool, llvm_cov, os.path.join(args.suite_profdata, f"{suite}.profdata"), objects, sources, folds)[0])
     rows = summarise(data)
     write_report(args.report, data, rows)
     version, build = engine_version()
