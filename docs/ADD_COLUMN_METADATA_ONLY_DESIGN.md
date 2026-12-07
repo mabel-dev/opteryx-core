@@ -1,6 +1,22 @@
 # ADD COLUMN on catalog datasets: a schema update, not a rewrite
 
-Status: DESIGN, partly ruled (2026-12-07). Nothing implemented.
+Status: IMPLEMENTED for the ruled parts (2026-12-07). A non-null DEFAULT is still open
+and keeps today's rewrite.
+
+Implemented:
+- catalog `SimpleDataset.alter_columns`: ADD with no donor (and nothing else) goes to
+  `OpteryxCatalog.add_dataset_columns`, which publishes with no file write.
+- catalog `_publish_schema_only` is shared with `declare_embedding_column`. It retries a lost
+  pointer race on the new head, and refuses (does not retry) when the schema moved.
+- F0: `_evolve_schema(publish=False)` advances `next-field-id` at once.
+- catalog `_rebase_onto_current`: `schema` is in `REBASE_SAFE_OPERATIONS`. A moved schema
+  is rebased over only when `_schema_only_adds_columns(old, new)`.
+- core `OpteryxConnector.add_column` sends a donor only for a non-null DEFAULT.
+- core `compiler._null_fill_type`: TIME fills as INT64 + LogicalKind.TIME in the declared
+  unit (what `_time_coerce` makes present files emit).
+- tests: `opteryx-catalog/tests/test_add_dataset_columns.py`, rebase cases in
+  `tests/test_add_files_rebase.py`, and
+  `opteryx-core/tests/integration/test_add_column_metadata_only_local.py`.
 
 Rulings (architect, 2026-12-07):
 - (a) DEFAULT non-null: OPEN, the architect is considering it.

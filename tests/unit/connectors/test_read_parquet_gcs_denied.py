@@ -191,7 +191,7 @@ def test_read_parquet_glob_with_zero_matches_fails_loud(tmp_path):
 
 def test_read_parquet_rejects_named_options():
     # Unlike READ_JSONL, Parquet's schema is read straight off the file's own
-    # footer -- there is nothing analogous to ignore_errors/infer_schema to
+    # footer -- there is nothing analogous to ignore_errors/infer_sample_size to
     # configure, so any named option is a mistake, not silently ignored.
     with pytest.raises(InvalidFunctionParameterError):
         _run(f"SELECT * FROM READ_PARQUET('{SPACE_MISSIONS}', ignore_errors => true)")

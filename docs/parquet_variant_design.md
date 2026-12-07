@@ -137,7 +137,7 @@ deeper record when it reads it, so a load never gets as far as the writer: witho
 is skipped and the query reports how many were skipped (`session.messages`). Found by the
 JSONBench 1B load: one document in files 101–1000 is nested deeper than 1024 levels.
 Records of 2048 bytes or fewer are never scanned for depth, since a record that deep needs
-more bytes than that. Nothing is sampled at bind time, and `infer_schema` / `infer_sample_size` are refused beside
+more bytes than that. Nothing is sampled at bind time, and `infer_sample_size` is refused beside
 it. Not built: rugo's standalone `read_jsonl` has no such option (only `prepare_jsonl_context`
 takes it); `data->'k'` over an `as_variant` scan is not pushed into the scan, which reads the
 whole record (shortcut comment in `jsonl_nested_extraction.py`).

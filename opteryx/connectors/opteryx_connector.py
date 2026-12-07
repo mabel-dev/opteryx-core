@@ -2473,7 +2473,8 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         return {c.name: parse_column_type(c.type) for c in schema.columns}
 
     def _alter_columns(self, relation_name: str, author: Optional[str], **changes) -> None:
-        """Rewrite every data file to a new column shape and commit it.
+        """Change the relation's columns: a schema update for ADD with no DEFAULT,
+        otherwise a rewrite of every data file to the new shape (`alter_columns`).
 
         The catalog owns this end to end - it holds the storage IO, the manifest
         writer and the snapshot commit, exactly as it does for `rename_relation`
@@ -2508,8 +2509,10 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         if_not_exists: bool = False,
         author: Optional[str] = None,
     ) -> None:
-        """Append a column, backfilling existing rows with `default` (NULL when
-        none was given).
+        """Append a column. With no DEFAULT (or DEFAULT NULL) this is a SCHEMA
+        UPDATE: no file is written, and files written before it read the column
+        as NULL (architect, 2026-12-07). A non-null DEFAULT still rewrites every
+        file with the value - its ruling is open.
 
         `nullable` is carried into the schema but enforces nothing, and no
         default is stored for later inserts to consult - a column DEFAULT here
@@ -2520,17 +2523,10 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         if if_not_exists and column_name in self.relation_column_names(relation_name):
             return
-        self._alter_columns(
-            relation_name,
-            author,
-            add=[
-                {
-                    "name": column_name,
-                    "column_type": column_type,
-                    "donor": build_column_donor(column_name, column_type, default),
-                }
-            ],
-        )
+        column = {"name": column_name, "column_type": column_type}
+        if default is not None:
+            column["donor"] = build_column_donor(column_name, column_type, default)
+        self._alter_columns(relation_name, author, add=[column])
 
     def drop_column(
         self,

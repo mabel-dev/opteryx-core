@@ -56,7 +56,6 @@ def rugo_read_jsonl(data: bytes) -> list:
         columns=None,
         predicates=None,
         explicit_schema=None,
-        infer_schema=True,
         infer_sample_size=5,
         parse_arrays=True,
         parse_objects=True,

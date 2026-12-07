@@ -173,7 +173,6 @@ def _declared_jsonl(values, declared):
         predicates=None,
         explicit_schema={"f": declared},
         fail_on_error=True,
-        infer_schema=True,
         infer_sample_size=100,
     )
     morsel = Morsel.from_vectors(result["column_names"], result["columns"])

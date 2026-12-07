@@ -63,7 +63,6 @@ struct ParseContext {
     std::map<std::string, std::string> explicit_schema;
 
     // Schema inference settings
-    bool infer_schema = true;
     size_t infer_sample_size = 5;
 
     // Parsing options

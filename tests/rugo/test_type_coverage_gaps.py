@@ -198,7 +198,7 @@ def _variant_column(objects):
     lines = [json.dumps({"v": o}) for o in objects]
     data = ("\n".join(lines) + "\n").encode()
     r = read_jsonl(
-        data, columns=None, predicates=None, explicit_schema=None, infer_schema=True,
+        data, columns=None, predicates=None, explicit_schema=None,
         infer_sample_size=5, parse_arrays=True, parse_objects=True, fail_on_error=True,
         use_threads=True,
     )

@@ -77,7 +77,6 @@ cdef extern from "core/parse_context.hpp" namespace "rugo::_jsonl":
         vector[string] projected_columns
         vector[Predicate] predicates
         cmap[string, string] explicit_schema
-        bint infer_schema
         uint32_t infer_sample_size
         bint parse_arrays
         bint parse_objects
@@ -217,7 +216,6 @@ cdef dict _fill_parse_context(
     columns,
     predicates,
     explicit_schema,
-    infer_schema,
     infer_sample_size,
     parse_arrays,
     parse_objects,
@@ -307,7 +305,6 @@ cdef dict _fill_parse_context(
     if not isinstance(infer_sample_size, int) or isinstance(infer_sample_size, bool) or infer_sample_size <= 0:
         raise ValueError("read_jsonl: infer_sample_size must be a positive integer")
 
-    context.infer_schema = infer_schema
     context.infer_sample_size = infer_sample_size
     context.parse_arrays = parse_arrays
     context.parse_objects = parse_objects
@@ -351,7 +348,6 @@ def prepare_jsonl_context(
     columns=None,
     predicates=None,
     explicit_schema=None,
-    infer_schema=True,
     infer_sample_size=5,
     parse_arrays=True,
     parse_objects=True,
@@ -366,7 +362,7 @@ def prepare_jsonl_context(
     cdef ParseContext* context = new ParseContext()
     try:
         _fill_parse_context(
-            context, columns, predicates, explicit_schema, infer_schema, infer_sample_size,
+            context, columns, predicates, explicit_schema, infer_sample_size,
             parse_arrays, parse_objects, fail_on_error, intern_nested_text, whole_record
         )
     except BaseException:
@@ -380,7 +376,6 @@ def read_jsonl(
     columns=None,
     predicates=None,
     explicit_schema=None,
-    infer_schema=True,
     infer_sample_size=5,
     parse_arrays=True,
     parse_objects=True,
@@ -456,7 +451,7 @@ def read_jsonl(
     cdef bint run_prefilter = use_prefilter
 
     declared_schema = _fill_parse_context(
-        &context, columns, predicates, explicit_schema, infer_schema, infer_sample_size,
+        &context, columns, predicates, explicit_schema, infer_sample_size,
         parse_arrays, parse_objects, fail_on_error, intern_nested_text, None
     )
 
@@ -571,7 +566,7 @@ def read_jsonl(
         if total_rows > 0 and not column_names_cpp.empty():
             vectors = _build_vectors(
                 buf_data, buf_len, records, column_names_cpp, head_types,
-                context, infer_schema, declared_schema, result['schema'],
+                context, declared_schema, result['schema'],
                 result['absent_columns']
             )
             result['columns'] = vectors
@@ -645,7 +640,6 @@ cdef list _build_vectors(
     vector[string]& column_names,
     vector[uint8_t]& head_types,
     ParseContext& context,
-    bint infer_schema,
     dict declared_schema,
     dict schema_out,
     list absent_out
@@ -658,9 +652,8 @@ cdef list _build_vectors(
     caller is responsible for keeping it mapped/alive for the duration of this call.
 
     schema_out is populated in place: every column named in declared_schema (explicit_schema)
-    is echoed back verbatim — it was declared, not inferred, so infer_schema does not gate
-    it — and every other column is included only when infer_schema is true, reported as
-    "null" when the column was absent/null on every row, else its resolved type.
+    is echoed back verbatim — it was declared, not inferred — and every other column is
+    reported as "null" when it was absent/null on every row, else its resolved type.
     """
     cdef list vectors = []
     cdef size_t pi
@@ -699,7 +692,7 @@ cdef list _build_vectors(
             schema_out[name] = declared_schema[name]
             if parsed[pi].key_absent:
                 absent_out.append(name)
-        elif infer_schema:
+        else:
             schema_out[name] = "null" if parsed[pi].all_null else _jsonl_schema_type_name(parsed[pi].type)
     return vectors
 
@@ -711,7 +704,6 @@ def get_jsonl_schema(data, sample_size=5):
         columns=None,
         predicates=None,
         explicit_schema=None,
-        infer_schema=True,
         infer_sample_size=sample_size
     )
 

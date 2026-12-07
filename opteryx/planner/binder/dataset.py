@@ -89,7 +89,7 @@ _GLOB_METACHARACTERS = frozenset("*?[")
 # parameters they translate to (rugo's `fail_on_error`, `has_header`, `delimiter`)
 # are deliberately not aliases, so writing one is an unrecognized option and the
 # "did you mean" hint below points at the SQL spelling.
-_READ_JSONL_OPTIONS = ("ignore_errors", "infer_schema", "infer_sample_size", "credentials", "as_variant")
+_READ_JSONL_OPTIONS = ("ignore_errors", "infer_sample_size", "credentials", "as_variant")
 _READ_CSV_OPTIONS = (
     "ignore_errors",
     "separator",
@@ -720,8 +720,8 @@ def visit_function_dataset(
             )
         path = path_arg.text()
 
-        # Validate READ_JSONL's named options (Stage 3). Only `ignore_errors`,
-        # `infer_schema`, and `infer_sample_size` are wired through to rugo. A
+        # Validate READ_JSONL's named options (Stage 3). Only `ignore_errors`
+        # and `infer_sample_size` are wired through to rugo. A
         # user-written `explicit_schema` is not: the scan node pins the schema
         # it resolved from chunk 0 onto every chunk itself (see the module
         # docstring in opteryx/connectors/jsonl_io/__init__.py), and letting a
@@ -764,16 +764,6 @@ def visit_function_dataset(
         else:
             fail_on_error = True
 
-        if "infer_schema" in named_args:
-            arg = _literal_value("infer_schema")
-            if arg.node_type != NodeType.LITERAL or not isinstance(arg.value, bool):
-                raise InvalidFunctionParameterError(
-                    "READ_JSONL option 'infer_schema' must be a boolean literal. It has to be a literal value, not a column or an expression."
-                )
-            infer_schema = arg.value
-        else:
-            infer_schema = True
-
         # `infer_sample_size` sets how many leading records are read to decide BOTH the
         # column set (the union of their keys, first-seen order) and each column's type.
         # NDJSON is not required to be homogeneous, so a key absent from record 0 but
@@ -813,12 +803,11 @@ def visit_function_dataset(
                     "name of the column, e.g. READ_JSONL('file.jsonl', as_variant => 'data')."
                 )
             whole_record = arg.text()
-            for inferring in ("infer_schema", "infer_sample_size"):
-                if inferring in named_args:
-                    raise InvalidFunctionParameterError(
-                        f"READ_JSONL option '{inferring}' cannot be used with 'as_variant': "
-                        "the record is read whole, so there is no schema to infer."
-                    )
+            if "infer_sample_size" in named_args:
+                raise InvalidFunctionParameterError(
+                    "READ_JSONL option 'infer_sample_size' cannot be used with 'as_variant': "
+                    "the record is read whole, so there is no schema to infer."
+                )
 
         # Resolve the filesystem the same way Parquet scans do (protocol prefix
         # of the path -> opteryx.connectors.io_systems.create_filesystem). There
@@ -976,7 +965,6 @@ def visit_function_dataset(
                     with _rugo_read_jsonl(
                         schema_chunk,
                         fail_on_error=fail_on_error,
-                        infer_schema=infer_schema,
                         infer_sample_size=infer_sample_size,
                     ) as reader:
                         candidate_morsel = next(iter(reader), None)
@@ -1075,7 +1063,6 @@ def visit_function_dataset(
         # Resolved READ_JSONL options (Stage 3), carried for the physical
         # operator (JsonlReadNode) to pass through to every chunk's decode.
         node.jsonl_fail_on_error = fail_on_error
-        node.jsonl_infer_schema = infer_schema
         node.jsonl_infer_sample_size = infer_sample_size
         node.jsonl_whole_record = whole_record
         # identity -> pre-alias physical (JSON key) name. Stable across projection
@@ -1243,7 +1230,7 @@ def visit_function_dataset(
 
         # Unlike READ_JSONL, Parquet's schema is unambiguous (read straight off the
         # file's own footer, not inferred from sample rows), so there is nothing
-        # analogous to Stage 3's ignore_errors/infer_schema/infer_sample_size to
+        # analogous to Stage 3's ignore_errors/infer_sample_size to
         # configure -- any option but `credentials` (which names a secret to read a
         # private bucket with, not a parse setting) is a mistake, not a typo to
         # silently ignore, in either spelling.

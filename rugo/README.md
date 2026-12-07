@@ -188,20 +188,20 @@ with open("out.parquet", "wb") as f:
 
 ---
 
-### Low-level API (`rugo.parquet_reader`)
+### Low-level API (`rugo.rugo_native`)
 
-Most callers should use `rugo.parquet` above. The low-level module is exposed for fine-grained control.
+Most callers should use `rugo.parquet` above. The native module is exposed for fine-grained control.
 
 #### Metadata
 
 | Function                                  | Returns                                                                                   |
 |-------------------------------------------|-------------------------------------------------------------------------------------------|
-| `read_metadata(path: str)`               | `ParquetMetadata(num_rows, schema_columns)` (typed object)                               |
+| `read_metadata(path: str)`               | `ParquetMetadata(num_rows, num_row_groups, schema_columns)` (typed object)               |
 | `read_metadata_from_bytes(data: bytes)` | same                                                                                      |
 | `read_metadata_from_memoryview(mv: memoryview)` | same (memoryview must be contiguous)                                |
-| `read_rowgroup_stats(data)`              | `list[{num_rows, columns:[{name, physical_type, logical_type, min, max, null_count}]}]` — per-row-group stats for pushdown |
+| `read_rowgroup_stats(data)`              | `list[{num_rows, total_byte_size, columns:[{name, physical_type, logical_type, min, max, null_count, bloom_offset, bloom_length, ...}]}]` — per-row-group stats for pushdown |
 
-`schema_columns` is a tuple of `SchemaColumn(name, physical_type, logical_type, nullable)`. `read_rowgroup_stats` `min`/`max` are raw stat bytes (or `None`); decode with `decode_value`.
+`schema_columns` is a tuple of `SchemaColumn(name, physical_type, logical_type, nullable, ...)`. `read_rowgroup_stats` `min`/`max` are raw stat bytes (or `None`); decode with `decode_value`.
 
 #### Decode
 
@@ -212,7 +212,7 @@ read_parquet(data, column_names=None, row_group_mask=None)
 - `data` — `bytes`, `bytearray`, or `memoryview` holding the full Parquet file.
 - `column_names` — `list[str]` to project, or `None` for all columns.
 - `row_group_mask` — optional iterable, one truthy/falsy entry per row group; a falsy entry skips decoding that row group (predicate pushdown). `rugo.parquet`'s `predicates=` builds this from `read_rowgroup_stats`.
-- Returns `list[Morsel]` (one per decoded row group), or `None` on failure. On partial decode failure an individual column within a Morsel may be `None`.
+- Returns `list[Morsel]` (one per decoded row group), or `None` when there is nothing to decode (empty file, every row group masked out). A decode failure raises `RuntimeError` with the reason.
 
 #### Compatibility
 
@@ -225,12 +225,10 @@ read_parquet(data, column_names=None, row_group_mask=None)
 
 | Function                                                    | Description                                                                                   |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
-| `decode_column_from_chunk(chunk_bytes, col_stats, row_mask=None)` | Decode a single column chunk to a Draken Vector; `row_mask` is an optional `uint8` bitmap |
-| `decode_column_from_chunk_to_python(chunk_bytes, col_stats)` | Decode a single column chunk to a Python list                                                |
-| `decode_column_from_memory(data, column_name, row_group_stats, row_group_index)` | Decode one column from a full in-memory file, by row-group index                      |
+| `decode_column_from_chunk(chunk_bytes, col_stats)` | Decode a single range-read column chunk to a Draken Vector; raises `RuntimeError` if it does not decode |
 | `decode_value(physical_type, logical_type, raw, prefer_text)` | Decode a single raw Parquet value to a Python scalar                                          |
 
-`col_stats` is the per-column stats dict for the matching row group from `read_metadata`.
+`col_stats` is the column's `read_rowgroup_stats` entry plus the chunk's location from the file footer: `data_page_offset` (required), `dictionary_page_offset`, `total_compressed_size`, `num_values`, `compression_codec`.
 
 #### Bloom filters
 
@@ -238,7 +236,17 @@ read_parquet(data, column_names=None, row_group_mask=None)
 bloom_filter_maybe_contains(path, bloom_offset, bloom_length, value)   # -> bool
 ```
 
-Evaluates a column bloom filter at the given byte offset/length for a candidate `value`. Bloom filter offsets and lengths are exposed in the per-column metadata returned by `read_metadata`.
+Evaluates a column bloom filter at the given byte offset/length. `value` is the candidate's raw PLAIN-encoded bytes (e.g. 8 little-endian bytes for an int64, the UTF-8 bytes for a string); `False` means definitely absent. `bloom_offset`/`bloom_length` are in each column's `read_rowgroup_stats` entry (both `-1` when the column has no bloom filter). `rugo.parquet`'s `predicates=` probes them for equality on file sources.
+
+### Telemetry
+
+```python
+from rugo import rugo_native
+
+rugo_native.reset_telemetry()
+...                                # reads
+print(rugo_native.get_telemetry()) # process-wide decode timings and row-group/column/page counts
+```
 
 ---
 
@@ -350,26 +358,26 @@ On narrow files PyArrow is faster across the board. On wide files with filtering
 ### Quick start
 
 ```python
-from rugo.jsonl import get_jsonl_schema, read_jsonl, write_jsonl
+from rugo.jsonl import read_jsonl, read_metadata, write_jsonl
 
-# Infer schema from sample rows
-schema = get_jsonl_schema("example.jsonl", sample_size=5)
-# -> {"columns": [{"name": str, "type": str, "nullable": True}, ...]}
+# Row count and inferred schema
+meta = read_metadata("example.jsonl")
+print(meta.num_rows)
+print(meta.schema_columns)  # [{"name": str, "type": str, "nullable": True}, ...]
 
 # Read from a file path with projection and predicate pushdown
-result = read_jsonl(
-     "example.jsonl",
+with read_jsonl(
+    "example.jsonl",
     columns=["id", "name"],
     predicates=[("status", "==", "active")],
-)
-if result["success"]:
-    print(result["num_rows"])
-    for vec in result["columns"]:           # list of Draken Vectors
-        print(vec.to_pylist())
+) as reader:
+    for morsel in reader:                   # one Morsel of the filtered result
+        print(morsel.num_rows)
+        print(morsel.column(b"name").to_pylist())
 
 # Read from bytes input
 with open("example.jsonl", "rb") as f:
-    result = read_jsonl(f.read(), columns=["id"])
+    morsels = list(read_jsonl(f.read(), columns=["id"]))
 
 # Write a Morsel to JSONL bytes (one JSON object per row)
 data = write_jsonl(morsel)
@@ -379,47 +387,26 @@ data = write_jsonl(morsel)
 
 ```python
 read_jsonl(
-    data,                        # file path (str) or buffer (bytes/bytearray/memoryview)
+    source,                      # file path (str) or buffer (bytes/bytearray/memoryview)
     columns=None,                # list[str] to project, or None for all
     predicates=None,             # list[(column, op, value)]; op in ==, !=, <, <=, >, >=,
                                  #   in, not in (value: list/tuple/set), is null, is not null (value: None)
-    explicit_schema=None,        # provide a schema dict instead of inferring
-    infer_schema=True,
-    infer_sample_size=5,         # rows sampled for type inference
-    parse_arrays=True,            # materialize uniform-scalar JSON arrays as ARRAY vectors
-    parse_objects=True,           # materialize JSON objects as VARIANT vectors
+    explicit_schema=None,        # {column: type} declaring types instead of inferring them
+    infer_sample_size=5,         # leading records sampled for the column set and types
+    parse_arrays=True,           # materialize uniform-scalar JSON arrays as ARRAY vectors
+    parse_objects=True,          # materialize JSON objects as VARIANT vectors
     fail_on_error=True,
     use_threads=True,            # SIMD-accelerated parallel scan/interpret
 )
 ```
 
-Return dict:
+Returns a context manager yielding one Morsel of the projected, filtered result; nothing when no row survives. A declared column is parsed strictly as its `explicit_schema` type (platform-canonical names: `INT64`, `FLOAT64`, `BOOL`, `VARCHAR`, `DATE`, `TIMESTAMP[us]`, `DECIMAL(p, s)`, `VARIANT`, `ARRAY<T>`, ... with the usual SQL aliases).
 
-| Key              | Value                                                    |
-|------------------|----------------------------------------------------------|
-| `success`        | `bool`                                                   |
-| `column_names`   | `list[str]`                                              |
-| `num_rows`       | `int` — rows passing predicates                          |
-| `columns`        | `list` of Draken Vectors                                 |
-| `schema`         | `dict[str, str]` — column name → inferred type string    |
-| `error`          | `str` — present only when `success` is `False`          |
-
-Inferred type strings: `int64`, `double`, `boolean`, `string`, `null` (a column absent/null on every row), plus `array` and `variant` when `parse_arrays`/`parse_objects` materialize a column (see below). `explicit_schema` columns are echoed back verbatim rather than inferred; other columns appear only when `infer_schema=True` (it does not change how the returned Draken vectors are typed, only whether they're reported here).
+`read_metadata(source)` returns `JsonlMetadata(num_rows, schema_columns)`; each schema column is `{"name", "type", "nullable"}` with inferred type strings `int64`, `double`, `boolean`, `string`, `null` (a column absent/null on every row), plus `array` and `variant` when `parse_arrays`/`parse_objects` materialize a column (see below).
 
 `parse_objects` (default `True`): a column whose sampled value is a JSON object is returned as a `DRAKEN_VARIANT` vector — the same raw-JSON-text storage as `string`, just tagged as `variant` rather than decomposed into fields. Set `parse_objects=False` to get the old `string`/`DRAKEN_VARCHAR` behaviour instead.
 
 `parse_arrays` (default `True`): a column whose sampled value is a JSON array is materialized as a `DRAKEN_ARRAY` vector when every element across every row is a uniform scalar kind (all-int/double, all-boolean, all-string, or all-null/empty — ints widen to double like the scalar-column path). A row whose value is not a JSON array (a scalar or object — a *string* whose text looks like an array, such as `"[1,2]"`, is a string, not an array), malformed array text, nested containers (an array inside an array) or a genuine mix of scalar kinds (e.g. `[1, "a", true]`) are out of scope: the column falls back to raw JSON text (`string`/`DRAKEN_VARCHAR`, same as `parse_arrays=False`) and a `RuntimeWarning` is raised naming the column.
-
----
-
-### `get_jsonl_schema`
-
-```python
-get_jsonl_schema(data, sample_size=5)
-# -> {"columns": [{"name": str, "type": str, "nullable": True}, ...]}
-```
-
-Infers the schema from the first `sample_size` rows. Returns `{"columns": []}` on failure; does not raise.
 
 ---
 
@@ -458,16 +445,17 @@ Bulk `SELECT *` is materialiser-bound — PyArrow has an edge. The analytical sh
 ### Quick start
 
 ```python
-from rugo.csv import read_csv, write_csv
+from rugo.csv import read_csv, read_metadata, write_csv
 
-result = read_csv("data.csv")                                           # all columns
-result = read_csv("data.csv", columns=["col1", "col2"])                 # projection
-result = read_csv("data.csv", columns=["name"], predicates=[("age", ">", 30)])
-result = read_csv("data.tsv", delimiter="\t")                           # TSV variant
+meta = read_metadata("data.csv")                                        # row count + sniffed schema
 
-if result["success"]:
-    for vec in result["columns"]:           # list of Draken Vectors
-        print(vec.to_pylist())
+for morsel in read_csv("data.csv"):                                     # all columns
+    for name in morsel.column_names:
+        print(name, morsel.column(name).to_pylist())
+
+read_csv("data.csv", columns=["col1", "col2"])                          # projection
+read_csv("data.csv", columns=["name"], predicates=[("age", ">", 30)])   # filter on an unprojected column
+read_csv("data.tsv", delimiter="\t")                                    # TSV variant
 
 # Write a Morsel to CSV bytes (RFC 4180)
 data = write_csv(morsel, delimiter=",", header=True)
@@ -477,32 +465,19 @@ data = write_csv(morsel, delimiter=",", header=True)
 
 ```python
 read_csv(
-    data,                # file path (str) or buffer (bytes/bytearray/memoryview)
-    columns=None,        # list[str] to project, or None for all
-    predicates=None,     # list[(column, op, value)]; op in ==, !=, <, <=, >, >=
-    delimiter=",",       # field separator character
-    has_header=True,     # whether the first row is a header
-    use_threads=True,    # parallel scan
+    source,                # file path (str) or buffer (bytes/bytearray/memoryview)
+    columns=None,          # list[str] to project, or None for all
+    predicates=None,       # list[(column, op, value)]; op in ==, =, !=, <, <=, >, >=
+    delimiter=",",         # field separator character
+    has_header=True,       # whether the first row is a header (else columns are col_0, col_1, ...)
+    use_threads=True,      # parallel scan
+    infer_sample_size=128, # non-null values sampled per column to sniff its type
+    fail_on_error=True,    # False: a value that doesn't fit its sniffed type becomes NULL
+    explicit_schema=None,  # {column: type} declaring types instead of sniffing them
 )
 ```
 
-| Parameter  | Type                  | Description                                               |
-|------------|-----------------------|-----------------------------------------------------------|
-| `data`     | `str` / `bytes` / `bytearray` / `memoryview` | File path or in-memory buffer                           |
-| `columns`  | `list[str]` or `None` | Columns to project; `None` returns all                   |
-| `predicates` | `list[tuple]` or `None` | Filter predicates applied before typed build            |
-| `delimiter`| `str`                 | Single-character field separator                         |
-| `has_header`| `bool`                | Whether row 0 is a header row                           |
-| `use_threads`| `bool`               | Enable parallel scan                                    |
-
-Return dict:
-
-| Key              | Value                                                      |
-|------------------|------------------------------------------------------------|
-| `success`        | `bool`                                                    |
-| `column_names`   | `list[str]`                                               |
-| `num_rows`       | `int` — rows passing predicates                           |
-| `columns`        | `list` of Draken Vectors                                 |
+Returns a context manager yielding one Morsel of the projected, filtered result; a read that filters every row out still yields one zero-row Morsel with every column typed. A predicate value must match the column's type (it is never coerced) or `ValueError` is raised.
 
 Type inference cascade per field: `int64` → `float64` → `VARCHAR` → `null` (empty field).
 

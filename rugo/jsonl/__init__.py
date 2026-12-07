@@ -15,7 +15,6 @@ rugo.jsonl — unified read/write facade for JSONL.
 
 from typing import Optional, Sequence, Tuple, Union
 
-from rugo.rugo_native import get_jsonl_schema as _get_schema
 from rugo.rugo_native import read_jsonl as _read_jsonl
 from rugo.rugo_native import write_jsonl as _write_jsonl
 
@@ -40,13 +39,12 @@ class _JsonlReader:
     """Context-managed reader that yields a single Morsel of all matching rows."""
 
     def __init__(self, source, columns, predicates, explicit_schema,
-                 infer_schema, infer_sample_size, parse_arrays, parse_objects,
+                 infer_sample_size, parse_arrays, parse_objects,
                  fail_on_error, use_threads):
         self._source = source
         self._columns = columns
         self._predicates = predicates
         self._explicit_schema = explicit_schema
-        self._infer_schema = infer_schema
         self._infer_sample_size = infer_sample_size
         self._parse_arrays = parse_arrays
         self._parse_objects = parse_objects
@@ -65,7 +63,6 @@ class _JsonlReader:
             columns=self._columns,
             predicates=self._predicates,
             explicit_schema=self._explicit_schema,
-            infer_schema=self._infer_schema,
             infer_sample_size=self._infer_sample_size,
             parse_arrays=self._parse_arrays,
             parse_objects=self._parse_objects,
@@ -92,7 +89,6 @@ def read_jsonl(
     columns: Optional[Sequence[str]] = None,
     predicates: Optional[Sequence[Predicate]] = None,
     explicit_schema=None,
-    infer_schema: bool = True,
     infer_sample_size: int = 5,
     parse_arrays: bool = True,
     parse_objects: bool = True,
@@ -135,8 +131,7 @@ def read_jsonl(
         widening, no fallback — and raises ValueError naming the column, row and value if
         anything doesn't fit. A declaration types a column only when it is READ: with
         `columns` given, a declared column not in `columns` is not returned (as CSV).
-        Every declared column that is read is always reported back in the returned
-        schema dict (see read_metadata / get_jsonl_schema), independent of infer_schema.
+        Every declared column that is read always comes back typed as declared.
 
         VARIANT and ARRAY<T> exist so a schema pinned from one chunk's inference can name
         everything inference produces (the reader is fed 64MB chunks; inferring each
@@ -158,10 +153,6 @@ def read_jsonl(
             sub-second precision rather than truncating it. A TIMESTAMP zone suffix
             ('Z', '+HH:MM', '-HHMM') is honoured and the value normalised to UTC,
             as CAST does — so the '+00:00' write_jsonl emits reads back.
-    infer_schema: whether non-declared columns appear in the returned schema dict at all
-        (the underlying Draken vectors are always typed the same way regardless — this
-        only gates the reported metadata). Declared (explicit_schema) columns that are
-        read are always reported.
     infer_sample_size: how many leading records are consulted to decide BOTH which columns
         exist and what type each one is. Must be a positive integer; defaults to 5.
 
@@ -199,7 +190,7 @@ def read_jsonl(
     """
     return _JsonlReader(
         source, columns, predicates, explicit_schema,
-        infer_schema, infer_sample_size, parse_arrays, parse_objects,
+        infer_sample_size, parse_arrays, parse_objects,
         fail_on_error, use_threads,
     )
 

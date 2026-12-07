@@ -150,7 +150,6 @@ def test_a_buffer_read_in_many_windows(tmp_path):
     [
         ("as_variant => 1", "non-empty string literal"),
         ("as_variant => ''", "non-empty string literal"),
-        ("as_variant => 'data', infer_schema => false", "'infer_schema' cannot be used"),
         ("as_variant => 'data', infer_sample_size => 9", "'infer_sample_size' cannot be used"),
     ],
 )

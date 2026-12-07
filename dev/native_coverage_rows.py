@@ -97,8 +97,9 @@ def line_counts(segments: list) -> dict[int, int]:
 BRANCH = re.compile(r"Branch \((\d+):(\d+)\): \[(.*?), (.*?)\]")
 
 
-def object_folds(llvm_cov: list[str], profdata: str, obj: str, sources: list[str]) -> set:
-    """(file, line, col, outcome) of the branch outcomes the compiler folded in every appearance.
+def object_folds(llvm_cov: list[str], profdata: str, obj: str, sources: list[str]) -> set | None:
+    """(file, line, col, outcome) of the branch outcomes the compiler folded in every appearance,
+    or None when the object maps none of `sources` (`show` then prints nothing).
 
     llvm-cov leaves a folded outcome (a constant condition) out of its branch counts, and only
     `show` marks it; folding is fixed at compile time, so any profile will do. A branch in a
@@ -106,6 +107,8 @@ def object_folds(llvm_cov: list[str], profdata: str, obj: str, sources: list[str
     """
     args = llvm_cov + ["show", "-show-branches=count", "-show-expansions", f"-instr-profile={profdata}", obj] + sources
     done = subprocess.run(args, capture_output=True, text=True, check=True)
+    if not done.stdout:
+        return None
     seen: dict = {}
     name = sources[0] if len(sources) == 1 else None
     for line in done.stdout.splitlines():
@@ -295,6 +298,9 @@ def main() -> None:
         raise ValueError("no instrumented objects")
     with concurrent.futures.ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
         folds = list(pool.map(object_folds, *zip(*[(llvm_cov, args.profdata, o, sources) for o in objects])))
+        # `export` ignores the source filter for an object that maps none of the sources and
+        # dumps every file it has (GBs of JSON for a large Cython-only extension), so those go.
+        objects, folds = zip(*[(o, f) for o, f in zip(objects, folds) if f is not None])
         data, mismatched = export(pool, llvm_cov, args.profdata, objects, sources, folds)
         per_file = file_rows("ALL", data)
         for suite in suites:

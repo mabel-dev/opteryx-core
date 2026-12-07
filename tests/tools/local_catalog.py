@@ -151,6 +151,7 @@ def local_catalog_class(root: str, disk_io: LocalDiskIO | None = None):
     from opteryx_catalog.exceptions import NameInUse
     from opteryx_catalog.exceptions import ViewNotFound
     from opteryx_catalog.opteryx_catalog import OpteryxCatalog
+    from opteryx_catalog.opteryx_catalog import _expand_column_type
 
     io = disk_io if disk_io is not None else LocalDiskIO()
     datasets: dict = {}
@@ -241,11 +242,32 @@ def local_catalog_class(root: str, disk_io: LocalDiskIO | None = None):
                 "nullable": True,
                 "purpose": {"type": "vector_index", "describes": source_column},
             }
-            if metadata.next_field_id is not None:
-                column["id"] = metadata.next_field_id
-                metadata.next_field_id += 1
+            properties = {"embedding_column": source_column, "embedding_identity": identity}
+            return self._publish_appended_columns(identifier, [column], author, properties)
+
+        def add_dataset_columns(self, identifier, add, author=None, commit_message=None):
+            """The real one's metastore effect for metadata-only ADD COLUMN: a new current
+            schema with `add` appended (fresh field ids), published by a snapshot over the
+            same files - no data file written. Its refusals and race handling are tested
+            in opteryx-catalog."""
+            columns = [{"nullable": True, **_expand_column_type(dict(c))} for c in add]
+            return self._publish_appended_columns(
+                identifier, columns, author, None, commit_message
+            )
+
+        def _publish_appended_columns(
+            self, identifier, columns, author, properties, commit_message=None
+        ):
+            metadata = datasets[self._qualify(identifier)].metadata
+            (current,) = [
+                s for s in metadata.schemas if s["schema_id"] == metadata.current_schema_id
+            ]
+            for column in columns:
+                if metadata.next_field_id is not None:
+                    column["id"] = metadata.next_field_id
+                    metadata.next_field_id += 1
             sid = f"s{len(metadata.schemas) + 1}"
-            metadata.schemas.append({"schema_id": sid, "columns": current["columns"] + [column]})
+            metadata.schemas.append({"schema_id": sid, "columns": current["columns"] + columns})
             metadata.current_schema_id = sid
             # A snapshot taken before still names the schema it was written under, and a
             # non-current schema is read from the schema documents, as on the real one.
@@ -256,12 +278,13 @@ def local_catalog_class(root: str, disk_io: LocalDiskIO | None = None):
                 ).set(dict(stored))
             # The real one publishes the schema with a snapshot over the same files (so a
             # reader at the head sees the column at once) - the same dataset method here.
-            properties = {"embedding_column": source_column, "embedding_identity": identity}
             dataset = datasets[self._qualify(identifier)]
             if dataset.snapshot() is None:
-                metadata.properties.update(properties)
+                metadata.properties.update(properties or {})
             else:
-                dataset.commit_schema_only(sid, author, properties=properties)
+                dataset.commit_schema_only(
+                    sid, author, properties=properties, commit_message=commit_message
+                )
             return sid
 
         def alter_dataset_schema(

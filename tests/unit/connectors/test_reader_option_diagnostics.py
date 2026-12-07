@@ -127,12 +127,18 @@ def test_explicit_schema_reports_the_gap_in_either_spelling(jsonl_file):
         "ignore_errors=>true",
         "infer_sample_size=>10",
         "ignore_errors=>true, infer_sample_size=>10",
-        "infer_schema=>true",
     ],
 )
 def test_correctly_spelled_options_still_bind(jsonl_file, options):
     morsels = _run(f"SELECT * FROM READ_JSONL('{jsonl_file}', {options})")
     assert sum(m.num_rows for m in morsels) == 2
+
+
+def test_infer_schema_is_not_an_option(jsonl_file):
+    # It changed nothing the engine returns, so it was removed rather than accepted and ignored.
+    with pytest.raises(InvalidFunctionParameterError) as err:
+        _run(f"SELECT * FROM READ_JSONL('{jsonl_file}', infer_schema=>true)")
+    assert "unrecognized option 'infer_schema'" in str(err.value)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -606,13 +606,16 @@ def _null_fill_type(sc):
     """(DrakenType int, logical tuple or None) of the all-NULL column the native parquet
     Source emits for `sc` from a file that does not hold it — the type it emits for
     `sc` from a file that does (see `_classify_scan_columns`) — or None when that type
-    is the FILE's, not the schema's, so no fill can be typed without a file to read:
-    parquet TIME decodes at its stored integer width, and an ARRAY whose element type
-    the schema does not resolve. An ARRAY with a resolved element chain is filled with
-    typed all-NULL rows built from it (the element chain rides with the fill)."""
+    is the FILE's, not the schema's, so no fill can be typed without a file to read: an
+    ARRAY whose element type the schema does not resolve. An ARRAY with a resolved
+    element chain is filled with typed all-NULL rows built from it (the element chain
+    rides with the fill). TIME is emitted as INT64 + LogicalKind.TIME in the DECLARED
+    unit (`_time_coerce`), so its fill is typed the same way."""
     pt = _physical_type(sc)
-    if pt is None or pt in (DrakenType.TIME32, DrakenType.TIME64):
+    if pt is None:
         return None
+    if pt in (DrakenType.TIME32, DrakenType.TIME64):
+        return DrakenType.INT64.value, (int(LogicalKind.TIME.value), _wp11_unit(sc), 0, 0, 0)
     if pt == DrakenType.ARRAY:
         if not _element_chain(sc.column_type):
             return None
@@ -6881,7 +6884,6 @@ class _Compiler:
             # A zero-column scan pins nothing: no column of the file reaches the result.
             explicit_schema=None if zero_columns else scan.pinned_schema(),
             fail_on_error=scan.jsonl_fail_on_error,
-            infer_schema=scan.jsonl_infer_schema,
             infer_sample_size=scan.jsonl_infer_sample_size,
             intern_nested_text=not config.features.disable_jsonl_nested_dict,
             whole_record=scan.jsonl_whole_record,
