@@ -41,6 +41,7 @@ class PlanContext:
         "execution_context",
         "statistics_estimated_by_optimizer",
         "collision_qualified_outputs",
+        "folded_scans",
     )
 
     def __init__(self) -> None:
@@ -102,3 +103,7 @@ class PlanContext:
         # shared the bare name (binder/project.py visit_exit). CTAS and CREATE VIEW
         # refuse to store them (binder relation.visit_insert, view._view_output_schema).
         self.collision_qualified_outputs: frozenset = frozenset()
+        # Scans of scalar subqueries ScalarSubqueryFoldStrategy answered from the
+        # manifest. Gone from the plan, still a dataset the query read: the meter
+        # bills each the minimum and lists its relation (design D9).
+        self.folded_scans: list = []

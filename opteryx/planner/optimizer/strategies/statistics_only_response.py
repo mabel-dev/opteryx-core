@@ -569,7 +569,10 @@ def get_min_max_from_manifest(manifest, column_name: str, operation: str):
     # projection pushdown has pruned manifest.schema to just the referenced
     # columns, and resolving a position against that pruned schema read a
     # different column's bounds (MAX(followers) answered with MAX(tweet_id)).
-    min_val, max_val = manifest.min_max(column_name)
+    extremes = manifest.min_max(column_name)
+    if extremes is None:
+        return None
+    min_val, max_val = extremes
 
     if operation == "MIN":
         return min_val

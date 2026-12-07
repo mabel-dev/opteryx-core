@@ -219,13 +219,15 @@ class Manifest:
     # Answers read straight off the statistics
     # ================================================================
 
-    def min_max(self, column: str) -> Tuple[Any, Any]:
+    def min_max(self, column: str) -> Optional[Tuple[Any, Any]]:
         """(MIN, MAX) of the column across every file, as values - the
         statistics-only MIN/MAX answer, whose type gate admits only columns
-        whose bound IS the value. (None, None) when nothing bounds it."""
+        whose bound IS the value. (None, None) when no file holds a value;
+        None when the manifest cannot answer (unknown column, or a file holding
+        values that no bound covers)."""
         position = self.position_of(column)
         if position is None:
-            return None, None
+            return None
         return self.native.extremes(position)
 
     def file_key_ranges(self, column: str) -> List[Tuple[int, Any, Any]]:

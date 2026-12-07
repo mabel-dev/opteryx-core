@@ -555,6 +555,10 @@ inline bool value_range(const NativeManifest& m, size_t position, bool identity_
 // answer reads it: every file's ends (footer's first, else the manifest's)
 // folded, whatever their type. False when two ends never compared (the
 // Python compare raised). An end nothing bounded is absent (tag NONE).
+//
+// The result is an ANSWER, so a file missing an end must be proven to hold no
+// value (zero rows, or every row null by known counts) - else False. Skipping it
+// answered over a subset of the files: a MAX too low, a MIN too high.
 inline bool extreme_ends(const NativeManifest& m, size_t position,
                          estimate_detail::End& min_value, estimate_detail::End& max_value) {
     using estimate_detail::End;
@@ -563,6 +567,14 @@ inline bool extreme_ends(const NativeManifest& m, size_t position,
     for (size_t f = 0; f < m.file_count(); ++f) {
         End lo, hi;
         estimate_detail::file_ends(m, f, position, lo, hi);
+        if (!lo.present() || !hi.present()) {
+            const ManifestCell& c = m.cell(f, position);
+            const int64_t rows = m.file(f).record_count;
+            const int64_t nulls = m.file(f).has_footer ? c.footer.null_count : c.null_count;
+            const bool holds_no_value = rows == 0 || (rows != kUnknown && nulls == rows);
+            if (!holds_no_value) return false;
+            continue;
+        }
         if (lo.present()) {
             if (min_value.present() && !estimate_detail::comparable(lo, min_value)) return false;
             if (!min_value.present() || estimate_detail::less(lo, min_value)) min_value = lo;

@@ -269,8 +269,11 @@ ORC_PRESENT_TEST_FLAGS ?= -O2
 ORC_FIXED_ARGS ?=
 ifeq ($(shell uname),Darwin)
   ORC_FIXED_LINK_FLAGS := -dynamiclib -undefined dynamic_lookup
+  NATIVE_RTLIB :=
 else
   ORC_FIXED_LINK_FLAGS := -shared
+  # Signed __int128 overflow checks lower to __muloti4, which only compiler-rt provides (libgcc does not).
+  NATIVE_RTLIB := --rtlib=compiler-rt
 endif
 
 .PHONY: bench-orc-fixed bench-orc-present bench-orc-rle orc-rle-test orc-present-test orc-timestamp-test orc-test
@@ -307,7 +310,7 @@ orc-timestamp-test: ## Build and run the native ORC timestamp conversion tests
 
 i128-checked-test: ## Build and run the signed int128 overflow-multiply check against the builtin
 	@mkdir -p $(NATIVE_TEST_DIR)
-	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra -I$(CURDIR)/src/cpp $(CURDIR)/tests/compiled/i128_checked_test.cpp -o $(NATIVE_TEST_DIR)/i128_checked_test
+	@clang++ $(NATIVE_COV_FLAGS) $(NATIVE_RTLIB) -std=c++20 -O2 -Wall -Wextra -I$(CURDIR)/src/cpp $(CURDIR)/tests/compiled/i128_checked_test.cpp -o $(NATIVE_TEST_DIR)/i128_checked_test
 	@$(NATIVE_TEST_DIR)/i128_checked_test
 
 orc-test: ## Run ORC reader and native scan tests

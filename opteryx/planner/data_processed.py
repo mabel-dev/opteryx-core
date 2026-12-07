@@ -62,6 +62,9 @@ NOT READ, and deliberately:
     with no FROM clause (`SELECT 1`) and for a statistics-only answer
     (`SELECT COUNT(*)` served from the manifest). Nothing is read to produce
     it, so it reads zero; it is a dataset the plan scans, so it is BILLED.
+  * a scalar subquery answered from the manifest while planning
+    (ScalarSubqueryFoldStrategy) - its scan is gone from the plan, so it reads
+    zero, and it is BILLED and listed in the relations like `$one_row`.
   * a column with no size signal at all (variable-width, no ANALYZE, no
     manifest size). It contributes nothing rather than a fabricated width; the
     scan's other columns still count.
@@ -217,8 +220,22 @@ def iter_scan_nodes(plan: LogicalPlan, shared_ctes: Optional[dict] = None):
     consumer joins them later has no way to tell which is wrong. Sharing the
     walk makes that class of disagreement unrepresentable rather than merely
     unlikely.
+
+    Includes the scans of subqueries answered from the manifest at plan time
+    (`_folded_scans`): gone from the plan, still datasets the query read.
     """
     yield from _iter_nodes(plan, shared_ctes, (LogicalPlanStepType.Scan,))
+    yield from _folded_scans(plan)
+
+
+def _folded_scans(plan: LogicalPlan) -> list:
+    """Scans ScalarSubqueryFoldStrategy answered from the manifest. Each read
+    nothing and bills the minimum, like the `$one_row` a direct statistics-only
+    answer leaves (docs/WATERMARK_PLAN_TIME_FOLD_DESIGN.md D9). None for an
+    EXPLAIN, which touches nothing."""
+    if _is_explain(plan):
+        return []
+    return plan.plan_context.folded_scans
 
 
 def _scan_relation(node) -> Optional[str]:
@@ -281,6 +298,8 @@ def _meter_nodes(plan: LogicalPlan, shared_ctes: Optional[dict]):
     for node in _iter_nodes(plan, shared_ctes, _METERED_NODE_TYPES):
         read = _scan_bytes(node, plan.plan_context)
         yield node, read, _billed_bytes(node, read)
+    for node in _folded_scans(plan):
+        yield node, 0, _billed_bytes(node, 0)
 
 
 def data_processed_by_scan(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> dict:

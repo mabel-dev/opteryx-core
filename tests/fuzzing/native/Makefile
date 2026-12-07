@@ -32,6 +32,10 @@ SAN      ?= -fsanitize=address,undefined -fno-omit-frame-pointer
 # -w because the code under test is not this harness's to warn about; the
 # harness sources themselves are small enough to keep clean by inspection.
 BASE     := $(CXXSTD) $(OPT) -g $(SAN) -w
+# UBSan's check on a signed __int128 multiply calls __muloti4, which only compiler-rt provides (libgcc does not).
+ifneq ($(shell uname),Darwin)
+BASE     += --rtlib=compiler-rt
+endif
 
 BUILD    := build
 CORPUS   := corpus

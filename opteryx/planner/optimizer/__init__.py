@@ -81,6 +81,7 @@ from opteryx.planner.optimizer.strategies import (
     RedundantCastEliminationStrategy,
     RedundantOperationsStrategy,
     RedundantSortEliminationStrategy,
+    ScalarSubqueryFoldStrategy,
     SplitConjunctivePredicatesStrategy,
     StatisticsOnlyResponseStrategy,
     TimestampCastSinkStrategy,
@@ -245,6 +246,11 @@ class OptimizerVisitor:
         # Set per optimize() call — see its `required_outputs`.
         self._required_outputs = None
         self.strategies = [
+            # Works out an uncorrelated scalar subquery the manifest answers exactly
+            # and puts the literal in its predicate, so manifest pruning and the
+            # plan-time meter see it. Before decorrelation: a folded subquery never
+            # becomes a join, a refused one reaches decorrelation untouched.
+            ScalarSubqueryFoldStrategy(telemetry),
             # Removes scalar subqueries by turning them into joins. Must run
             # before any strategy that reasons about joins or pushes predicates,
             # since it introduces a join and moves a predicate across it.

@@ -12,7 +12,8 @@ Type: Correctness (the engine has no subquery operator: every subquery form in a
 Goal: Turn scalar, EXISTS and IN subqueries into joins, on the BOUND plan
 
 Order:
-    After:  nothing — runs FIRST (position 1).
+    After:  ScalarSubqueryFold (position 1): a subquery it answered from the
+            manifest is a literal by now; everything else reaches here untouched.
     Before: every strategy that reasons about joins or moves predicates
             (JoinConditionHoist, JoinKeyMaterialization, JoinPlanning,
             PredicatePushdown, SemiJoinPushdown, SemiJoinReducer, JoinAlgorithm):

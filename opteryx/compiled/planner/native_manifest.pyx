@@ -953,11 +953,13 @@ cdef class NativeManifest:
     def extremes(self, size_t position):
         """(min, max) of the column across every file (footer bounds first),
         as Python values - for the statistics-only MIN/MAX answer, whose gate
-        admits only types whose bound IS the value. (None, None) when nothing
-        bounds it or two files' bounds never compared."""
+        admits only types whose bound IS the value. (None, None) when no file
+        holds a value (an empty relation, or every row null). None - UNKNOWN,
+        not "no value" - when a file holding values has no bound, or two files'
+        bounds never compared."""
         cdef End lo, hi
         if not extreme_ends(self._manifest[0], self._position(position), lo, hi):
-            return None, None
+            return None
         return _end_value(lo), _end_value(hi)
 
     def key_ranges(self, size_t position):

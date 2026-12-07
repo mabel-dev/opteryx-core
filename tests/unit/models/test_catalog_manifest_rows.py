@@ -167,7 +167,8 @@ def test_tuple_field_ids_shorter_than_schema_keeps_its_stats():
 
     assert manifest.min_max("id") == (10, 19)
     assert manifest.min_max("count") == (100, 199)
-    assert manifest.min_max("url") == (None, None)
+    # 10 rows and no bound or null count for `url`: unknown, not "no value"
+    assert manifest.min_max("url") is None
     assert manifest.get_total_null_count("id") == 0
     assert manifest.get_total_null_count("count") == 0
     # the file never recorded `url`: unknown, never guessed as zero
@@ -178,3 +179,32 @@ if __name__ == "__main__":  # pragma: no cover
     import pytest
 
     pytest.main([__file__, "-v"])
+
+
+def _two_files(second):
+    schema = _schema(("ts", INT64, 1))
+    first = {
+        "file_path": "f1",
+        "record_count": 10,
+        "file_size_in_bytes": 100,
+        "min_values": [5],
+        "max_values": [50],
+        "null_counts": [0],
+    }
+    return catalog_manifest(schema, [first, {"file_path": "f2", "file_size_in_bytes": 100, **second}])
+
+
+def test_min_max_unknown_when_a_file_with_values_has_no_bound():
+    # Skipping f2 answered over f1 alone: a MAX too low, for a watermark a re-read.
+    manifest = _two_files({"record_count": 10, "null_counts": [3]})
+    assert manifest.min_max("ts") is None
+
+
+def test_min_max_skips_a_file_proven_all_null():
+    manifest = _two_files({"record_count": 10, "null_counts": [10]})
+    assert manifest.min_max("ts") == (5, 50)
+
+
+def test_min_max_of_no_files_is_no_value():
+    manifest = catalog_manifest(_schema(("ts", INT64, 1)), [])
+    assert manifest.min_max("ts") == (None, None)

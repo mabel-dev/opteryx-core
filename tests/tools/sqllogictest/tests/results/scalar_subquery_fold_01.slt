@@ -1,0 +1,89 @@
+# The watermark `col > (SELECT COALESCE(MAX(col), 0) FROM target)` on the catalog-backed
+# `cat` workspace, where ScalarSubqueryFoldStrategy answers the subquery from the
+# target's manifest while planning (docs/WATERMARK_PLAN_TIME_FOLD_DESIGN.md). Every
+# answer must equal the unfolded one; the refused shapes (deletes, a predicate in the
+# subquery) must still be exact. Fold/refusal and the meter are asserted in
+# tests/integration/test_scalar_subquery_fold_local.py.
+#
+# src: three commits, three files, ingest_ms 1..3000. tgt: ingest_ms 1..1500.
+
+statement ok
+CREATE TABLE cat.m1.src AS SELECT CAST(g AS INT64) AS ingest_ms FROM generate_series(1, 1000) AS g
+
+statement ok
+INSERT INTO cat.m1.src SELECT CAST(g AS INT64) AS ingest_ms FROM generate_series(1001, 2000) AS g
+
+statement ok
+INSERT INTO cat.m1.src SELECT CAST(g AS INT64) AS ingest_ms FROM generate_series(2001, 3000) AS g
+
+statement ok
+CREATE TABLE cat.m1.tgt AS SELECT CAST(g AS INT64) AS ingest_ms FROM generate_series(1, 1500) AS g
+
+query II
+SELECT COUNT(*), MIN(ingest_ms) FROM cat.m1.src WHERE ingest_ms > (SELECT COALESCE(MAX(ingest_ms), 0) FROM cat.m1.tgt)
+----
+1500 1501
+
+query II
+SELECT COUNT(*), MIN(ingest_ms) FROM cat.m1.src WHERE ingest_ms >= (SELECT MAX(ingest_ms) FROM cat.m1.tgt)
+----
+1501 1500
+
+query II
+SELECT COUNT(*), MAX(ingest_ms) FROM cat.m1.src WHERE ingest_ms < (SELECT MIN(ingest_ms) + 100 FROM cat.m1.tgt)
+----
+100 100
+
+query I
+SELECT COUNT(*) FROM cat.m1.src WHERE ingest_ms <= (SELECT COUNT(*) FROM cat.m1.tgt)
+----
+1500
+
+# Empty target: MAX is NULL. With COALESCE every row passes; without it none does.
+statement ok
+CREATE TABLE cat.m1.empty (ingest_ms INT64)
+
+query I
+SELECT COUNT(*) FROM cat.m1.src WHERE ingest_ms > (SELECT COALESCE(MAX(ingest_ms), 0) FROM cat.m1.empty)
+----
+3000
+
+query I
+SELECT COUNT(*) FROM cat.m1.src WHERE ingest_ms > (SELECT MAX(ingest_ms) FROM cat.m1.empty)
+----
+0
+
+# Refused - a predicate in the subquery.
+query I
+SELECT COUNT(*) FROM cat.m1.src WHERE ingest_ms > (SELECT MAX(ingest_ms) FROM cat.m1.tgt WHERE ingest_ms < 1000)
+----
+2001
+
+# Refused - merge-on-read deletes: the manifest still says MAX = 1500, the live MAX is 1200.
+statement ok
+CREATE TABLE cat.m1.del AS SELECT CAST(g AS INT64) AS ingest_ms FROM generate_series(1, 1500) AS g
+
+statement ok
+DELETE FROM cat.m1.del WHERE ingest_ms > 1200
+
+query I
+SELECT COUNT(*) FROM cat.m1.src WHERE ingest_ms > (SELECT COALESCE(MAX(ingest_ms), 0) FROM cat.m1.del)
+----
+1800
+
+# The watermark task itself: the first run appends what is new, the second appends nothing.
+statement ok
+INSERT INTO cat.m1.tgt SELECT ingest_ms FROM cat.m1.src WHERE ingest_ms > (SELECT COALESCE(MAX(ingest_ms), 0) FROM cat.m1.tgt)
+
+query III
+SELECT COUNT(*), COUNT(DISTINCT ingest_ms), MAX(ingest_ms) FROM cat.m1.tgt
+----
+3000 3000 3000
+
+statement ok
+INSERT INTO cat.m1.tgt SELECT ingest_ms FROM cat.m1.src WHERE ingest_ms > (SELECT COALESCE(MAX(ingest_ms), 0) FROM cat.m1.tgt)
+
+query I
+SELECT COUNT(*) FROM cat.m1.tgt
+----
+3000

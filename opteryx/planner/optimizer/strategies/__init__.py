@@ -42,6 +42,7 @@ from .length_only_columns import LengthOnlyColumnStrategy
 from .redundant_cast import RedundantCastEliminationStrategy
 from .redundant_operators import RedundantOperationsStrategy
 from .redundant_sort import RedundantSortEliminationStrategy
+from .scalar_subquery_fold import ScalarSubqueryFoldStrategy
 from .split_conjunctive_predicates import SplitConjunctivePredicatesStrategy
 from .statistics_only_response import StatisticsOnlyResponseStrategy
 from .timestamp_cast_sink import TimestampCastSinkStrategy
@@ -93,6 +94,7 @@ __all__ = [
     "RedundantCastEliminationStrategy",
     "RedundantOperationsStrategy",
     "RedundantSortEliminationStrategy",
+    "ScalarSubqueryFoldStrategy",
     "SplitConjunctivePredicatesStrategy",
     "StatisticsOnlyResponseStrategy",
     "TimestampCastSinkStrategy",

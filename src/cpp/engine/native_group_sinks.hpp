@@ -3927,7 +3927,14 @@ constexpr uint64_t kGBDAMinSlots = 262144;               // Rayforce: max(n/8, 2
 // DOP (100M rows x 16 workers ≈ GBs per aggregate). 2^19 (lowered from 2^20,
 // architect 2026-10-31): a 1M-slot layout lost to hashing, h2o GROUP BY id6 911 ms
 // DA vs 545 ms hashed; 2^17..2^20 were flat on every smaller layout measured.
+// Per architecture (architect 2026-12-07): on Linux aarch64 (Axion n4a) id6 at 2^20
+// is DA 607 vs hashed 625 ms under glibc and 602 vs 836 ms under mimalloc
+// PURGE_DELAY=100 (prod). Apple keeps the Mac-measured 2^19; x86 is unmeasured.
+#if defined(__aarch64__) && !defined(__APPLE__)
+constexpr uint64_t kGBDAMaxSlots = uint64_t(1) << 20;
+#else
 constexpr uint64_t kGBDAMaxSlots = uint64_t(1) << 19;
+#endif
 
 inline bool gb_da_key_type_ok(DrakenType t) {
     switch (t) {
