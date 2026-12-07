@@ -1010,6 +1010,9 @@ struct Join2BuildSink : Sink {
     // constructor: eligibility depends on the probe leg, which is compiled after
     // this sink is wired. Empty until then, and empty is the pre-feature path.
     std::vector<int> bound_slots;
+    // Parallel to bound_slots: the input column each slot's range is captured
+    // over. The join's key_idx for an equi bound; the band column for a band bound.
+    std::vector<size_t> bound_cols;
     // Runtime join KEY filter: set by Engine::set_join2_key_filter_slot AFTER
     // construction, for the same reason as bound_slots, under the same eligibility
     // plus a single-column key (the compiler decides; nothing here re-decides it).
@@ -1129,7 +1132,7 @@ struct Join2BuildSink : Sink {
             for (size_t b = 0; b < bound_slots.size(); ++b) {
                 if (bound_slots[b] < 0) continue;
                 int64_t lo = 0, hi = 0;
-                if (cxx_ordinal_bounds_c(in.get(), static_cast<int32_t>(key_idx[b]),
+                if (cxx_ordinal_bounds_c(in.get(), static_cast<int32_t>(bound_cols[b]),
                                          &lo, &hi) != 1)
                     continue;   // no ordinal / all null: contributes nothing
                 if (l.bound_any[b] == 0) {

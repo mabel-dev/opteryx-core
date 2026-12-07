@@ -970,7 +970,25 @@ public:
             throw std::runtime_error(
                 "set_join2_bound_slots: slots must be parallel to the sink's key_idx");
         pipelines[p]->fill_bound_slots = slots;
+        sink->bound_cols = sink->key_idx;
         sink->bound_slots = std::move(slots);
+    }
+    // BAND runtime bound: every slot captures the band (asof) column of the band
+    // build sink on pipeline `p`. One slot per probe bound column; each slot's
+    // `ends` (set_runtime_bound_ends) says which end of the range it keeps.
+    void set_band_bound_slots(size_t p, std::vector<int> slots) {
+        auto* sink = dynamic_cast<Join2BuildSink*>(pipelines[p]->sink.get());
+        if (sink == nullptr || sink->asof_idx < 0)
+            throw std::runtime_error(
+                "set_band_bound_slots: pipeline sink is not a band build sink");
+        pipelines[p]->fill_bound_slots = slots;
+        sink->bound_cols.assign(slots.size(), static_cast<size_t>(sink->asof_idx));
+        sink->bound_slots = std::move(slots);
+    }
+    void set_runtime_bound_ends(size_t idx, int ends) {
+        if (ends != BOUND_BOTH && ends != BOUND_LO_ONLY && ends != BOUND_HI_ONLY)
+            throw std::runtime_error("set_runtime_bound_ends: unknown ends value");
+        runtime_bounds[idx]->ends = static_cast<uint8_t>(ends);
     }
     // `emit_prune`/`emit_cols` apply to SEMI/ANTI modes only — the probe columns an
     // existence filter still emits, which is normally not its own probe key. Every
@@ -1990,8 +2008,8 @@ public:
                 if (slot < 0) continue;
                 if (k >= bg->bound_any.size() || bg->bound_any[k] == 0) continue;
                 RuntimeKeyBound& out = *runtime_bounds[static_cast<size_t>(slot)];
-                out.lo = bg->bound_lo[k];
-                out.hi = bg->bound_hi[k];
+                out.lo = out.ends == BOUND_HI_ONLY ? INT64_MIN : bg->bound_lo[k];
+                out.hi = out.ends == BOUND_LO_ONLY ? INT64_MAX : bg->bound_hi[k];
                 out.valid = 1;
             }
             // RUNTIME KEY FILTER — same publish point, same argument. Assigned every

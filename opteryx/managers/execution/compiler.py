@@ -6759,6 +6759,7 @@ class _Compiler:
                                   bound_idx[0], bound_idx[1],
                                   bool(node.step.band_lower_closed),
                                   bool(node.step.band_upper_closed))
+        self._wire_band_runtime_bounds(bp, pp, band_type, band_lower, band_upper)
         # Build payload first, then probe payload — the same emit order every
         # Join2ProbeOperator uses. The synthetic bound columns are in neither.
         return pp, list(blayout) + list(playout)
@@ -7524,6 +7525,59 @@ class _Compiler:
                                       probe_keys, slots, scan_columns, parquet_plan,
                                       costly_match)
         return wired
+
+    def _wire_band_runtime_bounds(self, build_pipeline, probe_pipeline, band_type,
+                                  band_lower, band_upper):
+        """Arm a ONE-SIDED runtime bound from a band join's build side to its probe
+        scan. A probe row matches only if lower <= band <= upper for some build row,
+        so a probe column that IS the upper bound must be >= the build's band MIN,
+        and one that IS the lower bound must be <= its MAX. Row groups outside that
+        half-line hold no row that can match. Comparisons are closed either way: a
+        strict band only loses the pruning of a group touching the edge value.
+
+        The `_wire_runtime_bounds` conditions, restated for the band: a band join is
+        always INNER (drops unmatched probe rows); the probe pipeline's source is a
+        native parquet or skene scan created after the build; the bound is a DIRECT
+        column of that scan; the build band column and it are ordinal-comparable.
+        `_recognize_band` already requires the band column and each bound to carry the
+        SAME ColumnType; the band column is usually a derived value with no `_cts`
+        entry, so its resolved physical `band_type` is checked against the probe's.
+        This is what lets a decorrelated `col > (SELECT MAX(...))` watermark prune
+        its scan: the subquery is the one-row build side (JoinAlgorithmStrategy)."""
+        if not self.runtime_minmax_enabled or probe_pipeline <= build_pipeline:
+            return 0
+        scan_columns = self.skene_scan_pipelines.get(probe_pipeline)
+        parquet_plan = None
+        if not scan_columns:
+            parquet_entry = self.parquet_scan_pipelines.get(probe_pipeline)
+            if parquet_entry is not None:
+                scan_columns, parquet_plan = parquet_entry
+        if not scan_columns:
+            return 0
+        # runtime_bound.hpp: 1 = keep the build MIN only, 2 = keep the MAX only.
+        slots = []
+        for bound, ends in ((band_upper, 1), (band_lower, 2)):
+            if bound is None or bound.schema_column is None:
+                continue
+            identity = bound.schema_column.identity
+            physical = scan_columns.get(identity)
+            probe_ct = self._cts.get(identity)
+            if (physical is None or probe_ct is None or probe_ct.physical != band_type
+                    or not self._runtime_bound_type_ok(identity, identity)):
+                continue
+            bound_idx = self.nplan.new_runtime_bound()
+            self.nplan.set_runtime_bound_ends(bound_idx, ends)
+            if parquet_plan is None:
+                self.nplan.add_skene_runtime_bound(probe_pipeline, bound_idx, physical)
+            else:
+                self.nplan.add_parquet_runtime_bound(
+                    probe_pipeline, bound_idx, physical, parquet_plan)
+            slots.append(bound_idx)
+        if not slots:
+            return 0
+        self.nplan.set_band_bound_slots(build_pipeline, slots)
+        self.runtime_bounds_wired += len(slots)
+        return len(slots)
 
     def _wire_runtime_key_filter(self, build_pipeline, probe_pipeline, build_keys,
                                  probe_keys, slots, scan_columns, parquet_plan,

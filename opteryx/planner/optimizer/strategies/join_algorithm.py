@@ -222,6 +222,25 @@ def _band_conjunct(conjunct, left_relation_names, right_relation_names):
     return chosen
 
 
+def _single_row_leg(plan, nid) -> bool:
+    """Is the leg at `nid` at most one row, from structure alone? Only the two
+    shapes scalar-subquery decorrelation produces: a ScalarSubqueryGuard (the engine
+    raises on a second row) or an ungrouped Aggregate, seen through Projects."""
+    while True:
+        node = plan[nid]
+        if node.node_type in (
+            LogicalPlanStepType.ScalarSubqueryGuard,
+            LogicalPlanStepType.Aggregate,
+        ):
+            return True
+        if node.node_type != LogicalPlanStepType.Project:
+            return False
+        providers = [provider for provider, _t, _r in plan.ingoing_edges(nid)]
+        if len(providers) != 1:
+            return False
+        nid = providers[0]
+
+
 def _recognize_band(node):
     """The band descriptor for this join's ON clause, or None.
 
@@ -720,7 +739,21 @@ class JoinAlgorithmStrategy(OptimizationStrategy):
             can_reorder = bool(node.left_readers) and bool(node.right_readers)
 
             should_swap = False
-            if not can_reorder:
+            plan = context.optimized_plan
+            left_leg, right_leg = plan.legs(context.node_id)
+            if _single_row_leg(plan, right_leg) and not _single_row_leg(plan, left_leg):
+                # A decorrelated uncorrelated scalar subquery: at most one row, by
+                # proof or by the engine's guard. It builds — the band join sorts its
+                # build side and runs it FIRST, so the other order sorted the whole
+                # outer relation to probe one row, and left the scan running before
+                # the value that could prune it existed (runtime band bound).
+                should_swap = True
+                self.telemetry.optimization_scalar_subquery_leg_builds += 1
+                self.record_decision(
+                    "inner join build side",
+                    "swapped (single-row scalar subquery leg builds)",
+                )
+            elif not can_reorder:
                 # Not "nothing happened": the swap was skipped, and the reason is a
                 # property of the PLAN (a synthetic leg), not of any statistic. A
                 # reader chasing a bad build side needs to know the rules never ran.

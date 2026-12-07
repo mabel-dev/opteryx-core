@@ -793,6 +793,8 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                   bint track_matches, int64_t est_output_rows,
                                   bint null_equal)
         void set_join2_bound_slots(size_t p, cppvector[int] slots)
+        void set_band_bound_slots(size_t p, cppvector[int] slots) except +
+        void set_runtime_bound_ends(size_t idx, int ends) except +
         void set_unmatched_build_source(size_t p, size_t ref,
                                         cppvector[DrakenType] probe_types,
                                         cppvector[int] lt_kind, cppvector[int] lt_unit,
@@ -3204,6 +3206,21 @@ cdef class NativePlan:
         for i in slots:
             v.push_back(<int>i)
         self._e.set_join2_bound_slots(p, v)
+
+    def set_band_bound_slots(self, size_t p, list slots):
+        """BAND runtime bound: arm min/max capture of the band column on the band
+        build sink of pipeline ``p``, publishing into each slot in ``slots``.
+        Raises if that sink is not a band (asof) build sink."""
+        cdef cppvector[int] v
+        cdef int i
+        for i in slots:
+            v.push_back(<int>i)
+        self._e.set_band_bound_slots(p, v)
+
+    def set_runtime_bound_ends(self, size_t idx, int ends):
+        """Which ends of slot ``idx``'s captured range prune: 0 both, 1 the min
+        only, 2 the max only (runtime_bound.hpp)."""
+        self._e.set_runtime_bound_ends(idx, ends)
 
     def join_probes_in_pipeline(self, size_t p):
         """How many join probe operators pipeline ``p`` already holds (see

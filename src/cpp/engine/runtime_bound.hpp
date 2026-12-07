@@ -29,10 +29,18 @@
 
 namespace opteryx::engine {
 
+// Which ends of the captured [min, max] a slot keeps. A band join's bound is
+// one-sided: a probe column that must be >= the build column needs only the
+// build MIN (BOUND_LO_ONLY), one that must be <= it only the MAX. The open end
+// is widened to the whole int64 range at publish (Engine::run), so the
+// consumers stay a plain two-ended range test.
+enum : uint8_t { BOUND_BOTH = 0, BOUND_LO_ONLY = 1, BOUND_HI_ONLY = 2 };
+
 struct RuntimeKeyBound {
     int64_t lo = 0;
     int64_t hi = 0;
     uint8_t valid = 0;   // 0 = unusable -> prunes nothing
+    uint8_t ends = BOUND_BOTH;   // set at wiring, applied at publish
 };
 
 // The per-scan collection of bounds, appended at PLAN time (after the Source was

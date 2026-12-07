@@ -688,8 +688,16 @@ is network bytes rather than warm mmap pages.
 * **Skene two-pass (latmat) scans carry no bound** — they are simply absent from
   `skene_scan_pipelines`, so they refuse by construction.
 * **ASOF refused**, pending a ruling on its unmatched-probe-row semantics.
-* **Band joins** get the equi-key bound like any INNER join, but not the shifted *band*-column bound
-  of §6.3, which is nearly free there and remains the obvious next increment.
+* **Band joins** get the equi-key bound like any INNER join. The *band*-column bound of §6.3 is
+  delivered (2026-12-07) in its ONE-SIDED form only: a probe bound that is a direct scan column
+  prunes against the build band column's MIN (it is the upper bound: `band <= probe`) or MAX (it
+  is the lower bound: `probe <= band`), closed at the edge either way
+  (`_wire_band_runtime_bounds`, `RuntimeKeyBound::ends`). A SHIFTED bound (`probe - 20s`) is a
+  computed column and still refuses. The case it was built for is the decorrelated uncorrelated
+  scalar subquery — the watermark `col > (SELECT MAX(col) FROM target)` — which
+  JoinAlgorithmStrategy now builds from the one-row subquery leg (`_single_row_leg`), so the
+  value exists before the scan starts. ⛔ It cuts IO and decode, NOT `read_bytes`/billing: that
+  meter is plan-time by commercial definition (opteryx/planner/data_processed.py).
 * **The build-side capture cost was not separately measurable at SF1.** TPC-H is the clean
   experiment for it — 18 of 22 queries arm a bound, capture it, and prune nothing with it — and it
   came back **+0.1% over 15 interleaved rounds**, with the per-query spread (±4.5%) no wider on the

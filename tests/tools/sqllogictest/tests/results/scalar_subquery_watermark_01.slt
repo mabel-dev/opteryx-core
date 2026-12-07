@@ -1,0 +1,60 @@
+# An uncorrelated scalar subquery compared against a scan column — the incremental
+# watermark `col > (SELECT MAX(col) FROM target)`. The one-row subquery builds the
+# band join and its value is handed to the parquet scan as a ONE-SIDED runtime
+# bound. `many_row_groups` is id 1..64000, 1000 rows per row group, so every
+# boundary below sits on a row-group edge: the closed comparison keeps the edge
+# group and the answer must still be exact.
+
+query II
+SELECT COUNT(*), MIN(id) FROM testdata.flat.many_row_groups WHERE id > (SELECT MAX(id) * 6000 FROM $planets)
+----
+10000 54001
+
+query II
+SELECT COUNT(*), MIN(id) FROM testdata.flat.many_row_groups WHERE id >= (SELECT MAX(id) * 6000 FROM $planets)
+----
+10001 54000
+
+query II
+SELECT COUNT(*), MAX(id) FROM testdata.flat.many_row_groups WHERE id < (SELECT MIN(id) * 1000 FROM $planets)
+----
+999 999
+
+# Subquery written on the left of the comparison.
+query II
+SELECT COUNT(*), MAX(id) FROM testdata.flat.many_row_groups WHERE (SELECT MIN(id) * 1000 FROM $planets) >= id
+----
+1000 1000
+
+# Empty subquery is NULL: nothing compares true, and nothing may be pruned wrongly.
+query I
+SELECT COUNT(*) FROM testdata.flat.many_row_groups WHERE id > (SELECT MAX(id) FROM $planets WHERE id > 100)
+----
+0
+
+# The watermark idiom on an empty target: COALESCE to zero reads everything.
+query I
+SELECT COUNT(*) FROM testdata.flat.many_row_groups WHERE id > (SELECT COALESCE(MAX(id), 0) FROM $planets WHERE id > 100)
+----
+64000
+
+# Both ends from two subqueries.
+query III
+SELECT COUNT(*), MIN(id), MAX(id) FROM testdata.flat.many_row_groups WHERE id > (SELECT MAX(id) * 3000 FROM $planets) AND id <= (SELECT MAX(id) * 3100 FROM $planets)
+----
+900 27001 27900
+
+# A guarded (not statically one-row) subquery.
+query I
+SELECT COUNT(*) FROM testdata.flat.many_row_groups WHERE id > (SELECT id * 6000 FROM $planets WHERE id = 9)
+----
+10000
+
+# A guarded subquery that returns no row is NULL.
+query I
+SELECT COUNT(*) FROM testdata.flat.many_row_groups WHERE id > (SELECT id FROM $planets WHERE id = 99)
+----
+0
+
+statement error more than one row returned by a subquery
+SELECT COUNT(*) FROM testdata.flat.many_row_groups WHERE id > (SELECT id FROM $planets)
