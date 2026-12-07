@@ -659,7 +659,26 @@ CHUNK_CACHE_RESERVE_BYTES: int = int(get("CHUNK_CACHE_RESERVE_BYTES", 4 << 30))
 process memory account does not see (Python, allocations under 64 KiB,
 third-party libraries). See CHUNK_CACHE_MEMORY_PERCENT."""
 
-SLAB_POOL_BUDGET_BYTES: int = int(get("SLAB_POOL_BUDGET_BYTES", 4 << 30))
+def slab_pool_budget_for(container_bytes: int) -> int:
+    """The slab pool's retained-free budget when SLAB_POOL_BUDGET_BYTES is unset: 4 GiB,
+    or less on a container with under 10 GiB of headroom past that, floored at an eighth
+    of the container. 14.5 GiB fleet node -> 4 GiB (the measured knee, unchanged);
+    6.5 GiB small node -> 832 MiB; 8 GiB laptop -> 1 GiB."""
+    return min(4 << 30, max(container_bytes - (10 << 30), container_bytes // 8))
+
+
+def _container_bytes() -> int:
+    from opteryx.compiled.platform import cgroup_memory_limit_bytes
+    from opteryx.compiled.platform import physical_memory_total_bytes
+
+    return cgroup_memory_limit_bytes() or physical_memory_total_bytes()
+
+
+SLAB_POOL_BUDGET_BYTES: int = (
+    int(get("SLAB_POOL_BUDGET_BYTES"))
+    if get("SLAB_POOL_BUDGET_BYTES") is not None
+    else slab_pool_budget_for(_container_bytes())
+)
 """Slab pool (draken/core/slab_pool.h): the engine's allocations of 64 KiB and up
 come from a process-wide pool of 2 MiB slots that are faulted in once and
 recycled, huge-page backed on Linux. This is how many bytes of FREE slots the
@@ -671,7 +690,12 @@ to the process memory account, so the chunk cache gives way to them.
 tree, x86, 2026-10-25: 1 GiB 0.979, 2 GiB 0.975, 4 GiB 0.968, 8 GiB 0.966,
 16 GiB 0.966 - only the ~12 GB GROUP BYs Q32/Q33/Q34 move with it); it is also
 memory that stays resident and charged between queries. Process-wide; read at
-import."""
+import.
+Unset, it is sized from the container (cgroup limit when set, else physical RAM) by
+`slab_pool_budget_for`: 4 GiB on the 14.5 GiB fleet node, an eighth of the container
+on small ones. A fixed 4 GiB held ~4.3 GB resident between jobs on the 6.5 GiB
+n4a-standard-2 node (job docs, 2026-12-07), and that node OOMed 2 s into the
+next OPTIMIZE."""
 
 SLAB_POOL_PREFAULT_BYTES: int = int(get("SLAB_POOL_PREFAULT_BYTES", 0))
 """Bytes the slab pool faults in at import, before any query, so a server pays
