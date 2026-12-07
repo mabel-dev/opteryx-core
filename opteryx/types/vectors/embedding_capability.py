@@ -38,6 +38,8 @@ import hashlib
 import importlib.util
 import os
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -80,6 +82,34 @@ _width_observed: bool = False
 def active_embedding_capability() -> EmbeddingCapability:
     """The capability embeddings currently resolve to. Never None — the core is always there."""
     return _active
+
+
+# True inside `planning_only()`: what is planned here is never run in this process.
+_planning_only: ContextVar = ContextVar("opteryx_embedding_planning_only", default=False)
+
+
+@contextmanager
+def planning_only():
+    """Plan without the embedder a write would run with.
+
+    A write into a table with an embedding column embeds its rows, so binding one checks
+    that the embedder the table pinned is installed, and refuses otherwise. That check is
+    for the process that RUNS the write. A process that only plans (`Session.plan`: an
+    estimate of what running it would cost, taken by a service that submits the statement
+    for a worker to run) never embeds a row, so it need not load the model to plan it.
+    Inside this block the binder still checks the table's pinned identity is present; it
+    no longer requires it to be installed. The worker, which runs the write, still does.
+    """
+    token = _planning_only.set(True)
+    try:
+        yield
+    finally:
+        _planning_only.reset(token)
+
+
+def is_planning_only() -> bool:
+    """Whether the current scope only plans: see `planning_only`."""
+    return _planning_only.get()
 
 
 def embedding_dimensions() -> int:

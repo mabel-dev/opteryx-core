@@ -471,14 +471,20 @@ class Session(DataFrame):
         self._telemetry.reset()
         start = time.time_ns()
         self._telemetry.start_time = start
-        physical_plan = query_planner(
-            operation=operation,
-            parameters=params,
-            visibility_filters=visibility_filters,
-            execution_context=self.context,
-            query_id=self.query_id,
-            telemetry=self._telemetry,
-        )
+        # A plan from here is never run (see `planning_only`): a write into an embedding
+        # table plans without its embedder installed, which a service estimating what a
+        # worker will run does not have.
+        from opteryx.types.vectors.embedding_capability import planning_only
+
+        with planning_only():
+            physical_plan = query_planner(
+                operation=operation,
+                parameters=params,
+                visibility_filters=visibility_filters,
+                execution_context=self.context,
+                query_id=self.query_id,
+                telemetry=self._telemetry,
+            )
         self._telemetry.time_planning += time.time_ns() - start
 
         # Temporarily set the plan so we can use _get_plan_dict

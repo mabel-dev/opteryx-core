@@ -168,6 +168,42 @@ def test_a_write_under_another_identity_is_refused(tmp_path, embedder):
         _run(session, "INSERT INTO ws.docs VALUES (1, 'a')")
 
 
+def test_a_write_plans_without_the_embedder_but_does_not_run(tmp_path, embedder):
+    """Planning only (`Session.plan`) never embeds, so it needs the table's identity, not
+    its model: a service can estimate a write a worker will run without loading MiniLM.
+    The process that RUNS the write still has to have the embedder."""
+    session = _session(tmp_path)
+    _seed(session)
+    _install(CORE_EMBEDDING_IDENTITY)
+
+    plan = session.plan("INSERT INTO ws.docs VALUES (1, 'a')")
+    assert plan["nodes"]
+
+    with pytest.raises(Exception, match=_TEST_IDENTITY):
+        _run(session, "INSERT INTO ws.docs VALUES (1, 'a')")
+
+
+def test_a_write_checks_without_the_embedder(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    _install(CORE_EMBEDDING_IDENTITY)
+
+    assert session.check("INSERT INTO ws.docs VALUES (1, 'a')").ok
+
+
+def test_planning_only_does_not_outlive_the_plan(tmp_path, embedder):
+    from opteryx.types.vectors.embedding_capability import is_planning_only
+
+    session = _session(tmp_path)
+    _seed(session)
+    _install(CORE_EMBEDDING_IDENTITY)
+    session.plan("INSERT INTO ws.docs VALUES (1, 'a')")
+
+    assert not is_planning_only()
+    with pytest.raises(Exception, match=_TEST_IDENTITY):
+        _run(session, "INSERT INTO ws.docs VALUES (1, 'a')")
+
+
 def _vectors(session):
     return {r["id"]: r["body_embedding"] for r in _rows(session, "SELECT id, body_embedding FROM ws.docs")}
 

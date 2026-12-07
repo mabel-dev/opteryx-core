@@ -3022,6 +3022,7 @@ def _embedding_fill(
     from opteryx.exceptions import UnsupportedSyntaxError
     from opteryx.types.schema import is_vector_index
     from opteryx.types.vectors.embedding_capability import active_embedding_capability
+    from opteryx.types.vectors.embedding_capability import is_planning_only
 
     embeddings = [c for c in target_schema.columns if is_vector_index(c)]
     if not embeddings:
@@ -3040,20 +3041,25 @@ def _embedding_fill(
     dimensions = embedding.column_type.logical.dimension
     if not embeds:
         return (embedding.purpose["describes"], embedding.name, dimensions, pinned, None)
-    installed = active_embedding_capability()
-    if installed.identity != pinned:
-        raise MissingDependencyError(
-            pinned,
-            hint=f"{node.relation_name} embeds `{embedding.purpose['describes']}` with "
-            f"`{pinned}`, and this process has `{installed.identity}` installed. A write "
-            "to it needs the same embedder: install it at startup "
-            "(install_minilm_capability, OPTERYX_MINILM_MODEL_DIR).",
-        )
-    if dimensions != installed.dimensions:
-        raise UnsupportedSyntaxError(
-            f"`{embedding.name}` is {embedding.column_type}, and `{pinned}` produces "
-            f"{installed.dimensions} dimensions."
-        )
+    # The installed embedder matters only where the write RUNS. A process that only plans
+    # (`planning_only`: Session.plan) or only checks (`schema_only`: Session.check) never
+    # embeds a row, so it plans against the pinned identity without loading the model.
+    # The process that runs the write still has to have it, and binds through here again.
+    if not (context.schema_only or is_planning_only()):
+        installed = active_embedding_capability()
+        if installed.identity != pinned:
+            raise MissingDependencyError(
+                pinned,
+                hint=f"{node.relation_name} embeds `{embedding.purpose['describes']}` with "
+                f"`{pinned}`, and this process has `{installed.identity}` installed. A write "
+                "to it needs the same embedder: install it at startup "
+                "(install_minilm_capability, OPTERYX_MINILM_MODEL_DIR).",
+            )
+        if dimensions != installed.dimensions:
+            raise UnsupportedSyntaxError(
+                f"`{embedding.name}` is {embedding.column_type}, and `{pinned}` produces "
+                f"{installed.dimensions} dimensions."
+            )
     carry_plan = None
     if carry:
         from opteryx.models.create_statement import quote_identifier
@@ -3073,7 +3079,7 @@ def _embedding_fill(
     return (
         embedding.purpose["describes"],
         embedding.name,
-        installed.dimensions,
+        dimensions,
         pinned,
         carry_plan,
     )
