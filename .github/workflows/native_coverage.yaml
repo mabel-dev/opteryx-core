@@ -1,7 +1,7 @@
 name: Native Coverage
 
 # Nightly native (C/C++) line + branch coverage of every suite in the Makefile's
-# NATIVE_COV_SUITES (q, slt, dt, rt, st, nt, fuzz-native, ct) on main, measured on ARM
+# NATIVE_COV_SUITES (q, slt, dt, rt, st, nt, ct) on main, measured on ARM
 # (the production worker architecture) with clang source-based coverage.
 # `make native-coverage` does the work: instrumented build, suites, report +
 # per-component and per-file-per-suite rows, then a normal rebuild. Coverage is per

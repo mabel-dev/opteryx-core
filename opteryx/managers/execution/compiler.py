@@ -8243,6 +8243,15 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
                 _groupjoins = nplan.collect_groupjoin_stats()
                 if _groupjoins:
                     telemetry._reading["groupjoin_diagnostics"] = _groupjoins
+                # Per GROUP BY / DISTINCT operator: phase timers and the adaptive
+                # decisions it took (groupby_tel.hpp), one row per operator.
+                # A spilling query must be VISIBLY a spilling query (spill_store.hpp).
+                _spill = nplan.collect_spill_stats()
+                if any(_spill.values()):
+                    telemetry._reading["spill"] = _spill
+                _groupbys = nplan.collect_groupby_stats()
+                if _groupbys:
+                    telemetry._reading["groupby_diagnostics"] = _groupbys
 
                 _scan_plans = getattr(nplan, "scan_plans", None)
                 if _scan_plans:

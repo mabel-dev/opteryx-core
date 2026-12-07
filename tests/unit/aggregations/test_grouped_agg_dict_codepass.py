@@ -26,8 +26,6 @@ import pytest
 import opteryx
 import rugo.parquet as rp
 from opteryx.connectors import DiskConnector
-from opteryx.operators._operators import get_groupby_telemetry
-from opteryx.operators._operators import reset_groupby_telemetry
 
 FILES = 3
 ROWS = 120_000
@@ -70,13 +68,13 @@ def _query(sql, codepass=True):
     previous = os.environ.get("OPTERYX_GB_CODEPASS")
     os.environ["OPTERYX_GB_CODEPASS"] = "1" if codepass else "0"
     try:
-        reset_groupby_telemetry()
+        session = opteryx.session()
         out = {}
-        for m in opteryx.session().execute_to_morsels(sql):
+        for m in session.execute_to_morsels(sql):
             for i in range(m.num_rows):
                 row = m[i]
                 out[row[0]] = row[1:]
-        return out, get_groupby_telemetry()["dict_codepass"]
+        return out, sum(g["dict_codepass"] for g in session.telemetry["groupby_diagnostics"])
     finally:
         if previous is None:
             del os.environ["OPTERYX_GB_CODEPASS"]

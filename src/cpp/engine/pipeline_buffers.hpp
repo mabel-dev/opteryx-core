@@ -68,6 +68,7 @@ struct SpillEnv {
     std::string root;
     std::mutex mtx;
     std::unique_ptr<SpillStore> store;
+    SpillCounters tel;   // this query's spill counters (spill_store.hpp)
 
     // Returns the store, creating it on first use. nullptr + err on failure.
     SpillStore* get(std::string& err) {
@@ -78,6 +79,7 @@ struct SpillEnv {
                 err = s->error();
                 return nullptr;
             }
+            tel.sweep_removed.fetch_add(s->swept(), std::memory_order_relaxed);
             store = std::move(s);
         }
         return store.get();
@@ -236,7 +238,7 @@ struct MorselBuffer {
             return fail_("unit '" + unit.path + "' row group " + std::to_string(rg) +
                          ": " + status.message());
         if (!restore_identity_(*morsel, unit, rg)) return false;
-        spill_tel::bytes_read().fetch_add(
+        env_->tel.bytes_read.fetch_add(
             static_cast<int64_t>(cxx_morsel_nbytes(morsel.get())),
             std::memory_order_relaxed);
         out = std::move(morsel);
@@ -422,7 +424,10 @@ struct MorselBuffer {
 
         unit.path = store->write_unit(bytes, msg);
         if (unit.path.empty()) return false;
-        spill_tel::rows_spilled().fetch_add(rows, std::memory_order_relaxed);
+        env_->tel.units_written.fetch_add(1, std::memory_order_relaxed);
+        env_->tel.bytes_written.fetch_add(static_cast<int64_t>(bytes.size()),
+                                          std::memory_order_relaxed);
+        env_->tel.rows_spilled.fetch_add(rows, std::memory_order_relaxed);
         return true;
     }
 

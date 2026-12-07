@@ -48,27 +48,30 @@
 
 namespace opteryx::engine {
 
-// Process-global spill telemetry, groupby_tel.hpp-shaped: inline atomics with
-// C accessors, read from _operators.pyx. A spilling query must be VISIBLY a
-// spilling query — spill without telemetry is a silent degradation.
-namespace spill_tel {
-inline std::atomic<int64_t>& units_written() { static std::atomic<int64_t> v{0}; return v; }
-inline std::atomic<int64_t>& bytes_written() { static std::atomic<int64_t> v{0}; return v; }
-inline std::atomic<int64_t>& bytes_read()    { static std::atomic<int64_t> v{0}; return v; }
-inline std::atomic<int64_t>& rows_spilled()  { static std::atomic<int64_t> v{0}; return v; }
-inline std::atomic<int64_t>& sweep_removed() { static std::atomic<int64_t> v{0}; return v; }
-inline void reset() {
-    units_written().store(0); bytes_written().store(0); bytes_read().store(0);
-    rows_spilled().store(0);  sweep_removed().store(0);
-}
-// Plain-value readers for the _operators.pyx externs (Cython cannot bind an
-// atomic& return).
-inline int64_t units_written_count() { return units_written().load(); }
-inline int64_t bytes_written_count() { return bytes_written().load(); }
-inline int64_t bytes_read_count()    { return bytes_read().load(); }
-inline int64_t rows_spilled_count()  { return rows_spilled().load(); }
-inline int64_t sweep_removed_count() { return sweep_removed().load(); }
-}  // namespace spill_tel
+// One query's spill counters. A spilling query must be VISIBLY a spilling query —
+// spill without telemetry is a silent degradation. SpillEnv (one per Engine) holds
+// the running total; Engine::collect_spill_stats reads it into the query's telemetry.
+struct SpillStats {
+    int64_t units_written = 0;
+    int64_t bytes_written = 0;
+    int64_t bytes_read = 0;
+    int64_t rows_spilled = 0;
+    int64_t sweep_removed = 0;   // dead processes' spill dirs removed by this query's store
+};
+struct SpillCounters {
+    std::atomic<int64_t> units_written{0};
+    std::atomic<int64_t> bytes_written{0};
+    std::atomic<int64_t> bytes_read{0};
+    std::atomic<int64_t> rows_spilled{0};
+    std::atomic<int64_t> sweep_removed{0};
+    SpillStats snapshot() const {
+        return SpillStats{units_written.load(std::memory_order_relaxed),
+                          bytes_written.load(std::memory_order_relaxed),
+                          bytes_read.load(std::memory_order_relaxed),
+                          rows_spilled.load(std::memory_order_relaxed),
+                          sweep_removed.load(std::memory_order_relaxed)};
+    }
+};
 
 // RAII read-only mapping of a whole spill unit file, for read-back decode.
 // Same shape and posture as skene_reader_cache.hpp's SkeneFileMapping:
@@ -116,7 +119,7 @@ class SpillStore {
             err_ = "spill root '" + root + "': " + ec.message();
             return;
         }
-        sweep_once(root);
+        swept_ = sweep_once(root);
         static std::atomic<uint64_t> instance_seq{0};
         dir_ = (fs::path(root) /
                 ("q" + std::to_string(static_cast<long>(::getpid())) + "-" +
@@ -143,6 +146,7 @@ class SpillStore {
 
     bool ok() const noexcept { return err_.empty() && !dir_.empty(); }
     const std::string& error() const noexcept { return err_; }
+    int64_t swept() const noexcept { return swept_; }
 
     // Writes one complete unit file. Returns the full path, or empty with `err`
     // set. O_EXCL: a path collision is a bug, not something to paper over.
@@ -174,9 +178,6 @@ class SpillStore {
             ::unlink(path.c_str());
             return {};
         }
-        spill_tel::units_written().fetch_add(1, std::memory_order_relaxed);
-        spill_tel::bytes_written().fetch_add(static_cast<int64_t>(bytes.size()),
-                                             std::memory_order_relaxed);
         return path;
     }
 
@@ -202,11 +203,13 @@ class SpillStore {
     // longer exists. ESRCH is the only proof of death accepted: EPERM means the
     // process exists but is not ours to signal, and an unparseable name is not
     // ours to delete.
-    static void sweep_once(const std::string& root) {
+    // Returns the directories it removed (0 after the first call for a root).
+    static int64_t sweep_once(const std::string& root) {
         static std::mutex mtx;
         static std::set<std::string>* swept = new std::set<std::string>();
         std::lock_guard<std::mutex> lk(mtx);
-        if (!swept->insert(root).second) return;
+        if (!swept->insert(root).second) return 0;
+        int64_t removed = 0;
         namespace fs = std::filesystem;
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(root, ec)) {
@@ -224,14 +227,15 @@ class SpillStore {
             if (::kill(static_cast<pid_t>(pid), 0) == 0 || errno != ESRCH) continue;
             std::error_code rmec;
             std::filesystem::remove_all(entry.path(), rmec);
-            if (!rmec)
-                spill_tel::sweep_removed().fetch_add(1, std::memory_order_relaxed);
+            if (!rmec) ++removed;
         }
+        return removed;
     }
 
     std::string dir_;
     std::string err_;
     std::atomic<uint64_t> unit_seq_{0};
+    int64_t swept_ = 0;
 };
 
 }  // namespace opteryx::engine

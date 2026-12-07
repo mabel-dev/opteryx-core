@@ -35,7 +35,6 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../../.."))
 
 import opteryx
-import rugo.rugo_native as rp
 from opteryx.connectors import DiskConnector
 
 N = 50_000
@@ -108,17 +107,24 @@ def _write(shape, tmp):
     return ws, vals, t_col
 
 
-def _query(tmp, ws, sql):
+def _query_decoded(tmp, ws, sql):
+    """Rows of `sql`, and its scans' decode counters (io_scan_diagnostics `decode`) summed."""
     cwd = os.getcwd()
     os.chdir(tmp)
     try:
         opteryx.register_workspace(ws, DiskConnector)
+        session = opteryx.session()
         rows = []
-        for m in opteryx.session().execute_to_morsels(sql.format(T=f"{ws}.t")):
+        for m in session.execute_to_morsels(sql.format(T=f"{ws}.t")):
             rows.extend(zip(*[m.column(c).to_pylist() for c in m.column_names]))
-        return rows
+        diags = session.telemetry["io_scan_diagnostics"]
+        return rows, {k: sum(d["decode"][k] for d in diags) for k in diags[0]["decode"]}
     finally:
         os.chdir(cwd)
+
+
+def _query(tmp, ws, sql):
+    return _query_decoded(tmp, ws, sql)[0]
 
 
 PREDICATES = {
@@ -183,9 +189,7 @@ def test_int_search_engaged(dataset):
     runs without unpacking them — otherwise the oracle tests above pass while
     testing nothing."""
     shape, tmp, ws, vals, _t = dataset
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v <> 0")
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v <> 0")
     assert tel["ps_pages"] > 0, (shape, tel)
     assert tel["ps_rows_out"] < tel["ps_rows_in"], (shape, tel)
     assert tel["ps_dict_entries"] > 0 and tel["ps_dict_entries_pass"] < tel["ps_dict_entries"], (shape, tel)
@@ -199,9 +203,7 @@ def test_int_search_keeps_a_page_whole_when_most_rows_pass(dataset):
     """`v <> 7`: nearly every row passes, so each evaluated page is kept whole —
     the selection machinery never runs for it — and the answer is still exact."""
     shape, tmp, ws, vals, _t = dataset
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v <> 7")
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v <> 7")
     assert rows == [(sum(1 for v in vals if v is not None and v != 7),)], shape
     assert tel["ps_pages"] > 0 and tel["ps_pages_whole"] == tel["ps_pages"], (shape, tel)
     assert tel["ps_rows_out"] == tel["ps_rows_in"], (shape, tel)
@@ -211,9 +213,7 @@ def test_int_search_declined_when_every_entry_passes(dataset):
     """No-prune canary: a conjunct every dictionary entry satisfies arms nothing
     — the column decodes exactly as without the search."""
     shape, tmp, ws, vals, _t = dataset
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v <> 99")
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v <> 99")
     assert rows == [(sum(1 for v in vals if v is not None),)], shape
     assert tel["ps_pages"] == 0, (shape, tel)
     assert tel["ps_runs_filled"] == 0 and tel["ps_codes_unpacked"] == 0, (shape, tel)
@@ -233,15 +233,11 @@ def test_int_search_drops_a_whole_chunk_when_no_entry_passes():
     tbl = pa.table({"k": pa.array(range(N), type=pa.int64()), "v": pa.array(vals, type=pa.int32())})
     pq.write_table(tbl, os.path.join(data_dir, "data.parquet"), row_group_size=N // 2,
                    use_dictionary=True, compression="none")
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v > 2 AND v < 4")
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v > 2 AND v < 4")
     assert rows == [(0,)]
     assert tel["ps_dict_entries"] == 10 and tel["ps_dict_entries_pass"] == 0, tel
     assert tel["ps_pages"] == 0, tel
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v IN (3, 5)")
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE v IN (3, 5)")
     assert rows == [(0,)]
     assert tel["ps_dict_entries"] == 10 and tel["ps_dict_entries_pass"] == 0, tel
     assert tel["ps_pages"] == 0, tel
@@ -262,13 +258,9 @@ def test_uint64_range_is_not_searched_but_membership_is():
     tbl = pa.table({"k": pa.array(range(N), type=pa.int64()), "v": pa.array(vals, type=pa.uint64())})
     pq.write_table(tbl, os.path.join(data_dir, "data.parquet"), row_group_size=N,
                    use_dictionary=True, compression="none")
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, f"SELECT COUNT(*) FROM {{T}} WHERE v > 2")
+    rows, tel = _query_decoded(tmp, ws, f"SELECT COUNT(*) FROM {{T}} WHERE v > 2")
     assert rows == [(100,)]
-    tel = rp.get_cpp_telemetry()
     assert tel["ps_pages"] == 0, tel
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, f"SELECT COUNT(*) FROM {{T}} WHERE v = {big}")
+    rows, tel = _query_decoded(tmp, ws, f"SELECT COUNT(*) FROM {{T}} WHERE v = {big}")
     assert rows == [(50,)]
-    tel = rp.get_cpp_telemetry()
     assert tel["ps_pages"] > 0 and tel["ps_rows_out"] == 50, tel

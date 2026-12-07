@@ -542,7 +542,7 @@ execute as it wishes" is freedom over mechanism, never over fidelity.
   (512MB flush / 1GB ceiling), reported by `SHOW VARIABLES`
   (`spill_flush_bytes`, `spill_ceiling_bytes`) via
   `opteryx/compiled/spill_budgets.pyx` — read from the constants, never
-  mirrored. Telemetry via `_operators.get_spill_telemetry()`.
+  mirrored. Per-query counters in the query telemetry under `spill` (absent when nothing spilled).
 - **Format** — skene spill profile + zstd-1, one flush = one file, one morsel =
   one row group; claims are `(file, row group)` (D-11 as recommended). Columns
   written under synthetic positional names; real names + positions restored

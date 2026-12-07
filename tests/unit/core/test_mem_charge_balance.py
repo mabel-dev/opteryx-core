@@ -33,7 +33,7 @@ from opteryx.compiled.structures.memory_pool import process_memory_charged
 from opteryx.compiled.structures.memory_pool import process_memory_peak
 from opteryx.compiled.structures.memory_pool import reset_process_memory_peak
 from opteryx.compiled.structures.memory_pool import slab_pool_stats
-from opteryx.operators._operators import get_groupby_telemetry
+from opteryx.operators._operators import groupby_block_pool_stats
 
 ROWS = 3_000_000
 GROUP_BY = f"SELECT g % 1000003 AS k, COUNT(*) FROM generate_series(1, {ROWS}) AS g GROUP BY k"
@@ -51,8 +51,8 @@ def _run(sql):
 
 def _charged_beyond_pool():
     """The account less the group-by and slab pools' held memory (see the module note)."""
-    tel = get_groupby_telemetry()
-    held = tel["pool_os_bytes"] - tel["pool_freed_bytes"]
+    pool = groupby_block_pool_stats()
+    held = pool["os_bytes"] - pool["freed_bytes"]
     return process_memory_charged() - held - slab_pool_stats()["faulted_bytes"]
 
 

@@ -33,7 +33,6 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../../.."))
 
 import opteryx
-import rugo.rugo_native as rp
 from opteryx.connectors import DiskConnector
 
 N = 6_000
@@ -116,18 +115,25 @@ def _write(shape):
     return tmp, ws, vals, t_col
 
 
-def _query(tmp, ws, sql):
+def _query_decoded(tmp, ws, sql):
+    """Rows of `sql`, and its scans' decode counters (io_scan_diagnostics `decode`) summed."""
     cwd = os.getcwd()
     os.chdir(tmp)
     try:
         opteryx.register_workspace(ws, DiskConnector)
+        session = opteryx.session()
         rows = []
-        for morsel in opteryx.session().execute_to_morsels(sql.format(T=f"{ws}.t")):
+        for morsel in session.execute_to_morsels(sql.format(T=f"{ws}.t")):
             cols = [morsel.column(n).to_pylist() for n in morsel.column_names]
             rows.extend(zip(*cols))
-        return rows
+        diags = session.telemetry["io_scan_diagnostics"]
+        return rows, {k: sum(d["decode"][k] for d in diags) for k in diags[0]["decode"]}
     finally:
         os.chdir(cwd)
+
+
+def _query(tmp, ws, sql):
+    return _query_decoded(tmp, ws, sql)[0]
 
 
 @pytest.fixture(scope="module", params=sorted(SHAPES))
@@ -181,9 +187,7 @@ def test_inline_boundary_emptiness(dataset):
 
 def test_stub_path_engaged_only_when_provable(dataset):
     shape, tmp, ws, vals, _ = dataset
-    rp.reset_cpp_telemetry()
-    _query(tmp, ws, "SELECT COUNT(*), SUM(LENGTH(s)) FROM {T} WHERE s <> ''")
-    tel = rp.get_cpp_telemetry()
+    _, tel = _query_decoded(tmp, ws, "SELECT COUNT(*), SUM(LENGTH(s)) FROM {T} WHERE s <> ''")
     expected = SHAPES[shape][3]
     if expected:
         assert tel["ba_stub_chunks"] > 0, (shape, tel)
@@ -196,6 +200,5 @@ def test_full_payload_reads_are_unaffected(dataset):
     shape, tmp, ws, vals, _ = dataset
     rows = _query(tmp, ws, "SELECT k, s FROM {T} ORDER BY k")
     assert [r[1] for r in rows] == vals, shape
-    rp.reset_cpp_telemetry()
-    _query(tmp, ws, "SELECT k, s FROM {T}")
-    assert rp.get_cpp_telemetry()["ba_stub_chunks"] == 0, shape
+    _, tel = _query_decoded(tmp, ws, "SELECT k, s FROM {T}")
+    assert tel["ba_stub_chunks"] == 0, shape

@@ -10,7 +10,6 @@
 #include "decode_page.hpp"
 #include "compression.hpp"
 #include "metadata.hpp"
-#include "telemetry.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -102,9 +101,7 @@ DecodedTable ReadParquet(const uint8_t *data, size_t size,
                          const std::vector<uint8_t> &row_group_mask) {
   DecodedTable table;
   try {
-    RUGO_TEL_START(_meta_t0);
     FileStats metadata = ReadParquetMetadataFromBuffer(data, size);
-    RUGO_TEL_ACCUM(rugo_tel::metadata_ns, _meta_t0);
 
     table.column_names = column_names;
     table.row_groups.resize(metadata.row_groups.size());

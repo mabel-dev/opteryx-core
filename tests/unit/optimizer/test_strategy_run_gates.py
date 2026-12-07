@@ -61,6 +61,8 @@ NO_SUBQUERY = [
     "SELECT COUNT(*), gravity FROM $planets GROUP BY gravity HAVING COUNT(*) > 1",
     "SELECT name FROM $planets WHERE COSINE_DISTANCE(name, 'earth') < 1",
     "SELECT name, COSINE_DISTANCE(name, 'earth') AS d FROM $planets",
+    # The scalar subquery fold answers COUNT(*) from the manifest before decorrelation runs.
+    f"SELECT gravity, COUNT(*) FROM $planets GROUP BY gravity HAVING COUNT(*) > (SELECT COUNT(*) FROM {MOONS}) / 100",
 ]
 SUBQUERIES = [
     f"SELECT name FROM $planets WHERE id IN (SELECT planetId FROM {MOONS})",
@@ -69,7 +71,7 @@ SUBQUERIES = [
     f"SELECT name FROM $planets AS p WHERE NOT EXISTS (SELECT 1 FROM {MOONS} AS s WHERE s.planetId = p.id)",
     f"SELECT name FROM $planets WHERE id > (SELECT AVG(planetId) FROM {MOONS})",
     f"SELECT name, (SELECT MAX(id) FROM {MOONS}) AS m FROM $planets",
-    f"SELECT gravity, COUNT(*) FROM $planets GROUP BY gravity HAVING COUNT(*) > (SELECT COUNT(*) FROM {MOONS}) / 100",
+    f"SELECT gravity, COUNT(*) FROM $planets GROUP BY gravity HAVING COUNT(*) > (SELECT AVG(planetId) FROM {MOONS})",
     f"WITH c AS (SELECT planetId FROM {MOONS}) SELECT name FROM $planets WHERE id IN (SELECT planetId FROM c)",
     f"SELECT SUM(CASE WHEN id > (SELECT AVG(id) FROM {MOONS}) THEN 1 ELSE 0 END) FROM $planets",
 ]

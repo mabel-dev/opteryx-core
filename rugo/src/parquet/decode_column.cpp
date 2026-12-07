@@ -1049,8 +1049,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     }
   }
 
-  rugo_tel::calls.fetch_add(1, std::memory_order_relaxed);
-
   try {
     // Guard: only supported codecs.
     // UNCOMPRESSED(0), SNAPPY(1), GZIP(2), ZSTD(6), LZ4_RAW(7).
@@ -1325,7 +1323,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           RUGO_TEL_START(_zc_t0);
           result.string_dict_arena.assign(dict_compressed_data,
                                           dict_compressed_data + dict_compressed_size);
-          RUGO_TEL_ACCUM(rugo_tel::dict_parse_ns, _zc_t0);
+          RUGO_TEL_ACCUM(result.stats.dict_parse_ns, _zc_t0);
           dict_data_ptr  = result.string_dict_arena.data();
           dict_data_size = result.string_dict_arena.size();
         } else if (target_col->codec == 0) {
@@ -1354,7 +1352,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   got_ptr = dict_dst.data();
                 }
               }
-              RUGO_TEL_ACCUM(rugo_tel::decompress_ns, _dc_t0);
+              RUGO_TEL_ACCUM(result.stats.decompress_ns, _dc_t0);
               dict_data_ptr  = got_ptr;
               dict_data_size = got; }
           } catch (const std::exception &e) {
@@ -1500,7 +1498,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           }
 #endif
         }
-        RUGO_TEL_ACCUM(rugo_tel::dict_parse_ns, _dp_t0);
+        RUGO_TEL_ACCUM(result.stats.dict_parse_ns, _dp_t0);
         // Codes are bounds-checked against dict_size, so a dictionary body
         // shorter than its header's num_values must fail here, not be
         // truncated to fewer entries than the codes may address.
@@ -1620,10 +1618,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // When true, byte_array values are kept dictionary-encoded. Mixed dict/plain
     // pages are unified into a synthetic per-chunk dictionary via unified_dict_map.
     bool byte_array_dict_mode = (result.type == "byte_array" && dict_size > 0);
-    // Diagnostic only (rugo_tel::ba_*): a byte_array chunk that arrives WITH a
-    // dictionary page is one that COULD emit dict-shaped. Counting entries here
-    // is what makes the emit counters at the tail interpretable as a rate.
-    if (byte_array_dict_mode) rugo_tel::ba_chunks.fetch_add(1, std::memory_order_relaxed);
     // Length-only decode (the planner proved no read of this column dereferences a
     // payload). A LIST column cannot be length-only — its post-loop mask filter
     // re-reads each value's bytes — so asking is a caller bug, refused loudly.
@@ -1708,8 +1702,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           for (uint32_t k = 0; k < n; ++k) entry_pass[k] ^= 1u;
       }
       for (uint32_t k = 0; k < n; ++k) entry_pass_count += entry_pass[k];
-      rugo_tel::ps_dict_entries.fetch_add(n, std::memory_order_relaxed);
-      rugo_tel::ps_dict_entries_pass.fetch_add(entry_pass_count, std::memory_order_relaxed);
+      result.stats.ps_dict_entries += n;
+      result.stats.ps_dict_entries_pass += entry_pass_count;
     };
 
     // ── Compacted dictionary (search armed) ───────────────────────────────────
@@ -1753,7 +1747,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         // hold in the copy.
         RUGO_TEL_START(_st_t0);
         result.string_dict_arena.assign(dict_bytes, dict_bytes + dict_bytes_len);
-        RUGO_TEL_ACCUM(rugo_tel::dict_parse_ns, _st_t0);
+        RUGO_TEL_ACCUM(result.stats.dict_parse_ns, _st_t0);
         return;
       }
       // dict_bytes may alias the arena itself (page decompressed straight into
@@ -1779,7 +1773,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       result.string_dict_offsets.assign(offs.data(), offs.data() + offs.size());
       result.string_dict_lens.assign(lens.data(), lens.data() + lens.size());
       dict_in_arena = true;
-      RUGO_TEL_ACCUM(rugo_tel::dict_parse_ns, _st_t0);
+      RUGO_TEL_ACCUM(result.stats.dict_parse_ns, _st_t0);
     };
 
     // ── Integer search arming (docs/PARQUET_RUN_DOMAIN_PREDICATE_DESIGN.md §11) ──
@@ -2140,7 +2134,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                                                    target_col->codec,
                                                    target_col->physical_type,
                                                    target_col->name, page_tasks);
-        RUGO_TEL_ACCUM(rugo_tel::prescan_ns, _ps_t0);
+        RUGO_TEL_ACCUM(result.stats.prescan_ns, _ps_t0);
 
         if (page_tasks.size() > 2 && prescan_total > 0) {
           // Phase 2: Pre-allocate output buffers exactly (no growth during decode)
@@ -2175,6 +2169,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           std::mutex batch_mutex;
           std::condition_variable batch_cv;
 
+          // Workers time their decompression here; folded into result.stats after the batch.
+          std::atomic<long long> pp_decompress_ns{0};
           // Snapshot read-only state for thread-safe lambda capture
           const std::string col_type  = result.type;
           const int32_t     col_codec = target_col->codec;
@@ -2202,7 +2198,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             pool.push_task([ptask, col_type, col_codec, cc_dst, pages_ptr,
                             xint64, xfloat64, xint32, xfloat32,
                             ivec_i32, ivec_i64, ivec_f32, ivec_f64,
-                            &any_error, &decoded_count, &error_mutex, &first_error,
+                            &any_error, &decoded_count, &pp_decompress_ns, &error_mutex, &first_error,
                             &batch_remaining, &batch_mutex, &batch_cv]() {
               // Signal this task complete. The decrement and the notify happen
               // under batch_mutex: the waiter checks batch_remaining while holding
@@ -2251,7 +2247,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   rugo::compression::DecompressIntoRaw(
                       ptask.compressed_data, ptask.compressed_size,
                       ptask.uncompressed_size, codec, cc_dst);
-                  RUGO_TEL_ACCUM(rugo_tel::decompress_ns, _pf_t0);
+                  pp_decompress_ns.fetch_add(rugo_tel::elapsed_ns(_pf_t0), std::memory_order_relaxed);
                   pages_ptr->add_cost(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now() - c0).count());
                   dp = cc_dst;
@@ -2267,7 +2263,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   rugo::compression::DecompressInto(
                       ptask.compressed_data, ptask.compressed_size,
                       ptask.uncompressed_size, codec, decomp_buf);
-                  RUGO_TEL_ACCUM(rugo_tel::decompress_ns, _pt_t0);
+                  pp_decompress_ns.fetch_add(rugo_tel::elapsed_ns(_pt_t0), std::memory_order_relaxed);
                   dp = decomp_buf.data();
                   ds = decomp_buf.size();
                 } catch (const std::exception& e) {
@@ -2364,7 +2360,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               return batch_remaining.load(std::memory_order_acquire) == 0;
             });
           }
-          RUGO_TEL_ACCUM(rugo_tel::page_parallel_ns, _pp_t0);
+          RUGO_TEL_ACCUM(result.stats.page_parallel_ns, _pp_t0);
+          result.stats.decompress_ns += pp_decompress_ns.load(std::memory_order_relaxed);
 
           // A failed page fails the column with that page's reason, as the
           // sequential walk would; the partial cache fill is dropped.
@@ -2577,7 +2574,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               data_ptr = pages.page(compressed_data, compressed_size,
                                     page_header.uncompressed_page_size, codec,
                                     page_decompressed_data, &data_size);
-              RUGO_TEL_ACCUM(rugo_tel::decompress_ns, _pg_t0); }
+              RUGO_TEL_ACCUM(result.stats.decompress_ns, _pg_t0); }
           } catch (const std::exception &e) {
             // Decompression failure: capture the specific reason and stop the
             // page loop. total_rows_all_pages falls short of total_needed, so
@@ -2701,7 +2698,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               data_ptr = pages.page(values_region, values_csize,
                                     static_cast<size_t>(values_usize), codec,
                                     page_decompressed_data, &data_size);
-              RUGO_TEL_ACCUM(rugo_tel::decompress_ns, _pg_t0); }
+              RUGO_TEL_ACCUM(result.stats.decompress_ns, _pg_t0); }
           } catch (const std::exception &e) {
             result.error_message = e.what();
             break;
@@ -3029,7 +3026,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           { RUGO_TEL_START(_rle_t0);
             int32_t decoded = DecodeRLEBitPackedIndicesToRuns(
                 data_ptr, data_size, present_count, bit_width, run_codes, run_counts);
-            RUGO_TEL_ACCUM(rugo_tel::rle_ns, _rle_t0);
+            RUGO_TEL_ACCUM(result.stats.rle_ns, _rle_t0);
             if (decoded != present_count) return; }
 
           if (int64_dict_mode) {
@@ -3157,7 +3154,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 data_ptr, data_size, present_count, bit_width,
                 result.dict_codes_array.data() + (size_t)total_emitted * code_width,
                 result.code_width, &max_code);
-            RUGO_TEL_ACCUM(rugo_tel::rle_ns, _rle_t0);
+            RUGO_TEL_ACCUM(result.stats.rle_ns, _rle_t0);
             if (decoded != present_count) {
               result.error_message = "column '" + target_col->name +
                   "': dictionary code stream of the page at row " +
@@ -3181,7 +3178,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                         data_ptr, data_size, present_count, bit_width, page_vsel, indices)
                   : DecodeRLEBitPackedIndicesNoPrefix(
                         data_ptr, data_size, present_count, bit_width, indices);
-              RUGO_TEL_ACCUM(rugo_tel::rle_ns, _rle_t0);
+              RUGO_TEL_ACCUM(result.stats.rle_ns, _rle_t0);
               if (decoded != present_count) { return; } }
 
             // Compacted dictionary: the page's codes are in dictionary order;
@@ -3480,7 +3477,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           }
         }  // end dense path
 
-        RUGO_TEL_ACCUM(rugo_tel::val_expand_ns, _vx_t0);
+        RUGO_TEL_ACCUM(result.stats.val_expand_ns, _vx_t0);
 
       } else {
         // PLAIN or DELTA encoding
@@ -3530,10 +3527,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             result.string_dict_offsets.clear();
             result.string_dict_lens.clear();
             byte_array_dict_mode = false;
-            // Route C out of dict mode. Note this path does NOT go through
-            // drop_dictionary_to_dense() — it materialises RLE runs directly —
-            // so a counter placed only on that lambda would miss it entirely.
-            rugo_tel::ba_drop_rle_dense.fetch_add(1, std::memory_order_relaxed);
           } else if ((int32_dict_mode || int64_dict_mode) &&
                      !result.rle_int64_values.empty()) {
             const size_t n_runs = result.rle_run_lengths.size();
@@ -3957,13 +3950,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                                 !target_col->writer_is_rugo &&
                                 page_encoding != 7 &&
                                 !stub_strings;
-          // Route B of three out of dict mode (A = cap overflow below,
-          // C = RLE skip-dense materialisation upstream). Counted before the
-          // call, because drop_dictionary_to_dense clears the flag it tests.
-          if (byte_array_dict_mode && !rederive) {
-            rugo_tel::ba_drop_no_rederive.fetch_add(1, std::memory_order_relaxed);
-            drop_dictionary_to_dense();
-          }
+          if (byte_array_dict_mode && !rederive) drop_dictionary_to_dense();
 
           if (page_encoding == 7) {
             std::vector<std::string> page_strs;
@@ -4005,11 +3992,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               // that stayed flat (0.041s both arms), so there was no arm offset —
               // the effect is simply too small to justify the knob.
             }
-            // Diagnostic: interned values are counted in a LOCAL, flushed once
-            // after the loop. A relaxed fetch_add per row would be ~100M atomic
-            // RMWs on a ClickBench string scan — enough to move the very number
-            // the counter exists to explain.
-            long long _interned_here = 0;
             // Zero-copy PLAIN page: a dense, unselected page is appended to
             // string_arena WHOLE in one copy, and each value is recorded by
             // offset + length into it — no per-value copy. The consumer's slot
@@ -4083,7 +4065,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                     result.string_dict_offsets,
                     result.string_dict_lens);
                 result.dict_indices.push_back(code);
-                ++_interned_here;
                 // Probe: once kRederiveProbe PLAIN values are in, a chunk whose new
                 // entries exceed 90% of them is near-unique — the dictionary would be
                 // as large as the data, so stop now rather than at dict_cap. Measured
@@ -4092,7 +4073,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 static const size_t kRederiveProbe = 16384;
                 if (++rederive_seen == kRederiveProbe &&
                     (result.string_dict_lens.size() - rederive_seed) * 10 > kRederiveProbe * 9) {
-                  rugo_tel::ba_drop_probe.fetch_add(1, std::memory_order_relaxed);
                   drop_dictionary_to_dense();
                   interning = false;
                 } else
@@ -4100,19 +4080,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   // Outgrew our own gate: this column is genuinely high-cardinality.
                   // Abandon the re-derivation, flush what was interned (including
                   // this value) to dense, and finish the page dense.
-                  //
-                  // Diagnostic (route A): record entries-at-drop against the cap
-                  // and the chunk's value count. Every value interned before this
-                  // point is work that produced nothing — these three numbers are
-                  // what say whether the cap is mis-set or the column is simply
-                  // unsuited to re-derivation.
-                  rugo_tel::ba_drop_cap.fetch_add(1, std::memory_order_relaxed);
-                  rugo_tel::ba_drop_cap_entries.fetch_add(
-                      (long long)result.string_dict_lens.size(), std::memory_order_relaxed);
-                  rugo_tel::ba_drop_cap_limit.fetch_add(
-                      (long long)dict_cap, std::memory_order_relaxed);
-                  rugo_tel::ba_drop_cap_values.fetch_add(
-                      (long long)target_col->num_values, std::memory_order_relaxed);
                   drop_dictionary_to_dense();
                   interning = false;
                 }
@@ -4121,8 +4088,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               }
               data_ptr += length;
             }
-            if (_interned_here)
-              rugo_tel::ba_intern_values.fetch_add(_interned_here, std::memory_order_relaxed);
           }
         } else if (result.type == "boolean") {
           if (page_encoding == 3) {
@@ -4216,14 +4181,14 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       cursor = compressed_data + compressed_size;
     }  // end page loop
     if (search_on) {
-      rugo_tel::ps_pages.fetch_add(_ps_pages, std::memory_order_relaxed);
-      rugo_tel::ps_pages_discarded.fetch_add(_ps_discarded, std::memory_order_relaxed);
-      rugo_tel::ps_pages_fallthrough.fetch_add(_ps_fallthrough, std::memory_order_relaxed);
-      rugo_tel::ps_rows_in.fetch_add(_ps_rows_in, std::memory_order_relaxed);
-      rugo_tel::ps_rows_out.fetch_add(_ps_rows_out, std::memory_order_relaxed);
-      rugo_tel::ps_runs_filled.fetch_add(_ps_runs, std::memory_order_relaxed);
-      rugo_tel::ps_codes_unpacked.fetch_add(_ps_unpacked, std::memory_order_relaxed);
-      rugo_tel::ps_pages_whole.fetch_add(_ps_whole, std::memory_order_relaxed);
+      result.stats.ps_pages += _ps_pages;
+      result.stats.ps_pages_discarded += _ps_discarded;
+      result.stats.ps_pages_fallthrough += _ps_fallthrough;
+      result.stats.ps_rows_in += _ps_rows_in;
+      result.stats.ps_rows_out += _ps_rows_out;
+      result.stats.ps_runs_filled += _ps_runs;
+      result.stats.ps_codes_unpacked += _ps_unpacked;
+      result.stats.ps_pages_whole += _ps_whole;
       // No page dropped a row: the column holds every row the caller asked for,
       // exactly as without the search — report it as not applied so the caller
       // decodes the other columns under its own mask and counts nothing here.
@@ -4346,7 +4311,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       total_collected = out_rows;
     }
     // ── End post-loop row-mask filter ──────────────────────────────────────
-    RUGO_TEL_ACCUM(rugo_tel::mask_filter_ns, _mf_t0);
+    RUGO_TEL_ACCUM(result.stats.mask_filter_ns, _mf_t0);
 
     result.num_rows = total_collected;
 
@@ -4394,7 +4359,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       // Use SIMD-accelerated bitmap building (AVX2: 8 rows/iteration, scalar fallback)
       parquet_simd::build_validity_bitmap(all_def_levels.data(), total_rows, max_def, result.valid_bits);
     }
-    RUGO_TEL_ACCUM(rugo_tel::validity_bmp_ns, _vb_t0); }
+    RUGO_TEL_ACCUM(result.stats.validity_bmp_ns, _vb_t0); }
 
     result.def_levels = std::move(all_def_levels);
 
@@ -4417,32 +4382,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       if (result.success) pages.commit(file_size);
     }
 
-    if (dict_size > 0 && result.pages_decoded == 0 && !result.dict_all_filtered)
-      rugo_tel::dict_pages_parsed_unused.fetch_add(1, std::memory_order_relaxed);
-
-    // Diagnostic: the shape this chunk actually emits, for byte_array only.
-    // The predicate is copied verbatim from io_pipeline.hpp's direct_kind_for
-    // DK_VARCHAR_DICT test — deliberately, so the counter reports what the
-    // CONSUMER will conclude rather than what the decoder believes it built.
-    // If the two ever drift, that drift is itself the bug, and a counter with
-    // its own private definition of "dict" would hide it.
-    if (result.type == "byte_array") {
-      if (result.payloads_stubbed) rugo_tel::ba_stub_chunks.fetch_add(1, std::memory_order_relaxed);
-      const bool emits_dict = !result.string_dict_lens.empty() &&
-                              result.rle_str_lens.empty() &&
-                              (!result.dict_indices.empty() ||
-                               !result.dict_codes_array.empty());
-      const long long rows = (long long)total_rows_all_pages;
-      if (emits_dict) {
-        rugo_tel::ba_emit_dict.fetch_add(1, std::memory_order_relaxed);
-        rugo_tel::ba_emit_dict_entries.fetch_add(
-            (long long)result.string_dict_lens.size(), std::memory_order_relaxed);
-        rugo_tel::ba_emit_dict_rows.fetch_add(rows, std::memory_order_relaxed);
-      } else {
-        rugo_tel::ba_emit_dense.fetch_add(1, std::memory_order_relaxed);
-        rugo_tel::ba_emit_dense_rows.fetch_add(rows, std::memory_order_relaxed);
-      }
-    }
+    if (result.type == "byte_array" && result.payloads_stubbed) result.stats.ba_stub_chunks = 1;
 
   } catch (const std::exception &e) {
     result.success = false;

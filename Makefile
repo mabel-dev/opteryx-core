@@ -1468,17 +1468,13 @@ fuzz: check-python dev-install ## Run the fuzzing suite (TEST_ITERATIONS=N for a
 	@TEST_ITERATIONS=$${TEST_ITERATIONS:-1000} $(PYTHON) -m pytest tests/fuzzing/ --color=yes
 	$(call print_green,"Fuzzing complete!")
 
-# A variable, not inline: its comma would split the $(if) arguments in fuzz-native.
-FUZZ_SAN := -fsanitize=address,undefined -fno-omit-frame-pointer
-
 # The file parsers are fuzzed separately from the SQL surface: different inputs
 # (bytes we did not write), different oracle (ASan/UBSan rather than a result
 # comparison), and a different toolchain (clang, no Python). See
 # tests/fuzzing/native/README.md.
 fuzz-native: ## Replay the native parser corpus under ASan/UBSan
 	$(call print_blue,"Replaying native parser corpus...")
-	@$(MAKE) -C tests/fuzzing/native replay $(if $(NATIVE_COV_FLAGS),BUILD=$(NATIVE_TEST_DIR)/fuzz ROOT=$(CURDIR) \
-	  SAN='$(FUZZ_SAN) $(NATIVE_COV_FLAGS)')
+	@$(MAKE) -C tests/fuzzing/native replay
 	$(call print_green,"Native corpus clean!")
 
 fuzz-native-run: ## Search for new parser crashes (FUZZ_SECONDS=N per target)
@@ -1629,7 +1625,7 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 
 # Native (C/C++) line + branch coverage, clang source-based, of every suite in
 # NATIVE_COV_SUITES: the Python suites drive the instrumented extensions, and the standalone
-# C++ binaries (nt, skene's native suite under st, the fuzz corpus replay) are built
+# C++ binaries (nt, skene's native suite under st) are built
 # instrumented into $(NATIVE_COV_DIR)/bin and counted alongside them. Test and bench
 # sources themselves are left out of the report: they are not the code under test.
 # Each suite writes its own profiles, so every file is also reported per suite.
@@ -1648,7 +1644,7 @@ slt-coverage: ## Run the full sqllogictest suite under Python coverage (planning
 # extension that never calls it is loaded first.
 # Output lives in .native-coverage/ because `make compile` wipes build/ and htmlcov/.
 NATIVE_COV_DIR := .native-coverage
-NATIVE_COV_SUITES := q slt dt rt st nt fuzz-native ct
+NATIVE_COV_SUITES := q slt dt rt st nt ct
 # Extensions that must come out of the instrumented compile instrumented; a build racing it
 # can swap them before the checksum is taken.
 NATIVE_COV_REQUIRED := draken/draken_native rugo/rugo_native skene/skene_native \

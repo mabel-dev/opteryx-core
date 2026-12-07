@@ -22,8 +22,6 @@ sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
 import opteryx
 from opteryx.managers.execution import compiler as _compiler
-from opteryx.operators._operators import get_groupby_telemetry
-from opteryx.operators._operators import reset_groupby_telemetry
 
 # Enough groups that every one of the 64 hash partitions holds far more than k.
 SERIES = "generate_series(1, 1000003) AS g"
@@ -33,16 +31,22 @@ SERIES = "generate_series(1, 1000003) AS g"
 BIG_SERIES = "generate_series(1, 6000011) AS g"
 
 
-def _rows(sql):
+def _rows_and_groupby(sql):
+    """Rows of `sql`, and its GROUP BY / DISTINCT operators' counters (groupby_diagnostics)."""
     session = opteryx.session()
     try:
         rows = []
         for morsel in session.execute_to_morsels(sql):
             columns = [morsel.column(name).to_pylist() for name in morsel.column_names]
             rows.extend(zip(*columns))
-        return rows
+        # Absent when the plan ran no GROUP BY / DISTINCT operator.
+        return rows, session.telemetry.get("groupby_diagnostics", [])
     finally:
         session.close()
+
+
+def _rows(sql):
+    return _rows_and_groupby(sql)[0]
 
 
 def _run(sql, armed, counter="topk_pruned"):
@@ -52,9 +56,8 @@ def _run(sql, armed, counter="topk_pruned"):
     if not armed:
         _compiler._Compiler._arm_groupby_topk = lambda self, *args, **kwargs: None
     try:
-        reset_groupby_telemetry()
-        rows = _rows(sql)
-        return rows, get_groupby_telemetry()[counter]
+        rows, groupbys = _rows_and_groupby(sql)
+        return rows, sum(g[counter] for g in groupbys)
     finally:
         _compiler._Compiler._arm_groupby_topk = original
 

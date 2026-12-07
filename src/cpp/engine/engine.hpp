@@ -518,6 +518,7 @@ public:
     // Plan-time registry of GroupBySinks by pipeline, for set_groupby_topk — the sink
     // is owned by pipelines[p]; this is a non-owning, compile-time-only lookup.
     std::unordered_map<size_t, GroupBySink*> groupby_sinks_;
+    std::unordered_map<size_t, DistinctSink*> distinct_sinks_;   // for collect_groupby_stats
     void set_sink_(size_t p, std::unique_ptr<Sink> s) {
         s->stats.identity = current_identity_;
         s->stats.display_name = current_display_name_;
@@ -658,6 +659,26 @@ public:
         set_source_(p, std::make_unique<GroupJoinSource>(
             groupjoin_states.at(gj).get(), per_key, multiply_d,
             static_cast<GJUnmatched>(unmatched)));
+    }
+    // This query's spill counters (spill_store.hpp); all zero when nothing spilled.
+    SpillStats collect_spill_stats() const { return spill_env.tel.snapshot(); }
+    // One row per GROUP BY / DISTINCT operator, in pipeline order (groupby_tel.hpp).
+    struct GroupByReading {
+        size_t pipeline;
+        bool distinct;
+        groupby_tel::GroupByStats stats;
+    };
+    std::vector<GroupByReading> collect_groupby_stats() const {
+        std::vector<GroupByReading> out;
+        // A registry entry counts only while it is still the pipeline's sink (see arm_topk).
+        for (size_t p = 0; p < pipelines.size(); ++p) {
+            const Sink* live = pipelines[p]->sink.get();
+            if (auto g = groupby_sinks_.find(p); g != groupby_sinks_.end() && g->second == live)
+                out.push_back(GroupByReading{p, false, g->second->gb_stats.snapshot()});
+            if (auto d = distinct_sinks_.find(p); d != distinct_sinks_.end() && d->second == live)
+                out.push_back(GroupByReading{p, true, d->second->gb_stats.snapshot()});
+        }
+        return out;
     }
     struct GroupJoinReading {
         uint64_t streamed_rows, matched_rows, emitted_rows, workers, build_rows;
@@ -1809,9 +1830,10 @@ public:
     }
     void set_distinct_sink(size_t p, std::vector<size_t> on_idx, size_t buf,
                            int64_t ndv_estimate) {
-        set_sink_(p,
-            std::make_unique<DistinctSink>(std::move(on_idx), sink_buffer_(buf),
-                                           ndv_estimate));
+        auto sink = std::make_unique<DistinctSink>(std::move(on_idx), sink_buffer_(buf),
+                                                   ndv_estimate);
+        distinct_sinks_[p] = sink.get();
+        set_sink_(p, std::move(sink));
     }
     void set_buffer_append_sink(size_t p, size_t buf) {
         set_sink_(p, std::make_unique<BufferAppendSink>(sink_buffer_(buf)));

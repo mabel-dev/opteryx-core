@@ -1,6 +1,7 @@
 #pragma once
 #include "compression.hpp"
 #include "metadata.hpp"
+#include "telemetry.hpp"  // rugo_tel::DecodeStats
 #include "core/append_buffer.h"  // draken::AppendBuffer — every decoded buffer
 #include <cstdint>
 #include <string>
@@ -169,6 +170,8 @@ struct DecodedColumnMeta {
   // direct string builders, which take lengths from string_lens; anything that
   // reads `len` bytes at string_offsets[i] (the IPC serializer) would overread.
   bool payloads_stubbed = false;
+  // This decode's counters (telemetry.hpp); the caller adds them into its scan's total.
+  rugo_tel::DecodeStats stats;
 };
 
 // Structure to hold decoded column data.
@@ -358,7 +361,7 @@ static_assert(sizeof(DecodedColumn) ==
 // new scalar's DEFAULT gets covered by the test (rle_last_code == -1 is the
 // reason that matters). LP64 layout, both targets.
 // wasm32 (4-byte pointers) is exempt: the tripwire is pinned on the LP64 targets.
-static_assert(sizeof(void*) != 8 || sizeof(DecodedColumnMeta) == 104,
+static_assert(sizeof(void*) != 8 || sizeof(DecodedColumnMeta) == 104 + sizeof(rugo_tel::DecodeStats),
               "DecodedColumnMeta gained or lost a scalar: assert its default in "
               "decoded_column_reset_test.cpp.");
 

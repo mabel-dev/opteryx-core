@@ -51,8 +51,10 @@ def _run_in_subprocess(body: str, spill_root: str) -> str:
         os.environ["KVSTORE_LOCATION"] = {spill_root!r}
         sys.path.insert(1, {REPO!r})
         import opteryx
-        from opteryx.operators._operators import get_spill_telemetry
-        from opteryx.operators._operators import reset_spill_telemetry
+
+        def spill_of(session):
+            # The query's spill counters; absent from its telemetry when nothing spilled.
+            return session.telemetry.get("spill", {{"units_written": 0, "bytes_read": 0, "sweep_removed": 0}})
         """
     ) + textwrap.dedent(body)
     result = subprocess.run(
@@ -68,7 +70,6 @@ def test_spilled_sort_answers_are_identical():
     with tempfile.TemporaryDirectory() as root:
         out = _run_in_subprocess(
             f"""
-            reset_spill_telemetry()
             session = opteryx.session()
             n = {SPILL_ROWS}
             rows = 0
@@ -82,7 +83,7 @@ def test_spilled_sort_answers_are_identical():
                         sorted_ok = False
                     prev = v
                 rows += m.num_rows
-            tel = get_spill_telemetry()
+            tel = spill_of(session)
             print("rows", rows)
             print("sorted", sorted_ok)
             print("last", prev)
@@ -114,13 +115,12 @@ def test_small_query_never_touches_disk():
     with tempfile.TemporaryDirectory() as root:
         out = _run_in_subprocess(
             """
-            reset_spill_telemetry()
             session = opteryx.session()
             sql = ("WITH t AS (SELECT s FROM generate_series(1, 8) AS s) "
                    "SELECT (SELECT COUNT(*) FROM t) AS a, (SELECT SUM(s) FROM t) AS b")
             for m in session.execute_to_morsels(sql):
                 print("row", m[0][0], m[0][1])
-            tel = get_spill_telemetry()
+            tel = spill_of(session)
             print("units", tel["units_written"])
             print("root_entries", len(os.listdir(os.environ["KVSTORE_LOCATION"])))
             """,
@@ -143,7 +143,6 @@ def test_startup_sweep_collects_dead_owners():
             f.write(b"orphan")
         out = _run_in_subprocess(
             f"""
-            reset_spill_telemetry()
             live = os.path.join(os.environ["KVSTORE_LOCATION"], "q" + str(os.getpid()) + "-99")
             os.makedirs(live)
             session = opteryx.session()
@@ -152,7 +151,7 @@ def test_startup_sweep_collects_dead_owners():
             sql = f"SELECT s FROM generate_series(1, {{n}}) AS s ORDER BY s"
             for m in session.execute_to_morsels(sql):
                 rows += m.num_rows
-            tel = get_spill_telemetry()
+            tel = spill_of(session)
             print("rows", rows)
             print("swept", tel["sweep_removed"])
             print("dead_gone", not os.path.exists({dead!r}))
@@ -193,13 +192,15 @@ def test_external_sort_runs_match_the_in_memory_sort():
             from opteryx import config
 
             def digest(sql):
+                # (rows, digest), and the units the query spilled.
                 h = hashlib.sha256()
                 rows = 0
-                for m in opteryx.session().execute_to_morsels(sql):
+                session = opteryx.session()
+                for m in session.execute_to_morsels(sql):
                     for i in range(m.num_rows):
                         h.update(repr(m[i]).encode())
                     rows += m.num_rows
-                return rows, h.hexdigest()
+                return (rows, h.hexdigest()), spill_of(session)["units_written"]
 
             queries = [
                 "SELECT s, k FROM {_RUN_SOURCE} ORDER BY k DESC, s",
@@ -207,18 +208,22 @@ def test_external_sort_runs_match_the_in_memory_sort():
             ]
             for i, sql in enumerate(queries):
                 config.SORT_RUN_BYTES = 1 << 40
-                reset_spill_telemetry()
-                expected = digest(sql)
-                print("ref_units", i, get_spill_telemetry()["units_written"])
+                expected, ref_units = digest(sql)
+                print("ref_units", i, ref_units)
                 config.SORT_RUN_BYTES = 4 * 1024 * 1024
-                reset_spill_telemetry()
-                got = digest(sql)
-                print("units", i, get_spill_telemetry()["units_written"])
+                got, units = digest(sql)
+                print("units", i, units)
                 print("same", i, got == expected, got[0])
             """,
             root,
         )
-        lines = [line.split(" ") for line in out.strip().splitlines()]
+        # Skip anything else on stdout (e.g. the `.env` loader line under OPTERYX_DEBUG).
+        lines = [
+            line.split(" ")
+            for line in out.strip().splitlines()
+            if line.split(" ", 1)[0] in ("ref_units", "units", "same")
+        ]
+        assert len(lines) == 6, out
         for kind, i, *rest in lines:
             if kind == "ref_units":
                 assert rest == ["0"], out
@@ -274,25 +279,24 @@ def test_spilled_group_by_matches_the_in_memory_group_by():
             from opteryx import config
 
             def groups(sql):
+                # Sorted rows, and the units the query spilled.
                 rows = []
-                for m in opteryx.session().execute_to_morsels(sql):
+                session = opteryx.session()
+                for m in session.execute_to_morsels(sql):
                     rows.extend(repr(m[i]) for i in range(m.num_rows))
-                return sorted(rows)
+                return sorted(rows), spill_of(session)["units_written"]
 
             sql = {_GROUP_SQL!r}
             config.GROUPBY_SPILL_BYTES = 1 << 40
-            reset_spill_telemetry()
-            expected = groups(sql)
-            print("ref_units", get_spill_telemetry()["units_written"])
+            expected, ref_units = groups(sql)
+            print("ref_units", ref_units)
             config.GROUPBY_SPILL_BYTES = 1024 * 1024
-            reset_spill_telemetry()
-            got = groups(sql)
-            print("units", get_spill_telemetry()["units_written"])
+            got, units = groups(sql)
+            print("units", units)
             print("same", got == expected, len(got))
-            reset_spill_telemetry()
-            distinct = groups("SELECT g, COUNT(DISTINCT k) FROM (SELECT k, s % 700000 AS g FROM "
-                              + {_RUN_SOURCE!r} + ") AS u GROUP BY g")
-            print("unspillable", get_spill_telemetry()["units_written"], len(distinct))
+            distinct, distinct_units = groups("SELECT g, COUNT(DISTINCT k) FROM (SELECT k, s % 700000 AS g FROM "
+                                              + {_RUN_SOURCE!r} + ") AS u GROUP BY g")
+            print("unspillable", distinct_units, len(distinct))
             """,
             root,
         )
@@ -330,17 +334,14 @@ def test_group_by_past_budget_without_spill_fails_loud():
 def test_unconfigured_is_the_pre_spill_engine():
     """No KVSTORE_LOCATION: the same >512MB sort runs entirely resident."""
     import opteryx
-    from opteryx.operators._operators import get_spill_telemetry
-    from opteryx.operators._operators import reset_spill_telemetry
 
-    reset_spill_telemetry()
     session = opteryx.session()
     rows = 0
     sql = f"SELECT s FROM generate_series(1, {SPILL_ROWS}) AS s ORDER BY s"
     for m in session.execute_to_morsels(sql):
         rows += m.num_rows
     assert rows == SPILL_ROWS
-    assert get_spill_telemetry()["units_written"] == 0
+    assert "spill" not in session.telemetry, session.telemetry["spill"]
 
 
 if __name__ == "__main__":

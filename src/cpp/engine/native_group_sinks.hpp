@@ -4351,12 +4351,13 @@ struct GBPartition : GBPartData {
 
     // Group-id find-or-insert for the keying loop. next_id must be
     // static_cast<int64_t>(hashes.size()). Returns true iff the group is new.
-    inline bool find_or_insert_group(uint64_t h, int64_t next_id, int64_t& gid) {
+    inline bool find_or_insert_group(uint64_t h, int64_t next_id, int64_t& gid,
+                                     groupby_tel::GroupByStatsTotal& st) {
         if (use_parvi) {
             const auto r = small.find_or_insert_id(h, next_id, gid);
             if (r != opteryx::parvi::ParviInsert::kFull)
                 return r == opteryx::parvi::ParviInsert::kInserted;
-            groupby_tel::parvi_promotes.fetch_add(1, std::memory_order_relaxed);
+            st.parvi_promotes.fetch_add(1, std::memory_order_relaxed);
             promote_small();  // estimate was wrong for this partition — fall through
             // parvi drained into `index`, so the mid tier must be retired too:
             // leaving it armed would let it mint a SECOND group id for a key that
@@ -4367,7 +4368,7 @@ struct GBPartition : GBPartData {
             const auto r = mid.find_or_insert_id(h, next_id, gid);
             if (r != opteryx::medius::MediusInsert::kFull)
                 return r == opteryx::medius::MediusInsert::kInserted;
-            groupby_tel::mid_promotes.fetch_add(1, std::memory_order_relaxed);
+            st.mid_promotes.fetch_add(1, std::memory_order_relaxed);
             promote_mid();  // outgrew the bounded tier — fall through to carchar
         }
         return index.find_or_insert_id(h, next_id, gid);
@@ -4808,6 +4809,8 @@ struct GroupByGlobal : GlobalSinkState {
 };
 
 struct GroupBySink : Sink {
+    // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
+    mutable groupby_tel::GroupByStatsTotal gb_stats;
     std::vector<size_t> key_idx;   // EVERY grouping key — all of them are hashed
     // The EMIT subset of key_idx, in output order. A grouping key's purpose is spent
     // the moment it has been hashed: group identity here is the 64-bit key hash
@@ -4954,14 +4957,14 @@ struct GroupBySink : Sink {
         }
         if (low_card) {
             for (auto& P : l->parts) P.use_parvi = true;
-            groupby_tel::parvi_sinks.fetch_add(1, std::memory_order_relaxed);
+            gb_stats.parvi_sinks.fetch_add(1, std::memory_order_relaxed);
         }
-        groupby_tel::planner_ndv.store(planner_ndv, std::memory_order_relaxed);
+        gb_stats.planner_ndv.store(planner_ndv, std::memory_order_relaxed);
         if (planner_ndv > kGBMidSkipNDV) {
             // Far above medius' 8k-per-worker reach: never arm it (see kGBMidSkipNDV).
             l->mid_disabled = true;
             for (auto& P : l->parts) P.use_mid = false;
-            groupby_tel::mid_skipped.fetch_add(1, std::memory_order_relaxed);
+            gb_stats.mid_skipped.fetch_add(1, std::memory_order_relaxed);
         }
         if (planner_ndv >= 0 && da_rows > 0
                 && static_cast<double>(planner_ndv)
@@ -4971,7 +4974,7 @@ struct GroupBySink : Sink {
             // learn it. The window sketch can still bring the worker back.
             l->raw = true;
             for (auto& P : l->parts) { P.use_parvi = false; P.use_mid = false; }
-            groupby_tel::raw_from_plan.fetch_add(1, std::memory_order_relaxed);
+            gb_stats.raw_from_plan.fetch_add(1, std::memory_order_relaxed);
         }
         return l;
     }
@@ -5171,7 +5174,7 @@ struct GroupBySink : Sink {
                 });
                 if (!fits) {
                     l.da_mode = -1;
-                    groupby_tel::da_rejects.fetch_add(1, std::memory_order_relaxed);
+                    gb_stats.da_rejects.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
             }
@@ -5182,7 +5185,7 @@ struct GroupBySink : Sink {
             slots *= dom;
             if (slots > budget) {
                 l.da_mode = -1;
-                groupby_tel::da_rejects.fetch_add(1, std::memory_order_relaxed);
+                gb_stats.da_rejects.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             l.da_dom[k] = static_cast<uint64_t>(dom);
@@ -5194,7 +5197,7 @@ struct GroupBySink : Sink {
         for (size_t s = 0; s < specs.size(); ++s)
             gb_lanes_resize(l.da.lanes[s], l.kinds[s], l.da_slots);
         l.da_mode = 1;
-        (from_stats ? groupby_tel::da_layouts_stats : groupby_tel::da_layouts_prescan)
+        (from_stats ? gb_stats.da_layouts_stats : gb_stats.da_layouts_prescan)
             .fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -5218,7 +5221,7 @@ struct GroupBySink : Sink {
             });
             if (!ok) return false;
         }
-        GROUPBY_TEL_ACCUM(groupby_tel::hash_ns, _daA_t0);
+        GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _daA_t0);
         GROUPBY_TEL_START(_daC_t0);
         if (int64_t* grows = l.da.grows.run_ptr(0, l.da_slots)) {
             for (uint32_t i = 0; i < rows; ++i) grows[gid[i]] += 1;
@@ -5240,8 +5243,8 @@ struct GroupBySink : Sink {
                                     [L, gid](uint32_t i) { return GBRowLane{L, gid[i]}; }, err);
             if (!ok) return false;
         }
-        GROUPBY_TEL_ACCUM(groupby_tel::apply_ns, _daC_t0);
-        groupby_tel::da_morsels.fetch_add(1, std::memory_order_relaxed);
+        GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _daC_t0);
+        gb_stats.da_morsels.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -5287,7 +5290,7 @@ struct GroupBySink : Sink {
                 const size_t pi = gb_part(h);
                 GBPartition& P = l.parts[pi];
                 int64_t gid = static_cast<int64_t>(P.hashes.size());
-                const bool is_new = l.raw || P.find_or_insert_group(h, gid, gid);
+                const bool is_new = l.raw || P.find_or_insert_group(h, gid, gid, gb_stats);
                 if (is_new) {
                     P.hashes.push_back(h);
                     GB_R4_FEED(l, h);
@@ -5569,7 +5572,7 @@ struct GroupBySink : Sink {
             if (static_cast<double>(groups) >
                     kGBRawSwitchRatio * static_cast<double>(l.rows_since_flush)) {
                 l.raw = true;
-                groupby_tel::raw_switches.fetch_add(1, std::memory_order_relaxed);
+                gb_stats.raw_switches.fetch_add(1, std::memory_order_relaxed);
             }
         }
         flush_locals(g, l, err);
@@ -5941,7 +5944,7 @@ struct GroupBySink : Sink {
         }
         uint32_t rows = in->num_rows();
         size_t nspecs = specs.size();
-        groupby_tel::calls.fetch_add(1, std::memory_order_relaxed);
+        gb_stats.calls.fetch_add(1, std::memory_order_relaxed);
         l.rows_since_flush += rows;
         l.rows_total += rows;
         auto& g_ = static_cast<GroupByGlobal&>(gs);
@@ -5953,7 +5956,7 @@ struct GroupBySink : Sink {
         if (l.da_mode == 1) {
             if (da_sink(l, in, err)) return SinkResult::CONTINUE;
             if (err.code != 0) return SinkResult::CONTINUE;
-            groupby_tel::da_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            gb_stats.da_fallbacks.fetch_add(1, std::memory_order_relaxed);
             da_spill(g_, l, err);
             if (err.code != 0) return SinkResult::CONTINUE;
         }
@@ -6001,7 +6004,7 @@ struct GroupBySink : Sink {
             GROUPBY_TEL_START(_gbA_t0);
             if (!compute_row_hashes_shaped(in, key_idx, skh, err))
                 return SinkResult::CONTINUE;
-            GROUPBY_TEL_ACCUM(groupby_tel::hash_ns, _gbA_t0);
+            GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _gbA_t0);
             dict_path = skh.compressed() && skh.data_length <= kGBDictMaxDistinct &&
                         static_cast<uint64_t>(skh.data_length) * kGBDictMinRatio <=
                             static_cast<uint64_t>(rows);
@@ -6018,7 +6021,7 @@ struct GroupBySink : Sink {
             GROUPBY_TEL_START(_gbA_t0);
             if (!compute_row_hashes(in, key_idx, l.mk_hash, err))
                 return SinkResult::CONTINUE;
-            GROUPBY_TEL_ACCUM(groupby_tel::hash_ns, _gbA_t0);
+            GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _gbA_t0);
         }
 
         if (dict_path) {
@@ -6083,7 +6086,7 @@ struct GroupBySink : Sink {
                 // Raw mode: each distinct code of this morsel is its own new group —
                 // the morsel-level dedup the codes give survives, the table probe goes.
                 const bool is_new =
-                    l.raw || P.find_or_insert_group(h, gid, gid);
+                    l.raw || P.find_or_insert_group(h, gid, gid, gb_stats);
                 if (is_new) {
                     P.hashes.push_back(h);
                     GB_R4_FEED(l, h);
@@ -6106,7 +6109,7 @@ struct GroupBySink : Sink {
                 for (size_t s = 0; s < nspecs; ++s)
                     gb_lanes_resize(P.lanes[s], l.kinds[s], nn);
             }
-            GROUPBY_TEL_ACCUM(groupby_tel::probe_ns, _gbB_t0);
+            GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _gbB_t0);
 
             if (gb_rows_only) {
                 // Pass C, dict form: one add per used code from the histogram. No
@@ -6115,7 +6118,7 @@ struct GroupBySink : Sink {
                 for (uint32_t d = 0; d < D; ++d)
                     if (l.dict_cnt[d] != 0)
                         l.parts[l.dict_part[d]].grows[l.dict_gid[d]] += l.dict_cnt[d];
-                GROUPBY_TEL_ACCUM(groupby_tel::apply_ns, _gbC_t0);
+                GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _gbC_t0);
                 l.entries_total = 0;
                 for (size_t p = 0; p < kGBParts; ++p) l.entries_total += l.parts[p].size();
                 maybe_flush(static_cast<GroupByGlobal&>(gs), l, err);
@@ -6162,8 +6165,8 @@ struct GroupBySink : Sink {
                               }, err);
                     if (!ok) return SinkResult::CONTINUE;
                 }
-                GROUPBY_TEL_ACCUM(groupby_tel::apply_ns, _gbC_t0);
-                groupby_tel::dict_codepass.fetch_add(1, std::memory_order_relaxed);
+                GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _gbC_t0);
+                gb_stats.dict_codepass.fetch_add(1, std::memory_order_relaxed);
                 l.entries_total = 0;
                 for (size_t p = 0; p < kGBParts; ++p) l.entries_total += l.parts[p].size();
                 maybe_flush(static_cast<GroupByGlobal&>(gs), l, err);
@@ -6274,7 +6277,7 @@ struct GroupBySink : Sink {
             GBPartition& P = l.parts[gb_part(h)];
             int64_t gid;
             bool is_new = P.find_or_insert_group(
-                h, static_cast<int64_t>(P.hashes.size()), gid);
+                h, static_cast<int64_t>(P.hashes.size()), gid, gb_stats);
             if (is_new) {
                 P.hashes.push_back(h);
                 GB_R4_FEED(l, h);
@@ -6310,7 +6313,7 @@ struct GroupBySink : Sink {
                 gb_lanes_resize(P.lanes[s], l.kinds[s], n);
         }
         }  // !dict_path — the dict path probed per DISTINCT and grew lanes already
-        GROUPBY_TEL_ACCUM(groupby_tel::probe_ns, _gbB_t0);
+        GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _gbB_t0);
 
         // Pass C: columnar updates — kind dispatched ONCE per spec, tight row loops.
         GROUPBY_TEL_START(_gbC_t0);
@@ -6457,7 +6460,7 @@ struct GroupBySink : Sink {
             // same DRAM-probe wall the group tables had.
             for (const GBCountDistinct& d : P.cd) l.entries_total += d.size();
         }
-        GROUPBY_TEL_ACCUM(groupby_tel::apply_ns, _gbC_t0);
+        GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _gbC_t0);
         maybe_flush(static_cast<GroupByGlobal&>(gs), l, err);
         return SinkResult::CONTINUE;
     }
@@ -7160,8 +7163,8 @@ struct GroupBySink : Sink {
             return;
         }
 
-        groupby_tel::merge_bucketed.fetch_add(1, std::memory_order_relaxed);
-        groupby_tel::merge_buckets.fetch_add(static_cast<long long>(nb), std::memory_order_relaxed);
+        gb_stats.merge_bucketed.fetch_add(1, std::memory_order_relaxed);
+        gb_stats.merge_buckets.fetch_add(static_cast<long long>(nb), std::memory_order_relaxed);
         // Each bucket's exact size, so its columns are sized once (one segment each,
         // doubling geometry) instead of growing segment by segment under the scatter.
         std::vector<size_t> fill(nb, 0);
@@ -7377,7 +7380,7 @@ struct GroupBySink : Sink {
             for (GBLanes& L : merged.lanes) gb_lanes_swap(L, i, w);
             if (!merged.grows.empty()) std::swap(merged.grows[i], merged.grows[w]);
         }
-        groupby_tel::topk_pruned.fetch_add(1, std::memory_order_relaxed);
+        gb_stats.topk_pruned.fetch_add(1, std::memory_order_relaxed);
         return n;
     }
 
@@ -7662,7 +7665,7 @@ struct GroupBySink : Sink {
         l.tl_rows = 0;
         l.tl_arena.clear();
         l.tl_arena.resize(l.parts[0].keycols.size());
-        groupby_tel::ticket_sinks.fetch_add(1, std::memory_order_relaxed);
+        gb_stats.ticket_sinks.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Decision at a worker's first morsel: the planner's estimate decides, once per
@@ -7768,7 +7771,7 @@ struct GroupBySink : Sink {
             if (l.has_rows) l.tl.grows.resize(maxt);
             for (size_t s2 = 0; s2 < specs.size(); ++s2) gb_lanes_resize(l.tl.lanes[s2], l.kinds[s2], maxt);
         }
-        GROUPBY_TEL_ACCUM(groupby_tel::probe_ns, _tkB_t0);
+        GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _tkB_t0);
         GROUPBY_TEL_START(_tkC_t0);
         if (l.has_rows) {
             if (int64_t* gp = l.tl.grows.run_ptr(0, l.tl_rows)) {
@@ -7792,7 +7795,7 @@ struct GroupBySink : Sink {
                                     [L, te](uint32_t i) { return GBRowLane{L, te[i]}; }, err);
             if (!ok) return false;
         }
-        GROUPBY_TEL_ACCUM(groupby_tel::apply_ns, _tkC_t0);
+        GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _tkC_t0);
         return true;
     }
 
@@ -8004,7 +8007,7 @@ struct GroupBySink : Sink {
         fork_join(width, worker);
         for (unsigned t = 0; t < width; ++t)
             if (errs[t].code != 0) { err = errs[t]; return; }
-        groupby_tel::est_groups.store(static_cast<long long>(g.kmv.estimate()), std::memory_order_relaxed);
+        gb_stats.est_groups.store(static_cast<long long>(g.kmv.estimate()), std::memory_order_relaxed);
     }
 
     // COUNT(DISTINCT) PAIR REPARTITION (2026-10-02). Sink-side, a (group, value)
@@ -8210,7 +8213,7 @@ struct GroupBySink : Sink {
             }
             // Mixed: some worker (or morsel) went partitioned — fold the ticket groups
             // into the partitions and let the merge below settle them.
-            groupby_tel::ticket_spills.fetch_add(1, std::memory_order_relaxed);
+            gb_stats.ticket_spills.fetch_add(1, std::memory_order_relaxed);
             if (!ticket_collect(g, err)) return;
         }
         // Adaptive parallelism: thread spawn/join costs ~ms — pure overhead for
@@ -8263,7 +8266,7 @@ struct GroupBySink : Sink {
             if (v > 0) nt = static_cast<unsigned>(v);
         }
         cd_repartition(g, nt);
-        groupby_tel::est_groups.store(static_cast<long long>(g.kmv.estimate()),
+        gb_stats.est_groups.store(static_cast<long long>(g.kmv.estimate()),
                                       std::memory_order_relaxed);
         if (nt > nonempty_parts) nt = static_cast<unsigned>(nonempty_parts);
         if (total_entries < 65536) nt = 1;   // small agg: inline, no threads
@@ -8364,6 +8367,8 @@ struct DistinctGlobal : GlobalSinkState {
 };
 
 struct DistinctSink : Sink {
+    // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
+    mutable groupby_tel::GroupByStatsTotal gb_stats;
     std::vector<size_t> on_idx;   // dedup key columns; empty = all columns
     MorselBuffer* out;
     size_t chunk_rows;
@@ -8381,7 +8386,7 @@ struct DistinctSink : Sink {
         auto l = std::make_unique<DistinctLocal>();
         if (low_card) {
             l->use_parvi = true;
-            groupby_tel::distinct_parvi_sinks.fetch_add(1, std::memory_order_relaxed);
+            gb_stats.distinct_parvi_sinks.fetch_add(1, std::memory_order_relaxed);
         }
         return l;
     }
@@ -8434,7 +8439,7 @@ struct DistinctSink : Sink {
                 // full range on it. Rows the parvi pass already marked new are in
                 // the drained set (no longer new), so the rescan appends only the
                 // unprocessed tail's new rows — index order stays ascending.
-                groupby_tel::distinct_parvi_promotes.fetch_add(1, std::memory_order_relaxed);
+                gb_stats.distinct_parvi_promotes.fetch_add(1, std::memory_order_relaxed);
                 l.small.drain_into(l.seen);
                 l.use_parvi = false;
                 nnew += l.seen.mark_new_indices_32(l.rowh.data(),

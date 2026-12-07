@@ -49,7 +49,6 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../../.."))
 
 import opteryx
-import rugo.rugo_native as rp
 from rugo import parquet as rugo_parquet
 from opteryx.connectors import DiskConnector
 
@@ -130,18 +129,25 @@ def _write(shape, alphabet, lengths):
     return tmp, ws, vals
 
 
-def _query(tmp, ws, sql):
+def _query_decoded(tmp, ws, sql):
+    """Rows of `sql`, and its scans' decode counters (io_scan_diagnostics `decode`) summed."""
     cwd = os.getcwd()
     os.chdir(tmp)
     try:
         opteryx.register_workspace(ws, DiskConnector)
+        session = opteryx.session()
         rows = []
-        for morsel in opteryx.session().execute_to_morsels(sql.format(T=f"{ws}.t")):
+        for morsel in session.execute_to_morsels(sql.format(T=f"{ws}.t")):
             cols = [morsel.column(n).to_pylist() for n in morsel.column_names]
             rows.extend(zip(*cols))
-        return rows
+        diags = session.telemetry["io_scan_diagnostics"]
+        return rows, {k: sum(d["decode"][k] for d in diags) for k in diags[0]["decode"]}
     finally:
         os.chdir(cwd)
+
+
+def _query(tmp, ws, sql):
+    return _query_decoded(tmp, ws, sql)[0]
 
 
 def _oracle(vals, needle, negate, t_filter=None, t_col=None, fold=None):
@@ -221,9 +227,7 @@ def test_page_search_ran(dataset):
     """The search must actually have evaluated pages for this file shape —
     otherwise every oracle test above passes while testing nothing."""
     shape, tmp, ws, vals = dataset
-    rp.reset_cpp_telemetry()
-    _query(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE s LIKE '%abab%'")
-    tel = rp.get_cpp_telemetry()
+    _, tel = _query_decoded(tmp, ws, "SELECT COUNT(*) FROM {T} WHERE s LIKE '%abab%'")
     assert tel["ps_pages"] > 0, (shape, tel)
     assert tel["ps_rows_out"] < tel["ps_rows_in"], (shape, tel)
 
@@ -242,9 +246,7 @@ def test_page_search_discards_pages_without_a_hit():
     os.makedirs(data_dir)
     pq.write_table(tbl, os.path.join(data_dir, "data.parquet"), use_dictionary=False,
                    row_group_size=N, data_page_size=2_048, compression="none")
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, "SELECT k FROM {T} WHERE s LIKE '%the-only-needle%'")
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, "SELECT k FROM {T} WHERE s LIKE '%the-only-needle%'")
     assert rows == [(4321,)]
     assert tel["ps_pages"] > 1, tel
     assert tel["ps_pages_discarded"] == tel["ps_pages"] - 1, tel
@@ -254,9 +256,7 @@ def _searched(tmp, ws, sql):
     """Rows of `sql` and whether the searched predicate reached the decoder: a
     page searched, or a dictionary's entries tested (a chunk whose dictionary
     has no passing entry is dropped whole, with no page searched)."""
-    rp.reset_cpp_telemetry()
-    rows = _query(tmp, ws, sql)
-    tel = rp.get_cpp_telemetry()
+    rows, tel = _query_decoded(tmp, ws, sql)
     return rows, tel["ps_pages"] + tel["ps_dict_entries"] > 0
 
 

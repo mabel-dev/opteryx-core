@@ -1,15 +1,16 @@
 """
-Whole-file mmap teardown runs off the query path (rugo io_pipeline.hpp, MappingReaper).
+The whole-file local mmap cache (rugo io_pipeline.hpp, LocalFileTable + MappingReaper).
 
-With the whole-file local mmap cache on (x86 default; forced here with RUGO_LOCAL_MMAP_CACHE=1 so the Mac
-exercises it too), every scanned file is mapped once per pipeline. The pipeline destructor used to `munmap` each
-file inline, ~0.65 ms per file on the query's critical path; it now hands them to a native reaper thread.
+With the cache on, a row group's chunks are read through its file's one whole-file mapping, held by the
+process file table; a mapping the table evicts is unmapped by the native reaper thread, off the query path.
+Each scan reports the row groups it read through that mapping (io_scan_diagnostics
+`whole_file_mapped_row_groups`).
 
 What is checked, in a fresh process per case (RUGO_LOCAL_MMAP_CACHE is read once per process):
 
-  * the answers are unchanged;
-  * a cache-off process maps nothing per pipeline, so the reaper never runs;
-  * back-to-back queries stay correct while the reaper is still unmapping the previous query's files.
+  * the answers are unchanged, back to back;
+  * a cache-off process maps no file whole;
+  * a cache-on process does (small-chunk pread off, so these small files are read through the mapping).
 """
 
 import os
@@ -28,29 +29,23 @@ ROWS = 20_000
 
 _SCRIPT = textwrap.dedent(
     """
-    import json, os, sys, time
+    import json, os, sys
     sys.path.insert(0, {repo!r})
-    import opteryx, rugo.rugo_native as rp
+    import opteryx
     from opteryx.connectors import DiskConnector
     os.chdir({tmp!r})
     opteryx.register_workspace("ws_reap", DiskConnector)
-    rp.reset_cpp_telemetry()
     sql = "SELECT COUNT(*), SUM(k), SUM(LENGTH(s)) FROM ws_reap.t"
     answers = []
-    teardown_ms = []
-    for _ in range(3):  # back-to-back: the reaper may still be unmapping the previous query's files
+    mapped = []
+    for _ in range(3):  # back to back
         s = opteryx.session()
         rows = []
         for m in s.execute_to_morsels(sql):
             rows.extend(zip(*[m.column(c).to_pylist() for c in m.column_names]))
         answers.append(rows)
-        tel = s.telemetry if isinstance(s.telemetry, dict) else s.telemetry.as_dict()
-        teardown_ms.append(tel["time_engine_teardown_close_scans"] * 1000)
-    deadline = time.time() + 10
-    while time.time() < deadline and rp.get_cpp_telemetry()["mm_reap_files"] < {expect}:
-        time.sleep(0.02)
-    t = rp.get_cpp_telemetry()
-    print(json.dumps(dict(answers=answers, reap_files=t["mm_reap_files"], reap_ns=t["mm_reap_ns"], teardown_ms=teardown_ms)))
+        mapped.append(sum(d["whole_file_mapped_row_groups"] for d in s.telemetry["io_scan_diagnostics"]))
+    print(json.dumps(dict(answers=answers, mapped=mapped)))
     """
 )
 
@@ -78,12 +73,12 @@ def _expected():
     return [[total_rows, sum_k, sum_len]]
 
 
-def _run(data_dir, env, expect):
+def _run(data_dir, env):
     import json
 
     e = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **env)
     out = subprocess.run(
-        [sys.executable, "-c", _SCRIPT.format(repo=REPO, tmp=data_dir, expect=expect)],
+        [sys.executable, "-c", _SCRIPT.format(repo=REPO, tmp=data_dir)],
         capture_output=True, text=True, env=e, timeout=300,
     )
     assert out.returncode == 0, out.stderr[-2000:]
@@ -97,6 +92,12 @@ def _assert_answers(res):
 
 
 def test_cache_off_maps_nothing_per_pipeline(data_dir):
-    res = _run(data_dir, {"RUGO_LOCAL_MMAP_CACHE": "0"}, expect=0)
+    res = _run(data_dir, {"RUGO_LOCAL_MMAP_CACHE": "0", "RUGO_PREAD_SMALL_CHUNKS": "0"})
     _assert_answers(res)
-    assert res["reap_files"] == 0, res
+    assert res["mapped"] == [0, 0, 0], res
+
+
+def test_cache_on_reads_through_the_whole_file_mapping(data_dir):
+    res = _run(data_dir, {"RUGO_LOCAL_MMAP_CACHE": "1", "RUGO_PREAD_SMALL_CHUNKS": "0"})
+    _assert_answers(res)
+    assert all(n > 0 for n in res["mapped"]), res

@@ -55,7 +55,6 @@
 #endif
 #include "decode.hpp"
 #include "thread_pool.hpp"
-#include "telemetry.hpp"   // rugo_tel::mm_reap_* (MappingReaper)
 #include "page_index.hpp"
 #include "ipc_serialize.hpp"
 #include "metadata.hpp"
@@ -143,13 +142,7 @@ private:
                 batch.swap(queue_);
             }
             for (const Mapping& m : batch) {
-                const auto t0 = std::chrono::steady_clock::now();
                 munmap(m.base, m.len);
-                rugo_tel::mm_reap_ns.fetch_add(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - t0).count(),
-                    std::memory_order_relaxed);
-                rugo_tel::mm_reap_files.fetch_add(1, std::memory_order_relaxed);
                 std::this_thread::yield();
             }
             batch.clear();
@@ -2374,6 +2367,10 @@ class ParquetIOPipeline {
     std::atomic<int64_t> bloom_cache_bytes_{0};
     std::atomic<uint64_t> page_index_bytes_fetched_{0};
     std::atomic<uint64_t> page_index_pages_pruned_{0};
+    // Every column decode's counters (telemetry.hpp), summed over this scan.
+    rugo_tel::DecodeStatsTotal decode_stats_;
+    // Row groups read through the process file table's whole-file mapping.
+    std::atomic<uint64_t> whole_file_mapped_row_groups_{0};
     std::atomic<uint64_t> page_index_bytes_pruned_{0};
     std::atomic<uint64_t> page_index_row_groups_pruned_{0};
     std::atomic<uint64_t> page_index_rows_all_pass_{0};
@@ -3557,6 +3554,8 @@ class ParquetIOPipeline {
             auto t_map = std::chrono::steady_clock::now();
             if (use_mmap_cache) {
                 file->mapping(mmap_base, mmap_len);   // leaves MAP_FAILED when unmappable
+                if (mmap_base != MAP_FAILED)
+                    whole_file_mapped_row_groups_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 int64_t span_min = INT64_MAX, span_max = 0;
                 for (const auto& cs : item.column_stats) {
@@ -4160,6 +4159,7 @@ class ParquetIOPipeline {
                     }
                 }
 
+                decode_stats_.add(decoded.stats);
                 if (!decoded.success) {
                     std::lock_guard<std::mutex> _rl(res_mu); if (!result.success) return false; result.success = false;
                     // Surface the specific reason (e.g. a decompression error)
@@ -5589,6 +5589,10 @@ class ParquetIOPipeline {
     // reads themselves (one per file, widened at most once).
     uint64_t page_index_pages_pruned() const {
         return page_index_pages_pruned_.load(std::memory_order_relaxed);
+    }
+    rugo_tel::DecodeStats decode_stats() const { return decode_stats_.snapshot(); }
+    uint64_t whole_file_mapped_row_groups() const {
+        return whole_file_mapped_row_groups_.load(std::memory_order_relaxed);
     }
     uint64_t page_index_bytes_pruned() const {
         return page_index_bytes_pruned_.load(std::memory_order_relaxed);

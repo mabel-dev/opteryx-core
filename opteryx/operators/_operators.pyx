@@ -197,58 +197,51 @@ cdef extern from "core/alloc.h" nogil:
 cdef extern from "vectors/_vector_bridge.h":
     const DrakenVector* draken_array_child_unwrap(object obj)
 
-cdef extern from "engine/spill_store.hpp" namespace "opteryx::engine::spill_tel" nogil:
-    long long spill_tel_units "opteryx::engine::spill_tel::units_written_count" ()
-    long long spill_tel_bytes_written "opteryx::engine::spill_tel::bytes_written_count" ()
-    long long spill_tel_bytes_read "opteryx::engine::spill_tel::bytes_read_count" ()
-    long long spill_tel_rows "opteryx::engine::spill_tel::rows_spilled_count" ()
-    long long spill_tel_swept "opteryx::engine::spill_tel::sweep_removed_count" ()
-    void spill_tel_reset "opteryx::engine::spill_tel::reset" ()
+# One query's spill counters (spill_store.hpp). Returned as a dict by Cython's struct
+# conversion, so the field list here IS the reported key set.
+cdef extern from "engine/spill_store.hpp" namespace "opteryx::engine" nogil:
+    cdef struct SpillStats "opteryx::engine::SpillStats":
+        int64_t units_written
+        int64_t bytes_written
+        int64_t bytes_read
+        int64_t rows_spilled
+        int64_t sweep_removed
 
+# One GROUP BY / DISTINCT operator's counters (groupby_tel.hpp, GROUPBY_STATS). Returned as a
+# dict by Cython's struct conversion, so the field list here IS the reported key set.
 cdef extern from "engine/groupby_tel.hpp" namespace "opteryx::engine::groupby_tel" nogil:
-    double gb_tel_hash_s "opteryx::engine::groupby_tel::hash_s" ()
-    double gb_tel_probe_s "opteryx::engine::groupby_tel::probe_s" ()
-    double gb_tel_apply_s "opteryx::engine::groupby_tel::apply_s" ()
-    long long gb_tel_calls "opteryx::engine::groupby_tel::calls_count" ()
-    long long gb_tel_parvi_sinks "opteryx::engine::groupby_tel::parvi_sinks_count" ()
-    long long gb_tel_parvi_promotes "opteryx::engine::groupby_tel::parvi_promotes_count" ()
-    long long gb_tel_mid_promotes "opteryx::engine::groupby_tel::mid_promotes_count" ()
-    long long gb_tel_distinct_parvi_sinks "opteryx::engine::groupby_tel::distinct_parvi_sinks_count" ()
-    long long gb_tel_distinct_parvi_promotes "opteryx::engine::groupby_tel::distinct_parvi_promotes_count" ()
-    long long gb_tel_raw_switches "opteryx::engine::groupby_tel::raw_switches_count" ()
-    long long gb_tel_merge_bucketed "opteryx::engine::groupby_tel::merge_bucketed_count" ()
-    long long gb_tel_merge_buckets "opteryx::engine::groupby_tel::merge_buckets_count" ()
-    long long gb_tel_topk_pruned "opteryx::engine::groupby_tel::topk_pruned_count" ()
-    long long gb_tel_da_morsels "opteryx::engine::groupby_tel::da_morsels_count" ()
-    long long gb_tel_da_layouts_stats "opteryx::engine::groupby_tel::da_layouts_stats_count" ()
-    long long gb_tel_da_layouts_prescan "opteryx::engine::groupby_tel::da_layouts_prescan_count" ()
-    long long gb_tel_da_rejects "opteryx::engine::groupby_tel::da_rejects_count" ()
-    long long gb_tel_da_fallbacks "opteryx::engine::groupby_tel::da_fallbacks_count" ()
-    long long gb_tel_dict_codepass "opteryx::engine::groupby_tel::dict_codepass_count" ()
-    long long gb_tel_raw_from_plan "opteryx::engine::groupby_tel::raw_from_plan_count" ()
-    long long gb_tel_mid_skipped "opteryx::engine::groupby_tel::mid_skipped_count" ()
-    long long gb_tel_est_groups "opteryx::engine::groupby_tel::est_groups_count" ()
-    long long gb_tel_planner_ndv "opteryx::engine::groupby_tel::planner_ndv_count" ()
-    long long gb_tel_ticket_sinks "opteryx::engine::groupby_tel::ticket_sinks_count" ()
-    long long gb_tel_ticket_spills "opteryx::engine::groupby_tel::ticket_spills_count" ()
+    cdef struct GroupByStats "opteryx::engine::groupby_tel::GroupByStats":
+        long long hash_ns
+        long long probe_ns
+        long long apply_ns
+        long long calls
+        long long parvi_sinks
+        long long parvi_promotes
+        long long mid_promotes
+        long long distinct_parvi_sinks
+        long long distinct_parvi_promotes
+        long long raw_switches
+        long long merge_bucketed
+        long long merge_buckets
+        long long topk_pruned
+        long long da_morsels
+        long long da_layouts_stats
+        long long da_layouts_prescan
+        long long da_rejects
+        long long da_fallbacks
+        long long dict_codepass
+        long long raw_from_plan
+        long long mid_skipped
+        long long est_groups
+        long long planner_ndv
+        long long ticket_sinks
+        long long ticket_spills
     long long gb_pool_hits "opteryx::engine::groupby_tel::gb_pool_hits_count" ()
     long long gb_pool_misses "opteryx::engine::groupby_tel::gb_pool_misses_count" ()
     long long gb_pool_os_bytes "opteryx::engine::groupby_tel::gb_pool_os_bytes_count" ()
     long long gb_pool_freed_bytes "opteryx::engine::groupby_tel::gb_pool_freed_bytes_count" ()
     long long gb_pool_retained "opteryx::engine::groupby_tel::gb_pool_retained_bytes" ()
-    void gb_pool_tel_reset "opteryx::engine::groupby_tel::gb_pool_tel_reset" ()
-    void gb_tel_reset "opteryx::engine::groupby_tel::reset" ()
 
-cdef extern from "engine/scan_tel.hpp" namespace "opteryx::engine::scan_tel" nogil:
-    long long sc_tel_str_dict_cols "opteryx::engine::scan_tel::str_dict_cols_count" ()
-    long long sc_tel_str_dense_cols "opteryx::engine::scan_tel::str_dense_cols_count" ()
-    long long sc_tel_str_pool_cols "opteryx::engine::scan_tel::str_pool_cols_count" ()
-    long long sc_tel_str_dict_rows "opteryx::engine::scan_tel::str_dict_rows_count" ()
-    long long sc_tel_str_dense_rows "opteryx::engine::scan_tel::str_dense_rows_count" ()
-    long long sc_tel_str_pool_rows "opteryx::engine::scan_tel::str_pool_rows_count" ()
-    long long sc_tel_str_dict_entries "opteryx::engine::scan_tel::str_dict_entries_count" ()
-    long long sc_tel_other_cols "opteryx::engine::scan_tel::other_cols_count" ()
-    void sc_tel_reset "opteryx::engine::scan_tel::reset" ()
 
 # The bridge is the ONLY correct way to reach the shared execution tracer
 # state from this .so — see draken/core/trace_bridge_c.h's header comment.
@@ -559,6 +552,10 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         uint64_t block_bytes
         double dense_bpr
         double code_bpr
+    cdef cppclass GroupByReading "opteryx::engine::Engine::GroupByReading":
+        size_t pipeline
+        bint distinct
+        GroupByStats stats
     cdef cppclass GroupJoinReading "opteryx::engine::Engine::GroupJoinReading":
         uint64_t streamed_rows
         uint64_t matched_rows
@@ -583,6 +580,8 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         cppvector[LoopReading] collect_loop_stats()
         cppvector[Join2BuildReading] collect_join2_build_stats()
         cppvector[GroupJoinReading] collect_groupjoin_stats()
+        cppvector[GroupByReading] collect_groupby_stats()
+        SpillStats collect_spill_stats()
         cppvector[pair[uint32_t, string]] collect_trace_symbols()
         size_t new_pipeline()
         size_t pipeline_count()
@@ -892,101 +891,16 @@ cdef extern from "time.h" nogil:
     int clock_gettime(int clk_id, timespec *tp)
 
 
-def reset_spill_telemetry():
-    """Zero the morsel-spill counters (spill_store.hpp). Diagnostic only — call
-    before a traced query to attribute the reading to it."""
-    spill_tel_reset()
-
-
-def get_spill_telemetry():
-    """Return the process-wide morsel-spill counters since the last reset:
-    units_written (one .skene file per flush), bytes_written (encoded file
-    bytes), bytes_read (decoded morsel bytes on read-back), rows_spilled, and
-    sweep_removed (orphaned spill directories collected at store startup).
-    A spilling query must be VISIBLY a spilling query."""
+def groupby_block_pool_stats():
+    """The GROUP BY block pool (gb_block_store.hpp), process-wide since start-up: blocks
+    served from the pool vs allocated from the system, bytes allocated / freed, and the
+    bytes the pool holds now."""
     return {
-        "units_written": spill_tel_units(),
-        "bytes_written": spill_tel_bytes_written(),
-        "bytes_read":    spill_tel_bytes_read(),
-        "rows_spilled":  spill_tel_rows(),
-        "sweep_removed": spill_tel_swept(),
-    }
-
-
-def reset_groupby_telemetry():
-    """Zero the GroupBySink hash/probe/apply phase accumulators (groupby_tel.hpp).
-    Diagnostic only — call before a traced query to attribute the reading to it."""
-    gb_tel_reset()
-    gb_pool_tel_reset()
-
-
-def get_groupby_telemetry():
-    """Return a dict with GroupBySink's Pass A/B/C phase timing (seconds) since the
-    last reset: hash_s (key hashing), probe_s (hash-table find_or_insert + lane
-    growth), apply_s (per-aggregate-function state update)."""
-    return {
-        "hash_s":  gb_tel_hash_s(),
-        "probe_s": gb_tel_probe_s(),
-        "apply_s": gb_tel_apply_s(),
-        "calls":   gb_tel_calls(),
-        "parvi_sinks":    gb_tel_parvi_sinks(),
-        "parvi_promotes": gb_tel_parvi_promotes(),
-        "mid_promotes": gb_tel_mid_promotes(),
-        "distinct_parvi_sinks":    gb_tel_distinct_parvi_sinks(),
-        "distinct_parvi_promotes": gb_tel_distinct_parvi_promotes(),
-        "raw_switches":   gb_tel_raw_switches(),
-        "merge_bucketed": gb_tel_merge_bucketed(),
-        "merge_buckets":  gb_tel_merge_buckets(),
-        "topk_pruned":    gb_tel_topk_pruned(),
-        "da_morsels":         gb_tel_da_morsels(),
-        "da_layouts_stats":   gb_tel_da_layouts_stats(),
-        "da_layouts_prescan": gb_tel_da_layouts_prescan(),
-        "da_rejects":         gb_tel_da_rejects(),
-        "da_fallbacks":       gb_tel_da_fallbacks(),
-        "dict_codepass":      gb_tel_dict_codepass(),
-        "raw_from_plan":      gb_tel_raw_from_plan(),
-        "mid_skipped":        gb_tel_mid_skipped(),
-        "est_groups":         gb_tel_est_groups(),
-        "planner_ndv":        gb_tel_planner_ndv(),
-        "ticket_sinks":       gb_tel_ticket_sinks(),
-        "ticket_spills":      gb_tel_ticket_spills(),
-        # GROUP BY block pool (gb_block_store.hpp): blocks served from the pool vs
-        # allocated from the system, bytes allocated/freed, bytes the pool now holds.
-        "pool_hits":          gb_pool_hits(),
-        "pool_misses":        gb_pool_misses(),
-        "pool_os_bytes":      gb_pool_os_bytes(),
-        "pool_freed_bytes":   gb_pool_freed_bytes(),
-        "pool_retained_bytes": gb_pool_retained(),
-    }
-
-
-def reset_scan_telemetry():
-    """Zero the native parquet scan's per-column shape counters (scan_tel.hpp).
-
-    Diagnostic only — call before a traced query to attribute the reading to it."""
-    sc_tel_reset()
-
-
-def get_scan_telemetry():
-    """Return the SHAPE the native parquet scan handed the engine, since the last
-    reset: how many string columns arrived dict-shaped (DK_VARCHAR_DICT), plain
-    dense (DK_VARCHAR) or via the MemoryPool wire format (DK_POOL), with logical
-    row counts and the total unique-value slots on dict arrivals.
-
-    Pairs with rugo's `get_cpp_telemetry()` ba_* counters, which report what the
-    DECODER emitted: these report what survived direct_kind_for()'s classification
-    to reach an operator. Read here rather than by inspecting morsels from
-    `execute_to_morsels`, which merges and splits to an output row target and so
-    reports a shape the engine never saw."""
-    return {
-        "str_dict_cols":   sc_tel_str_dict_cols(),
-        "str_dense_cols":  sc_tel_str_dense_cols(),
-        "str_pool_cols":   sc_tel_str_pool_cols(),
-        "str_dict_rows":   sc_tel_str_dict_rows(),
-        "str_dense_rows":  sc_tel_str_dense_rows(),
-        "str_pool_rows":   sc_tel_str_pool_rows(),
-        "str_dict_entries": sc_tel_str_dict_entries(),
-        "other_cols":      sc_tel_other_cols(),
+        "hits":           gb_pool_hits(),
+        "misses":         gb_pool_misses(),
+        "os_bytes":       gb_pool_os_bytes(),
+        "freed_bytes":    gb_pool_freed_bytes(),
+        "retained_bytes": gb_pool_retained(),
     }
 
 
@@ -3348,6 +3262,25 @@ cdef class NativePlan:
         """GROUPJOIN emit half: build payload columns, then one column per aggregate.
         ``unmatched``: 0 drop, 1 organic LEFT, 2 null-pad."""
         self._e.set_groupjoin_source(p, gj, per_key, multiply_d, unmatched)
+
+    def collect_spill_stats(self):
+        """This query's spill counters: units_written (one .skene file per flush),
+        bytes_written (encoded file bytes), bytes_read (decoded morsel bytes on
+        read-back), rows_spilled, and sweep_removed (dead processes' spill directories
+        removed when this query's store was created). Valid after the run has drained."""
+        return self._e.collect_spill_stats()
+
+    def collect_groupby_stats(self):
+        """One row per GROUP BY / DISTINCT operator: its pipeline, kind, and counters
+        (groupby_tel.hpp; timers in ns). Valid after the run has drained."""
+        cdef cppvector[GroupByReading] rows = self._e.collect_groupby_stats()
+        cdef GroupByReading r
+        out = []
+        for r in rows:
+            row = {"pipeline": int(r.pipeline), "operator": "distinct" if r.distinct else "group_by"}
+            row.update(r.stats)
+            out.append(row)
+        return out
 
     def collect_groupjoin_stats(self):
         """One row per groupjoin: streamed / matched / emitted rows, workers that

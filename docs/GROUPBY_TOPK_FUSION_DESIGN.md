@@ -262,7 +262,7 @@ leftovers (full-range lane emit, double-converting selection) would be gone.
   - `ties` is set when the ORDER BY continues past those aggregates.
   - MEDIAN, APPROX_*, ARRAY_AGG and CIDR_AGG as ORDER BY keys leave it unarmed.
 - **Telemetry.** A new `topk_pruned` counter (partitions or buckets cut)
-  appears in `get_groupby_telemetry()`.
+  appears in the query's `groupby_diagnostics` telemetry.
 - **Tests.** `tests/integration/sql_battery/test_groupby_topk_fusion.py`, 23
   cases. Every case compares the armed plan against the same plan with arming
   disabled.

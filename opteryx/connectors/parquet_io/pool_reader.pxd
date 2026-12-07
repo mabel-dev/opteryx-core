@@ -31,6 +31,30 @@ cdef extern from "../declared_shape.hpp" namespace "rugo":
         int n_children
 
 
+# One scan's decode counters (rugo/src/parquet/telemetry.hpp, RUGO_DECODE_STATS). Returned
+# as a dict by Cython's struct conversion, so the field list here IS the reported key set.
+cdef extern from "telemetry.hpp" namespace "rugo_tel":
+    cdef struct DecodeStats:
+        long long decompress_ns
+        long long dict_parse_ns
+        long long prescan_ns
+        long long page_parallel_ns
+        long long rle_ns
+        long long val_expand_ns
+        long long mask_filter_ns
+        long long validity_bmp_ns
+        long long ba_stub_chunks
+        long long ps_pages
+        long long ps_pages_discarded
+        long long ps_pages_fallthrough
+        long long ps_rows_in
+        long long ps_rows_out
+        long long ps_dict_entries
+        long long ps_dict_entries_pass
+        long long ps_runs_filled
+        long long ps_codes_unpacked
+        long long ps_pages_whole
+
 cdef extern from "io_pipeline.hpp" namespace "rugo":
     cdef cppclass ColumnOut:
         int direct_kind      # 0=pool 1=int64 2=float32 3=float64 4=bool 5=decimal128 6=varchar
@@ -159,6 +183,8 @@ cdef extern from "io_pipeline.hpp" namespace "rugo":
         uint64_t admission_blocked_ns() nogil
         uint64_t admission_waits() nogil
         uint64_t page_index_pages_pruned() nogil
+        DecodeStats decode_stats() nogil
+        uint64_t whole_file_mapped_row_groups() nogil
         uint64_t page_index_bytes_pruned() nogil
         uint64_t page_index_row_groups_pruned() nogil
         uint64_t page_index_rows_all_pass() nogil

@@ -108,12 +108,9 @@ sys.path.insert(1, os.path.join(sys.path[0], ".."))
 from rugo.parquet_reader import (
     read_parquet,
     reset_telemetry, get_telemetry,
-    reset_cpp_telemetry, get_cpp_telemetry,
 )
 
-# Reset both accumulators before the workload
 reset_telemetry()
-reset_cpp_telemetry()
 
 with open("testdata/planets/planets.parquet", "rb") as f:
     data = f.read()
@@ -122,12 +119,6 @@ read_parquet(data, column_names=["id", "name"])
 
 # Cython-side: per-type timing + call/row-group/column counts
 print(get_telemetry())
-
-# C++-side: phase breakdown in seconds
-print(get_cpp_telemetry())
-# Keys: metadata_s, decompress_s, dict_parse_s, prescan_s,
-#       page_parallel_s, rle_s, val_expand_s, mask_filter_s,
-#       validity_bmp_s, calls
 ```
 
 ---

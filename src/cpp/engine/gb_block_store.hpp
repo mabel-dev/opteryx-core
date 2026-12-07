@@ -73,12 +73,6 @@ inline std::atomic<long long> hits{0};       // blocks served from the pool
 inline std::atomic<long long> misses{0};     // blocks allocated from the system
 inline std::atomic<long long> os_bytes{0};   // bytes allocated from the system
 inline std::atomic<long long> freed_bytes{0};// bytes returned to the system (over the cap / oversize)
-inline void reset() {
-    hits.store(0, std::memory_order_relaxed);
-    misses.store(0, std::memory_order_relaxed);
-    os_bytes.store(0, std::memory_order_relaxed);
-    freed_bytes.store(0, std::memory_order_relaxed);
-}
 }  // namespace gb_pool_tel
 
 // ---- block pool --------------------------------------------------------------------
@@ -261,7 +255,6 @@ inline long long gb_pool_misses_count() { return gb_pool_tel::misses.load(std::m
 inline long long gb_pool_os_bytes_count() { return gb_pool_tel::os_bytes.load(std::memory_order_relaxed); }
 inline long long gb_pool_freed_bytes_count() { return gb_pool_tel::freed_bytes.load(std::memory_order_relaxed); }
 inline long long gb_pool_retained_bytes() { return GBBlockPool::instance().retained_bytes(); }
-inline void gb_pool_tel_reset() { gb_pool_tel::reset(); }
 }  // namespace groupby_tel
 
 // ---- segmented array ---------------------------------------------------------------

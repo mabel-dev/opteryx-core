@@ -1242,6 +1242,9 @@ cdef class CppIOPipeline:
             # match a pushed predicate (never decoded, and on a remote path never
             # fetched), row groups where nothing survived, and the index reads.
             "page_index_pages_pruned": self.pipeline.page_index_pages_pruned(),
+            # Every column decode's counters, summed over this scan (rugo telemetry.hpp).
+            "decode": self.pipeline.decode_stats(),
+            "whole_file_mapped_row_groups": self.pipeline.whole_file_mapped_row_groups(),
             "page_index_bytes_pruned": self.pipeline.page_index_bytes_pruned(),
             "page_index_row_groups_pruned": self.pipeline.page_index_row_groups_pruned(),
             "page_index_rows_all_pass": self.pipeline.page_index_rows_all_pass(),
@@ -3912,6 +3915,8 @@ cdef class NativeScanPlan:
             "admission_blocked_ns": self.pipeline_ptr.admission_blocked_ns(),
             "admission_waits": self.pipeline_ptr.admission_waits(),
             "page_index_pages_pruned": self.pipeline_ptr.page_index_pages_pruned(),
+            "decode": self.pipeline_ptr.decode_stats(),
+            "whole_file_mapped_row_groups": self.pipeline_ptr.whole_file_mapped_row_groups(),
             "page_index_bytes_pruned": self.pipeline_ptr.page_index_bytes_pruned(),
             "page_index_row_groups_pruned": self.pipeline_ptr.page_index_row_groups_pruned(),
             "page_index_rows_all_pass": self.pipeline_ptr.page_index_rows_all_pass(),

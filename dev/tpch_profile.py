@@ -172,11 +172,7 @@ def profile_queries(pairs: list[tuple[str, str]], iterations: int = 3) -> None:
     first run of a query is cold, so at iterations=1 the reported wall time is
     a COLD number - keep it at 3 or more for anything you intend to compare.
     """
-    from opteryx.operators._operators import get_groupby_telemetry
-    from opteryx.operators._operators import reset_groupby_telemetry
     from opteryx.utils.plan_telemetry import collect_plan_telemetry
-    from rugo.rugo_native import get_cpp_telemetry
-    from rugo.rugo_native import reset_cpp_telemetry
 
     print(f"\n{'=' * 100}")
     print("PER-OPERATOR PROFILE (tracing pass - EXPLAIN ANALYZE self-time)")
@@ -200,8 +196,6 @@ def profile_queries(pairs: list[tuple[str, str]], iterations: int = 3) -> None:
 
         gc.collect()
         session = None
-        reset_groupby_telemetry()
-        reset_cpp_telemetry()
         try:
             session = opteryx.session()
             for _ in session.execute_to_morsels(f"EXPLAIN ANALYZE {sql}"):
@@ -254,13 +248,15 @@ def profile_queries(pairs: list[tuple[str, str]], iterations: int = 3) -> None:
                     f"{merge_ns / 1e6:>7.1f}ms {dop:>4} {n_out:>12,}  {config:<44}"
                 )
 
-            gb_tel = get_groupby_telemetry()
-            for phase in ("hash_s", "probe_s", "apply_s"):
-                suite_gb_phase[phase] += gb_tel[phase]
-            pq_tel = get_cpp_telemetry()
-            for phase, seconds in pq_tel.items():
-                if phase.endswith("_s"):
-                    suite_pq_phase[phase] += seconds
+            # Per GROUP BY / DISTINCT operator (groupby_tel.hpp), in the query's telemetry.
+            for gb in session.telemetry.get("groupby_diagnostics", []):
+                for phase in ("hash", "probe", "apply"):
+                    suite_gb_phase[f"{phase}_s"] += gb[f"{phase}_ns"] / 1e9
+            # The scans' decode counters (rugo telemetry.hpp), per scan in io_scan_diagnostics.
+            for diag in session.telemetry.get("io_scan_diagnostics", []):
+                for phase, value in diag["decode"].items():
+                    if phase.endswith("_ns"):
+                        suite_pq_phase[phase] += value / 1e9
 
             top_label, top_ns = max(op_self.items(), key=lambda x: x[1], default=("-", 0))
             summary_rows.append(

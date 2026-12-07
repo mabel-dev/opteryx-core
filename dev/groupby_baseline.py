@@ -85,12 +85,29 @@ def _load_statements():
 
 
 # ---------------------------------------------------------------- child -----
+def _groupby_record(rows: list) -> dict:
+    """The query's GROUP BY / DISTINCT operators (telemetry `groupby_diagnostics`) as one
+    record in the stored baseline shape: phase timers as `*_s` keys in CPU ms, counters
+    summed, and the two stored values (planner_ndv, est_groups) from the last operator."""
+    rec: dict = {}
+    for row in rows:
+        for k, v in row.items():
+            if k in ("pipeline", "operator"):
+                continue
+            if k in ("planner_ndv", "est_groups"):
+                rec[k] = v
+            elif k.endswith("_ns"):
+                rec[k[:-3] + "_s"] = rec.get(k[:-3] + "_s", 0.0) + v / 1e6
+            else:
+                rec[k] = rec.get(k, 0) + v
+    return rec
+
+
 def child(q: int, rel: str, runs: int) -> None:
     sys.path.insert(0, str(REPO))
     os.chdir(REPO)
     import gc
     import opteryx
-    from opteryx.operators._operators import get_groupby_telemetry, reset_groupby_telemetry
 
     st = _load_statements()[q][0].replace("{DATASET}", rel)
     walls = []
@@ -102,7 +119,6 @@ def child(q: int, rel: str, runs: int) -> None:
     gb = None
     for i in range(runs + 1):
         gc.collect()
-        reset_groupby_telemetry()
         s = opteryx.session()
         t = time.perf_counter()
         out = []
@@ -121,7 +137,7 @@ def child(q: int, rel: str, runs: int) -> None:
             digest = hashlib.sha256("\n".join(sorted(out)).encode()).hexdigest()[:16]
         if i == runs:
             tel = s.telemetry
-            gb = get_groupby_telemetry()
+            gb = _groupby_record(tel.get("groupby_diagnostics", []))
         s.close()
     pipes = {p["label"]: {"wall_ms": p["wall_time"] / 1e6, "cpu_ms": p["cpu_time"] / 1e6}
              for p in tel.get("native_pipeline_stats", [])}
@@ -132,7 +148,7 @@ def child(q: int, rel: str, runs: int) -> None:
         "digest": digest,
         "names": out_names,
         "result": out_rows,
-        "gb": {k: (v * 1000.0 if isinstance(v, float) else v) for k, v in gb.items() if v},
+        "gb": {k: v for k, v in gb.items() if v},
         "pipelines": pipes,
         "time_planning_ms": tel.get("time_planning", 0) * 1000.0,
         "time_executing_ms": tel.get("time_executing", 0) * 1000.0,

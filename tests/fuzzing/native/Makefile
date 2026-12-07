@@ -36,7 +36,6 @@ BASE     := $(CXXSTD) $(OPT) -g $(SAN) -w
 ifneq ($(shell uname),Darwin)
 BASE     += --rtlib=compiler-rt
 endif
-
 BUILD    := build
 CORPUS   := corpus
 FUZZ_SECONDS ?= 60
