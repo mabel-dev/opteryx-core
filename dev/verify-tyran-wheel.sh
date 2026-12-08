@@ -22,7 +22,8 @@ echo "=== tyran wheel gate: ${WHEEL} ==="
 import sys
 import zipfile
 
-names = zipfile.ZipFile(sys.argv[1]).namelist()
+# auditwheel repair writes directory entries ("tyran/"); they are not files.
+names = [n for n in zipfile.ZipFile(sys.argv[1]).namelist() if not n.endswith("/")]
 stray = [n for n in names if not (n.startswith("tyran/") or ".dist-info/" in n)]
 assert not stray, f"files outside the tyran package: {stray}"
 package = sorted(n for n in names if n.startswith("tyran/"))
