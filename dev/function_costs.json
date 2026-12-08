@@ -1129,18 +1129,6 @@
         "error": null
       }
     ],
-    "_DFA_EXTRACT": [
-      {
-        "function_name": "_DFA_EXTRACT",
-        "overload_id": "_DFA_EXTRACT_2",
-        "kernel": "vector_dfa_extract",
-        "current_cost": 112.0,
-        "cost_us_per_million": null,
-        "ns_per_row": null,
-        "success": false,
-        "error": "ValueError: draken__dfa_extract: compiled program blob is invalid"
-      }
-    ],
     "_ENDS_WITH": [
       {
         "function_name": "_ENDS_WITH",

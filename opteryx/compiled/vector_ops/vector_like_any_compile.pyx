@@ -6,8 +6,8 @@
 Plan-time compiler for the quantified LIKE forms (`LIKE ANY`, `LIKE ALL`,
 `NOT LIKE ALL`, and their ILIKE spellings).
 
-Mirrors the RLIKE split (`vector_dfa_compile.pyx` compiles, `draken_rlike`
-walks): this module is Python, plan-time only. It partitions the N literal glob
+Mirrors the RLIKE split (tyran compiles, `draken_rlike` walks): this module is
+Python, plan-time only. It partitions the N literal glob
 patterns by shape and emits a single self-describing blob that the C++ kernel
 `draken_like_any` (draken/ops/kernels/function_like_any.cpp) walks with no Python
 and no RE2 — satisfying .claude/CLAUDE.md §1/§2 (Draken matches without Python).

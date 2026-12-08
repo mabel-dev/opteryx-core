@@ -963,7 +963,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
         if (order.size() == 1 && order[0]->position == 0 && !order[0]->costly_match &&
             order[0]->slot->filter->keys < RuntimeKeyFilter::kLargeBuildKeys)
             order.clear();
-        if (!pipeline->range_settle_armed()) {
+        if (!pipeline->settle_armed()) {
             for (KeyFilterWire* wp : order) {
                 KeyFilterWire& w = *wp;
                 if (std::find(column_names->begin(), column_names->end(), w.column) ==

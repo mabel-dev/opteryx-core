@@ -1,0 +1,361 @@
+"""tyran regex engine: differential tests against RE2, plus the refusals.
+
+PyArrow's regex kernels are RE2, and on binary arrays they run it in byte
+(Latin-1) mode — the same contract as tyran, so they are the reference for
+"RE2 answers". PyArrow is a test-only dependency here.
+"""
+
+import os
+import random
+import sys
+
+sys.path.insert(1, os.path.join(sys.path[0], "..", "..", ".."))
+
+import pyarrow
+import pyarrow.compute
+import pytest
+
+import tyran
+
+# fmt: off
+PATTERNS = [
+    # literals, classes, dot
+    "a", "abc", "[aeiou]", "[^aeiou]", "[a-c]+", "a.c", ".", ".*", ".+", r"\d+", r"\w+", r"\s+",
+    r"\D", r"\W+", r"\S+", "[[:alpha:]]+", "[[:digit:][:space:]]", r"\.", r"a\|b", r"\x61",
+    # anchors and boundaries
+    "^a", "a$", "^abc$", "^", "$", "^$", r"\Aab", r"c\z", r"\bab", r"ab\b", r"\B", r"\b",
+    "(?m)^a", "(?m)a$", "(?m)^$", "(?m)^.*$",
+    # alternation: the first alternative that matches wins
+    "a|ab", "ab|a", "a|b|c", "(a|ab)(c|bcd)", "(a|ab)(c|bcd)(d*)", "abc|", "|abc", "(|a)+",
+    # repetition, greedy and lazy
+    "a*", "a+", "a?", "a*?", "a+?", "a??", "a{2}", "a{2,}", "a{1,3}", "a{1,3}?", "(ab)*",
+    "(ab)+c", "a*b*", "(a*)*", "(a*)+", "(a+)*", "(a|b)*c", "(a*?)*", "(a?)*?b", "x*", "(?U)a+",
+    "(?U)a+?", "b.*c", "b.*?c", "<.*>", "<.*?>", "(a+)(b+)?", "(a)|(b)", "((a)|(b))+",
+    # groups
+    "(a)(b)(c)", "(?:ab)+", "(a(b(c)))", "(?P<x>a+)(?P<y>b+)", "(a)?b", "(a)*b", "(a|(b))c",
+    # flags
+    "(?i)abc", "(?i)[a-c]+", "(?i:a)b", "(?s).", "(?s)a.c", "a(?i)b", "(?i)a(?-i)b",
+    # the shapes SQL users write
+    r"^https?://(?:www\.)?([^/]+)/.*$", r"[?&]id=([^&]*)", r"^\s+|\s+$", "^0+",
+    r"(\d{4})-(\d{2})-(\d{2})", r"\?.*$", "[^a-zA-Z0-9]",
+]
+# fmt: on
+
+HAND_SUBJECTS = [
+    "", "a", "b", "abc", "aaa", "ab", "ba", "abcd", "aXc", "a\nc", "\n", "a\n", "\na", "ABC", "aBc",
+    "ab ab", "  padded  ", "<a><b>", "aab", "abab", "abcabc", "xyz", "0042", "2026-12-08",
+    "http://www.example.com/path?id=7&x=1", "https://example.com/", "a b\tc\nd", "a_b c-d",
+    "line one\nline two\n", "aaab", "bbbc", "c",
+]
+
+
+def _subjects():
+    rng = random.Random(20261208)
+    generated = [
+        "".join(rng.choice("abc\n XB1<>") for _ in range(rng.randrange(0, 12))) for _ in range(250)
+    ]
+    return [s.encode() for s in HAND_SUBJECTS + generated]
+
+
+SUBJECTS = _subjects()
+ARRAY = pyarrow.array(SUBJECTS, type=pyarrow.binary())
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_is_match_agrees_with_re2(pattern):
+    regex = tyran.Regex(tyran.compile(pattern.encode()))
+    expected = pyarrow.compute.match_substring_regex(ARRAY, pattern=pattern).to_pylist()
+    actual = [regex.is_match(subject) for subject in SUBJECTS]
+    assert actual == expected
+
+
+# fmt: off
+MATCH_TIERS = [
+    # literals joined by `.*` / `.+`: the literal program
+    ("abc", "literal-program"), ("^abc", "literal-program"), ("abc$", "literal-program"),
+    ("^abc$", "literal-program"), ("a.*c", "literal-program"), ("^a.+c$", "literal-program"),
+    ("^a.*$", "literal-program"), ("a.*b.*c", "literal-program"), ("ab.*$", "literal-program"),
+    # everything else a byte-DFA can hold: the table
+    ("[aeiou]", "table"), ("a|ab", "table"), ("(a|ab)(c|bcd)", "table"), ("(?s)a.c", "table"),
+    ("a{1,3}", "table"), (r"\d+", "table"), ("^$", "table"), ("^", "table"), (".*", "table"),
+    ("a.{3}$", "table"), ("abc|", "table"), ("é", "literal-program"), (r"\xff+", "table"),
+    # the table takes no assertions but the outer `^` / `$`, no folding, no huge DFA
+    (r"\bab", "general"), ("(?m)^a", "general"), ("(?i)abc", "general"), ("$", "general"),
+    ("a.{12}$", "general"), ("(^a|b)", "general"), ("a(?i)b", "general"),
+]
+# fmt: on
+
+
+@pytest.mark.parametrize("pattern,tier", MATCH_TIERS)
+def test_match_only_tiers(pattern, tier):
+    regex = tyran.Regex(tyran.compile(pattern.encode(), match_only=True))
+    assert regex.tier == tier
+    expected = pyarrow.compute.match_substring_regex(ARRAY, pattern=pattern).to_pylist()
+    assert [regex.is_match(subject) for subject in SUBJECTS] == expected
+    if tier != "general":
+        with pytest.raises(ValueError, match="matching only"):
+            regex.extract(b"abc")
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_match_only_agrees_with_re2(pattern):
+    regex = tyran.Regex(tyran.compile(pattern.encode(), match_only=True))
+    expected = pyarrow.compute.match_substring_regex(ARRAY, pattern=pattern).to_pylist()
+    assert [regex.is_match(subject) for subject in SUBJECTS] == expected
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_replace_agrees_with_re2(pattern):
+    groups = tyran.Regex(tyran.compile(pattern.encode())).group_count
+    templates = ["", "-", r"[\0]", r"\\\0\\"]
+    if groups >= 1:
+        templates += [r"<\1>", r"\1\1"]
+    if groups >= 2:
+        templates += [r"\2-\1", r"\0:\2"]
+    for template in templates:
+        regex = tyran.Regex(tyran.compile(pattern.encode(), template.encode()))
+        expected = pyarrow.compute.replace_substring_regex(
+            ARRAY, pattern=pattern, replacement=template
+        ).to_pylist()
+        actual = [regex.replace(subject) for subject in SUBJECTS]
+        assert actual == expected, template
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_count_is_the_number_of_replacements(pattern):
+    # \x01 never occurs in a subject, so replacing each match with it counts them.
+    counter = tyran.Regex(tyran.compile(pattern.encode()))
+    marker = tyran.Regex(tyran.compile(pattern.encode(), b"\x01"))
+    for subject in SUBJECTS:
+        assert counter.count(subject) == marker.replace(subject).count(b"\x01"), subject
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "(?P<g>a+)",
+        "b(?P<g>.*)c",
+        "b(?P<g>.*?)c",
+        r"(?P<g>\w+) ",
+        "(?P<g>a|ab)(?:c|bcd)",
+        r"^https?://(?:www\.)?(?P<g>[^/]+)/",
+        "(?P<g>a)?b",
+        "(?P<g>x*)",
+    ],
+)
+def test_extract_agrees_with_re2(pattern):
+    regex = tyran.Regex(tyran.compile(pattern.encode()))
+    expected = pyarrow.compute.extract_regex(ARRAY, pattern=pattern).to_pylist()
+    for subject, row in zip(SUBJECTS, expected):
+        actual = regex.extract(subject, 1)
+        if row is None:
+            assert actual is None and not regex.is_match(subject), subject
+        else:
+            # RE2 reports a group the match did not use as empty; tyran as None.
+            assert (actual or b"") == row["g"], subject
+
+
+def test_replace_hand_cases():
+    def replace(pattern, template, subject):
+        return tyran.Regex(tyran.compile(pattern, template)).replace(subject)
+
+    assert replace(b"[aeiou]", b"_", b"Mercury") == b"M_rc_ry"
+    assert replace(b"x*", b"-", b"abc") == b"-a-b-c-"
+    assert replace(b"b*", b"-", b"ab") == b"-a-"
+    assert replace(rb"(\d{4})-(\d{2})-(\d{2})", rb"\3/\2/\1", b"on 2026-12-08.") == b"on 08/12/2026."
+    assert replace(b"(a)|(b)", rb"[\1\2]", b"abc") == b"[a][b]c"
+    assert replace(b"zzz", b"-", b"abc") == b"abc"
+    assert replace(b"a", rb"$1\\", b"a") == b"$1\\"
+    # `^` is judged against the whole subject, not the rest after a match.
+    assert replace(b"^a", b"-", b"aaa") == b"-aa"
+    assert tyran.Regex(tyran.compile(b"^a")).count(b"aaa") == 1
+
+
+def test_bytes_not_characters():
+    e_acute = "é".encode()  # two bytes
+    assert tyran.Regex(tyran.compile(e_acute)).is_match(b"caf" + e_acute)
+    assert tyran.Regex(tyran.compile(b"^.$")).is_match(e_acute) is False
+    assert tyran.Regex(tyran.compile(b"^..$")).is_match(e_acute)
+    assert tyran.Regex(tyran.compile(b"(?i)abc")).is_match(b"xABCx")
+
+
+def test_extract_no_match_and_unused_group():
+    regex = tyran.Regex(tyran.compile(b"(a)|(b)"))
+    assert regex.extract(b"xyz", 0) is None
+    assert regex.extract(b"xbz", 0) == b"b"
+    assert regex.extract(b"xbz", 1) is None
+    assert regex.extract(b"xbz", 2) == b"b"
+    with pytest.raises(ValueError, match="no group 3"):
+        regex.extract(b"b", 3)
+
+
+@pytest.mark.parametrize(
+    "pattern, message",
+    [
+        (rb"\pL+", "invalid regular expression"),
+        (rb"[\p{Greek}]", "invalid regular expression"),
+        ("[é]".encode(), "non-ASCII character inside"),
+        ("[^aé]".encode(), "non-ASCII character inside"),
+        ("(?i)café".encode(), "ASCII-only"),
+        (b"(?=a)", "invalid regular expression"),
+        (b"(?<!a)b", "invalid regular expression"),
+        (rb"(a)\1", "invalid regular expression"),
+        (b"a++", "invalid regular expression"),
+        (b"(", "invalid regular expression"),
+        (b"a{1001}", "invalid regular expression"),
+        (b"((a{1000}){1000}){1000}", "invalid regular expression"),
+        (b"[a-z]{1000}" * 101, "pattern too large"),  # instruction budget
+        (b"(a)" * 1500, "pattern too large"),  # instructions x capture slots budget
+    ],
+)
+def test_refused_patterns(pattern, message):
+    with pytest.raises(ValueError, match=message):
+        tyran.compile(pattern)
+
+
+def test_non_ascii_outside_a_class_is_accepted():
+    # `é]` is not in a class; `\[` and `\Q[\E` do not open one.
+    for pattern in ("é]", r"\[é", r"\Q[\Eé", "[a]é", "[]a]é"):
+        tyran.compile(pattern.encode())
+
+
+@pytest.mark.parametrize(
+    "template, message",
+    [
+        (rb"\1", "only 0 capture group"),
+        (rb"\n", "unknown escape"),
+        (b"trailing\\", "lone backslash"),
+    ],
+)
+def test_refused_templates(template, message):
+    with pytest.raises(ValueError, match=message):
+        tyran.compile(b"a", template)
+
+
+def test_malformed_blobs_are_refused():
+    blob = tyran.compile(b"(a|b)+c", rb"\1")
+    with pytest.raises(ValueError, match="malformed program"):
+        tyran.Regex(b"")
+    with pytest.raises(ValueError, match="malformed program"):
+        tyran.Regex(blob[:-1])
+    with pytest.raises(ValueError, match="malformed program"):
+        tyran.Regex(b"XXXX" + blob[4:])
+    # Every single-byte corruption is either refused or still safe to run.
+    for index in range(len(blob)):
+        corrupt = blob[:index] + bytes([blob[index] ^ 0xFF]) + blob[index + 1 :]
+        try:
+            regex = tyran.Regex(corrupt)
+        except ValueError:
+            continue
+        regex.replace(b"abcabc")
+
+
+def test_replace_needs_a_template():
+    with pytest.raises(ValueError, match="without a replacement"):
+        tyran.Regex(tyran.compile(b"a")).replace(b"a")
+
+
+def test_long_subject_is_linear():
+    # A backtracking engine never finishes this one.
+    regex = tyran.Regex(tyran.compile(b"(a*)*b"))
+    assert regex.is_match(b"a" * 20000) is False
+    assert regex.is_match(b"a" * 20000 + b"b")
+
+
+TIERS = [
+    ("abc", "literal"), ("a", "literal"), (r"www\.", "literal"), (r"\x61b", "literal"),
+    ("é", "literal"), ("[aeiou]", "class-run"), ("[^aeiou]", "class-run"), (r"\d", "class-run"),
+    (r"\s+", "class-run"), ("[a-c]+", "class-run"), ("(?i)[a-c]+", "class-run"),
+    # near misses stay on the general tier
+    ("(?i)abc", "general"), ("(abc)", "general"), ("[a-c]*", "general"), ("[a-c]+?", "general"),
+    ("^abc", "general"), ("abc|abd", "general"), ("[a]+", "general"), (".", "class-run"), ("(?s).", "general"),
+]
+
+
+def _as_general(blob):
+    # Every program carries its instructions: clearing the tier runs them instead.
+    return blob[:6] + b"\x01" + blob[7:28] + b"\x00\x00\x00\x00" + blob[32:]
+
+
+@pytest.mark.parametrize("pattern,tier", TIERS)
+def test_tier_choice_and_agreement_with_the_general_tier(pattern, tier):
+    for template in ("", "-", r"[\0]", r"\\\0\\"):
+        blob = tyran.compile(pattern.encode(), template.encode())
+        fast = tyran.Regex(blob)
+        general = tyran.Regex(_as_general(blob))
+        assert fast.tier == tier and general.tier == "general"
+        for subject in SUBJECTS:
+            assert fast.replace(subject) == general.replace(subject), (template, subject)
+            assert fast.count(subject) == general.count(subject), subject
+            assert fast.is_match(subject) == general.is_match(subject), subject
+            assert fast.extract(subject) == general.extract(subject), subject
+
+
+STEP_TIERS = [
+    (r"^https?://(?:www\.)?([^/]+)/.*$", "steps"), (r"(?s)^https?://([^/]+)/.*", "steps"),
+    (r"^a?ab$", "steps"), (r"^(?:ab)?a?([^b]+)b.+$", "steps"), (r"^x([^,]+),([^,]+),.*$", "steps"),
+    (r"^abc$", "steps"), (r"^a?b?c?.*$", "steps"),
+    # near misses stay on the general tier
+    (r"^https?://(?:www\.)?([^/]+)/.*", "general"), (r"^https?://([^/]+)/.*?$", "steps"),
+    (r"(?i)^http://([^/]+)/.*$", "general"), (r"^a??b$", "general"), (r"^([^/]+)x$", "general"),
+    (r"^([^/]+)$", "general"), (r"^abc", "general"), (r"^(a)?b$", "general"),
+]
+STEP_SUBJECTS = [
+    b"", b"a", b"ab", b"aab", b"abab", b"b", b"abc", b"abcd", b"c", b"\n", b"a\n",
+    b"http://example.com/", b"https://www.example.com/a/b", b"http://www./x", b"http:///",
+    b"https://www.example.com/a\nb", b"https://example.com", b"http://w.example.com/x?y",
+    b"httpss://example.com/", b"x1,2,", b"x1,2,3\n", b"x,2,", b"x1,,", b"x1,2", b"abx",
+    b"abab b b", b"aaab\nb", "https://www.пример.рф/путь".encode(),
+]
+
+
+@pytest.mark.parametrize("pattern,tier", STEP_TIERS)
+def test_step_tier_agrees_with_the_general_tier_and_re2(pattern, tier):
+    groups = pattern.count("(") - pattern.count("(?")
+    for template in ["", r"<\0>"] + [f"[\\{g}]" for g in range(1, groups + 1)]:
+        blob = tyran.compile(pattern.encode(), template.encode())
+        fast = tyran.Regex(blob)
+        general = tyran.Regex(_as_general(blob))
+        assert fast.tier == tier and general.tier == "general"
+        array = pyarrow.array(STEP_SUBJECTS, pyarrow.binary())
+        expected = pyarrow.compute.replace_substring_regex(
+            array, pattern=pattern, replacement=template
+        ).to_pylist()
+        for subject, want in zip(STEP_SUBJECTS, expected):
+            assert fast.replace(subject) == general.replace(subject) == want, (template, subject)
+            assert fast.count(subject) == general.count(subject), subject
+            assert fast.is_match(subject) == general.is_match(subject), subject
+            assert fast.extract(subject) == general.extract(subject), subject
+
+
+def test_past_the_lazy_dfa_budget_the_answer_is_unchanged():
+    # [ab]*a[ab]{12} needs 2^13 DFA states, past the matcher's budget: it stops
+    # using the DFA part-way through and must still answer as RE2 does.
+    rng = random.Random(7)
+    subjects = [bytes(rng.choice(b"ab") for _ in range(rng.randrange(0, 400))) for _ in range(300)]
+    array = pyarrow.array(subjects, pyarrow.binary())
+    pattern = "[ab]*a[ab]{12}"
+    regex = tyran.Regex(tyran.compile(pattern.encode(), b"<\\0>"))
+    assert [regex.is_match(s) for s in subjects] == pyarrow.compute.match_substring_regex(
+        array, pattern=pattern
+    ).to_pylist()
+    assert [regex.replace(s) for s in subjects] == pyarrow.compute.replace_substring_regex(
+        array, pattern=pattern, replacement=r"<\0>"
+    ).to_pylist()
+
+
+@pytest.mark.parametrize(
+    "pattern,subject,expected",
+    [
+        # the required literal appears, but not where a match needs it
+        (r"google\.(com|ru)", b"google.de and .com", False),
+        (r"google\.(com|ru)", b"xx google.ru", True),
+        ("a(bc)+d", b"bcbcd abcd", True),
+        ("a(bc)+d", b"abcbc d", False),
+        (r"^ab", b"xab", False),
+        (r"ab$", b"abx", False),
+        (r"ab$", b"xab", True),
+    ],
+)
+def test_prefilter_and_dfa_paths(pattern, subject, expected):
+    assert tyran.Regex(tyran.compile(pattern.encode())).is_match(subject) is expected

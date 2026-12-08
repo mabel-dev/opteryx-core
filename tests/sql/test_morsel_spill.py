@@ -19,8 +19,10 @@ The contract these tests pin:
   * a dead process's leftover spill directory is collected by the startup
     sweep — orphans are the failure that turns spill into the OOM's
     replacement on a shared 10GB disk;
-  * unconfigured (no KVSTORE_LOCATION), behaviour is the pre-spill engine —
-    which is what every OTHER test in this suite runs under.
+  * unconfigured (no KVSTORE_LOCATION), behaviour is the pre-spill engine.
+    The in-process cases pin that by clearing config.KVSTORE_LOCATION for their
+    duration — the engine reads it per plan — rather than assuming the
+    environment left it unset (a dev .env may configure spill).
 
 KVSTORE_LOCATION must be set before opteryx is imported (config is read at
 import), so the spilling cases run in a subprocess.
@@ -33,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from contextlib import contextmanager
 
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -41,6 +44,19 @@ REPO = os.path.join(os.path.dirname(__file__), "..", "..")
 # 80M int64 rows ~= 640MB through the sort's output buffer: comfortably past
 # the 512MB flush trigger, small enough to run in seconds.
 SPILL_ROWS = 80_000_000
+
+
+@contextmanager
+def _spill_unconfigured():
+    """Run with spill unconfigured, whatever the environment set; restored after."""
+    from opteryx import config
+
+    saved = config.KVSTORE_LOCATION
+    config.KVSTORE_LOCATION = ""
+    try:
+        yield
+    finally:
+        config.KVSTORE_LOCATION = saved
 
 
 def _run_in_subprocess(body: str, spill_root: str) -> str:
@@ -248,8 +264,9 @@ def test_external_sort_without_spill_fails_loud():
         sql = f"SELECT s, k FROM {_RUN_SOURCE} ORDER BY k"
         raised = None
         try:
-            for _ in opteryx.session().execute_to_morsels(sql):
-                pass
+            with _spill_unconfigured():
+                for _ in opteryx.session().execute_to_morsels(sql):
+                    pass
         except Exception as err:  # the engine's error type is not the contract here
             raised = str(err)
         assert raised is not None and "SORT_RUN_BYTES" in raised, raised
@@ -322,8 +339,9 @@ def test_group_by_past_budget_without_spill_fails_loud():
     try:
         raised = None
         try:
-            for _ in opteryx.session().execute_to_morsels(_GROUP_SQL):
-                pass
+            with _spill_unconfigured():
+                for _ in opteryx.session().execute_to_morsels(_GROUP_SQL):
+                    pass
         except Exception as err:  # the engine's error type is not the contract here
             raised = str(err)
         assert raised is not None and "GROUPBY_SPILL_BYTES" in raised, raised
@@ -338,8 +356,9 @@ def test_unconfigured_is_the_pre_spill_engine():
     session = opteryx.session()
     rows = 0
     sql = f"SELECT s FROM generate_series(1, {SPILL_ROWS}) AS s ORDER BY s"
-    for m in session.execute_to_morsels(sql):
-        rows += m.num_rows
+    with _spill_unconfigured():
+        for m in session.execute_to_morsels(sql):
+            rows += m.num_rows
     assert rows == SPILL_ROWS
     assert "spill" not in session.telemetry, session.telemetry["spill"]
 

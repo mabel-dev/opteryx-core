@@ -2,13 +2,13 @@
 // Boolean LIKE/RLIKE matcher over a compiled SIMD op-program (blob version 2).
 //
 // This is the op-program counterpart to the scalar byte-transition-table DFA
-// in dfa_walk.h. Where dfa_walk.h does one table[state*256+byte] L1 load PER
+// in table_walk.h. Where table_walk.h does one table[state*256+byte] L1 load PER
 // BYTE, this walks a decoded program of at most 8 ops and does O(segments)
 // scans instead of O(bytes) scalar lookups. A pattern like `un%believable`
 // decodes to LIT("un") + SUFFIX("believable"); `a%b%c` to LIT("a") +
 // SEARCH("b") + SUFFIX("c").
 //
-// Two-stage like _dfa_extract: decode() parses the (per-morsel constant) blob
+// Two stages: decode() parses the (per-morsel constant) blob
 // ONCE into a LikeProgram stack struct; match() then walks that decoded struct
 // per row with zero blob re-parsing. Each SEARCH is a substring scan: on NEON
 // a two-byte (first+last) anchored 16-wide compare for literals of 2+ bytes
@@ -21,10 +21,9 @@
 // prefix" fast-reject is as tight as glob's.
 //
 // The op-program only expresses the DECOMPOSABLE subset (anchored fixed prefix
-// + %-separated floating literals + optional anchored suffix). The plan-time
-// compiler (compile_like_program in vector_dfa_compile.pyx) returns None for
-// anything outside it, and the caller keeps the transition-table DFA
-// (dfa_walk.h) as the correct fallback — no pattern loses coverage.
+// + %-separated floating literals + optional anchored suffix). tyran's compiler
+// (compile.cpp) leaves anything outside it to the transition-table DFA
+// (table_walk.h) — no pattern loses coverage.
 //
 // Correctness rests on the standard greedy two-star result: for
 //   [prefix] % s1 % s2 % ... % sk % [suffix]
@@ -36,9 +35,8 @@
 // literal can never be matched inside the suffix's region.
 //
 // SQL LIKE `%` is dotall (matches newline) — the substring search is byte-exact
-// for it. RLIKE `.*` is non-dotall and needs the newline-bounded SEARCH_NONL op
-// (reserved below, not yet implemented); until then RLIKE keeps the
-// transition-table DFA for `.*`-gap patterns.
+// for it. RLIKE `.*` is non-dotall: LFLAG_LINE_DRIVER runs the program once per
+// newline-free window (match_rlike).
 //
 // Blob format (little-endian):
 //   u8  version (=2)
@@ -60,10 +58,10 @@
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
-#define DRAKEN_LIKE_PROG_NEON 1
+#define TYRAN_LITERAL_PROGRAM_NEON 1
 #endif
 
-namespace draken_like_prog {
+namespace tyran::literal_program {
 
 enum LikeOp : uint8_t {
     LMOP_LIT = 1,      // anchored literal at cursor
@@ -93,8 +91,8 @@ struct Op {
     const uint8_t* lit;   // points into the blob (LIT/SEARCH/SUFFIX only)
     // For LIT literals <= 8 bytes: the literal packed into a uint64 (native-
     // endian, zero-padded) plus a byte mask, so the anchored compare is a
-    // single masked register op instead of an out-of-line memcmp — the same
-    // literal fusion the _DFA_EXTRACT engine uses. Valid only when len <= 8.
+    // single masked register op instead of an out-of-line memcmp (tyran's step
+    // tier does the same). Valid only when len <= 8.
     uint64_t packed;
     uint64_t mask;
 };
@@ -138,7 +136,7 @@ inline const uint8_t* search_memchr(const uint8_t* bp, const uint8_t* limit,
     return nullptr;
 }
 
-#ifdef DRAKEN_LIKE_PROG_NEON
+#ifdef TYRAN_LITERAL_PROGRAM_NEON
 // Two-byte anchor (len >= 2): 16 candidate starts per step, kept only where
 // BOTH the first and the last byte of the literal line up, so a candidate needs
 // two coincident byte matches instead of one before the memcmp of the middle.
@@ -197,7 +195,7 @@ inline const uint8_t* search_neon(const uint8_t* bp, const uint8_t* limit,
 
 inline const uint8_t* search_literal(const uint8_t* bp, const uint8_t* limit,
                                      const uint8_t* lit, uint32_t len) {
-#ifdef DRAKEN_LIKE_PROG_NEON
+#ifdef TYRAN_LITERAL_PROGRAM_NEON
     if (len >= 2) return search_neon(bp, limit, lit, len);
 #endif
     return search_memchr(bp, limit, lit, len);
@@ -434,4 +432,4 @@ inline int match_blob(const uint8_t* blob, size_t blob_len,
     return match(&prog, s, slen);
 }
 
-}  // namespace draken_like_prog
+}  // namespace tyran::literal_program

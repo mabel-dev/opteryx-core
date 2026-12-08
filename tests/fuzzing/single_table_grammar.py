@@ -264,10 +264,9 @@ EXCLUSIONS: Dict[str, str] = {
 #   BASE64/BASE85/HEX_DECODE       parameter `value_format`, ditto. Still emitted
 #                                  as the outer half of a DECODE(ENCODE(x)) round
 #                                  trip, which asserts the identity.
-#   REGEXP_REPLACE                 parameter `value_format: "dfa-regex"` on the
-#                                  pattern and `domain: ["\\1"]` on the
-#                                  replacement — only whole-match capture
-#                                  extraction is implemented.
+#   REGEXP_REPLACE                 parameter `value_format: "regex"` on the
+#                                  pattern, and a replacement template whose
+#                                  group references must exist in the pattern.
 #   ANY_VALUE                      aggregate `deterministic: false`.
 #
 # A `value_format` this generator cannot mint drops the overload in
@@ -341,8 +340,8 @@ _EXCLUDED_SPELLING_TO_TYPES: Dict[str, Tuple[Ty, ...]] = {
 #
 # "base64"/"base85"/"hex" are still reached through _CODEC_ROUND_TRIPS, which
 # feeds each decoder its own encoder's output — a stronger test than a random
-# string. "json" and "dfa-regex" have no such round trip.
-_UNSATISFIABLE_VALUE_FORMATS = frozenset({"base64", "base85", "hex", "json", "dfa-regex"})
+# string. "json" and "regex" have no such round trip.
+_UNSATISFIABLE_VALUE_FORMATS = frozenset({"base64", "base85", "hex", "json", "regex"})
 
 # DECODE(ENCODE(x)) round trips. Emitted as a pair because the decoders raise on
 # anything that is not valid in their encoding, and this shape asserts something

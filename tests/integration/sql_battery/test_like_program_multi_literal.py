@@ -4,7 +4,7 @@ prefix/suffix) across subject lengths that straddle the 16-byte NEON block
 boundary.
 
 The SEARCH op scans with a two-byte (first+last) anchored 16-wide compare on
-NEON builds (search_neon in draken/ops/kernels/like_program.h), with a scalar
+NEON builds (search_neon in tyran/include/tyran/literal_program.h), with a scalar
 tail and an overlapped final block, and reads at up to `limit + len - 2`. The
 risks are an off-by-one at a block boundary, a literal that straddles the end
 of the search window (tail_reserve), and a second literal that must NOT reuse

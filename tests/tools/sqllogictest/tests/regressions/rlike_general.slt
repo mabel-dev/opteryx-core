@@ -1,0 +1,51 @@
+# RLIKE patterns the DFA compiler does not take (case-fold, anchors inside a
+# group, word boundaries, non-ASCII content, too many states) run on tyran's
+# general matcher (docs/TYRAN_REGEX_ENGINE_DESIGN.md, 2026-12-08). They were
+# refused before. The answers are RE2's.
+
+query T
+SELECT name FROM $planets WHERE name RLIKE '(?i)^m' ORDER BY id
+----
+Mercury
+Mars
+
+query I
+SELECT COUNT(*) FROM $planets WHERE name NOT RLIKE '(?i)^m'
+----
+7
+
+query T
+SELECT name FROM $planets WHERE name RLIKE '(^M|s$)' ORDER BY id
+----
+Mercury
+Venus
+Mars
+Uranus
+
+query T
+SELECT name FROM $planets WHERE name RLIKE '\bMars\b'
+----
+Mars
+
+query I
+SELECT COUNT(*) FROM $planets WHERE name RLIKE 'é'
+----
+0
+
+# in a projection, and over a NULL
+query I
+SELECT COUNT(*) FROM $planets WHERE (name RLIKE '(?i)U') = TRUE
+----
+7
+
+query I
+SELECT COUNT(*) FROM $planets WHERE CAST(NULL AS VARCHAR) RLIKE '(?i)a'
+----
+0
+
+# what tyran refuses is still refused, with the reason
+query error invalid regular expression
+SELECT name FROM $planets WHERE name RLIKE '(a'
+
+query error invalid perl operator
+SELECT name FROM $planets WHERE name RLIKE '(?=a)'

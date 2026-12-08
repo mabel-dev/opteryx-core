@@ -489,7 +489,7 @@ SELECT * FROM testdata.satellites WHERE name RLIKE '^Cal.*'
 query shape 4 8
 SELECT * FROM testdata.satellites WHERE name rlike '^Cal.*'
 
-query error NotSupportedError
+query shape 4 8
 SELECT * FROM testdata.satellites WHERE name RLIKE '(?i)cal.*'
 
 statement error UnsupportedSyntaxError

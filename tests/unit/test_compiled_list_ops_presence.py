@@ -19,18 +19,14 @@ sys.path.insert(1, os.path.join(sys.path[0], "../.."))
 import pytest
 
 
-def test_vector_ops_exposes_the_regex_and_dfa_kernels():
-    """vector_ops is the consolidated regex/DFA module — these are its symbols."""
+def test_vector_ops_exposes_the_like_kernels():
+    """vector_ops holds the LIKE ANY compiler and the LIKE matcher — these are its symbols."""
     from opteryx.compiled.vector_ops import (  # noqa: F401
-        compile_like_program,
-        compile_rlike_program,
-        vector_dfa_extract,
+        compile_like_any,
         vector_like,
-        vector_rlike,
     )
 
     assert callable(vector_like)
-    assert callable(vector_rlike)
 
 
 def test_hash_kernels_are_not_on_vector_ops():

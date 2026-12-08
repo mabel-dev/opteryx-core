@@ -1,0 +1,44 @@
+# REGEXP_EXTRACT(s, pattern[, group]) and REGEXP_COUNT(s, pattern), on tyran.
+# Expected values checked against Python re (same meaning for these patterns).
+
+query I
+SELECT SUM(REGEXP_COUNT(name, '[aeiou]')) FROM testdata.satellites
+----
+401
+
+query I
+SELECT COUNT(*) FROM testdata.satellites WHERE REGEXP_EXTRACT(name, '^([A-Z])[a-z]*o$') = 'C'
+----
+3
+
+query TI
+SELECT REGEXP_EXTRACT(name, '([aeiou])[aeiou]') AS d, COUNT(*) FROM testdata.satellites GROUP BY d ORDER BY d NULLS LAST
+----
+a 7
+e 13
+i 18
+o 7
+u 1
+NULL 131
+
+# no group named: the first group when there is one, else the whole match
+query TTTI
+SELECT REGEXP_EXTRACT(name, '([A-Z])[a-z]+'), REGEXP_EXTRACT(name, 'r.'), REGEXP_EXTRACT(name, 'a(.)', 0), REGEXP_COUNT(name, 'r') FROM $planets WHERE name = 'Earth'
+----
+E rt ar 1
+
+# a group that took no part in the match is NULL
+query T
+SELECT REGEXP_EXTRACT(name, '(x)?a', 1) FROM $planets WHERE name = 'Mars'
+----
+NULL
+
+# an empty match right after a match is not counted, as REGEXP_REPLACE makes no
+# replacement there (RE2): 'x*' over 'x' is 1
+query II
+SELECT REGEXP_COUNT('x', 'x*'), REGEXP_COUNT('axb', 'x*')
+----
+1 3
+
+statement error
+SELECT REGEXP_EXTRACT(name, 'a(b)', 2) FROM $planets

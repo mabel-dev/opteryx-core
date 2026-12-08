@@ -1,13 +1,13 @@
 #pragma once
-// Shared byte-DFA walk over a compiled blob (vector_dfa_compile.pyx, blob version 3).
-// Used by draken_rlike (function_rlike.cpp), the length-adaptive LIKE path
-// (function_kernels.cpp) and vector_rlike — one implementation, no duplication
-// (.claude/CLAUDE.md §2).
+// tyran's table tier: a byte-DFA walk over a compiled transition table (blob
+// version 3). tyran's compiler builds them (compile.cpp) and draken_rlike
+// (function_rlike.cpp) walks them — for RLIKE and for the LIKE forms the
+// optimizer rewrites to RLIKE.
 //
-// Two-stage like like_program.h: decode() parses the (per-morsel constant) blob
+// Two-stage like literal_program.h: decode() parses the (per-morsel constant) blob
 // ONCE into a DfaProgram; match() walks the decoded program per row.
 //
-// Blob format (little-endian), produced by _subset_and_serialize:
+// Blob format (little-endian):
 //   u8  version (=3)
 //   u8  flags   bit0 anchored_start, bit1 anchored_end, bit2 start state accelerated
 //   u16 num_states
@@ -30,17 +30,17 @@
 #include <cstddef>
 #include <cstring>
 
-#include "ops/kernels/like_program.h"   // draken_like_prog::search_literal (prefilter)
+#include "tyran/literal_program.h"   // literal_program::search_literal (prefilter)
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
-#define DRAKEN_DFA_NEON 1
+#define TYRAN_TABLE_NEON 1
 #elif defined(__SSE2__)
 #include <emmintrin.h>
-#define DRAKEN_DFA_SSE2 1
+#define TYRAN_TABLE_SSE2 1
 #endif
 
-namespace draken_dfa {
+namespace tyran::table {
 
 constexpr uint16_t kDead = 0xFFFFu;
 constexpr uint16_t kSpecial = 0x4000u;
@@ -114,7 +114,7 @@ inline const uint8_t* find_escape(const uint8_t* s, const uint8_t* end,
     if (n == 0 || s >= end) return nullptr;
     if (n == 1) return static_cast<const uint8_t*>(std::memchr(s, e[0], static_cast<size_t>(end - s)));
     const uint8_t e0 = e[0], e1 = e[1], e2 = (n == 3) ? e[2] : e[1];
-#if defined(DRAKEN_DFA_NEON)
+#if defined(TYRAN_TABLE_NEON)
     const uint8x16_t v0 = vdupq_n_u8(e0), v1 = vdupq_n_u8(e1), v2 = vdupq_n_u8(e2);
     while (end - s >= 16) {
         const uint8x16_t x = vld1q_u8(s);
@@ -124,7 +124,7 @@ inline const uint8_t* find_escape(const uint8_t* s, const uint8_t* end,
         if (bits != 0) return s + (__builtin_ctzll(bits) >> 2);
         s += 16;
     }
-#elif defined(DRAKEN_DFA_SSE2)
+#elif defined(TYRAN_TABLE_SSE2)
     const __m128i v0 = _mm_set1_epi8(static_cast<char>(e0));
     const __m128i v1 = _mm_set1_epi8(static_cast<char>(e1));
     const __m128i v2 = _mm_set1_epi8(static_cast<char>(e2));
@@ -150,7 +150,7 @@ inline int begin(const DfaProgram* p, const uint8_t* s, const uint8_t* end, cons
     const uint32_t slen = static_cast<uint32_t>(end - s);
     if (p->lit_len != 0 &&
         (p->lit_len > slen ||
-         draken_like_prog::search_literal(s, end - p->lit_len + 1, p->lit, p->lit_len) == nullptr))
+         literal_program::search_literal(s, end - p->lit_len + 1, p->lit, p->lit_len) == nullptr))
         return 0;
     const uint8_t* c = s;
     if (p->start_accel) {
@@ -290,4 +290,4 @@ inline int match_blob(const uint8_t* blob, size_t blob_len,
     return match(&p, s, slen);
 }
 
-}  // namespace draken_dfa
+}  // namespace tyran::table

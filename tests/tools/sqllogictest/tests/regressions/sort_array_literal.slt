@@ -1,0 +1,47 @@
+# SORT over a literal ARRAY (2026-12-08).
+#
+# SORT([3, 9, 1, 4]) was refused as "outside the c-native kernel set" while
+# SORT(SPLIT(...)) and GREATEST/LEAST on a literal ran: the bind gate kept SORT
+# off the literal path, and the compiler projected the literal into a
+# constant-shaped ARRAY column nothing could materialize.
+
+query I
+SELECT SORT([3, 9, 1, 4])[0]
+----
+1
+
+query I
+SELECT SORT([3, 9, 1, 4])[3]
+----
+9
+
+query T
+SELECT SORT(['Venus', 'Earth', 'Mars'])[0]
+----
+Earth
+
+query R
+SELECT SORT([1.5, -0.5, 0.25])[0]
+----
+-0.500
+
+query I
+SELECT LENGTH(SORT([3, 9, 1, 4]))
+----
+4
+
+# the literal broadcasts over every row
+query II
+SELECT id, SORT([3, 1, 2])[2] FROM $planets WHERE id > 7 ORDER BY id
+----
+8 3
+9 3
+
+query T
+SELECT name FROM $planets WHERE SORT([3, 1])[0] = 1 ORDER BY id LIMIT 1
+----
+Mercury
+
+# a TIMESTAMP leaf has no faithful literal ARRAY form yet - refused, never raw integers
+statement error outside the c-native kernel set
+SELECT SORT([CAST('2020-01-02' AS TIMESTAMP), CAST('2020-01-01' AS TIMESTAMP)])

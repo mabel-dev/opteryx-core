@@ -1,0 +1,126 @@
+# CROSS JOIN UNNEST over a COMPUTED array inside a UNION leg (2026-12-08).
+#
+# The unnest's source columns are retained through the leg's Project narrowing so
+# the scan still reads them, but they are not projected. The UNION's leg-width
+# check counted them anyway: "UNION: column count mismatch — left has 2, right has 3".
+
+# unnest leg on the right
+query IT rowsort
+SELECT id, name AS v FROM $planets WHERE id < 3 UNION ALL SELECT id, s AS v FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3
+----
+1 Mercury
+1 Mercury
+1 x
+2 Venus
+2 Venus
+2 x
+
+# unnest leg on the left, UNION DISTINCT
+query IT rowsort
+SELECT id, s AS v FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3 UNION SELECT id, name AS v FROM $planets WHERE id < 3
+----
+1 Mercury
+1 x
+2 Venus
+2 x
+
+# the unnest source IS projected: it still counts
+query ITT rowsort
+SELECT id, name, s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 2 UNION ALL SELECT id, name, name AS s FROM $planets WHERE id < 2
+----
+1 Mercury Mercury
+1 Mercury Mercury
+1 Mercury x
+
+# unnest in BOTH legs
+query IT rowsort
+SELECT id, s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3 UNION ALL SELECT id, s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id = 3
+----
+1 Mercury
+1 x
+2 Venus
+2 x
+3 Earth
+3 x
+
+# three legs, unnest in the middle one
+query T rowsort
+SELECT name FROM $planets WHERE id = 1 UNION ALL SELECT s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id = 2 UNION ALL SELECT name FROM $planets WHERE id = 3
+----
+Earth
+Mercury
+Venus
+x
+
+# the unnest source is also read by the leg's WHERE, but not projected
+query I rowsort
+SELECT id FROM $planets WHERE id = 1 UNION ALL SELECT id FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE name = 'Venus' AND s = 'x'
+----
+1
+2
+
+# the source expression reads two columns, neither projected
+query IT rowsort
+SELECT id, name FROM $planets WHERE id = 1 UNION ALL SELECT id, s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',' || CAST(id AS VARCHAR), ',')) AS s WHERE id = 2
+----
+1 Mercury
+2 2
+2 Venus
+
+# a stored array column as the source
+query T rowsort
+SELECT name FROM $planets WHERE id = 1 UNION ALL SELECT m FROM testdata.astronauts CROSS JOIN UNNEST(missions) AS m WHERE name = 'Neil A. Armstrong'
+----
+Apollo 11
+Gemini 8
+Mercury
+
+# a computed-array leg against a literal-array leg
+query T rowsort
+SELECT s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id = 1 UNION ALL SELECT l FROM $planets CROSS JOIN UNNEST(('a', 'b')) AS l WHERE id = 1
+----
+Mercury
+a
+b
+x
+
+# the union inside a derived table, counted outside: 9 planets + 18 unnested
+query I
+SELECT COUNT(*) FROM (SELECT id, name AS v FROM $planets UNION ALL SELECT id, s AS v FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s) AS t
+----
+27
+
+# GROUP BY over the unnest leg
+query TI rowsort
+SELECT name AS v, COUNT(*) AS c FROM $planets WHERE id < 3 GROUP BY name UNION ALL SELECT s AS v, COUNT(*) AS c FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3 GROUP BY s
+----
+Mercury 1
+Mercury 1
+Venus 1
+Venus 1
+x 2
+
+# ORDER BY on an unprojected column in the unnest leg: a passthrough AND an unnest source
+query IT rowsort
+(SELECT id, s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3 ORDER BY mass) UNION (SELECT id, name FROM $planets WHERE id < 3)
+----
+1 Mercury
+1 x
+2 Venus
+2 x
+
+# INTERSECT and EXCEPT run the same width check
+query T rowsort
+SELECT name FROM $planets WHERE id < 4 INTERSECT SELECT s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3
+----
+Mercury
+Venus
+
+query T rowsort
+SELECT s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s WHERE id < 3 EXCEPT SELECT name FROM $planets
+----
+x
+
+# a REAL width mismatch with an unnest leg still fails
+statement error UNION: column count mismatch — left has 1, right has 2
+SELECT id FROM $planets UNION ALL SELECT id, s FROM $planets CROSS JOIN UNNEST(SPLIT(name || ',x', ',')) AS s

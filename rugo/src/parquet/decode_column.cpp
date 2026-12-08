@@ -1019,6 +1019,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
   if (search != nullptr) {
     search->row_mask.clear();
     search->applied = false;
+    search->decided = false;
   }
   result.ext_int64   = ext_int64;
   result.ext_float64 = ext_float64;
@@ -1237,6 +1238,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         search != nullptr && patterns_nonempty &&
         result.type == "byte_array" && target_col->max_repetition_level == 0;
     const bool search_negate = contains_kind && skip_pred->kind == 5;
+    // PageSearchOut::mask_only: string search only. `decided` holds until a page
+    // the search cannot decide.
+    const bool search_mask_only = search_str_on && search->mask_only;
+    if (search_str_on) search->decided = true;
     // Integer form (docs/PARQUET_RUN_DOMAIN_PREDICATE_DESIGN.md §11): a scalar
     // int32/int64 column of plain integer logical type under a kind 0 (=/IN),
     // 6 (range) or 7 (<>/NOT IN) conjunct. Eligible here; ARMED only once the
@@ -2053,8 +2058,9 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       if (byte_array_dict_mode) compute_entry_pass();
     }
     // With the search armed the dictionary page was read in place; it must be
-    // owned (whole or compacted) before any data page references it.
-    settle_dictionary_bytes();
+    // owned (whole or compacted) before any data page references it. Under
+    // mask_only no data page does: the verdicts come from entry_pass.
+    if (!search_mask_only) settle_dictionary_bytes();
     // The search row mask is materialised LAZILY: a chunk every evaluated page
     // of which keeps all its rows needs no mask at all (the search is reported
     // as not applied and the column holds every row, as without it), and the
@@ -2871,6 +2877,20 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           // raw; the page keeps every row and the scan's filter decides them.
           ++_ps_fallthrough;
         }
+        if (search_mask_only && !evaluated) {
+          // Every row must be decided here. A dictionary page every entry of
+          // which passes is (only its nulls fail); any other page is not, and the
+          // column holds nothing: the caller decodes it again without mask_only.
+          if ((enc == 2 || enc == 8) && dict_size > 0 && entry_pass_ready &&
+              entry_pass_count == entry_pass.size()) {
+            _page_vpass.assign((size_t)pc, 1);
+            evaluated = true;
+          } else {
+            search->decided = false;
+            result.success = true;
+            return;
+          }
+        }
         if (evaluated) {
           // The per-row selection. Every path here is a straight pass over
           // 0/1 bytes with no data-dependent branch: this runs once per row of
@@ -2954,6 +2974,13 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             page_sel_mask  = sel;
           }
         }
+      }
+      if (search_mask_only) {
+        // The verdict is all the caller wants: no value of this page is decoded.
+        search_mark_rows(total_collected, page_values, page_selective ? page_sel_mask : nullptr);
+        total_collected += page_values;
+        cursor = compressed_data + compressed_size;
+        continue;
       }
 
       // sel_mode: compact this page's def levels to the selected rows and build
@@ -4193,6 +4220,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       // exactly as without the search — report it as not applied so the caller
       // decodes the other columns under its own mask and counts nothing here.
       if (!search_mask_started) search->applied = false;
+    }
+    if (search_mask_only) {
+      // No column was built; the walk's completeness is the success check.
+      result.success = total_needed > 0 ? total_collected == total_needed : total_collected > 0;
+      if (result.success) pages.commit(file_size);
+      else if (result.error_message.empty())
+        result.error_message = "page walk (mask only) collected " + std::to_string(total_collected) +
+                               " of " + std::to_string(total_needed) + " values";
+      return;
     }
     }  // end if (!used_parallel_path) [sequential fallback]
 

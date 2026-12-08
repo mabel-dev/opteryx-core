@@ -1,0 +1,280 @@
+// draken/ops/kernels/function_regexp.cpp — the regex functions on tyran.
+//
+//     draken__tyran_replace(strings, compiled_program)          REGEXP_REPLACE
+//     draken__tyran_extract(strings, compiled_program, group)   REGEXP_EXTRACT
+//     draken__tyran_count(strings, compiled_program)            REGEXP_COUNT
+//
+// The optimizer compiles the constant pattern (and replacement template) into a
+// tyran program (a constant VARBINARY) and rewrites each function to its
+// _TYRAN_* form. Each answer is a pure function of a value's bytes, so it runs
+// once per live PHYSICAL value and the result keeps the input's shape
+// (kernel_preserve_shape), as draken_replace does. No RE2: tyran's runtime half
+// is plain C++.
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "core/buffers.h"
+#include "core/string_slot.h"
+#include "core/alloc.h"
+#include "ops/vec_result.h"
+#include "ops/kernels/result_helpers.h"
+#include "ops/kernels/error_handling.h"
+
+#include "tyran/matcher.h"
+#include "tyran/program.h"
+
+namespace {
+
+// A step-tier program's match is the whole value, so when the template is one
+// group the answer is a byte range of the value (or the value, unmatched):
+// every output slot points into the input's arena and no byte is copied.
+VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uint32_t group) {
+    const auto* sa = static_cast<const DrakenStringArena*>(v->data);
+    const uint32_t k = v->data_length;
+    DrakenStringSlot* slots;
+    uint8_t* arena_unused;
+    uint8_t* validity_unused;
+    uint8_t* block = vecresult_string_block_alloc(k, 0, /*want_validity=*/0,
+                                                  &slots, &arena_unused, &validity_unused);
+    if (block == nullptr) return draken_error_sentinel("draken__tyran_replace: allocation failed");
+    size_t caps[2 * (tyran::kMaxSteps + 1)];
+    const uint32_t slot_count = 2 * (group + 1);
+    for (uint32_t j = 0u; j < k; ++j) {
+        const DrakenStringSlot* slot = &sa->slots[j];
+        const uint8_t* src = str_data(slot, sa->arena);
+        const uint8_t* bytes = src;
+        uint32_t len = str_length(slot);
+        if (matcher.find(src, len, 0, caps, slot_count)) {
+            bytes = src + caps[2 * group];
+            len = static_cast<uint32_t>(caps[2 * group + 1] - caps[2 * group]);
+        }
+        if (len <= STR_INLINE_MAX)
+            str_init_inline(&slots[j], bytes, len);
+        else
+            str_init_extern(&slots[j], bytes, len, kernel_lender_offset(v, bytes));
+    }
+    VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, DRAKEN_VARCHAR);
+    kernel_borrow_input_arena(r, v, 0);
+    try {
+        kernel_preserve_shape(r, v);
+    } catch (...) {
+        draken_free(block);
+        return draken_error_sentinel("draken__tyran_replace: allocation failed");
+    }
+    return r;
+}
+
+// The compiled program operand, decoded. False when it is missing or malformed
+// (plan/kernel drift: the optimizer produced it).
+bool decode_program(const DrakenVector* pv, tyran::Program& program) {
+    if (pv->length == 0) return false;
+    const auto* pa = static_cast<const DrakenStringArena*>(pv->data);
+    const DrakenStringSlot* pslot = &pa->slots[pv->selection[0]];
+    std::string error;
+    return tyran::decode(str_data(pslot, pa->arena), str_length(pslot), program, error);
+}
+
+} // namespace
+
+extern "C" {
+
+VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
+    if (nargs != 2) return draken_error_sentinel("draken__tyran_replace: expected 2 arguments");
+    const DrakenVector* v = args[0];
+    uint8_t* block = nullptr;
+    try {
+        tyran::Program program;
+        if (!decode_program(args[1], program) || !program.has_template)
+            return draken_error_sentinel("draken__tyran_replace: compiled program is invalid");
+        tyran::Matcher matcher(program);
+        if (program.tier == tyran::Tier::kSteps && program.segments.size() == 1 &&
+            program.segments[0].group != tyran::kLiteralSegment)
+            return replace_by_slicing(v, matcher, program.segments[0].group);
+
+        const auto* sa = static_cast<const DrakenStringArena*>(v->data);
+        const uint32_t k = v->data_length;
+        std::vector<uint8_t> live_buf;
+        const uint8_t* live = kernel_live_slots(v, live_buf);
+
+        // Pass 1: run the replacement. `replaced` holds the bytes of every value
+        // that changed, end to end; ends[j] is where value j's bytes stop.
+        // changed[j] == 0 means value j is its own answer.
+        std::string replaced;
+        std::vector<size_t> ends(k > 0u ? k : 1u, 0u);
+        std::vector<uint8_t> changed(k > 0u ? k : 1u, 0u);
+        size_t arena_len = 0;
+        for (uint32_t j = 0u; j < k; ++j) {
+            ends[j] = replaced.size();
+            if (live != nullptr && !live[j]) continue;
+            const DrakenStringSlot* slot = &sa->slots[j];
+            const size_t before = replaced.size();
+            size_t out_len = str_length(slot);
+            if (matcher.replace_all(str_data(slot, sa->arena), out_len, replaced)) {
+                changed[j] = 1u;
+                ends[j] = replaced.size();
+                out_len = replaced.size() - before;
+            }
+            if (out_len > 0xFFFFFFFFull)
+                return draken_error_sentinel("draken__tyran_replace: a result exceeds 4 GiB");
+            if (out_len > STR_INLINE_MAX) arena_len += out_len;
+        }
+        if (arena_len > 0xFFFFFFFFull)
+            return draken_error_sentinel("draken__tyran_replace: results exceed 4 GiB in one batch");
+
+        DrakenStringSlot* slots;
+        uint8_t* arena;
+        uint8_t* validity_unused;
+        block = vecresult_string_block_alloc(k, arena_len, /*want_validity=*/0,
+                                             &slots, &arena, &validity_unused);
+        if (block == nullptr)
+            return draken_error_sentinel("draken__tyran_replace: allocation failed");
+
+        // Pass 2: build each physical output, inline or into the sized arena.
+        size_t arena_pos = 0;
+        size_t begin = 0;
+        for (uint32_t j = 0u; j < k; ++j) {
+            if (live != nullptr && !live[j]) {
+                str_init_null(&slots[j]);   // no valid row reads it
+                continue;
+            }
+            const uint8_t* bytes;
+            uint32_t len;
+            if (changed[j]) {
+                bytes = reinterpret_cast<const uint8_t*>(replaced.data()) + begin;
+                len = static_cast<uint32_t>(ends[j] - begin);
+                begin = ends[j];
+            } else {
+                bytes = str_data(&sa->slots[j], sa->arena);
+                len = str_length(&sa->slots[j]);
+            }
+            if (len <= STR_INLINE_MAX) {
+                str_init_inline(&slots[j], bytes, len);
+            } else {
+                std::memcpy(arena + arena_pos, bytes, len);
+                str_init_extern(&slots[j], bytes, len, static_cast<uint32_t>(arena_pos));
+                arena_pos += len;
+            }
+        }
+
+        VecResult r = vecresult_from_string_block(block, k, arena_len, /*has_validity=*/0,
+                                                  DRAKEN_VARCHAR);
+        // carries the input's selection and per-row nulls
+        try {
+            kernel_preserve_shape(r, v);
+        } catch (...) {
+            if (r.validity != nullptr) draken_free(r.validity);
+            throw;
+        }
+        return r;
+    } catch (...) {
+        if (block != nullptr) draken_free(block);
+        return draken_error_sentinel("draken__tyran_replace: allocation failed");
+    }
+}
+
+// The first match's `group`, as a slice of the value (nothing is copied). NULL
+// when there is no match, or when the match did not use the group.
+VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
+    if (nargs != 3) return draken_error_sentinel("draken__tyran_extract: expected 3 arguments");
+    const DrakenVector* v = args[0];
+    const DrakenVector* gv = args[2];
+    if (gv->type != DRAKEN_INT64 || gv->length == 0 || !draken_is_constant(gv))
+        return draken_error_sentinel("draken__tyran_extract: group must be a constant INT64");
+    uint8_t* block = nullptr;
+    try {
+        tyran::Program program;
+        if (!decode_program(args[1], program) || tyran::match_only(program.tier))
+            return draken_error_sentinel("draken__tyran_extract: compiled program is invalid");
+        const int64_t group = static_cast<const int64_t*>(gv->data)[gv->selection[0]];
+        if (group < 0 || group > static_cast<int64_t>(program.group_count))
+            return draken_error_sentinel("draken__tyran_extract: group out of range");
+        tyran::Matcher matcher(program);
+        const uint32_t g = static_cast<uint32_t>(group);
+        const auto* sa = static_cast<const DrakenStringArena*>(v->data);
+        const uint32_t k = v->data_length;
+        std::vector<uint8_t> live_buf;
+        const uint8_t* live = kernel_live_slots(v, live_buf);
+        std::vector<uint8_t> missing(k > 0u ? k : 1u, 0u);
+        std::vector<size_t> caps(2 * (static_cast<size_t>(g) + 1));
+        bool any_missing = false;
+
+        DrakenStringSlot* slots;
+        uint8_t* arena_unused;
+        uint8_t* validity_unused;
+        block = vecresult_string_block_alloc(k, 0, /*want_validity=*/0,
+                                             &slots, &arena_unused, &validity_unused);
+        if (block == nullptr) return draken_error_sentinel("draken__tyran_extract: allocation failed");
+        for (uint32_t j = 0u; j < k; ++j) {
+            const DrakenStringSlot* slot = &sa->slots[j];
+            const uint8_t* src = str_data(slot, sa->arena);
+            if ((live != nullptr && !live[j]) ||
+                !matcher.find(src, str_length(slot), 0, caps.data(), static_cast<uint32_t>(caps.size())) ||
+                caps[2 * g] == tyran::kNoPosition) {
+                str_init_null(&slots[j]);
+                missing[j] = 1u;
+                any_missing = true;
+                continue;
+            }
+            const uint8_t* bytes = src + caps[2 * g];
+            const uint32_t len = static_cast<uint32_t>(caps[2 * g + 1] - caps[2 * g]);
+            if (len <= STR_INLINE_MAX)
+                str_init_inline(&slots[j], bytes, len);
+            else
+                str_init_extern(&slots[j], bytes, len, kernel_lender_offset(v, bytes));
+        }
+        VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, DRAKEN_VARCHAR);
+        block = nullptr; // r owns it now
+        kernel_borrow_input_arena(r, v, 0);
+        try {
+            kernel_preserve_shape(r, v);
+            if (any_missing) kernel_null_bad_rows(r, v, missing.data());
+        } catch (...) {
+            if (r.validity != nullptr) draken_free(r.validity);
+            draken_free(r.data);
+            return draken_error_sentinel("draken__tyran_extract: allocation failed");
+        }
+        return r;
+    } catch (...) {
+        if (block != nullptr) draken_free(block);
+        return draken_error_sentinel("draken__tyran_extract: allocation failed");
+    }
+}
+
+// The number of non-overlapping matches: the replacements REGEXP_REPLACE makes.
+VecResult draken__tyran_count(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
+    if (nargs != 2) return draken_error_sentinel("draken__tyran_count: expected 2 arguments");
+    const DrakenVector* v = args[0];
+    int64_t* out = nullptr;
+    try {
+        tyran::Program program;
+        if (!decode_program(args[1], program) || tyran::match_only(program.tier))
+            return draken_error_sentinel("draken__tyran_count: compiled program is invalid");
+        tyran::Matcher matcher(program);
+        const auto* sa = static_cast<const DrakenStringArena*>(v->data);
+        const uint32_t k = v->data_length;
+        std::vector<uint8_t> live_buf;
+        const uint8_t* live = kernel_live_slots(v, live_buf);
+        out = static_cast<int64_t*>(draken_malloc((k > 0u ? k : 1u) * sizeof(int64_t)));
+        if (out == nullptr) return draken_error_sentinel("draken__tyran_count: allocation failed");
+        for (uint32_t j = 0u; j < k; ++j) {
+            const DrakenStringSlot* slot = &sa->slots[j];
+            out[j] = (live != nullptr && !live[j])
+                         ? 0 // no valid row reads it
+                         : static_cast<int64_t>(matcher.count(str_data(slot, sa->arena), str_length(slot)));
+        }
+        VecResult r;
+        r.data = out;
+        r.type = DRAKEN_INT64;
+        r.validity_embedded = 0u;
+        r.ts_unit = 0xFFu;
+        kernel_preserve_shape(r, v); // carries the input's selection and per-row nulls
+        return r;
+    } catch (...) {
+        if (out != nullptr) draken_free(out);
+        return draken_error_sentinel("draken__tyran_count: allocation failed");
+    }
+}
+
+}  // extern "C"

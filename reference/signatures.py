@@ -12,6 +12,8 @@ from opteryx.expression.functions import FunctionOverload
 from opteryx.expression.functions import ParameterSpec
 from opteryx.expression.functions import get_catalog
 from opteryx.types.logical_type import serialize_column_type
+from reference.function_examples import check_example_names
+from reference.function_examples import examples_for
 
 _TYPE_LABELS = {
     "any": "any",
@@ -979,8 +981,13 @@ def export_function_signatures(
                 )
                 for overload in function.overloads
             ],
+            # Curated, executed examples (reference/function_examples.py). Each
+            # carries the answer the engine gave; tests/unit/test_documentation.py
+            # re-runs them, so the docs page cannot show a stale result.
+            "examples": examples_for(public_name),
         }
 
+    check_example_names(exported)
     ordered = OrderedDict()
     for name in sorted(exported):
         ordered[name] = exported[name]

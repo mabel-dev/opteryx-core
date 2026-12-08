@@ -157,6 +157,7 @@ cdef extern from "io_pipeline.hpp" namespace "rugo":
         void set_pass1_predicate(void* fn, void* ctx, const vector[string]& cols) nogil
         void set_prefilter(bint on) nogil
         void set_range_settle(bint on) except + nogil
+        void set_string_settle() except + nogil
         uint64_t settled_rows() nogil
         uint64_t prefilter_rows_in() nogil
         uint64_t prefilter_rows_out() nogil

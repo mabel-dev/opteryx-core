@@ -21,10 +21,15 @@
 //   percent                        42.1%              x100
 //   odds                           1 in 1 million     1/x through the words ladder
 //
-// The bucket rule is shared by every ladder and unchanged from the original:
-// walk thresholds largest-first, take the first whose value/threshold rounds to
-// >= 0.9 at one decimal place. Below the smallest threshold each mode has its own
-// fallback (see hz_format_one).
+// The bucket rule is shared by every ladder except `words` and unchanged from
+// the original: walk thresholds largest-first, take the first whose
+// value/threshold rounds to >= 0.9 at one decimal place. Below the smallest
+// threshold each mode has its own fallback (see hz_format_one).
+//
+// WORDS uses whole units (Python humanize's `intword`): a rung is taken when
+// |value| >= its threshold, or when the rung below would render 1,000.0 or more
+// (so 999,999 is "1.0 million", 999,499 is "999.5 thousand"). Below 1,000 the
+// number prints as itself — 950 is "950", never "0.9 thousand".
 //
 // NEGATIVES ABBREVIATE. The bucket test is on |rounded|, not `rounded` — the
 // original tested the signed value, so a negative could never reach +0.9 and
@@ -258,10 +263,22 @@ const HzStep HZ_TIME_STEPS[] = {
 // `spaced` separates number and label with ' ' (words/bytes/time); the suffix
 // styles (compact/si) butt them together. `drop_unit_fraction` strips an exact
 // ".0" before grouping — `odds` only, so 1/1e-6 reads "1 in 1 million" rather
-// than "1 in 1.0 million".
+// than "1 in 1.0 million". `whole_units` replaces the 0.9 test with the `words`
+// rule in the file header.
 size_t hz_walk_ladder(double value, const HzStep* steps, size_t nsteps,
-                      bool spaced, bool drop_unit_fraction, char* out) {
+                      bool spaced, bool drop_unit_fraction, bool whole_units,
+                      char* out) {
     for (size_t s = 0u; s < nsteps; ++s) {
+        if (whole_units && !(std::fabs(value) >= steps[s].threshold)) {
+            // Below this rung: take it only if the rung below rolls over to
+            // 1,000.0 (needs |value| >= 0.99995 x threshold; 0.999 skips the
+            // format for everything clearly short, and NaN fails it too).
+            if (!(std::fabs(value) >= 0.999 * steps[s].threshold)) continue;
+            const double lower = s + 1u < nsteps ? steps[s + 1u].threshold : 1.0;
+            char lbuf[HZ_RAW_MAX];
+            d2fixed_buffered_n(value / lower, 1u, lbuf);
+            if (!(std::fabs(std::strtod(lbuf, nullptr)) >= 1000.0)) continue;
+        }
         const double scaled = value / steps[s].threshold;
         // Unreachable for a finite `value`: rungs descend, so `scaled` only grows
         // as we walk, and a rung that overflowed would have been preceded by one
@@ -274,7 +291,7 @@ size_t hz_walk_ladder(double value, const HzStep* steps, size_t nsteps,
         // Correctly-rounded-to-1dp value, parsed back for the bucket test. The
         // test is on MAGNITUDE so negatives abbreviate (see file header).
         const double rounded = std::strtod(rbuf, nullptr);
-        if (std::fabs(rounded) < 0.9) continue;
+        if (!whole_units && std::fabs(rounded) < 0.9) continue;
 
         size_t nlen = static_cast<size_t>(rlen);
         const bool unit_fraction =
@@ -348,11 +365,11 @@ size_t hz_format_one(double value, bool src_is_int, uint32_t mode,
 
     switch (mode) {
         case HZ_COMPACT: {
-            const size_t n = hz_walk_ladder(value, HZ_COMPACT_STEPS, 4u, false, false, out);
+            const size_t n = hz_walk_ladder(value, HZ_COMPACT_STEPS, 4u, false, false, false, out);
             return n ? n : hz_format_grouped(value, src_is_int ? 0u : 1u, out);
         }
         case HZ_BYTES: {
-            const size_t n = hz_walk_ladder(value, HZ_BYTES_STEPS, 6u, true, false, out);
+            const size_t n = hz_walk_ladder(value, HZ_BYTES_STEPS, 6u, true, false, false, out);
             if (n) return n;
             // Byte counts are whole below 1 KiB regardless of the source type.
             size_t o = hz_format_grouped(value, 0u, out);
@@ -361,12 +378,12 @@ size_t hz_format_one(double value, bool src_is_int, uint32_t mode,
             return o;
         }
         case HZ_SI: {
-            const size_t n = hz_walk_ladder(value, HZ_SI_STEPS, 15u, false, false, out);
+            const size_t n = hz_walk_ladder(value, HZ_SI_STEPS, 15u, false, false, false, out);
             // Only |value| < 0.9e-18 (and zero) reaches here — no prefix applies.
             return n ? n : hz_format_grouped(value, 0u, out);
         }
         case HZ_TIME: {
-            const size_t n = hz_walk_ladder(value, HZ_TIME_STEPS, 10u, true, false, out);
+            const size_t n = hz_walk_ladder(value, HZ_TIME_STEPS, 10u, true, false, false, out);
             if (n) return n;
             size_t o = hz_format_grouped(value, value == 0.0 ? 0u : 1u, out);
             std::memcpy(out + o, " seconds", 8u);
@@ -394,13 +411,13 @@ size_t hz_format_one(double value, bool src_is_int, uint32_t mode,
             if (!std::isfinite(n)) { *out_null = true; return 0u; }
             std::memcpy(out, "1 in ", 5u);
             const size_t w =
-                hz_walk_ladder(n, HZ_WORDS_STEPS, 4u, true, true, out + 5u);
+                hz_walk_ladder(n, HZ_WORDS_STEPS, 4u, true, true, false, out + 5u);
             // n < ~1111 here, so the fallback renders a plain whole count.
             return 5u + (w ? w : hz_format_grouped(n, 0u, out + 5u));
         }
         case HZ_WORDS:
         default: {
-            const size_t n = hz_walk_ladder(value, HZ_WORDS_STEPS, 4u, true, false, out);
+            const size_t n = hz_walk_ladder(value, HZ_WORDS_STEPS, 4u, true, false, true, out);
             return n ? n : hz_format_grouped(value, src_is_int ? 0u : 1u, out);
         }
     }

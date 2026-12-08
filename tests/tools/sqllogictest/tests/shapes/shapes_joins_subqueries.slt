@@ -184,9 +184,8 @@ SELECT name FROM $planets WHERE 'Apollo 11' = ANY(@@user_memberships) AND name =
 statement ok
 SELECT name FROM $planets WHERE 'Apollo 11' = ANY(@@user_memberships)
 
-# REGEXP_REPLACE with a non-'\1' replacement is not natively supported (the RE2
-# runtime matcher was removed; only whole-match capture -> _DFA_EXTRACT remains).
-query error InvalidFunctionParameterError
+# REGEXP_REPLACE with any replacement runs on tyran.
+query shape 1 1
 SELECT name FROM $planets WHERE REGEXP_REPLACE(name, '^E', 'G') == 'Garth'
 
 query shape 9 2

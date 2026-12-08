@@ -15,6 +15,9 @@ from libc.string cimport memset, memcpy
 from libc.stdlib cimport malloc, free
 from libc.stdint cimport uint8_t, uint32_t
 
+cdef extern from "core/buffers.h" nogil:
+    int draken_is_constant(const DrakenVector* v)
+
 cdef extern from "core/alloc.h":
     void* draken_malloc(size_t n) nogil
     void  draken_free(void* p) nogil

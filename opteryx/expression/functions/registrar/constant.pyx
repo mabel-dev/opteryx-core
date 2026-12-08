@@ -33,7 +33,16 @@ def get_builtin_constant_functions() -> List:
             summary="Current timestamp.",
         ),
         _make("UTC_TIMESTAMP", _CT_TIMESTAMP(), summary="Current UTC timestamp."),
-        _make("CONNECTION_ID", _CT_INT64, summary="Current connection identifier."),
+        _make(
+            "CONNECTION_ID",
+            _CT_VARCHAR,
+            summary="The session's query id.",
+            documentation=(
+                "The id of the session running the statement, as a VARCHAR: the `query_id` "
+                "the caller gave the session, otherwise one the session generated. Stable for "
+                "every statement the session runs, and never NULL."
+            ),
+        ),
         _make("DATABASE", _CT_VARCHAR, summary="Current database name."),
         _make("USER", _CT_VARCHAR, summary="Current user name."),
         _make("PI", _CT_FLOAT64, summary="Mathematical constant π."),
@@ -61,7 +70,7 @@ def fixed_value_function(function, context):
     if function in ("YESTERDAY",):
         return DATE, context.execution_context.connected_at.date() - datetime.timedelta(days=1)
     if function == "CONNECTION_ID":
-        return INT64, context.execution_context.query_id
+        return VARCHAR, context.execution_context.query_id
     if function == "DATABASE":
         return VARCHAR, context.execution_context.schema or "DEFAULT"
     if function == "USER":

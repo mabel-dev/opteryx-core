@@ -81,12 +81,25 @@ def get_builtin_temporal_functions() -> list:
             "TIMEDIFF",
             _CT_INT64,
             (
-                ParameterSpec(name="time1", type_family="datetime", excludes=_not_calendar),
-                ParameterSpec(name="time2", type_family="datetime", excludes=_not_calendar),
+                ParameterSpec(
+                    name="time1", type_family="datetime", excludes=_not_calendar,
+                    documentation="The start: a DATE or TIMESTAMP.",
+                ),
+                ParameterSpec(
+                    name="time2", type_family="datetime", excludes=_not_calendar,
+                    documentation="The end: a DATE or TIMESTAMP.",
+                ),
             ),
             aliases=("TIME_DIFF",),
             cost=2331.70,
-            summary="Difference between two times.",
+            summary="Whole hours from time1 to time2.",
+            documentation=(
+                "Gives the whole hours from time1 to time2 (time2 minus time1) as an "
+                "INTEGER: positive when time2 is later, negative when it is earlier. A "
+                "part hour is dropped toward zero, so swapping the arguments only flips "
+                "the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes "
+                "DATE or TIMESTAMP values, not TIME. For other units use DATEDIFF."
+            ),
         ),
         _make(
             "FORMAT_TIMESTAMP",

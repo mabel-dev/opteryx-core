@@ -1,0 +1,989 @@
+#include "tyran/compile.h"
+
+#include <algorithm>
+#include <map>
+#include <vector>
+
+#include "re2/regexp.h"
+#include "re2/stringpiece.h"
+#include "tyran/literal_program.h"
+#include "tyran/program.h"
+
+namespace tyran {
+
+namespace {
+
+using re2::Regexp;
+
+// Byte semantics: a `[...]` member is one byte, so a multi-byte character in a
+// class would silently become "any one of its bytes". Refuse it.
+// shortcut: `\Q...\E` is honoured only outside a class, as RE2 does.
+bool non_ascii_in_class(std::string_view p) {
+    bool in_class = false;
+    for (size_t i = 0; i < p.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c == '\\') {
+            if (!in_class && i + 1 < p.size() && p[i + 1] == 'Q') {
+                const size_t end = p.find("\\E", i + 2);
+                if (end == std::string_view::npos) return false;
+                i = end + 1;
+            } else {
+                ++i;
+            }
+        } else if (!in_class) {
+            if (c == '[') {
+                in_class = true;
+                if (i + 1 < p.size() && p[i + 1] == '^') ++i;
+                if (i + 1 < p.size() && p[i + 1] == ']') ++i; // a leading ] is a member
+            }
+        } else if (c == ']') {
+            in_class = false;
+        } else if (c == '[' && i + 1 < p.size() && p[i + 1] == ':') {
+            const size_t end = p.find(":]", i + 2);
+            if (end == std::string_view::npos) return false;
+            i = end + 1;
+        } else if (c >= 0x80) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when the pattern turns case folding on: `(?i)`, `(?i:`, `(?si)`, ...
+bool sets_fold_case(std::string_view p) {
+    for (size_t i = p.find("(?"); i != std::string_view::npos; i = p.find("(?", i + 2)) {
+        for (size_t j = i + 2; j < p.size(); ++j) {
+            const char c = p[j];
+            if (c == 'i') return true;
+            if (c != 'm' && c != 's' && c != 'U') break; // `-`, `:`, `)`, `P<`, ...
+        }
+    }
+    return false;
+}
+
+bool has_non_ascii(std::string_view p) {
+    for (const char c : p)
+        if (static_cast<unsigned char>(c) >= 0x80) return true;
+    return false;
+}
+
+bool nullable(Regexp* re) {
+    switch (re->op()) {
+    case re2::kRegexpEmptyMatch:
+    case re2::kRegexpStar:
+    case re2::kRegexpQuest:
+    case re2::kRegexpBeginLine:
+    case re2::kRegexpEndLine:
+    case re2::kRegexpWordBoundary:
+    case re2::kRegexpNoWordBoundary:
+    case re2::kRegexpBeginText:
+    case re2::kRegexpEndText:
+        return true;
+    case re2::kRegexpPlus:
+    case re2::kRegexpCapture:
+        return nullable(re->sub()[0]);
+    case re2::kRegexpConcat:
+        for (int i = 0; i < re->nsub(); ++i)
+            if (!nullable(re->sub()[i])) return false;
+        return true;
+    case re2::kRegexpAlternate:
+        for (int i = 0; i < re->nsub(); ++i)
+            if (nullable(re->sub()[i])) return true;
+        return false;
+    default:
+        return false;
+    }
+}
+
+class Emitter {
+public:
+    explicit Emitter(Program& program) : program_(program) {}
+
+    // Appends the code for `re`; control falls out of the end of it. False
+    // (with error_) when the tree holds something tyran does not run.
+    bool emit(Regexp* re) {
+        if (program_.insts.size() >= kMaxInsts) return refuse("pattern too large");
+        const bool greedy = (re->parse_flags() & Regexp::NonGreedy) == 0;
+        switch (re->op()) {
+        case re2::kRegexpEmptyMatch:
+            return true;
+        case re2::kRegexpNoMatch:
+            push(Op::kFail);
+            return true;
+        case re2::kRegexpLiteral:
+            return literal(re->rune(), (re->parse_flags() & Regexp::FoldCase) != 0);
+        case re2::kRegexpLiteralString:
+            for (int i = 0; i < re->nrunes(); ++i)
+                if (!literal(re->runes()[i], (re->parse_flags() & Regexp::FoldCase) != 0))
+                    return false;
+            return true;
+        case re2::kRegexpAnyChar:
+        case re2::kRegexpAnyByte: {
+            ByteSet all{{~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}}};
+            byte_set(all);
+            return true;
+        }
+        case re2::kRegexpCharClass: {
+            ByteSet set{};
+            int members = 0;
+            int only = 0;
+            for (re2::CharClass::iterator it = re->cc()->begin(); it != re->cc()->end(); ++it) {
+                for (int r = it->lo; r <= it->hi && r <= 0xFF; ++r) {
+                    set.add(static_cast<uint8_t>(r));
+                    only = r;
+                    ++members;
+                }
+            }
+            if (members == 0) {
+                push(Op::kFail);
+            } else if (members == 1) {
+                push(Op::kByte, static_cast<uint8_t>(only));
+            } else {
+                byte_set(set);
+            }
+            return true;
+        }
+        case re2::kRegexpConcat:
+            for (int i = 0; i < re->nsub(); ++i)
+                if (!emit(re->sub()[i])) return false;
+            return true;
+        case re2::kRegexpAlternate: {
+            std::vector<uint32_t> exits;
+            for (int i = 0; i + 1 < re->nsub(); ++i) {
+                const uint32_t split = push(Op::kSplit);
+                if (!emit(re->sub()[i])) return false;
+                exits.push_back(push(Op::kJump));
+                program_.insts[split].x = split + 1;
+                program_.insts[split].y = here();
+            }
+            if (!emit(re->sub()[re->nsub() - 1])) return false;
+            for (const uint32_t jump : exits) program_.insts[jump].x = here();
+            return true;
+        }
+        case re2::kRegexpStar: {
+            if (nullable(re->sub()[0])) {
+                // As RE2: (e*)* over a nullable e is (e+)?, which keeps the
+                // priority order right when e matches the empty string.
+                const uint32_t skip = push(Op::kSplit);
+                const uint32_t body = here();
+                if (!emit(re->sub()[0])) return false;
+                const uint32_t loop = push(Op::kSplit);
+                branch(skip, body, here(), greedy);
+                branch(loop, body, here(), greedy);
+                return true;
+            }
+            const uint32_t loop = push(Op::kSplit);
+            if (!emit(re->sub()[0])) return false;
+            const uint32_t back = push(Op::kJump);
+            program_.insts[back].x = loop;
+            branch(loop, loop + 1, here(), greedy);
+            return true;
+        }
+        case re2::kRegexpPlus: {
+            const uint32_t body = here();
+            if (!emit(re->sub()[0])) return false;
+            const uint32_t loop = push(Op::kSplit);
+            branch(loop, body, here(), greedy);
+            return true;
+        }
+        case re2::kRegexpQuest: {
+            const uint32_t skip = push(Op::kSplit);
+            if (!emit(re->sub()[0])) return false;
+            branch(skip, skip + 1, here(), greedy);
+            return true;
+        }
+        case re2::kRegexpCapture: {
+            const uint32_t open = push(Op::kSave);
+            program_.insts[open].y = 2 * static_cast<uint32_t>(re->cap());
+            if (!emit(re->sub()[0])) return false;
+            const uint32_t close = push(Op::kSave);
+            program_.insts[close].y = 2 * static_cast<uint32_t>(re->cap()) + 1;
+            return true;
+        }
+        case re2::kRegexpBeginText:
+            push(Op::kAssert, static_cast<uint8_t>(Assert::kBeginText));
+            return true;
+        case re2::kRegexpEndText:
+            push(Op::kAssert, static_cast<uint8_t>(Assert::kEndText));
+            return true;
+        case re2::kRegexpBeginLine:
+            push(Op::kAssert, static_cast<uint8_t>(Assert::kBeginLine));
+            return true;
+        case re2::kRegexpEndLine:
+            push(Op::kAssert, static_cast<uint8_t>(Assert::kEndLine));
+            return true;
+        case re2::kRegexpWordBoundary:
+            push(Op::kAssert, static_cast<uint8_t>(Assert::kWordBoundary));
+            return true;
+        case re2::kRegexpNoWordBoundary:
+            push(Op::kAssert, static_cast<uint8_t>(Assert::kNotWordBoundary));
+            return true;
+        default:
+            // kRegexpRepeat is gone after Simplify(); kRegexpHaveMatch is RE2::Set only.
+            return refuse("unsupported regular expression construct");
+        }
+    }
+
+    // Appends an instruction whose successor is the one emitted after it.
+    uint32_t push(Op op, uint8_t arg = 0) {
+        const uint32_t index = here();
+        program_.insts.push_back(Inst{static_cast<uint8_t>(op), arg, 0, index + 1, 0});
+        return index;
+    }
+
+    uint32_t here() const { return static_cast<uint32_t>(program_.insts.size()); }
+    const std::string& error() const { return error_; }
+
+private:
+    bool refuse(const char* message) {
+        error_ = message;
+        return false;
+    }
+
+    bool literal(int rune, bool fold) {
+        if (rune < 0 || rune > 0xFF) return refuse("literal outside the byte range");
+        if (fold && rune >= 'a' && rune <= 'z') {
+            ByteSet set{};
+            set.add(static_cast<uint8_t>(rune));
+            set.add(static_cast<uint8_t>(rune - 'a' + 'A'));
+            byte_set(set);
+        } else {
+            push(Op::kByte, static_cast<uint8_t>(rune));
+        }
+        return true;
+    }
+
+    void byte_set(const ByteSet& set) {
+        const uint32_t index = push(Op::kClass);
+        program_.insts[index].y = static_cast<uint32_t>(program_.classes.size());
+        program_.classes.push_back(set);
+    }
+
+    // A two-way choice: greedy prefers `take`, lazy prefers `leave`.
+    void branch(uint32_t split, uint32_t take, uint32_t leave, bool greedy) {
+        program_.insts[split].x = greedy ? take : leave;
+        program_.insts[split].y = greedy ? leave : take;
+    }
+
+    Program& program_;
+    std::string error_;
+};
+
+bool parse_template(std::string_view text, Program& program, std::string& error) {
+    program.has_template = true;
+    const auto literal_byte = [&program](char c) {
+        if (program.segments.empty() || program.segments.back().group != kLiteralSegment)
+            program.segments.push_back(
+                Segment{kLiteralSegment, static_cast<uint32_t>(program.literals.size()), 0});
+        program.literals.push_back(c);
+        ++program.segments.back().length;
+    };
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\\') {
+            literal_byte(text[i]);
+            continue;
+        }
+        if (i + 1 == text.size()) {
+            error = "the replacement ends with a lone backslash; write `\\\\` for a backslash";
+            return false;
+        }
+        const char c = text[++i];
+        if (c == '\\') {
+            literal_byte('\\');
+        } else if (c >= '0' && c <= '9') {
+            const uint32_t group = static_cast<uint32_t>(c - '0');
+            if (group > program.group_count) {
+                error = std::string("the replacement refers to group \\") + c +
+                        " but the pattern has only " + std::to_string(program.group_count) +
+                        " capture group(s)";
+                return false;
+            }
+            program.segments.push_back(Segment{group, 0, 0});
+        } else {
+            error = std::string("the replacement has an unknown escape `\\") + c +
+                    "`; only \\0-\\9 and \\\\ are understood";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Picks the execution tier from the shape of the whole pattern. The literal
+// tier's needle goes at the front of `literals`, ahead of any template text.
+void choose_tier(Regexp* re, Program& program) {
+    const bool fold = (re->parse_flags() & Regexp::FoldCase) != 0;
+    const bool greedy = (re->parse_flags() & Regexp::NonGreedy) == 0;
+    if (!fold && (re->op() == re2::kRegexpLiteral || re->op() == re2::kRegexpLiteralString)) {
+        const int count = re->op() == re2::kRegexpLiteral ? 1 : re->nrunes();
+        for (int i = 0; i < count; ++i) {
+            const int rune = re->op() == re2::kRegexpLiteral ? re->rune() : re->runes()[i];
+            if (rune < 0 || rune > 0xFF) { // the emitter refuses this pattern
+                program.literals.clear();
+                return;
+            }
+            program.literals.push_back(static_cast<char>(rune));
+        }
+        program.tier = Tier::kLiteral;
+        program.tier_arg = static_cast<uint32_t>(count);
+    } else if (re->op() == re2::kRegexpCharClass) {
+        program.tier = Tier::kClassRun;
+    } else if (re->op() == re2::kRegexpPlus && greedy &&
+               re->sub()[0]->op() == re2::kRegexpCharClass) {
+        program.tier = Tier::kClassRun;
+        program.tier_arg = 1;
+    }
+}
+
+// The bytes `re` matches when it can only match one string; false otherwise.
+// Zero-width assertions match the empty string, so they join their neighbours.
+bool exact_string(Regexp* re, std::string& out) {
+    if ((re->parse_flags() & Regexp::FoldCase) != 0 &&
+        (re->op() == re2::kRegexpLiteral || re->op() == re2::kRegexpLiteralString))
+        return false;
+    switch (re->op()) {
+    case re2::kRegexpLiteral:
+        if (re->rune() > 0xFF) return false;
+        out.push_back(static_cast<char>(re->rune()));
+        return true;
+    case re2::kRegexpLiteralString:
+        for (int i = 0; i < re->nrunes(); ++i) {
+            if (re->runes()[i] > 0xFF) return false;
+            out.push_back(static_cast<char>(re->runes()[i]));
+        }
+        return true;
+    case re2::kRegexpEmptyMatch:
+    case re2::kRegexpBeginText:
+    case re2::kRegexpEndText:
+    case re2::kRegexpBeginLine:
+    case re2::kRegexpEndLine:
+    case re2::kRegexpWordBoundary:
+    case re2::kRegexpNoWordBoundary:
+        return true;
+    case re2::kRegexpCapture:
+        return exact_string(re->sub()[0], out);
+    case re2::kRegexpConcat:
+        for (int i = 0; i < re->nsub(); ++i)
+            if (!exact_string(re->sub()[i], out)) return false;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The longest byte string every match of `re` contains (empty when none is known).
+// shortcut: an alternation contributes nothing, even when its branches share a
+// literal; extend if alternations of literals turn out to be common.
+std::string required_literal(Regexp* re) {
+    std::string whole;
+    if (exact_string(re, whole)) return whole;
+    switch (re->op()) {
+    case re2::kRegexpCapture:
+    case re2::kRegexpPlus:
+        return required_literal(re->sub()[0]);
+    case re2::kRegexpConcat: {
+        std::string best;
+        std::string run;
+        for (int i = 0; i < re->nsub(); ++i) {
+            std::string piece;
+            if (exact_string(re->sub()[i], piece)) {
+                run += piece;
+                if (run.size() > best.size()) best = run;
+                continue;
+            }
+            run.clear();
+            std::string inner = required_literal(re->sub()[i]);
+            if (inner.size() > best.size()) best = std::move(inner);
+        }
+        return best;
+    }
+    default:
+        return std::string();
+    }
+}
+
+// The bytes 0..255 a class (or `.`) matches, as a count and the one byte left
+// out when exactly one is.
+int class_bytes(Regexp* re, int& missing) {
+    bool in[256] = {};
+    if (re->op() == re2::kRegexpAnyChar || re->op() == re2::kRegexpAnyByte) {
+        std::fill(in, in + 256, true);
+    } else if (re->op() == re2::kRegexpCharClass) {
+        for (re2::CharClass::iterator it = re->cc()->begin(); it != re->cc()->end(); ++it)
+            for (int r = it->lo; r <= it->hi && r <= 0xFF; ++r) in[r] = true;
+    } else {
+        return -1;
+    }
+    int count = 0;
+    missing = -1;
+    for (int b = 0; b < 256; ++b) {
+        if (in[b]) ++count;
+        else missing = b;
+    }
+    return count;
+}
+
+// A plain (case-sensitive, byte-range) literal's bytes; false otherwise.
+bool plain_literal(Regexp* re, std::string& out) {
+    if ((re->parse_flags() & Regexp::FoldCase) != 0) return false;
+    if (re->op() == re2::kRegexpLiteral) {
+        if (re->rune() > 0xFF) return false;
+        out.push_back(static_cast<char>(re->rune()));
+        return true;
+    }
+    if (re->op() != re2::kRegexpLiteralString) return false;
+    for (int i = 0; i < re->nrunes(); ++i) {
+        if (re->runes()[i] > 0xFF) return false;
+        out.push_back(static_cast<char>(re->runes()[i]));
+    }
+    return true;
+}
+
+void flatten(Regexp* re, std::vector<Regexp*>& out) {
+    if (re->op() != re2::kRegexpConcat) {
+        out.push_back(re);
+        return;
+    }
+    for (int i = 0; i < re->nsub(); ++i) flatten(re->sub()[i], out);
+}
+
+// The step tier, when the pattern is `^` then plain literals, greedy optional
+// literals and `([^X]+)` captures followed by X, ending in `$` or in a greedy
+// `.*` / `.+` that reaches the end of the subject (lazy too, when `$` follows). Every step match then spans
+// the whole subject. Leaves `program` alone and returns false otherwise.
+bool build_steps(Regexp* re, Program& program) {
+    std::vector<Regexp*> parts;
+    flatten(re, parts);
+    if (parts.size() < 2 || parts[0]->op() != re2::kRegexpBeginText) return false;
+    size_t last = parts.size();
+    const bool dollar = parts.back()->op() == re2::kRegexpEndText;
+    if (dollar) --last;
+
+    std::vector<Step> steps;
+    std::string literals;
+    auto add_literal = [&](StepKind kind, const std::string& bytes) {
+        if (kind == StepKind::kLiteral && !steps.empty() &&
+            static_cast<StepKind>(steps.back().kind) == StepKind::kLiteral &&
+            steps.back().offset + steps.back().length == literals.size()) {
+            steps.back().length += static_cast<uint32_t>(bytes.size());
+        } else {
+            steps.push_back(Step{static_cast<uint8_t>(kind), 0, 0, 0, 0,
+                                 static_cast<uint32_t>(literals.size()),
+                                 static_cast<uint32_t>(bytes.size())});
+        }
+        literals += bytes;
+    };
+    for (size_t i = 1; i < last; ++i) {
+        Regexp* part = parts[i];
+        const bool greedy = (part->parse_flags() & Regexp::NonGreedy) == 0;
+        std::string bytes;
+        int missing;
+        if (plain_literal(part, bytes)) {
+            add_literal(StepKind::kLiteral, bytes);
+        } else if (part->op() == re2::kRegexpQuest && greedy &&
+                   plain_literal(part->sub()[0], bytes)) {
+            add_literal(StepKind::kOptional, bytes);
+        } else if (part->op() == re2::kRegexpCapture &&
+                   part->sub()[0]->op() == re2::kRegexpPlus &&
+                   (part->sub()[0]->parse_flags() & Regexp::NonGreedy) == 0 &&
+                   class_bytes(part->sub()[0]->sub()[0], missing) == 255) {
+            steps.push_back(Step{static_cast<uint8_t>(StepKind::kCaptureUntil), 0,
+                                 static_cast<uint8_t>(missing), 0,
+                                 static_cast<uint32_t>(part->cap()), 0, 0});
+        } else if (i + 1 == last && (greedy || dollar) &&
+                   (part->op() == re2::kRegexpStar || part->op() == re2::kRegexpPlus)) {
+            const int count = class_bytes(part->sub()[0], missing);
+            const bool any = count == 256;
+            if (!any && !(count == 255 && missing == '\n' && dollar)) return false;
+            Step rest{static_cast<uint8_t>(StepKind::kRest), 0, 0, 0, 0, 0, 0};
+            if (part->op() == re2::kRegexpStar) rest.flags |= kRestMayBeEmpty;
+            if (!any) rest.flags |= kRestNoNewline;
+            steps.push_back(rest);
+        } else {
+            return false;
+        }
+        if (steps.size() > kMaxSteps) return false;
+    }
+    if (steps.empty()) return false;
+    // Without `$` only a rest step makes the match reach the end of the subject.
+    if (!dollar && static_cast<StepKind>(steps.back().kind) != StepKind::kRest) return false;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        if (static_cast<StepKind>(steps[i].kind) != StepKind::kCaptureUntil) continue;
+        if (i + 1 >= steps.size() ||
+            static_cast<StepKind>(steps[i + 1].kind) != StepKind::kLiteral ||
+            static_cast<uint8_t>(literals[steps[i + 1].offset]) != steps[i].byte)
+            return false;
+    }
+    program.tier = Tier::kSteps;
+    program.steps = std::move(steps);
+    program.literals = std::move(literals);
+    return true;
+}
+
+// --- match-only tiers -------------------------------------------------------
+// Both answer "is there a match?" and nothing more. They split the pattern at its
+// outermost `^` / `$` only; an anchor anywhere else leaves it to the other tiers.
+
+struct Anchored {
+    std::vector<Regexp*> body; // the pattern between its outer anchors
+    bool begin = false;
+    bool end = false;
+};
+
+bool split_anchors(Regexp* re, Anchored& out) {
+    std::vector<Regexp*> parts;
+    flatten(re, parts);
+    size_t lo = 0;
+    size_t hi = parts.size();
+    if (lo < hi && parts[lo]->op() == re2::kRegexpBeginText) {
+        out.begin = true;
+        ++lo;
+    }
+    if (lo < hi && parts[hi - 1]->op() == re2::kRegexpEndText) {
+        // `$` alone (no `^`) is a bare anchor: leave it to the other tiers
+        if (parts.size() == 1) return false;
+        out.end = true;
+        --hi;
+    }
+    out.body.assign(parts.begin() + static_cast<std::ptrdiff_t>(lo),
+                    parts.begin() + static_cast<std::ptrdiff_t>(hi));
+    return true;
+}
+
+// `.*` / `.+` where `.` excludes newline: '*', '+', or 0.
+char line_gap(Regexp* re) {
+    if (re->op() != re2::kRegexpStar && re->op() != re2::kRegexpPlus) return 0;
+    int missing;
+    if (class_bytes(re->sub()[0], missing) != 255 || missing != '\n') return 0;
+    return re->op() == re2::kRegexpPlus ? '+' : '*';
+}
+
+// Literals joined by `.*` / `.+`, optionally anchored, as a literal_program.h
+// op program (blob version 2). Every literal search stays inside one line: the
+// gaps cannot cross a newline, so the walker runs per newline-free window.
+bool build_literal_program(Regexp* re, std::string& out) {
+    using namespace literal_program;
+    Anchored a;
+    if (!split_anchors(re, a) || a.body.empty()) return false;
+    std::vector<std::string> segments;
+    std::vector<char> gaps; // gaps[i] comes before segments[i + 1]
+    bool expect_literal = true;
+    for (Regexp* part : a.body) {
+        std::string bytes;
+        if (plain_literal(part, bytes)) {
+            if (!expect_literal) return false;
+            segments.push_back(std::move(bytes));
+            expect_literal = false;
+        } else if (const char gap = line_gap(part)) {
+            if (expect_literal) return false; // leading or doubled gap
+            gaps.push_back(gap);
+            expect_literal = true;
+        } else {
+            return false;
+        }
+    }
+    if (segments.empty()) return false;
+    // A trailing gap needs `$`: LMOP_TAIL_NO_NEWLINE relies on the window
+    // already ending at a newline or the end of the text.
+    const bool trailing_gap = expect_literal;
+    if (trailing_gap && !a.end) return false;
+
+    struct LOp {
+        uint8_t type;
+        uint32_t n;
+        std::string bytes;
+    };
+    std::vector<LOp> ops;
+    uint32_t tail_reserve = 0;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const bool last = i + 1 == segments.size();
+        if (i > 0 && gaps[i - 1] == '+') ops.push_back({LMOP_SKIP, 1, {}});
+        if (i == 0 && a.begin) {
+            ops.push_back({LMOP_LIT, 0, segments[i]});
+        } else if (last && a.end && !trailing_gap) {
+            ops.push_back({LMOP_SUFFIX, 0, segments[i]});
+            tail_reserve = static_cast<uint32_t>(segments[i].size());
+        } else {
+            ops.push_back({LMOP_SEARCH, 0, segments[i]});
+        }
+    }
+    if (a.end) {
+        if (trailing_gap) ops.push_back({LMOP_TAIL_NO_NEWLINE, 0, {}});
+        else if (segments.size() == 1 && a.begin) ops.push_back({LMOP_END, 0, {}});
+        // otherwise the last op is already a terminal SUFFIX
+    } else {
+        ops.push_back({LMOP_ACCEPT, 0, {}});
+    }
+    if (ops.size() > 8 || tail_reserve > 0xFFFF) return false; // the walker's limits
+
+    uint8_t flags = 0;
+    if (a.begin) flags |= LFLAG_ANCHOR_START;
+    if (a.end) flags |= LFLAG_ANCHOR_END;
+    if (!gaps.empty()) flags |= LFLAG_LINE_DRIVER;
+    out.clear();
+    out.push_back(2);
+    out.push_back(static_cast<char>(ops.size()));
+    out.push_back(static_cast<char>(flags));
+    out.push_back(0);
+    out.push_back(static_cast<char>(tail_reserve & 0xFF));
+    out.push_back(static_cast<char>(tail_reserve >> 8));
+    const auto u32 = [&out](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+    };
+    for (const LOp& op : ops) {
+        out.push_back(static_cast<char>(op.type));
+        if (op.type == LMOP_LIT || op.type == LMOP_SEARCH || op.type == LMOP_SUFFIX) {
+            u32(static_cast<uint32_t>(op.bytes.size()));
+            out += op.bytes;
+        } else if (op.type == LMOP_SKIP) {
+            u32(op.n);
+        }
+    }
+    return true;
+}
+
+// Thompson NFA: each state has epsilon edges and at most one byte-set edge.
+struct Nfa {
+    struct State {
+        std::vector<uint32_t> eps;
+        ByteSet bytes{};
+        uint32_t target = 0xFFFFFFFFu;
+    };
+    struct Fragment {
+        uint32_t start;
+        std::vector<uint32_t> accepts;
+    };
+    std::vector<State> states;
+
+    uint32_t add() {
+        states.emplace_back();
+        return static_cast<uint32_t>(states.size() - 1);
+    }
+    Fragment bytes(const ByteSet& set) {
+        const uint32_t from = add();
+        const uint32_t to = add();
+        states[from].bytes = set;
+        states[from].target = to;
+        return {from, {to}};
+    }
+    Fragment concat(Fragment a, Fragment b) {
+        for (uint32_t s : a.accepts) states[s].eps.push_back(b.start);
+        return {a.start, std::move(b.accepts)};
+    }
+    Fragment alternate(Fragment a, Fragment b) {
+        const uint32_t s = add();
+        states[s].eps = {a.start, b.start};
+        a.accepts.insert(a.accepts.end(), b.accepts.begin(), b.accepts.end());
+        return {s, std::move(a.accepts)};
+    }
+    Fragment star(Fragment a) {
+        const uint32_t s = add();
+        states[s].eps.push_back(a.start);
+        for (uint32_t x : a.accepts) states[x].eps.push_back(a.start);
+        a.accepts.push_back(s);
+        return {s, std::move(a.accepts)};
+    }
+    Fragment plus(Fragment a) {
+        for (uint32_t x : a.accepts) states[x].eps.push_back(a.start);
+        return a;
+    }
+    Fragment quest(Fragment a) {
+        a.accepts.push_back(a.start);
+        return a;
+    }
+};
+
+// The NFA for `re`; false when the table tier does not take it (assertions,
+// case folding, an empty class, or too many states).
+bool build_fragment(Nfa& nfa, Regexp* re, Nfa::Fragment& out) {
+    if (nfa.states.size() > kMaxInsts) return false;
+    ByteSet set{};
+    std::string bytes;
+    switch (re->op()) {
+    case re2::kRegexpEmptyMatch: {
+        const uint32_t s = nfa.add();
+        out = {s, {s}};
+        return true;
+    }
+    case re2::kRegexpLiteral:
+    case re2::kRegexpLiteralString: {
+        if (!plain_literal(re, bytes) || bytes.empty()) return false;
+        bool first = true;
+        for (char c : bytes) {
+            ByteSet one{};
+            one.add(static_cast<uint8_t>(c));
+            Nfa::Fragment f = nfa.bytes(one);
+            out = first ? f : nfa.concat(out, f);
+            first = false;
+        }
+        return true;
+    }
+    case re2::kRegexpCharClass:
+    case re2::kRegexpAnyChar:
+    case re2::kRegexpAnyByte: {
+        int missing;
+        if (class_bytes(re, missing) <= 0) return false;
+        if (re->op() == re2::kRegexpCharClass) {
+            for (re2::CharClass::iterator it = re->cc()->begin(); it != re->cc()->end(); ++it)
+                for (int r = it->lo; r <= it->hi && r <= 0xFF; ++r) set.add(static_cast<uint8_t>(r));
+        } else {
+            for (int b = 0; b < 256; ++b) set.add(static_cast<uint8_t>(b));
+        }
+        out = nfa.bytes(set);
+        return true;
+    }
+    case re2::kRegexpConcat:
+    case re2::kRegexpAlternate: {
+        if (re->nsub() == 0) return false;
+        for (int i = 0; i < re->nsub(); ++i) {
+            Nfa::Fragment f;
+            if (!build_fragment(nfa, re->sub()[i], f)) return false;
+            if (i == 0) out = std::move(f);
+            else if (re->op() == re2::kRegexpConcat) out = nfa.concat(std::move(out), std::move(f));
+            else out = nfa.alternate(std::move(out), std::move(f));
+        }
+        return true;
+    }
+    case re2::kRegexpStar:
+    case re2::kRegexpPlus:
+    case re2::kRegexpQuest: {
+        Nfa::Fragment f;
+        if (!build_fragment(nfa, re->sub()[0], f)) return false;
+        out = re->op() == re2::kRegexpStar   ? nfa.star(std::move(f))
+              : re->op() == re2::kRegexpPlus ? nfa.plus(std::move(f))
+                                             : nfa.quest(std::move(f));
+        return true;
+    }
+    case re2::kRegexpCapture: // RLIKE answers yes/no: a group is its contents
+        return build_fragment(nfa, re->sub()[0], out);
+    default: // assertions, no-match
+        return false;
+    }
+}
+
+constexpr size_t kMaxTableStates = 512;
+
+// The pattern as a byte-DFA transition table (table_walk.h, blob version 3).
+bool build_table(Regexp* re, std::string& out) {
+    Anchored a;
+    if (!split_anchors(re, a)) return false;
+    Nfa nfa;
+    Nfa::Fragment pattern;
+    if (a.body.empty()) { // only anchors: `^`, `^$`
+        const uint32_t s = nfa.add();
+        pattern = {s, {s}};
+    } else {
+        for (size_t i = 0; i < a.body.size(); ++i) {
+            Nfa::Fragment f;
+            if (!build_fragment(nfa, a.body[i], f)) return false;
+            pattern = i == 0 ? std::move(f) : nfa.concat(std::move(pattern), std::move(f));
+        }
+    }
+    uint32_t start = pattern.start;
+    if (!a.begin) { // search anywhere: a state on every byte that keeps re-entering
+        const uint32_t search = nfa.add();
+        nfa.states[search].eps.push_back(start);
+        for (int b = 0; b < 256; ++b) nfa.states[search].bytes.add(static_cast<uint8_t>(b));
+        nfa.states[search].target = search;
+        start = search;
+    }
+    std::vector<uint8_t> accepting(nfa.states.size(), 0);
+    for (uint32_t s : pattern.accepts) accepting[s] = 1;
+
+    const auto closure = [&nfa](std::vector<uint32_t> seed) {
+        std::vector<uint8_t> in(nfa.states.size(), 0);
+        std::vector<uint32_t> stack = seed;
+        for (uint32_t s : seed) in[s] = 1;
+        while (!stack.empty()) {
+            const uint32_t s = stack.back();
+            stack.pop_back();
+            for (uint32_t t : nfa.states[s].eps)
+                if (!in[t]) {
+                    in[t] = 1;
+                    seed.push_back(t);
+                    stack.push_back(t);
+                }
+        }
+        std::sort(seed.begin(), seed.end());
+        return seed;
+    };
+
+    std::map<std::vector<uint32_t>, uint32_t> index;
+    std::vector<std::vector<uint32_t>> sets{closure({start})};
+    index.emplace(sets[0], 0);
+    std::vector<std::vector<int32_t>> next; // -1: dead
+    for (size_t d = 0; d < sets.size(); ++d) {
+        std::vector<int32_t> row(256, -1);
+        for (int b = 0; b < 256; ++b) {
+            std::vector<uint32_t> targets;
+            for (uint32_t s : sets[d])
+                if (nfa.states[s].target != 0xFFFFFFFFu && nfa.states[s].bytes.has(static_cast<uint8_t>(b)))
+                    targets.push_back(nfa.states[s].target);
+            if (targets.empty()) continue;
+            std::vector<uint32_t> set = closure(std::move(targets));
+            auto found = index.find(set);
+            if (found == index.end()) {
+                if (sets.size() >= kMaxTableStates) return false;
+                found = index.emplace(set, static_cast<uint32_t>(sets.size())).first;
+                sets.push_back(std::move(set));
+            }
+            row[b] = static_cast<int32_t>(found->second);
+        }
+        next.push_back(std::move(row));
+    }
+    const size_t count = sets.size();
+    std::vector<uint8_t> accepts(count, 0);
+    for (size_t d = 0; d < count; ++d)
+        for (uint32_t s : sets[d]) accepts[d] |= accepting[s];
+
+    // A state that maps to itself on every byte but up to 3 lets the walk jump
+    // to the next of those bytes.
+    std::vector<std::vector<uint8_t>> escapes(count);
+    std::vector<uint8_t> accelerated(count, 0);
+    for (size_t d = 0; d < count; ++d) {
+        for (int b = 0; b < 256; ++b)
+            if (next[d][b] != static_cast<int32_t>(d)) escapes[d].push_back(static_cast<uint8_t>(b));
+        accelerated[d] = escapes[d].size() <= 3;
+    }
+
+    // The prefilter pays only when the start state is not anchored (dead on
+    // fewer than half the bytes): an anchored start rejects on its first byte.
+    int start_dead = 0;
+    for (int b = 0; b < 256; ++b) start_dead += next[0][b] < 0;
+    std::string literal = required_literal(re);
+    if (literal.size() < 2 || start_dead >= 128) literal.clear();
+    if (literal.size() > 255) literal.resize(255);
+
+    out.clear();
+    out.push_back(3);
+    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] ? 4 : 0)));
+    out.push_back(static_cast<char>(count & 0xFF));
+    out.push_back(static_cast<char>(count >> 8));
+    out.push_back(static_cast<char>(literal.size()));
+    out.push_back(0);
+    out += literal;
+    if (out.size() & 1) out.push_back(0);
+    for (size_t d = 0; d < count; ++d) {
+        const size_t n = accelerated[d] ? escapes[d].size() : 0;
+        out.push_back(static_cast<char>(n));
+        for (size_t i = 0; i < 3; ++i) out.push_back(i < n ? static_cast<char>(escapes[d][i]) : 0);
+    }
+    std::string bitmap((count + 7) / 8, '\0');
+    for (size_t d = 0; d < count; ++d)
+        if (accepts[d]) bitmap[d >> 3] = static_cast<char>(bitmap[d >> 3] | (1 << (d & 7)));
+    if (bitmap.size() & 1) bitmap.push_back(0);
+    out += bitmap;
+    for (size_t d = 0; d < count; ++d)
+        for (int b = 0; b < 256; ++b) {
+            const int32_t to = next[d][b];
+            uint16_t entry = 0xFFFF;
+            if (to >= 0) {
+                entry = static_cast<uint16_t>(to);
+                if (accepts[to] && !a.end) entry |= 0x8000;
+                if (accelerated[to]) entry |= 0x4000;
+            }
+            out.push_back(static_cast<char>(entry & 0xFF));
+            out.push_back(static_cast<char>(entry >> 8));
+        }
+    return true;
+}
+
+bool compile_program(std::string_view pattern, const std::string_view* replacement,
+                     bool match_only, std::string& blob, std::string& error) {
+    if (non_ascii_in_class(pattern)) {
+        error = "a non-ASCII character inside [...] is not supported: patterns match bytes, "
+                "and that character is more than one byte";
+        return false;
+    }
+    // shortcut: `(?i)` over `\xNN` escapes above 0x7F folds as Latin-1 (RE2's
+    // parser does it); refuse those too if anyone meets it.
+    if (sets_fold_case(pattern) && has_non_ascii(pattern)) {
+        error = "case-insensitive matching `(?i)` is ASCII-only and this pattern has non-ASCII "
+                "characters";
+        return false;
+    }
+
+    // Perl syntax over bytes. No UnicodeGroups: \p{...} has no meaning over bytes.
+    const auto flags = static_cast<Regexp::ParseFlags>(
+        (Regexp::LikePerl & ~Regexp::UnicodeGroups) | Regexp::Latin1);
+    re2::RegexpStatus status;
+    Regexp* parsed = Regexp::Parse(re2::StringPiece(pattern.data(), pattern.size()), flags, &status);
+    if (parsed == nullptr) {
+        error = "invalid regular expression: " + status.Text();
+        return false;
+    }
+    Regexp* simplified = parsed->Simplify();
+    parsed->Decref();
+    if (simplified == nullptr) {
+        error = "invalid regular expression: could not be simplified";
+        return false;
+    }
+
+    Program program;
+    program.group_count = static_cast<uint32_t>(simplified->NumCaptures());
+    program.anchored_start =
+        simplified->op() == re2::kRegexpBeginText ||
+        (simplified->op() == re2::kRegexpConcat && simplified->nsub() > 0 &&
+         simplified->sub()[0]->op() == re2::kRegexpBeginText);
+
+    choose_tier(simplified, program);
+    if (program.tier == Tier::kGeneral) build_steps(simplified, program);
+    if (program.tier == Tier::kGeneral) {
+        program.literals = required_literal(simplified);
+        program.prefilter_len = static_cast<uint32_t>(program.literals.size());
+    }
+
+    // RLIKE prefers the literal program, then the table, as the walkers it
+    // inherited them from did; patterns neither takes keep the tier above.
+    Tier walk_tier = Tier::kGeneral;
+    std::string walk;
+    if (match_only) {
+        if (build_literal_program(simplified, walk)) walk_tier = Tier::kLiteralProgram;
+        else if (build_table(simplified, walk)) walk_tier = Tier::kTable;
+    }
+
+    Emitter emitter(program);
+    emitter.push(Op::kSave); // slot 0: start of the whole match
+    const bool emitted = emitter.emit(simplified);
+    simplified->Decref();
+    if (!emitted) {
+        error = emitter.error();
+        return false;
+    }
+    program.insts[emitter.push(Op::kSave)].y = 1;
+    const uint32_t match = emitter.push(Op::kMatch);
+    program.insts[match].x = 0;
+
+    if (program.insts.size() > kMaxInsts ||
+        program.insts.size() * 2 * (uint64_t{program.group_count} + 1) > kMaxThreadSlots) {
+        error = "pattern too large";
+        return false;
+    }
+    // The class-run tier reads classes[0]; a one-member class was emitted as a byte.
+    if (program.tier == Tier::kClassRun && program.classes.size() != 1) {
+        program.tier = Tier::kGeneral;
+        program.tier_arg = 0;
+    }
+    if (replacement != nullptr && !parse_template(*replacement, program, error)) return false;
+    if (walk_tier != Tier::kGeneral) {
+        program.tier = walk_tier;
+        program.tier_arg = 0;
+        program.steps.clear();
+        program.walk = std::move(walk);
+    }
+
+    blob = serialize(program);
+    return true;
+}
+
+} // namespace
+
+bool compile(std::string_view pattern, const std::string_view* replacement, std::string& blob,
+             std::string& error) {
+    return compile_program(pattern, replacement, false, blob, error);
+}
+
+bool compile_for_match(std::string_view pattern, std::string& blob, std::string& error) {
+    return compile_program(pattern, nullptr, true, blob, error);
+}
+
+} // namespace tyran

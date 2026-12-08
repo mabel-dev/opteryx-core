@@ -9,6 +9,8 @@ strategy off (`disable_predicate_rewrite`) handed the raw regex text to the scan
 predicate kernel, so every RLIKE failed with a kernel error.
 """
 
+import re
+
 from opteryx.exceptions import NotSupportedError
 from opteryx.expression import NodeType
 from opteryx.types import logical_type as _lt
@@ -26,10 +28,40 @@ def fresh_literal(literal, *, plan_context):
     return literal.replace(schema_column=plan_context.columns.constant(name))
 
 
+def like_to_regex(pattern: bytes) -> bytes:
+    """A SQL LIKE pattern as the tyran regex that matches the same strings.
+
+    LIKE matches the whole value; `%` is any run of bytes, newlines included, and
+    `_` is one byte (the byte semantics of LIKE over VARCHAR). tyran parses
+    Latin-1, so `\\xHH` is exactly byte HH. A leading or trailing `%` drops the
+    anchor on that side instead of becoming `.*`, which keeps the required
+    literal at the edge where tyran's prefilters look for it. Returned without
+    flags: the caller puts `(?s)` in front.
+    """
+    pattern = re.sub(rb"%+", b"%", pattern)
+    anchor_start = not pattern.startswith(b"%")
+    anchor_end = not pattern.endswith(b"%")
+    body = pattern[(0 if anchor_start else 1) :]
+    body = body if anchor_end else body[:-1]
+    out = [b"^"] if anchor_start else []
+    for byte in body:
+        if byte == 0x25:  # %
+            out.append(b".*")
+        elif byte == 0x5F:  # _
+            out.append(b".")
+        elif 0x30 <= byte <= 0x39 or 0x41 <= byte <= 0x5A or 0x61 <= byte <= 0x7A:
+            out.append(bytes((byte,)))
+        else:
+            out.append(b"\\x%02x" % byte)
+    if anchor_end:
+        out.append(b"$")
+    return b"".join(out)
+
+
 def compile_rlike_pattern(predicate, *, plan_context) -> None:
-    """RLike/NotRLike with a literal pattern: compile the pattern into a byte
-    DFA at bind time (RE2's parser only — see vector_dfa_compile.pyx's module
-    docstring) and make the compiled blob the node's pattern operand.
+    """RLike/NotRLike with a literal pattern: compile the pattern with tyran at
+    bind time (RE2's parser only) and make the compiled program the node's
+    pattern operand.
 
     The node being bound is updated IN PLACE, never replaced: the plan step that
     owns it (a projection list, a filter) keeps its own reference, and a
@@ -38,10 +70,8 @@ def compile_rlike_pattern(predicate, *, plan_context) -> None:
     resolve". Only the operand is swapped; the original pattern literal is never
     overwritten, so anything else holding it still sees the regex text.
 
-    A non-literal pattern, or a literal pattern outside the compiler's
-    supported scope (non-ASCII content, case-fold, nested anchors, or a
-    state-count blowup), raises NotSupportedError here rather than reaching
-    vector_rlike at runtime with a pattern it cannot interpret.
+    A non-literal pattern, or one tyran refuses (lookaround, backreferences,
+    Unicode classes), raises NotSupportedError here.
     """
     if predicate.value not in ("RLike", "NotRLike"):
         raise AssertionError(f"compile_rlike_pattern called on {predicate.value}")
@@ -70,24 +100,16 @@ def compile_rlike_pattern(predicate, *, plan_context) -> None:
         )
 
     if pattern_value is not None:
-        from opteryx.compiled import vector_ops as compiled_vector_ops
+        # tyran compiles it for matching only: a literal program, a byte-DFA
+        # table, or its general matcher (docs/TYRAN_REGEX_ENGINE_DESIGN.md).
+        import tyran
 
-        # Prefer the SIMD op-program (blob version 2) when the pattern decomposes to
-        # ASCII literals joined by `.*`/`.+` with optional `^`/`$` anchors — it beats
-        # the transition-table DFA (blob version 1) on short and long columns alike.
-        # The blob's version byte tells compiled_expression which kernel to dispatch
-        # (draken_like_program vs draken_rlike). Non-decomposable patterns fall
-        # through to the DFA, which stays the correct, fully-general path.
-        compiled_blob = compiled_vector_ops.compile_rlike_program(pattern_value)
-        if compiled_blob is None:
-            compiled_blob = compiled_vector_ops.compile_rlike_dfa(pattern_value)
-        if compiled_blob is None:
+        try:
+            compiled_blob = tyran.compile(pattern_value, match_only=True)
+        except ValueError as err:
             raise NotSupportedError(
-                "**RLIKE**/REGEXP_LIKE pattern is outside the supported regex dialect "
-                "(no lookaround/backreferences/case-fold, ASCII pattern content only, "
-                "anchors only at the outermost start/end, and the compiled automaton "
-                f"must stay within the state-count cap): {pattern_value!r}"
-            )
+                f"**RLIKE**/REGEXP_LIKE pattern {pattern_value!r} is refused: {err}"
+            ) from err
 
     from opteryx.planner import build_literal_node
 

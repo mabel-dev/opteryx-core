@@ -279,7 +279,8 @@ def test_ungrouped_column_is_refused_by_name(statement, column):
     with pytest.raises(SqlError) as raised:
         rows(statement)
     message = str(raised.value)
-    assert f"Column '{column}' must appear in the `GROUP BY` clause" in message, message
+    assert f"Column `{column}` in " in message, message
+    assert "must appear in the **GROUP BY** clause" in message, message
     assert "$win_" not in message, message
 
 
@@ -359,7 +360,7 @@ def test_window_as_a_group_by_key_is_refused_by_name(statement, named):
     assert "subquery" in message, message
     # The old message's advice, which does not apply here — naming a column the caller
     # cannot act on is the whole defect.
-    assert "must appear in the `GROUP BY` clause" not in message, message
+    assert "must appear in the **GROUP BY** clause" not in message, message
     # A minted `$win_<random>` join key is a column nobody typed and differs per run.
     assert "$win_" not in message, message
 

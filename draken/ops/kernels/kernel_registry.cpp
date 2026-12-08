@@ -59,14 +59,6 @@ VecResult draken_ceiling(void* ctx, const DrakenVector* const* args, uint32_t na
 VecResult draken_date_part(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_if_then_else(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_like(void* ctx, const DrakenVector* const* args, uint32_t nargs);
-// function_kernels.cpp — length-adaptive LIKE: walks a plan-time LIKE-DFA blob
-// on short-string columns, the glob matcher on long ones (both verified equal).
-VecResult draken_like_adaptive(void* ctx, const DrakenVector* const* args, uint32_t nargs);
-// function_kernels.cpp — SIMD op-program LIKE: walks a plan-time version-2
-// op-program blob (compile_like_program) with SIMD substring scans. Replaces
-// the transition-table path for decomposable globs; non-decomposable globs
-// stay on draken_like_adaptive.
-VecResult draken_like_program(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 // function_rlike.cpp — pattern operand is always a pre-compiled DFA blob
 // (opteryx.compiled.vector_ops.compile_rlike_dfa, plan-time only); this
 // kernel has zero RE2 dependency and is a genuine draken-native kernel.
@@ -115,6 +107,9 @@ VecResult draken_lpad(void* ctx, const DrakenVector* const* args, uint32_t nargs
 VecResult draken_rpad(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 // Phase 9a-fn: REPLACE/SOUNDEX (string_replace_soundex.cpp)
 VecResult draken_replace(void* ctx, const DrakenVector* const* args, uint32_t nargs);
+VecResult draken__tyran_replace(void* ctx, const DrakenVector* const* args, uint32_t nargs);
+VecResult draken__tyran_extract(void* ctx, const DrakenVector* const* args, uint32_t nargs);
+VecResult draken__tyran_count(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_soundex(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 // Phase 9a-fn: HUMANIZE (string_humanize.cpp)
 VecResult draken_humanize(void* ctx, const DrakenVector* const* args, uint32_t nargs);
@@ -252,8 +247,6 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_date_part", (kernel_fn_t)&draken_date_part},
     {"draken_if_then_else", (kernel_fn_t)&draken_if_then_else},
     {"draken_like", (kernel_fn_t)&draken_like},
-    {"draken_like_adaptive", (kernel_fn_t)&draken_like_adaptive},
-    {"draken_like_program", (kernel_fn_t)&draken_like_program},
     {"draken_rlike", (kernel_fn_t)&draken_rlike},
     {"draken_like_any", (kernel_fn_t)&draken_like_any},
     {"draken_in_list", (kernel_fn_t)&draken_in_list},
@@ -286,6 +279,9 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_lpad", (kernel_fn_t)&draken_lpad},
     {"draken_rpad", (kernel_fn_t)&draken_rpad},
     {"draken_replace", (kernel_fn_t)&draken_replace},
+    {"draken__tyran_replace", (kernel_fn_t)&draken__tyran_replace},
+    {"draken__tyran_extract", (kernel_fn_t)&draken__tyran_extract},
+    {"draken__tyran_count", (kernel_fn_t)&draken__tyran_count},
     {"draken_soundex", (kernel_fn_t)&draken_soundex},
     {"draken_humanize", (kernel_fn_t)&draken_humanize},
 
@@ -581,7 +577,8 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     //       chains, which are already native. A kernel here would be shadowed.
     //       (CONCAT_WS's 2-arg form is now rewritten too — predicate_rewriter.py.)
     //   SPLIT          — returns ARRAY; VecResult has no array-ownership contract.
-    //   REGEXP_REPLACE — needs RE2, which is not compiled into draken/rugo.
+    //   REGEXP_REPLACE — the optimizer rewrites it to _TYRAN_REPLACE (registered
+    //       above, function_regexp.cpp), as are REGEXP_EXTRACT and REGEXP_COUNT.
     //   MATCH          — LANDED, but as draken__match_against_index on the vector/distance
     //                    path (function_vector_distance.cpp), not here: it is embedding
     //                    cosine similarity, not string manipulation.
@@ -807,18 +804,6 @@ in_list_ctx* kernel_alloc_in_list_ctx(const uint8_t* blob, size_t blob_len) {
     if (blob == nullptr || blob_len < sizeof(in_list_ctx)) return nullptr;
     auto* ctx = static_cast<in_list_ctx*>(malloc(blob_len));
     if (ctx) memcpy(ctx, blob, blob_len);
-    return ctx;
-}
-
-like_dfa_ctx* kernel_alloc_like_dfa_ctx(uint16_t op_code, uint16_t threshold,
-                                        const uint8_t* blob, size_t blob_len) {
-    auto* ctx = static_cast<like_dfa_ctx*>(malloc(sizeof(like_dfa_ctx) + blob_len));
-    if (!ctx) return nullptr;
-    ctx->op_code = op_code;
-    ctx->threshold = threshold;
-    ctx->blob_len = static_cast<uint32_t>(blob_len);
-    if (blob_len > 0u && blob != nullptr)
-        memcpy(reinterpret_cast<unsigned char*>(ctx) + sizeof(like_dfa_ctx), blob, blob_len);
     return ctx;
 }
 

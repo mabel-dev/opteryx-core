@@ -19,8 +19,8 @@ class ExecutionContext:
     query execution, not connection state.
 
     Attributes:
-        connection_id: int
-            Unique identifier for the execution context.
+        query_id: str
+            The session's id; CONNECTION_ID() returns it. A session always sets it.
         connected_at: datetime.datetime
             Timestamp indicating when the context was established.
         user: str, optional

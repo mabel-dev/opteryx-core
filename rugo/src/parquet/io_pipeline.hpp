@@ -2319,6 +2319,12 @@ class ParquetIOPipeline {
     // predicate columns; the consumer gets `settled` results with those columns
     // empty. Planner-proven (compiler._arm_scan_prefilter); never inferred here.
     bool range_settle_ = false;
+    // String settlement (set_string_settle): the prefilter's predicate is EXACTLY
+    // one contains / not-contains conjunct (kind 4/5) over one column nothing
+    // downstream reads. The page search on raw bytes decides every row exactly, so
+    // that column is never materialised and the predicate never re-evaluated; a row
+    // group the search cannot decide takes the ordinary prefilter. Planner-proven.
+    bool string_settle_ = false;
     std::atomic<uint64_t> settled_rows_{0};
     // Row identity: record each result's kept rows (MorselRef::kept_rows).
     bool report_kept_rows_ = false;
@@ -4184,6 +4190,8 @@ class ParquetIOPipeline {
                     result.empty_rows = decoded.num_rows;
                     return false;
                 }
+                // String settlement: the decoder decided rows and built nothing to emit.
+                if (search_ptr != nullptr && search_ptr->mask_only) return true;
 
                 if (ng != nullptr) {
                     // A leaf of a STRUCT/MAP: keep it (with its levels) until the group's last
@@ -4490,6 +4498,50 @@ class ParquetIOPipeline {
                                 result.settled = true;
                                 result.settled_rows = static_cast<int64_t>(survivors);
                                 record_kept(d_ptr, n);
+                            }
+                        }
+                    }
+                }
+                // ── String settlement (set_string_settle) ────────────────────
+                // The search column is the whole predicate: decide its rows from the
+                // page bytes / dictionary codes alone (mask_only), then decode the
+                // other columns under them. Not decided: the ordinary prefilter below.
+                if (string_settle_ && search_i != SIZE_MAX && !result.empty_filtered) {
+                    if (!is_pred[search_i] ||
+                        std::count(is_pred.begin(), is_pred.end(), uint8_t{1}) != 1)
+                        throw std::logic_error("string settlement: the predicate is not the "
+                                               "searched column alone");
+                    search_out.mask_only = true;
+                    search_out.decided = false;   // thread_local: never a previous row group's
+                    const bool ok = decode_col(search_i, mask_ptr, &search_out);
+                    search_out.mask_only = false;
+                    if (!ok) {
+                        settled_done = true;   // error, or the dictionary proves it empty
+                    } else if (search_out.decided) {
+                        settled_done = true;
+                        const int64_t rg_rows = item.column_stats[search_i].num_values;
+                        if ((mask_ptr != nullptr && static_cast<int64_t>(mask_rows) != rg_rows) ||
+                            (search_out.applied &&
+                             static_cast<int64_t>(search_out.row_mask.size()) != rg_rows))
+                            throw std::logic_error("string settlement: masks and the row "
+                                                   "group's row count disagree");
+                        const size_t base_kept = mask_ptr != nullptr
+                            ? count_set_bytes(mask_ptr, mask_rows) : static_cast<size_t>(rg_rows);
+                        const uint8_t* d_ptr = search_out.applied ? search_out.row_mask.data() : mask_ptr;
+                        const size_t survivors = search_out.applied
+                            ? count_set_bytes(d_ptr, search_out.row_mask.size()) : base_kept;
+                        if (survivors == 0) {
+                            result.empty_filtered = true;
+                            result.empty_rows = static_cast<int64_t>(base_kept);
+                        } else {
+                            bool dok = true;
+                            for (size_t i = 0; i < ncols_total && dok; ++i)
+                                if (!is_pred[i]) dok = decode_col(i, d_ptr);
+                            if (dok) {
+                                settled_rows_.fetch_add(survivors, std::memory_order_relaxed);
+                                result.settled = true;
+                                result.settled_rows = static_cast<int64_t>(survivors);
+                                record_kept(d_ptr, static_cast<size_t>(rg_rows));
                             }
                         }
                     }
@@ -5209,11 +5261,11 @@ class ParquetIOPipeline {
     // predicate columns EMPTY as filter-only, so a settled result has no rows to
     // carry a key mask over.
     void set_key_admissions(std::vector<KeyAdmission> admissions) {
-        if (range_settle_ && !admissions.empty())
-            throw std::logic_error("set_key_admissions: refused under range settlement");
+        if ((range_settle_ || string_settle_) && !admissions.empty())
+            throw std::logic_error("set_key_admissions: refused under settlement");
         key_admit_ = std::move(admissions);
     }
-    bool range_settle_armed() const { return range_settle_; }
+    bool settle_armed() const { return range_settle_ || string_settle_; }
     uint64_t key_filter_rows_in() const { return key_admit_rows_in_.load(std::memory_order_relaxed); }
     uint64_t key_filter_rows_out() const { return key_admit_rows_out_.load(std::memory_order_relaxed); }
     // Make the registered pass-1 predicate this scan's filter (scan prefilter).
@@ -5264,6 +5316,23 @@ class ParquetIOPipeline {
             return !(v != nullptr && v[0] == '0' && v[1] == '\0');
         }();
         range_settle_ = on && settle_enabled;
+    }
+    // Arm string settlement. Call after set_prefilter and the value predicates.
+    // Refuses (logic_error) anything but one predicate column carrying a kind 4/5
+    // conjunct that is also the searched column: the planner's proof and the
+    // pipeline's state would disagree.
+    void set_string_settle() {
+        if (!prefilter_ || pass1_pred_.fn == nullptr || pass1_pred_.cols.size() != 1)
+            throw std::logic_error("set_string_settle: needs the scan prefilter armed over one column");
+        if (!key_admit_.empty())
+            throw std::logic_error("set_string_settle: refused with key admission armed");
+        const std::string& pc = pass1_pred_.cols[0];
+        auto vit = value_preds_.find(pc);
+        if (vit == value_preds_.end() || (vit->second.kind != 4 && vit->second.kind != 5) ||
+            std::find(search_cols_.begin(), search_cols_.end(), pc) == search_cols_.end())
+            throw std::logic_error("set_string_settle: predicate column '" + pc +
+                                   "' carries no searched contains / not-contains conjunct");
+        string_settle_ = true;
     }
     uint64_t settled_rows() const { return settled_rows_.load(std::memory_order_relaxed); }
     bool prefilter() const { return prefilter_; }

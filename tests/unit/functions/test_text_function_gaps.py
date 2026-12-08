@@ -125,22 +125,76 @@ def test_concat_ws_multi_arg_still_works():
 
 
 # --------------------------------------------------------------------------- #
-# CONCAT — NULL operands short-circuit to NULL
+# CONCAT / CONCAT_WS — NULL arguments are SKIPPED, not propagated
+#
+# Unlike `||`, CONCAT and CONCAT_WS ignore NULL arguments (as Postgres, MySQL,
+# DuckDB and Snowflake do); CONCAT_WS also drops the separator a NULL value would
+# have brought. Only a NULL CONCAT_WS separator makes the result NULL.
 # --------------------------------------------------------------------------- #
-def test_concat_null_row_still_short_circuits():
-    # A NULL-valued (but typed) operand must still propagate NULL rather than
-    # being stringified to the literal text "None"/"null".
+def test_concat_skips_null_row():
+    # A NULL-valued (but typed) operand contributes nothing - and is never
+    # stringified to the literal text "None"/"null".
     out = _col(
         "SELECT CONCAT(CASE WHEN id = 3 THEN NULL ELSE name END, '!') AS x "
         "FROM $planets ORDER BY id"
     )
-    assert out[2] is None, out
+    assert out[2] == "!", out
     assert out[0] == "Mercury!", out
 
 
-def test_concat_untyped_null_literal_still_short_circuits():
-    out = _col("SELECT CONCAT(name, NULL) AS x FROM $planets")
-    assert out == [None] * len(out), out
+def test_concat_skips_untyped_null_literal():
+    out = _col("SELECT CONCAT(name, NULL) AS x FROM $planets ORDER BY id")
+    assert out[:3] == ["Mercury", "Venus", "Earth"], out
+
+
+def test_double_pipe_still_propagates_null():
+    # The skipping is CONCAT's, not `||`'s.
+    assert _col("SELECT 'a' || NULL AS x") == [None]
+
+
+def test_concat_ws_skips_null_values_and_their_separators():
+    assert _col("SELECT CONCAT_WS('-', 'a', NULL, 'c') AS x") == ["a-c"]
+    assert _col("SELECT CONCAT_WS('-', NULL, 'b') AS x") == ["b"]
+    assert _col("SELECT CONCAT_WS('-', 'a', NULL) AS x") == ["a"]
+    assert _col("SELECT CONCAT_WS('-', NULL, NULL) AS x") == [""]
+
+
+def test_concat_ws_null_separator_is_null():
+    assert _col("SELECT CONCAT_WS(NULL, 'a', 'b') AS x") == [None]
+    out = _col(
+        "SELECT CONCAT_WS(CASE WHEN id = 2 THEN NULL ELSE '+' END, name, 'x') AS x "
+        "FROM $planets WHERE id <= 3 ORDER BY id"
+    )
+    assert out == ["Mercury+x", None, "Earth+x"], out
+
+
+def test_concat_ws_skips_null_rows():
+    out = _col(
+        "SELECT CONCAT_WS(' / ', CASE WHEN number_of_moons > 0 THEN 'moons' END, name) AS x "
+        "FROM $planets WHERE id <= 4 ORDER BY id"
+    )
+    assert out == ["Mercury", "Venus", "moons / Earth", "moons / Mars"], out
+
+
+def test_concat_ws_multibyte_separator():
+    # The leading separator is cut off by SUBSTRING, which counts bytes on
+    # VARCHAR and characters on NVARCHAR; the offset must be measured the same
+    # way for a literal and for a computed separator.
+    assert _col("SELECT CONCAT_WS(' · ', NULL, 'a', 'b') AS x") == ["a · b"]
+    out = _col(
+        "SELECT CONCAT_WS(CASE WHEN id > 0 THEN ' · ' END, CASE WHEN id = 1 THEN NULL ELSE name END, 'x') AS x "
+        "FROM $planets WHERE id <= 2 ORDER BY id"
+    )
+    assert out == ["x", "Venus · x"], out
+    out = _col(
+        "SELECT CONCAT_WS(CAST('·' AS NVARCHAR), CAST(NULL AS NVARCHAR), CAST(name AS NVARCHAR), "
+        "CAST('z' AS NVARCHAR)) AS x FROM $planets WHERE id = 1"
+    )
+    assert out == ["Mercury·z"], out
+
+
+def test_concat_ws_in_a_filter():
+    assert _col("SELECT name AS x FROM $planets WHERE CONCAT_WS('-', name, NULL) = 'Mars'") == ["Mars"]
 
 
 # --------------------------------------------------------------------------- #

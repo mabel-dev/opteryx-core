@@ -1,6 +1,7 @@
-# REGEXP_REPLACE(s, pattern, '\1') runs on the native extractor (_DFA_EXTRACT,
-# vector_dfa_extract.pyx) (2026-10-27). Each case answered differently from RE2
-# before; the expected values are RE2's, which is what REGEXP_REPLACE means.
+# REGEXP_REPLACE(s, pattern, '\1') on anchored extraction patterns, which run on
+# tyran's step tier (they ran on the _DFA_EXTRACT extractor until 2026-12-08).
+# Each case once answered differently from RE2; the expected values are RE2's,
+# which is what REGEXP_REPLACE means.
 
 # A trailing `.*` may match nothing: 'http://yandex.ru/' is a match. An optional
 # literal backs off when the rest fails: 'http://www./a' captures 'www.'.
@@ -40,26 +41,39 @@ SELECT REGEXP_REPLACE(name, '(?s)^M([^r]+)r.*', '\1') FROM $planets WHERE name =
 ----
 e
 
-# Shapes the extractor cannot run exactly are refused, never approximated.
+# Shapes the extractor cannot run exactly go to tyran's general matcher
+# (2026-12-08); they were refused before. The answers are RE2's.
 # A repeated class other than "any character" is not "consume the rest"
-query error NotSupportedError
-SELECT REGEXP_REPLACE(name, '^M([^r]+)r[0-9]*$', '\1') FROM $planets
+query T
+SELECT REGEXP_REPLACE(name, '^M([^r]+)r[0-9]*$', '\1') FROM $planets WHERE name = 'Mercury'
+----
+Mercury
 
-# `.*` before a later step would need backtracking into it
-query error NotSupportedError
-SELECT REGEXP_REPLACE(name, '^M.*r([^y]+)y$', '\1') FROM $planets
+# `.*` before a later step backs off
+query T
+SELECT REGEXP_REPLACE(name, '^M.*r([^y]+)y$', '\1') FROM $planets WHERE name = 'Mercury'
+----
+cur
 
 # a lazy optional prefers skipping
-query error NotSupportedError
-SELECT REGEXP_REPLACE(name, '^(?:M)??([^r]+)r.*$', '\1') FROM $planets
+query T
+SELECT REGEXP_REPLACE(name, '^(?:M)??([^r]+)r.*$', '\1') FROM $planets WHERE name = 'Mercury'
+----
+Me
 
 # with no `$`, a lazy tail or a newline-stopping `.` leaves an unmatched tail
-query error NotSupportedError
-SELECT REGEXP_REPLACE(name, '^M([^r]+)r.*?', '\1') FROM $planets
+query T
+SELECT REGEXP_REPLACE(name, '^M([^r]+)r.*?', '\1') FROM $planets WHERE name = 'Mercury'
+----
+ecury
 
-query error NotSupportedError
-SELECT REGEXP_REPLACE(name, '^M([^r]+)r.*', '\1') FROM $planets
+query T
+SELECT REGEXP_REPLACE(name, '^M([^r]+)r.*', '\1') FROM $planets WHERE name = 'Mercury'
+----
+e
 
 # a bare [^c] is one character, not "up to c"
-query error NotSupportedError
-SELECT REGEXP_REPLACE(name, '^M([^c])c.*$', '\1') FROM $planets
+query T
+SELECT REGEXP_REPLACE(name, '^M([^c])c.*$', '\1') FROM $planets WHERE name = 'Mercury'
+----
+Mercury

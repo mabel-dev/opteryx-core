@@ -774,7 +774,7 @@ def execute_logical_plan(
     # Determine execution context for binder. `connection` is a QuerySession (or
     # None); a bare ExecutionContext is not accepted.
     if connection is None:
-        conn_context = ExecutionContext(memberships=[])
+        conn_context = ExecutionContext(query_id=query_id, memberships=[])
     else:
         conn_context = connection.context
 

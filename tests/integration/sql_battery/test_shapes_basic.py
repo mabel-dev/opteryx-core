@@ -597,6 +597,15 @@ STATEMENTS = [
         # `gravity` is read raw inside the window, at a level where only the group keys
         # and the aggregates exist. DuckDB and PostgreSQL refuse it in the same terms.
         ("SELECT id, SUM(gravity) OVER (PARTITION BY id) FROM $planets GROUP BY id", None, None, SqlError),
+        # ORDER BY a column used only INSIDE a group key names the column, not "could not resolve".
+        ("SELECT SUM(id), ROUND(gravity) FROM $planets GROUP BY ALL ORDER BY gravity DESC", None, None, SqlError),
+        ("SELECT SUM(id) FROM $planets GROUP BY ROUND(gravity) ORDER BY gravity", None, None, SqlError),
+        ("SELECT SUM(id), ROUND(gravity) AS g FROM $planets GROUP BY ALL ORDER BY g", 6, 2, None),
+        # The same rule with no GROUP BY: the aggregate leaves one row, so no raw column survives.
+        ("SELECT SUM(id) FROM $planets ORDER BY gravity", None, None, SqlError),
+        ("SELECT SUM(id), id FROM $planets", None, None, SqlError),
+        ("SELECT SUM(id) AS s FROM $planets ORDER BY s", 1, 1, None),
+        ("SELECT SUM(id) FROM $planets ORDER BY SUM(id)", 1, 1, None),
         # The same statement with the column aggregated is the supported idiom.
         ("SELECT id, SUM(SUM(gravity)) OVER (PARTITION BY id) FROM $planets GROUP BY id", 9, 2, None),
         # Window over a CTE / derived table. The source is a Subquery relation, not a
@@ -1015,7 +1024,7 @@ STATEMENTS = [
         ("SELECT DATE_TRUNC('row', CAST('2020-01-01' AS TIMESTAMP))", None, None, InvalidFunctionParameterError),
         ("SELECT DATEDIFF('row', CAST('2020-01-01' AS TIMESTAMP), CAST('2020-01-02' AS TIMESTAMP))", None, None, InvalidFunctionParameterError),
         ("SELECT TIME_BUCKET(2, 'row', birth_date) FROM testdata.astronauts", None, None, InvalidFunctionParameterError),
-        ("SELECT REGEXP_REPLACE(name, '^(.*)$', 'x') FROM $planets", None, None, InvalidFunctionParameterError),
+        ("SELECT REGEXP_REPLACE(name, '^(.*)$', 'x') FROM $planets", 9, 1, None),
         # ...and every spelling the lowering accepts is inside the domain.
         ("SELECT EXTRACT('Month', birth_date), EXTRACT(epoch FROM birth_date) FROM testdata.astronauts", 357, 2, None),
         ("SELECT EXTRACT('year', CAST('2020-01-01' AS TIMESTAMP))", 1, 1, None),
@@ -2177,15 +2186,40 @@ def test_window_beside_an_aggregate_runs_over_the_grouped_rows():
     ):
         message = _message(statement)
         assert "$win_" not in message, f"minted alias leaked: {statement} -> {message}"
-        assert f"Column '{column}' must appear in the `GROUP BY` clause" in message, (
+        assert f"Column `{column}` in " in message, (
+            f"{statement} -> {message}"
+        )
+        assert "must appear in the **GROUP BY** clause" in message, (
             f"{statement} -> {message}"
         )
 
     # The same error still fires for a plain un-grouped column, with no window in sight —
     # the lowering reuses the rule, it does not replace it.
-    assert "Column 'name' must appear in the `GROUP BY` clause" in _message(
+    assert "Column `name` in the **SELECT** clause must appear in the **GROUP BY** clause" in _message(
         "SELECT name, COUNT(*) FROM $planets"
     )
+
+
+def test_ungrouped_column_refusal_names_the_clause():
+    """An ungrouped column is refused by name AND by where it was written, on every path."""
+    for statement, expected in (
+        ("SELECT SUM(id), ROUND(gravity) FROM $planets GROUP BY ALL ORDER BY gravity",
+         "Column `gravity` in the **ORDER BY** clause"),
+        ("SELECT SUM(id) FROM $planets ORDER BY gravity", "Column `gravity` in the **ORDER BY** clause"),
+        ("SELECT name, COUNT(*) FROM $planets", "Column `name` in the **SELECT** clause"),
+        ("SELECT COUNT(*) FROM $planets ORDER BY COUNT(*) OVER (), name",
+         "Column `name` in the **ORDER BY** clause"),
+        ("SELECT COUNT(*), ROW_NUMBER() OVER (ORDER BY id) FROM $planets",
+         "Column `id` in a window's **ORDER BY**"),
+        ("SELECT COUNT(*) FROM $planets QUALIFY COUNT(*) OVER (PARTITION BY gravity) > 1",
+         "Column `gravity` in a window's **PARTITION BY**"),
+        ("SELECT id, SUM(gravity) OVER (PARTITION BY id) FROM $planets GROUP BY id",
+         "Column `gravity` in a window function's arguments"),
+    ):
+        with pytest.raises(SqlError) as raised:
+            for _ in opteryx.session().execute_to_morsels(statement):
+                pass
+        assert expected in str(raised.value), f"{statement} -> {raised.value}"
 
 
 def test_window_over_group_by_result():
@@ -2379,7 +2413,7 @@ def test_aggregate_over_window_is_refused_by_name():
         for _ in session.execute_to_morsels("SELECT SUM(mass) OVER () + SUM(mass) FROM $planets"):
             pass
     beside = str(raised.value)
-    assert "Column 'mass' must appear in the `GROUP BY` clause" in beside, beside
+    assert "Column `mass` in a window function's arguments must appear in the **GROUP BY** clause" in beside, beside
     assert "cannot appear inside" not in beside, f"nesting guard claimed a sibling: {beside}"
 
 

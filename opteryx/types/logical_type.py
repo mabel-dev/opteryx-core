@@ -654,14 +654,9 @@ def find_compatible_type(types: list) -> Optional["ColumnType"]:
     """
     # Normalize each item to a LogicalCategory for dispatch logic.
     def _to_lc(t):
-        if t is None:
-            return None
-        if isinstance(t, LogicalCategory):
+        if t is None or isinstance(t, LogicalCategory):
             return t
-        try:
-            return t.category  # ColumnType
-        except Exception:
-            return None
+        return t.category  # ColumnType; anything else is a caller bug and raises
 
     lc_types = [_to_lc(t) for t in types]
     non_null = [t for t in lc_types if t is not None and t != LogicalCategory.NULL]

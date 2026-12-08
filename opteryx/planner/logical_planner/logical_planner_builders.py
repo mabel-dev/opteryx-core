@@ -472,7 +472,7 @@ def _bind_and_fold(node, plan_context, query_id):
 
     # A fresh context: NOW() / CURRENT_DATE mean the moment this clause is planned.
     context = BindingContext.initialize(
-        query_id=query_id, execution_context=ExecutionContext(), plan_context=plan_context
+        query_id=query_id, execution_context=ExecutionContext(query_id=query_id), plan_context=plan_context
     )
     bound, _ = inner_binder(node, context)
     folded = fold_constants(bound, QueryTelemetry.detached(), plan_context=plan_context)

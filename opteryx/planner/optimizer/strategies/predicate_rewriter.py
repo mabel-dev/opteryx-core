@@ -72,6 +72,7 @@ from opteryx.models import QueryTelemetry
 from opteryx.planner import build_literal_node
 from opteryx.planner.binder.operator_map import determine_type, _STRING_CATEGORIES
 from opteryx.planner.binder.pattern_compile import fresh_literal
+from opteryx.planner.binder.pattern_compile import like_to_regex
 from opteryx.planner.logical_planner import LogicalPlan, PlanStep, LogicalPlanStepType
 from opteryx.types.logical_type import LogicalCategory, ColumnType
 from opteryx.types import logical_type as _lt
@@ -415,6 +416,71 @@ def _fused_like(first_node, patterns, is_ci):
         value="AnyOpILike" if is_ci else "AnyOpLike",
         right=first_node.right.replace(value=tuple(patterns), type=_lt.ARRAY(_lt.VARCHAR)),
     )
+
+
+# LIKE forms that run on tyran, and the RLIKE operator each becomes. Measured
+# faster there (docs/TYRAN_REGEX_ENGINE_DESIGN.md, step 6). ILIKE stays on
+# draken_like (tyran's case-insensitive literals are slower, non-ASCII refused);
+# LIKE ALL has no single-regex form.
+_TYRAN_LIKE_OPS = {
+    "Like": "RLike",
+    "NotLike": "NotRLike",
+    "AnyOpLike": "RLike",
+    "AllOpNotLike": "NotRLike",
+}
+
+
+def _anchored_affix(pattern):
+    """True for an exact, prefix (`x%`) or suffix (`%x`) LIKE pattern."""
+    pattern = re.sub(rb"%+", b"%", pattern)
+    starts, ends = pattern.startswith(b"%"), pattern.endswith(b"%")
+    if b"_" in pattern or (starts and ends):
+        return False
+    body = pattern[1:] if starts else pattern[:-1] if ends else pattern
+    return b"%" not in body
+
+
+def rewrite_like_to_tyran(predicate, telemetry, *, plan_context):
+    """A case-sensitive LIKE with a constant pattern over VARCHAR or VARBINARY
+    (byte semantics: `_` is one byte; NVARCHAR's `_` is a character), as an RLIKE on
+    a compiled tyran program; LIKE ANY and NOT LIKE ALL as one alternation. None
+    when `predicate` is not one of those. Runs after the LIKE rewrites above, so
+    the exact/prefix/suffix/contains shapes keep their own kernels."""
+    op = _TYRAN_LIKE_OPS.get(predicate.value)
+    if op is None or predicate.right.node_type != NodeType.LITERAL:
+        return None
+    column = predicate.left.schema_column
+    if column is None or column.column_type is None or column.column_type.physical not in (
+        _DrakenType.VARCHAR,
+        _DrakenType.VARBINARY,
+    ):
+        return None
+    if predicate.value in ("Like", "NotLike"):
+        if predicate.right.type not in (_lt.VARCHAR, _lt.VARBINARY):
+            return None
+        patterns = [predicate.right.value]
+    else:
+        if predicate.right.type not in (_lt.ARRAY(_lt.VARCHAR), _lt.ARRAY(_lt.VARBINARY)):
+            return None
+        patterns = list(predicate.right.value)
+    if not patterns or None in patterns:
+        return None
+    if predicate.value not in ("Like", "NotLike") and any(_anchored_affix(p) for p in patterns):
+        # draken_like_any tests exact/prefix/suffix patterns directly: an
+        # alternation of them measured 1.7x slower on tyran
+        return None
+    import tyran
+
+    regex = b"(?s)" + b"|".join(like_to_regex(p) for p in patterns)
+    program = build_literal_node(
+        tyran.compile(regex, match_only=True),
+        identity_of=fresh_literal(predicate.right, plan_context=plan_context),
+        suggested_type=_lt.VARBINARY,
+        plan_context=plan_context,
+    )
+    program.rlike_compiled = True
+    telemetry.optimization_predicate_rewriter_like_to_tyran += 1
+    return predicate.with_fields(value=op, right=program)
 
 
 def rewrite_cnf_like_to_any(condition, telemetry):
@@ -1819,6 +1885,13 @@ def _rewrite_predicate(predicate, telemetry: QueryTelemetry, *, plan_context):
     if predicate.node_type == NodeType.CASE:
         return _rewrite_case_node(predicate, telemetry)
     if predicate.node_type == NodeType.FUNCTION:
+        # the arguments first: a call nested in another function's arguments
+        # (LENGTH(REGEXP_EXTRACT(..)), CONCAT(CONCAT(a, b), c)) is rewritten too
+        predicate = rewrite_children(
+            predicate,
+            lambda child: _rewrite_predicate(child, telemetry, plan_context=plan_context),
+            share=True,
+        )
         return _rewrite_function(predicate, telemetry, plan_context=plan_context)
 
     # Fuse OR'd LIKE/ILIKE on one column into a single native LIKE ANY, OR'd
@@ -1976,6 +2049,10 @@ def _rewrite_predicate(predicate, telemetry: QueryTelemetry, *, plan_context):
         # Transformed to a FUNCTION or NOT node: nothing below applies to it.
         if predicate.node_type in {NodeType.FUNCTION, NodeType.NOT}:
             return predicate
+
+    rewritten = rewrite_like_to_tyran(predicate, telemetry, plan_context=plan_context)
+    if rewritten is not None:
+        return rewritten
 
     if predicate.value == "AnyOpEq":
         if predicate.right.node_type == NodeType.LITERAL:
@@ -2140,6 +2217,132 @@ def _concat_chain_type(function):
     return _lt.VARCHAR
 
 
+def _empty_string_literal(chain_ct, *, plan_context):
+    """`''` in the chain's own string type - StringConcat and IFNULL are homogeneous."""
+    if chain_ct is _lt.VARBINARY:
+        return build_literal_node(b"", suggested_type=_lt.VARBINARY, plan_context=plan_context)
+    if chain_ct is _lt.NVARCHAR:
+        return build_literal_node("", suggested_type=_lt.NVARCHAR, plan_context=plan_context)
+    return build_literal_node("", suggested_type=_lt.VARCHAR, plan_context=plan_context)
+
+
+def _is_null_typed(node) -> bool:
+    ct = determine_type(node)
+    return ct is not None and ct.category == LogicalCategory.NULL
+
+
+def _null_as_empty(node, chain_ct, *, plan_context):
+    """`IFNULL(node, '')`: a NULL operand contributes nothing to CONCAT/CONCAT_WS.
+
+    CONCAT and CONCAT_WS SKIP NULL arguments (Postgres, MySQL, DuckDB and
+    Snowflake agree), unlike `||`, where any NULL operand makes the result NULL.
+    They are desugared to `||` chains, so each operand that could be NULL is
+    wrapped here; a NULL-typed literal is simply replaced by `''`.
+    """
+    if _is_null_typed(node):
+        return _empty_string_literal(chain_ct, plan_context=plan_context)
+    wrapped = Function(
+        value="IFNULL",
+        parameters=[node, _empty_string_literal(chain_ct, plan_context=plan_context)],
+        alias=None,
+        schema_column=plan_context.columns.computed(ExpressionColumn, "", column_type=chain_ct),
+        arena=plan_context.expressions,
+    )
+    _rebind_function_node(wrapped, origin="CONCAT")
+    return wrapped
+
+
+def _string_concat(left, right, chain_ct, *, plan_context):
+    return BinaryOperator(
+        value="StringConcat",
+        left=left,
+        right=right,
+        schema_column=plan_context.columns.computed(ExpressionColumn, "", column_type=chain_ct),
+        arena=plan_context.expressions,
+    )
+
+
+def _desugar_concat_ws(function, chain_ct, *, plan_context):
+    """CONCAT_WS(sep, x1, ..., xn) as `||`, skipping NULL values AND their separators.
+
+    Each value becomes `IFNULL(sep || xi, '')` - the separator travels with its
+    value, so a NULL value drops both - and the pieces are joined. That leaves a
+    separator in FRONT of the first surviving value, which is cut off with
+    SUBSTRING. The tree is linear in the number of arguments (no nested CASE whose
+    size doubles with each one).
+
+    A NULL separator makes the result NULL, as in Postgres: every piece is then
+    `''`, and the SUBSTRING offset `LENGTH(NULL) + 1` is NULL. All values NULL
+    gives `''`.
+
+    SUBSTRING counts BYTES on VARCHAR/VARBINARY and characters on NVARCHAR; the
+    offset is measured the same way - from the literal here when the separator is
+    one (the common case), else with LENGTH, which follows the same rule.
+    """
+    separator = _stringify_for_concat(function.parameters[0], plan_context=plan_context)
+    if _is_null_typed(separator):
+        # `NULL || ''` - the StringConcat NULL-operand rule types and answers it.
+        return _string_concat(
+            separator, _empty_string_literal(chain_ct, plan_context=plan_context), chain_ct,
+            plan_context=plan_context,
+        )
+
+    joined = None
+    for param in function.parameters[1:]:
+        value = _stringify_for_concat(param, plan_context=plan_context)
+        if _is_null_typed(value):
+            continue
+        piece = _null_as_empty(
+            _string_concat(separator, value, chain_ct, plan_context=plan_context),
+            chain_ct, plan_context=plan_context,
+        )
+        joined = piece if joined is None else _string_concat(
+            joined, piece, chain_ct, plan_context=plan_context
+        )
+    if joined is None:
+        # Every value is a NULL literal.
+        return _string_concat(
+            _empty_string_literal(chain_ct, plan_context=plan_context),
+            _empty_string_literal(chain_ct, plan_context=plan_context),
+            chain_ct, plan_context=plan_context,
+        )
+
+    if separator.node_type == NodeType.LITERAL:
+        sep_value = separator.value
+        if isinstance(sep_value, str) and chain_ct is not _lt.NVARCHAR:
+            sep_len = len(sep_value.encode("utf8"))
+        else:
+            sep_len = len(sep_value)
+        if sep_len == 0:
+            return joined
+        offset = build_literal_node(sep_len + 1, suggested_type=_lt.INT64, plan_context=plan_context)
+    else:
+        length = Function(
+            value="LENGTH",
+            parameters=[separator],
+            alias=None,
+            schema_column=plan_context.columns.computed(ExpressionColumn, "", column_type=_lt.INT64),
+            arena=plan_context.expressions,
+        )
+        _rebind_function_node(length, origin="CONCAT_WS")
+        offset = BinaryOperator(
+            value="Plus",
+            left=length,
+            right=build_literal_node(1, suggested_type=_lt.INT64, plan_context=plan_context),
+            schema_column=plan_context.columns.computed(ExpressionColumn, "", column_type=_lt.INT64),
+            arena=plan_context.expressions,
+        )
+    stripped = Function(
+        value="SUBSTRING",
+        parameters=[joined, offset],
+        alias=None,
+        schema_column=plan_context.columns.computed(ExpressionColumn, "", column_type=chain_ct),
+        arena=plan_context.expressions,
+    )
+    _rebind_function_node(stripped, origin="CONCAT_WS")
+    return stripped
+
+
 def _rewrite_function(function, telemetry: QueryTelemetry, *, plan_context):
     def _rebound(rewritten):
         # `rewritten` with its function reference re-resolved: its name or parameters
@@ -2158,63 +2361,121 @@ def _rewrite_function(function, telemetry: QueryTelemetry, *, plan_context):
             )
         return rewritten.with_fields(function_ref=resolved, schema_column=schema_column)
 
-    def _normalise_dfa_replacement(value):
+    def _normalise_replacement(value):
         if isinstance(value, bytes):
             return re.sub(rb"\\\\([0-9])", rb"\\\1", value)
         if isinstance(value, str):
             return re.sub(r"\\\\([0-9])", r"\\\1", value)
         return value
 
-    def _compile_dfa_program_blob(pattern_value, replacement_value):
-        from opteryx.compiled import vector_ops as compiled_vector_ops
+    def _utf8_bytes(value):
+        return value.encode("utf8") if isinstance(value, str) else value
 
-        if isinstance(pattern_value, str):
-            pattern_value = pattern_value.encode("utf8")
-        elif not isinstance(pattern_value, bytes):
+    def _program_literal(compiled_program, *, plan_context):
+        return build_literal_node(
+            compiled_program,
+            identity_of=fresh_literal(function.parameters[1], plan_context=plan_context),
+            suggested_type=_lt.VARBINARY, plan_context=plan_context)
+
+    def _rewrite_regexp_to_tyran(*, plan_context):
+        # REGEXP_REPLACE / REGEXP_EXTRACT / REGEXP_COUNT with constant operands run
+        # on a tyran program compiled here (docs/TYRAN_REGEX_ENGINE_DESIGN.md).
+        name = function.value
+        arity = len(function.parameters)
+        if name in ("REGEXP_REPLACE", "REGEX_REPLACE"):
+            if arity != 3:
+                return None
+            name = "REGEXP_REPLACE"
+        elif name == "REGEXP_EXTRACT":
+            if arity not in (2, 3):
+                return None
+        elif name == "REGEXP_COUNT":
+            if arity != 2:
+                return None
+        else:
             return None
-
-        if isinstance(replacement_value, str):
-            replacement_value = replacement_value.encode("utf8")
-        elif not isinstance(replacement_value, bytes):
+        if any(p.node_type != NodeType.LITERAL for p in function.parameters[1:]):
             return None
-
-        return compiled_vector_ops.compile_dfa_program(pattern_value, replacement_value)
-
-    def _rewrite_regexp_replace_to_dfa(*, plan_context):
-        if function.value != "REGEXP_REPLACE" or len(function.parameters) != 3:
+        pattern_value = function.parameters[1].value
+        if pattern_value is None:
             return None
+        replacement_value = None
+        if name == "REGEXP_REPLACE":
+            replacement_value = _normalise_replacement(function.parameters[2].value)
+            if replacement_value is None:
+                return None
+            replacement_value = _utf8_bytes(replacement_value)
+        import tyran
+        from opteryx.exceptions import InvalidFunctionParameterError
 
-        pattern_node = function.parameters[1]
-        replacement_node = function.parameters[2]
+        try:
+            compiled_program = tyran.compile(_utf8_bytes(pattern_value), replacement_value)
+        except ValueError as err:
+            raise InvalidFunctionParameterError(str(err), function=name) from err
+        regex = tyran.Regex(compiled_program)
 
-        if (
-            pattern_node.node_type != NodeType.LITERAL
-            or replacement_node.node_type != NodeType.LITERAL
-        ):
-            return None
+        if name == "REGEXP_EXTRACT":
+            group_count = regex.group_count
+            if arity == 3:
+                group = function.parameters[2].value
+                if type(group) is not int or not 0 <= group <= group_count:
+                    raise InvalidFunctionParameterError(
+                        f"group must be an integer from 0 to {group_count}, the pattern's "
+                        f"capture groups; got {group!r}",
+                        function=name,
+                    )
+                group_node = build_literal_node(
+                    group,
+                    identity_of=fresh_literal(function.parameters[2], plan_context=plan_context),
+                    suggested_type=_lt.INT64, plan_context=plan_context)
+            else:
+                # no group named: the first capture group, else the whole match
+                group_node = build_literal_node(
+                    1 if group_count > 0 else 0, suggested_type=_lt.INT64, plan_context=plan_context)
+            telemetry.optimization_predicate_rewriter_regex_extract_to_tyran += 1
+            return _rebound(
+                function.with_fields(
+                    value="_TYRAN_EXTRACT",
+                    parameters=[
+                        function.parameters[0],
+                        _program_literal(compiled_program, plan_context=plan_context),
+                        group_node,
+                    ],
+                )
+            )
+        if name == "REGEXP_COUNT":
+            telemetry.optimization_predicate_rewriter_regex_count_to_tyran += 1
+            return _rebound(
+                function.with_fields(
+                    value="_TYRAN_COUNT",
+                    parameters=[
+                        function.parameters[0],
+                        _program_literal(compiled_program, plan_context=plan_context),
+                    ],
+                )
+            )
 
-        pattern_value = pattern_node.value
-        replacement_value = _normalise_dfa_replacement(replacement_node.value)
-        compiled_program = _compile_dfa_program_blob(pattern_value, replacement_value)
-
-        if compiled_program is None:
-            return None
-
-        telemetry.optimization_predicate_rewriter_regex_replace_to_dfa += 1
+        # one counter per tier, so EXPLAIN says when the slow path runs
+        tier = regex.tier
+        if tier == "literal":
+            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_literal += 1
+        elif tier == "class-run":
+            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_class_run += 1
+        elif tier == "steps":
+            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_steps += 1
+        else:
+            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_general += 1
         return _rebound(
             function.with_fields(
-                value="_DFA_EXTRACT",
+                value="_TYRAN_REPLACE",
                 parameters=[
                     function.parameters[0],
-                    build_literal_node(
-                        compiled_program,
-                        identity_of=fresh_literal(function.parameters[1], plan_context=plan_context),
-                        suggested_type=_lt.VARBINARY, plan_context=plan_context),
+                    _program_literal(compiled_program, plan_context=plan_context),
                 ],
             )
         )
 
-    rewritten = _rewrite_regexp_replace_to_dfa(plan_context=plan_context)
+    rewritten = _rewrite_regexp_to_tyran(plan_context=plan_context)
     if rewritten is not None:
         return rewritten
 
@@ -2241,116 +2502,35 @@ def _rewrite_function(function, telemetry: QueryTelemetry, *, plan_context):
     # CONCAT(x, y, z) → x || y || z. Each operand is stringified first
     # (_stringify_for_concat) — StringConcat is string-only natively, so a
     # non-string operand (CONCAT(id, name)) was refused family-wide before this.
-    #
-    # Operands are rewritten (_rewrite_predicate) BEFORE the chain is built.
-    # CONCAT/CONCAT_WS are rewrite-only — no native kernel — so a nested
-    # CONCAT/CONCAT_WS call used as one of THIS call's own arguments
-    # (CONCAT(CONCAT(a, b), c), the Q84 shape) must be desugared here too;
-    # the generic recursion in _rewrite_predicate only walks BINARY_OPERATOR
-    # trees (an already-parsed `||`), never a FUNCTION node's own parameters,
-    # so without this an inner CONCAT/CONCAT_WS reaches the bytecode builder
-    # unrewritten and is refused as a function call outside the c-native
-    # kernel set.
+    # The operands were already rewritten (_rewrite_predicate walks a function's
+    # arguments first), so a nested CONCAT (the Q84 shape) is desugared too.
     if function.value == "CONCAT" and len(function.parameters) > 1:
         telemetry.optimization_predicate_rewriter_concat_to_double_pipe += 1
-        function = function.with_fields(
-            parameters=[
-                _rewrite_predicate(param, telemetry, plan_context=plan_context)
-                for param in function.parameters
-            ]
-        )
         _chain_ct = _concat_chain_type(function)
-        left_node = _stringify_for_concat(function.parameters[0], plan_context=plan_context)
-        for param in function.parameters[1:]:
-            left_node = BinaryOperator(
-                value="StringConcat",
-                left=left_node,
-                right=_stringify_for_concat(param, plan_context=plan_context),
-                schema_column=plan_context.columns.computed(
-                    ExpressionColumn, "", column_type=_chain_ct
-                ),
-                arena=plan_context.expressions,
+        # NULL operands are skipped (`_null_as_empty`), unlike `||`.
+        pieces = [
+            _null_as_empty(
+                _stringify_for_concat(param, plan_context=plan_context),
+                _chain_ct,
+                plan_context=plan_context,
             )
+            for param in function.parameters
+        ]
+        left_node = pieces[0]
+        for piece in pieces[1:]:
+            left_node = _string_concat(left_node, piece, _chain_ct, plan_context=plan_context)
         left_node.alias = function.alias
         left_node.schema_column = function.schema_column
         function = left_node
-    # CONCAT_WS(x, y, z) → y || x || z. Same stringify-every-operand treatment
-    # as CONCAT above, applied to the separator and every value.
-    if function.value == "CONCAT_WS" and len(function.parameters) > 2:
+    # CONCAT_WS(sep, x1, ..., xn) → a `||` chain that skips NULL values and their
+    # separators (_desugar_concat_ws). Every arity goes this way: there is no
+    # draken_concat_ws kernel. NOTE: CONCAT/CONCAT_WS correctness depending on
+    # this optimizer pass at all is a known smell — under DISABLE_OPTIMIZER=1
+    # every arity fails (the architect's choice, rather than a kernel).
+    if function.value == "CONCAT_WS" and len(function.parameters) >= 2:
         telemetry.optimization_predicate_rewriter_concatws_to_double_pipe += 1
-        function = function.with_fields(
-            parameters=[
-                _rewrite_predicate(param, telemetry, plan_context=plan_context)
-                for param in function.parameters
-            ]
-        )
         _chain_ct = _concat_chain_type(function)
-        separator = _stringify_for_concat(function.parameters[0], plan_context=plan_context)
-        left_node = _stringify_for_concat(function.parameters[1], plan_context=plan_context)
-        for param in function.parameters[2:]:
-            separator_node = BinaryOperator(
-                value="StringConcat",
-                left=left_node,
-                right=separator,
-                schema_column=plan_context.columns.computed(
-                    ExpressionColumn, "", column_type=_chain_ct
-                ),
-                arena=plan_context.expressions,
-            )
-            left_node = BinaryOperator(
-                value="StringConcat",
-                left=separator_node,
-                right=_stringify_for_concat(param, plan_context=plan_context),
-                schema_column=plan_context.columns.computed(
-                    ExpressionColumn, "", column_type=_chain_ct
-                ),
-                arena=plan_context.expressions,
-            )
-        left_node.alias = function.alias
-        left_node.schema_column = function.schema_column
-        function = left_node
-    # CONCAT_WS(sep, x) → x || '' (the single-value degenerate form). With one
-    # value the separator never appears, so the result is just x rendered as a
-    # string. The `|| ''` is not cosmetic: it routes x through the SAME
-    # StringConcat + _stringify_for_concat coercion the >2 path applies to
-    # parameters[1], so a non-string arg is stringified and NULL propagates
-    # identically — parity with the multi-arg form, not a second semantics.
-    # Without this the 2-arg form is refused (the >2 guard skipped it, and there
-    # is no draken_concat_ws kernel). NOTE: CONCAT/CONCAT_WS correctness
-    # depending on this optimizer pass at all is a known smell — under
-    # DISABLE_OPTIMIZER=1 every arity fails. Widening this guard keeps that
-    # dependency (the architect's choice) rather than removing it with a kernel.
-    if function.value == "CONCAT_WS" and len(function.parameters) == 2:
-        telemetry.optimization_predicate_rewriter_concatws_to_double_pipe += 1
-        function = function.with_fields(
-            parameters=[
-                _rewrite_predicate(param, telemetry, plan_context=plan_context)
-                for param in function.parameters
-            ]
-        )
-        _chain_ct = _concat_chain_type(function)
-        value_node = _stringify_for_concat(function.parameters[1], plan_context=plan_context)
-        # The empty literal must carry the CHAIN's string type, not a hardcoded
-        # VARCHAR. StringConcat is homogeneous-only, so pairing a VARBINARY value
-        # with a VARCHAR '' would build the very mixed node this ruling forbids —
-        # `CONCAT_WS(b'-', b'a')` would be refused by its own desugaring.
-        if _chain_ct is _lt.VARBINARY:
-            _empty = build_literal_node(
-                b"", suggested_type=_lt.VARBINARY, plan_context=plan_context
-            )
-        elif _chain_ct is _lt.NVARCHAR:
-            _empty = build_literal_node("", suggested_type=_lt.NVARCHAR, plan_context=plan_context)
-        else:
-            _empty = build_literal_node("", suggested_type=_lt.VARCHAR, plan_context=plan_context)
-        left_node = BinaryOperator(
-            value="StringConcat",
-            left=value_node,
-            right=_empty,
-            schema_column=plan_context.columns.computed(
-                ExpressionColumn, "", column_type=_chain_ct
-            ),
-            arena=plan_context.expressions,
-        )
+        left_node = _desugar_concat_ws(function, _chain_ct, plan_context=plan_context)
         left_node.alias = function.alias
         left_node.schema_column = function.schema_column
         function = left_node

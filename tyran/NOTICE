@@ -1,0 +1,22 @@
+tyran
+Copyright Justin Joyce and the Opteryx contributors.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This distribution includes the parser of RE2 (https://github.com/google/re2),
+Copyright (c) 2009 The RE2 Authors, under the BSD 3-Clause licence shipped
+with this distribution as third_party/re2/LICENSE.
+
+RE2's util/rune.cc and util/utf.h, which are part of that parser, carry the
+following notice:
+
+  The authors of this software are Rob Pike and Ken Thompson.
+               Copyright (c) 2002 by Lucent Technologies.
+  Permission to use, copy, modify, and distribute this software for any
+  purpose without fee is hereby granted, provided that this entire notice
+  is included in all copies of any software which is or includes a copy
+  or modification of this software and in all copies of the supporting
+  documentation for such software.
+  THIS SOFTWARE IS BEING PROVIDED "AS IS", WITHOUT ANY EXPRESS OR IMPLIED
+  WARRANTY.  IN PARTICULAR, NEITHER THE AUTHORS NOR LUCENT TECHNOLOGIES MAKE ANY
+  REPRESENTATION OR WARRANTY OF ANY KIND CONCERNING THE MERCHANTABILITY
+  OF THIS SOFTWARE OR ITS FITNESS FOR ANY PARTICULAR PURPOSE.

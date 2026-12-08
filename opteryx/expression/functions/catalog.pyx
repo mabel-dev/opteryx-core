@@ -74,7 +74,7 @@ class ParameterSpec:
     minimum: Optional[float] = None
     maximum: Optional[float] = None
     #: The value must be well formed in this format, which no type expresses:
-    #: "json", "base64", "base85", "hex", "dfa-regex".
+    #: "json", "base64", "base85", "hex", "regex".
     value_format: Optional[str] = None
     #: This parameter's type must be the ELEMENT type of the named sibling
     #: parameter. The engine exposes no schema that records an array's element

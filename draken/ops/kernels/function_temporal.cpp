@@ -337,8 +337,11 @@ void ft_gather_diff_values(const DrakenVector* v, uint32_t count, int ctx_unit,
 // DATEDIFF/TIMEDIFF share one implementation — TIMEDIFF is DATEDIFF with a
 // bind-time-fixed diff_kind (hours; parse_diff_kind("hours") == 4 in the nanobind
 // reference), carried in the SAME binary_op_ctx the lowering arm builds.
+// trunc_us != 0 (TIMEDIFF): diff in microseconds, then divide by trunc_us
+// truncating toward zero, so swapping the operands only flips the sign.
+// DATEDIFF keeps date_diff_batch's floor semantics.
 VecResult ft_date_diff_impl(void* ctx, const DrakenVector* const* args, uint32_t nargs,
-                            const char* who) {
+                            const char* who, int64_t trunc_us) {
     if (nargs != 2)
         return draken_error_sentinel_fmt("%s: expected 2 arguments", who);
     if (ctx == nullptr)
@@ -394,7 +397,8 @@ VecResult ft_date_diff_impl(void* ctx, const DrakenVector* const* args, uint32_t
         ft_gather_diff_values(end, xv == end ? k : 1u, c->right_unit, e_flat, &uce, who);
         if (xv == start) { for (uint32_t j = 1u; j < k; ++j) e_flat[j] = e_flat[0]; }
         else             { for (uint32_t j = 1u; j < k; ++j) s_flat[j] = s_flat[0]; }
-        date_diff_batch(s_flat, e_flat, k, ucs, uce, c->op_code, out);
+        date_diff_batch(s_flat, e_flat, k, ucs, uce, trunc_us ? 0 : c->op_code, out);
+        if (trunc_us) for (uint32_t j = 0u; j < k; ++j) out[j] /= trunc_us;
         kg.o = nullptr;
         return ft_shaped_result(xv, out, DRAKEN_INT64, 0xFFu);
     }
@@ -419,7 +423,8 @@ VecResult ft_date_diff_impl(void* ctx, const DrakenVector* const* args, uint32_t
     ft_gather_diff_operand(start, n, c->left_unit, s_flat, &ucs, who);
     ft_gather_diff_operand(end, n, c->right_unit, e_flat, &uce, who);
 
-    date_diff_batch(s_flat, e_flat, n, ucs, uce, c->op_code, out);
+    date_diff_batch(s_flat, e_flat, n, ucs, uce, trunc_us ? 0 : c->op_code, out);
+    if (trunc_us) for (uint32_t i = 0u; i < n; ++i) out[i] /= trunc_us;
     g.s = nullptr; g.e = nullptr;
     draken_free(s_flat);
     draken_free(e_flat);
@@ -442,13 +447,16 @@ extern "C" {
 // DATEDIFF(part, start, end) / DATE_DIFF — signed difference (end − start) in the
 // bind-time part. ctx = binary_op_ctx{op_code=diff_kind, left_unit, right_unit}.
 VecResult draken_datediff(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
-    DRAKEN_KERNEL_TRY({ return ft_date_diff_impl(ctx, args, nargs, "draken_datediff"); });
+    DRAKEN_KERNEL_TRY({ return ft_date_diff_impl(ctx, args, nargs, "draken_datediff", 0); });
 }
 
-// TIMEDIFF(time1, time2) / TIME_DIFF — DATEDIFF with diff_kind hardcoded to hours
-// at bind time (same ctx vehicle; see compiled_expression.pyx's lowering arm).
+// TIMEDIFF(time1, time2) / TIME_DIFF — whole hours from time1 to time2 (time2 −
+// time1), truncated toward zero. diff_kind is hardcoded to hours at bind time
+// (same ctx vehicle; see compiled_expression.pyx's lowering arm).
 VecResult draken_timediff(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
-    DRAKEN_KERNEL_TRY({ return ft_date_diff_impl(ctx, args, nargs, "draken_timediff"); });
+    if (ctx != nullptr && static_cast<const binary_op_ctx*>(ctx)->op_code != 4)
+        return draken_error_sentinel_fmt("draken_timediff: diff kind must be hours (4)");
+    DRAKEN_KERNEL_TRY({ return ft_date_diff_impl(ctx, args, nargs, "draken_timediff", 3600000000LL); });
 }
 
 // UNIXTIME(date) / TO_UNIXTIME — TIMESTAMP64|DATE32 -> INT64 unix seconds.

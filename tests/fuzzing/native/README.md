@@ -1,7 +1,7 @@
 # Native fuzzing
 
 Coverage-guided fuzzing of the file parsers — skene, and rugo's Parquet, JSONL
-and CSV readers.
+and CSV readers — and of the tyran regex engine (see [tyran](#tyran) below).
 
 These are the only components in the tree that read bytes they did not write.
 A SQL fuzzer explores what the engine *computes*; this explores what it will
@@ -100,3 +100,40 @@ read through.
 
 Parquet is less affected (its structural fields are not checksum-protected) and
 the JSONL and CSV scanners are not affected at all.
+
+## tyran
+
+Two harnesses, with different oracles.
+
+* `fuzz_tyran.cpp` is **differential, and its oracle is RE2**. Tyran promises
+  RE2 syntax and RE2 answers over bytes, and parses with RE2's own parser
+  (Latin-1, Perl-like, no Unicode groups), so for any pattern tyran accepts,
+  RE2 in Latin-1 mode parses the same tree and its answer is the right one.
+  Everything after the parse is tyran's own code and is what gets checked:
+  `is_match` (also through `compile_for_match`'s match-only tiers), `count`,
+  `replace_all`, `extract` of every group, `find` from many start offsets, the
+  group count, template acceptance, and the blob round trip. Each program is
+  also run with its tier forced to the general one, so a disagreement names
+  the tier at fault. A refused pattern is a pass; refusing is documented.
+* `fuzz_tyran_blob.cpp` feeds the program **decoder** arbitrary blobs, and its
+  oracle is the sanitizer. `tyran.Regex(blob)` takes any bytes, and `program.h`
+  promises that a blob that decodes never makes the matcher bounds-check, so a
+  blob `decode` accepts must run clean on any subject.
+
+Both are built with `-fno-sanitize-recover=all`: UBSan otherwise prints and
+carries on, and the run must stop at the first report.
+
+Byte-mutating a regex rarely yields one that parses, so tyran has a third
+build: `tyran_gen_main.cpp`, a `main()` that writes patterns from a grammar of
+the syntax (with some refused constructs and raw bytes), templates, and
+subjects built from the pattern's own bytes, then runs them through either
+harness. For the blob harness it compiles a pattern and mutates the blob. It
+needs no libFuzzer, so it searches on the Mac:
+
+```
+make tyran-search TYRAN_SECONDS=600 TYRAN_JOBS=4
+```
+
+A failing input is written to `corpus/tyran*/crash-<seed>-<n>` before the
+process dies, so `make replay` picks it up. `--emit N` writes generated inputs
+as corpus seeds instead of running them.

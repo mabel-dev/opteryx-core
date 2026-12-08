@@ -525,6 +525,7 @@ include_dirs = [
                     # — draken-owned so draken (and skene) never reach into src/cpp
     "src/c",
     "draken",  # new draken C++-first headers (quote-include "core/buffers.h")
+    "tyran/include",  # the regex library's runtime headers ("tyran/matcher.h")
     "draken/core",  # draken C++ headers, quote-include form (e.g. #include "buffers.h")
     "third_party/mabel",  # base64.pxd's quote-include form ("base64/_base64.h")
     "third_party/mabel/base16",  # vendored mabel codecs: the C libraries live at the
@@ -777,6 +778,11 @@ def draken_rugo_extensions(parquet_created_by):
                 "draken/ops/kernels/function_null_conditional.cpp",  # Phase 9a-fn: COALESCE/IFNULL/IFNOTNULL/IIF (C ABI)
                 "draken/ops/kernels/function_vector_distance.cpp",  # Phase 9a-fn: EMBED/COSINE_SIMILARITY/COSINE_DISTANCE (C ABI)
                 "draken/ops/kernels/function_rlike.cpp",  # RLIKE/NOT RLIKE over a plan-time-compiled DFA blob (C ABI, no RE2)
+                "draken/ops/kernels/function_regexp.cpp",  # REGEXP_REPLACE/EXTRACT/COUNT over a compiled tyran program (C ABI)
+                # tyran's runtime half (no RE2, no dependencies): the regex matcher
+                # behind function_rlike.cpp and function_regexp.cpp.
+                "tyran/src/program.cpp",
+                "tyran/src/matcher.cpp",
                 "draken/ops/kernels/function_like_any.cpp",  # LIKE ANY/ILIKE ANY over a plan-time-compiled matcher blob (C ABI, no RE2)
                 # Vendored digest cores backing function_hash_encoding.cpp. Headers are
                 # already on include_dirs ("third_party/crypto"); the impls must be
@@ -1175,6 +1181,46 @@ def skene_extensions():
             define_macros=[
                 ("HAVE_ZSTD", "1"),
                 ("ZSTD_STATIC_LINKING_ONLY", "1"),
+            ],
+            language="c++",
+            extra_compile_args=CPP_FLAGS,
+            extra_link_args=LD_EXTRA,
+        ),
+    ]
+
+
+def tyran_extensions():
+    """The tyran regex engine (docs/TYRAN_REGEX_ENGINE_DESIGN.md).
+
+    tyran depends on nothing in opteryx or draken. Its compile half uses RE2's
+    PARSER (pattern -> syntax tree) and nothing else of RE2: only the parser's
+    translation units are listed, so no RE2 matcher (re2.cc, dfa.cc, nfa.cc,
+    prog.cc, ...) is linked into this extension.
+    """
+    return [
+        Extension(
+            "tyran.tyran_native",
+            sources=[
+                "tyran/src/tyran_native.pyx",
+                "tyran/src/program.cpp",
+                "tyran/src/matcher.cpp",
+                "tyran/src/compile.cpp",
+                "third_party/re2/re2/parse.cc",
+                "third_party/re2/re2/regexp.cc",
+                "third_party/re2/re2/simplify.cc",
+                "third_party/re2/re2/tostring.cc",
+                "third_party/re2/re2/perl_groups.cc",
+                "third_party/re2/re2/unicode_casefold.cc",
+                "third_party/re2/re2/unicode_groups.cc",
+                "third_party/re2/re2/stringpiece.cc",
+                "third_party/re2/util/rune.cc",
+                "third_party/re2/util/strutil.cc",
+            ],
+            include_dirs=["tyran/include", "third_party/re2"],
+            depends=[
+                "tyran/include/tyran/program.h",
+                "tyran/include/tyran/matcher.h",
+                "tyran/include/tyran/compile.h",
             ],
             language="c++",
             extra_compile_args=CPP_FLAGS,

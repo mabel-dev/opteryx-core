@@ -257,6 +257,43 @@ def test_greatest_array_literal_evaluates_not_segfault():
     assert d["l"][0] == 1
 
 
+@pytest.mark.parametrize(
+    "literal, expected",
+    [
+        ("[3, 9, 1, 4]", [1, 3, 4, 9]),
+        ("[1.5, -0.5, 0.25]", [-0.5, 0.25, 1.5]),
+        ("['Venus', 'Earth', 'Mars']", ["Earth", "Mars", "Venus"]),
+        ("[TRUE, FALSE]", [False, True]),
+    ],
+)
+def test_sort_array_literal(literal, expected):
+    # Was refused "outside the c-native kernel set": SORT was kept off the literal
+    # bind path and the literal was projected into an unmaterializable column.
+    d = _fetch(f"SELECT SORT({literal}) AS s")
+    assert [[x.decode() if isinstance(x, bytes) else x for x in d["s"][0]]] == [expected]
+
+
+def test_sort_array_literal_broadcasts_over_rows():
+    d = _fetch("SELECT id, SORT([3, 1, 2]) AS s FROM $planets WHERE id > 6")
+    assert d["s"] == [[1, 2, 3]] * len(d["id"]) and len(d["id"]) == 3
+
+
+def test_sort_array_literal_feeds_other_array_consumers():
+    d = _fetch("SELECT SORT([3, 1, 2])[0] AS f, LENGTH(SORT([3, 1, 2])) AS n, GREATEST(SORT([3, 1, 2])) AS g")
+    assert (d["f"], d["n"], d["g"]) == ([1], [3], [3])
+
+
+def test_sort_timestamp_array_literal_refused_not_raw_ints():
+    # The literal ARRAY builder has no TIMESTAMP leaf (it builds an INT64 child), so
+    # SORT would return raw integers; it must refuse instead.
+    from opteryx.exceptions import NotSupportedError
+
+    with pytest.raises(NotSupportedError):
+        _fetch(
+            "SELECT SORT([CAST('2020-01-02' AS TIMESTAMP), CAST('2020-01-01' AS TIMESTAMP)])"
+        )
+
+
 if __name__ == "__main__":
     for fn in sorted(k for k in dict(globals()) if k.startswith("test_")):
         globals()[fn]()

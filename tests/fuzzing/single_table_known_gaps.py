@@ -306,12 +306,8 @@ REGISTER: List[RegisteredDefect] = [
     #   array-agg-global-claimed-but-rejected aggregates.json records
     #                                        `support.global: false`, the same
     #                                        shape ANY_VALUE already had.
-    #   regexp-replace-is-only-partly-...    the pattern parameter declares
-    #                                        `value_format: "dfa-regex"` and the
-    #                                        replacement `domain: ["\\1"]`, so the
-    #                                        catalog states the whole-match-capture
-    #                                        restriction instead of declaring the
-    #                                        general three-argument form.
+    #   regexp-replace-is-only-partly-...    since FIXED in the engine: the
+    #                                        restriction is gone (tyran).
     #
     # A catalog fix is only a fix when the catalog becomes TRUE. Declaring a
     # capability the engine lacks and declining to declare a restriction the
@@ -611,22 +607,9 @@ REGISTER: List[RegisteredDefect] = [
             "naming the kernel rather than a SQL error naming the argument."
         ),
     ),
-    RegisteredDefect(
-        id="regexp-replace-is-only-partly-implemented",
-        # The replacement is the one value its domain allows ('\\1'): any other is
-        # refused first, by the parameter's enforced domain, and would hide this.
-        repro="SELECT REGEXP_REPLACE('theta', 'x', '\\1') FROM testdata.planets",
-        error_type="NotSupportedError",
-        signature="a function call in `REGEXP_REPLACE(",
-        detail=(
-            "REGEXP_REPLACE is implemented only as whole-match capture extraction. "
-            "reference/function_signatures.json declares the general three-argument form with no "
-            "such restriction, so the catalog overstates what the engine does. Any other shape is "
-            "refused with the generic 'a function call in `REGEXP_REPLACE(...)`, outside the "
-            "c-native kernel set, is not supported' (it used to be an UnsupportedSyntaxError "
-            "saying which shape IS supported)."
-        ),
-    ),
+    # `regexp-replace-is-only-partly-implemented` was registered here. It is FIXED —
+    # REGEXP_REPLACE takes any RE2 pattern and replacement template, on tyran
+    # (docs/TYRAN_REGEX_ENGINE_DESIGN.md).
     # `cast-binary-to-varchar-yields-undecodable-text` was registered here. It is
     # not a defect — see
     # RATIFIED/varchar-is-ascii-bytes-and-non-ascii-content-is-undefined.
@@ -728,7 +711,7 @@ REGISTER: List[RegisteredDefect] = [
     RegisteredDefect(
         id="non-native-function-call-in-an-expression-tree",
         repro=(
-            "SELECT REGEXP_REPLACE(CAST(bin_null AS VARCHAR), '[aeiou]', '\\1') "
+            "SELECT RIGHT(CONCAT(CAST(bin_null AS VARCHAR), 'a'), 2) "
             "FROM testdata.fuzzing.mixed"
         ),
         error_type="NotSupportedError",
@@ -736,7 +719,7 @@ REGISTER: List[RegisteredDefect] = [
         detail=(
             "A family of function calls has no native implementation once it appears inside "
             "another expression. Shapes the fuzzer hit: "
-            "REGEXP_REPLACE over a CAST, RIGHT(CONCAT(...)), IFNOTNULL(TRUNC(...), CAST(...)), "
+            "RIGHT(CONCAT(...)), IFNOTNULL(TRUNC(...), CAST(...)), "
             "and TIME_BUCKET over a computed argument. Each names itself in the message: "
             "'a function call in `...`, outside the c-native kernel set'."
         ),

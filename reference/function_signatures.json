@@ -61,6 +61,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT ABS(-7), ABS(3.5);",
+                "result": [
+                    "7 | 3.5"
+                ]
+            }
         ]
     },
     "BASE64_DECODE": {
@@ -123,6 +131,20 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT BASE64_DECODE('T3B0ZXJ5eA==');",
+                "result": [
+                    "Opteryx"
+                ]
+            },
+            {
+                "sql": "SELECT BASE64_DECODE(BASE64_ENCODE('round trip'));",
+                "result": [
+                    "round trip"
                 ]
             }
         ]
@@ -189,6 +211,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT BASE64_ENCODE('Opteryx');",
+                "result": [
+                    "T3B0ZXJ5eA=="
+                ]
+            }
         ]
     },
     "BASE85_DECODE": {
@@ -253,6 +283,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT BASE85_DECODE('PjGZ)a(Q?');",
+                "result": [
+                    "Opteryx"
+                ]
+            }
         ]
     },
     "BASE85_ENCODE": {
@@ -315,6 +353,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT BASE85_ENCODE('Opteryx');",
+                "result": [
+                    "PjGZ)a(Q?"
                 ]
             }
         ]
@@ -399,6 +445,22 @@
                 ],
                 "notes": "When `scale` is provided, positive values affect digits to the right of the decimal point and negative values affect tens, hundreds, and larger positions."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT CEILING(2.1), CEILING(-2.1);",
+                "result": [
+                    "3.0 | -2.0"
+                ]
+            },
+            {
+                "sql": "SELECT name, gravity, CEILING(gravity) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury | 3.7 | 4.0",
+                    "Venus | 8.9 | 9.0",
+                    "Earth | 9.8 | 10.0"
+                ]
+            }
         ]
     },
     "COALESCE": {
@@ -482,6 +544,29 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT COALESCE(NULL, NULL, 'third', 'fourth');",
+                "result": [
+                    "third"
+                ]
+            },
+            {
+                "sql": "SELECT name, COALESCE(CASE WHEN number_of_moons > 0 THEN number_of_moons END, -1) FROM $planets WHERE id <= 4;",
+                "result": [
+                    "Mercury | -1",
+                    "Venus | -1",
+                    "Earth | 1",
+                    "Mars | 2"
+                ]
+            },
+            {
+                "sql": "SELECT COALESCE(NULL, 1, 2.5);",
+                "result": [
+                    "1.0"
+                ]
+            }
         ]
     },
     "CONCAT": {
@@ -504,7 +589,7 @@
                 "id": "CONCAT_varchar",
                 "label": "CONCAT(str1, str2, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates multiple string arguments into a single string.",
+                "documentation": "Concatenates multiple string arguments into a single string. NULL arguments are skipped, unlike the `||` operator, where any NULL operand makes the result NULL.",
                 "related_functions": [
                     "CONCAT_WS",
                     "LEFT",
@@ -580,7 +665,7 @@
                 "id": "CONCAT_nvarchar",
                 "label": "CONCAT(str1, str2, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates multiple string arguments into a single string.",
+                "documentation": "Concatenates multiple string arguments into a single string. NULL arguments are skipped, unlike the `||` operator, where any NULL operand makes the result NULL.",
                 "related_functions": [
                     "CONCAT_WS",
                     "LEFT",
@@ -656,7 +741,7 @@
                 "id": "CONCAT_varbinary",
                 "label": "CONCAT(str1, str2, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates multiple string arguments into a single string.",
+                "documentation": "Concatenates multiple string arguments into a single string. NULL arguments are skipped, unlike the `||` operator, where any NULL operand makes the result NULL.",
                 "related_functions": [
                     "CONCAT_WS",
                     "LEFT",
@@ -728,6 +813,22 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT CONCAT(name, ' has ', CAST(number_of_moons AS VARCHAR), ' moons') FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury has 0 moons",
+                    "Venus has 0 moons",
+                    "Earth has 1 moons"
+                ]
+            },
+            {
+                "sql": "SELECT CONCAT('Opteryx', NULL, ' SQL');",
+                "result": [
+                    "Opteryx SQL"
+                ]
+            }
         ]
     },
     "CONCAT_WS": {
@@ -750,7 +851,7 @@
                 "id": "CONCAT_WS_varchar",
                 "label": "CONCAT_WS(separator, str1, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates strings with specified separator, skipping nulls.",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL.",
                 "related_functions": [
                     "CONCAT",
                     "TRIM",
@@ -826,7 +927,7 @@
                 "id": "CONCAT_WS_nvarchar",
                 "label": "CONCAT_WS(separator, str1, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates strings with specified separator, skipping nulls.",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL.",
                 "related_functions": [
                     "CONCAT",
                     "TRIM",
@@ -902,7 +1003,7 @@
                 "id": "CONCAT_WS_varbinary",
                 "label": "CONCAT_WS(separator, str1, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates strings with specified separator, skipping nulls.",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL.",
                 "related_functions": [
                     "CONCAT",
                     "TRIM",
@@ -974,12 +1075,41 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT CONCAT_WS('-', '2026', '12', '08');",
+                "result": [
+                    "2026-12-08"
+                ]
+            },
+            {
+                "sql": "SELECT CONCAT_WS(', ', name, CAST(number_of_moons AS VARCHAR)) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury, 0",
+                    "Venus, 0",
+                    "Earth, 1"
+                ]
+            },
+            {
+                "sql": "SELECT CONCAT_WS('-', 'a', NULL, 'c');",
+                "result": [
+                    "a-c"
+                ]
+            },
+            {
+                "sql": "SELECT name, CONCAT_WS(' / ', name, CASE WHEN number_of_moons > 0 THEN 'has moons' END) FROM $planets WHERE id IN (2, 3);",
+                "result": [
+                    "Venus | Venus",
+                    "Earth | Earth / has moons"
+                ]
+            }
         ]
     },
     "CONNECTION_ID": {
         "catalog_name": "CONNECTION_ID",
         "aliases": [],
-        "summary": "Current connection identifier.",
+        "summary": "The session's query id.",
         "volatility": "immutable",
         "deterministic": true,
         "foldable": false,
@@ -996,7 +1126,7 @@
                 "id": "CONNECTION_ID_default",
                 "label": "CONNECTION_ID()",
                 "category": "Utility Functions",
-                "documentation": "Current connection identifier.",
+                "documentation": "The id of the session running the statement, as a VARCHAR: the `query_id` the caller gave the session, otherwise one the session generated. Stable for every statement the session runs, and never NULL.",
                 "related_functions": [
                     "COALESCE",
                     "IFNULL",
@@ -1004,10 +1134,10 @@
                     "NULLIF",
                     "IIF"
                 ],
-                "return_type": "INTEGER",
+                "return_type": "VARCHAR",
                 "returns": {
-                    "type": "INTEGER",
-                    "documentation": "Returns the computed result as `INTEGER`."
+                    "type": "VARCHAR",
+                    "documentation": "Returns the computed result as `VARCHAR`."
                 },
                 "arity": {
                     "minimum": 0,
@@ -1021,6 +1151,14 @@
                     "cost_us_per_million": 1.0
                 },
                 "parameters": []
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT CONNECTION_ID() IS NOT NULL;",
+                "result": [
+                    "true"
+                ]
             }
         ]
     },
@@ -1154,7 +1292,8 @@
                     }
                 ]
             }
-        ]
+        ],
+        "examples": []
     },
     "COSINE_SIMILARITY": {
         "catalog_name": "COSINE_SIMILARITY",
@@ -1286,7 +1425,8 @@
                     }
                 ]
             }
-        ]
+        ],
+        "examples": []
     },
     "CURRENT_DATE": {
         "catalog_name": "CURRENT_DATE",
@@ -1335,7 +1475,8 @@
                 "parameters": [],
                 "notes": "Canonical SQL-92 form is `CURRENT_DATE`. Opteryx also accepts `CURRENT_DATE()`."
             }
-        ]
+        ],
+        "examples": []
     },
     "CURRENT_TIME": {
         "catalog_name": "CURRENT_TIME",
@@ -1384,7 +1525,8 @@
                 "parameters": [],
                 "notes": "Canonical SQL-92 form is `CURRENT_TIME`. Opteryx also accepts `CURRENT_TIME()`."
             }
-        ]
+        ],
+        "examples": []
     },
     "CURRENT_TIMESTAMP": {
         "catalog_name": "CURRENT_TIMESTAMP",
@@ -1435,7 +1577,8 @@
                 "parameters": [],
                 "notes": "Canonical SQL-92 form is `CURRENT_TIMESTAMP`. Opteryx also accepts `CURRENT_TIMESTAMP()`."
             }
-        ]
+        ],
+        "examples": []
     },
     "DATABASE": {
         "catalog_name": "DATABASE",
@@ -1483,7 +1626,8 @@
                 },
                 "parameters": []
             }
-        ]
+        ],
+        "examples": []
     },
     "DATEDIFF": {
         "catalog_name": "DATEDIFF",
@@ -1606,6 +1750,26 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT DATEDIFF('days', CAST('2026-01-01' AS DATE), CAST('2026-12-08' AS DATE));",
+                "result": [
+                    "341"
+                ]
+            },
+            {
+                "sql": "SELECT DATEDIFF('years', CAST('2025-12-31' AS DATE), CAST('2026-01-01' AS DATE));",
+                "result": [
+                    "1"
+                ]
+            },
+            {
+                "sql": "SELECT DATEDIFF('days', CAST('2026-12-08' AS DATE), CAST('2026-12-01' AS DATE));",
+                "result": [
+                    "-7"
+                ]
+            }
         ]
     },
     "E": {
@@ -1653,6 +1817,14 @@
                     "cost_us_per_million": 1.0
                 },
                 "parameters": []
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT E();",
+                "result": [
+                    "2.718281828459045"
+                ]
             }
         ]
     },
@@ -1746,6 +1918,20 @@
                 ],
                 "notes": "Canonical SQL-92 form is `EXTRACT(part FROM date)`. The supported parts are `year`, `quarter`, `month`, `day`, `hour`, `minute`, `second` and `epoch`; each returns an `integer`. `epoch` is whole Unix epoch seconds - `EXTRACT(EPOCH FROM ts)` is the same value as `TO_UNIXTIME(ts)`, and is planned as that call. Sub-day parts require a TIMESTAMP operand."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT EXTRACT(YEAR FROM CAST('2026-12-08' AS DATE)), EXTRACT(QUARTER FROM CAST('2026-12-08' AS DATE));",
+                "result": [
+                    "2026 | 4"
+                ]
+            },
+            {
+                "sql": "SELECT EXTRACT(EPOCH FROM CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "result": [
+                    "1796740512"
+                ]
+            }
         ]
     },
     "FLOOR": {
@@ -1825,6 +2011,22 @@
                     }
                 ],
                 "notes": "When `scale` is provided, positive values affect digits to the right of the decimal point and negative values affect tens, hundreds, and larger positions."
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT FLOOR(2.9), FLOOR(-2.1);",
+                "result": [
+                    "2.0 | -3.0"
+                ]
+            },
+            {
+                "sql": "SELECT name, gravity, FLOOR(gravity) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury | 3.7 | 3.0",
+                    "Venus | 8.9 | 8.0",
+                    "Earth | 9.8 | 9.0"
+                ]
             }
         ]
     },
@@ -1910,6 +2112,20 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT FORMAT_TIMESTAMP('%Y-%m-%d', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "result": [
+                    "2026-12-08"
+                ]
+            },
+            {
+                "sql": "SELECT FORMAT_TIMESTAMP('%A %d %B %Y, %H:%M', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "result": [
+                    "Tuesday 08 December 2026, 14:35"
+                ]
+            }
         ]
     },
     "FROM_UNIXTIME": {
@@ -1972,6 +2188,20 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT FROM_UNIXTIME(0);",
+                "result": [
+                    "1970-01-01 00:00:00+00:00"
+                ]
+            },
+            {
+                "sql": "SELECT FROM_UNIXTIME(1796740512);",
+                "result": [
+                    "2026-12-08 14:35:12+00:00"
                 ]
             }
         ]
@@ -2251,6 +2481,26 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT GENERATE_SERIES(4);",
+                "result": [
+                    "[1, 2, 3, 4]"
+                ]
+            },
+            {
+                "sql": "SELECT GENERATE_SERIES(0, 20, 5);",
+                "result": [
+                    "[0, 5, 10, 15, 20]"
+                ]
+            },
+            {
+                "sql": "SELECT GENERATE_SERIES(5, 1);",
+                "result": [
+                    "[]"
+                ]
+            }
         ]
     },
     "GREATEST": {
@@ -2311,6 +2561,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT GREATEST([3, 9, 1]);",
+                "result": [
+                    "9"
                 ]
             }
         ]
@@ -2377,6 +2635,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT HASH('Opteryx');",
+                "result": [
+                    "8a7233d2e4d88932"
+                ]
+            }
         ]
     },
     "HEX_DECODE": {
@@ -2439,6 +2705,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT HEX_DECODE('4F707465727978');",
+                "result": [
+                    "Opteryx"
                 ]
             }
         ]
@@ -2505,6 +2779,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT HEX_ENCODE('Opteryx');",
+                "result": [
+                    "4F707465727978"
+                ]
+            }
         ]
     },
     "HUMANIZE": {
@@ -2527,7 +2809,7 @@
                 "id": "HUMANIZE_default",
                 "label": "HUMANIZE(val, [mode])",
                 "category": "Conversion Functions",
-                "documentation": "Format number in human-readable form.",
+                "documentation": "Format number in human-readable form. The default 'words' mode spells out whole units: a number below 1,000 prints as itself, larger ones as thousand, million, billion or trillion to one decimal place, and a value that rounds to 1,000.0 of a unit moves to the next (999,999 is '1.0 million').",
                 "related_functions": [
                     "CAST",
                     "TRY_CAST",
@@ -2591,6 +2873,26 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT HUMANIZE(1234567);",
+                "result": [
+                    "1.2 million"
+                ]
+            },
+            {
+                "sql": "SELECT HUMANIZE(999);",
+                "result": [
+                    "999"
+                ]
+            },
+            {
+                "sql": "SELECT HUMANIZE(1536, 'bytes'), HUMANIZE(1234567, 'compact'), HUMANIZE(3725, 'clock'), HUMANIZE(0.256, 'percent'), HUMANIZE(0.25, 'odds');",
+                "result": [
+                    "1.5 KiB | 1.2M | 01:02:05 | 25.6% | 1 in 4"
                 ]
             }
         ]
@@ -2676,6 +2978,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT IFNOTNULL('x', 'present'), IFNOTNULL(NULL, 'present');",
+                "result": [
+                    "present | NULL"
+                ]
+            }
         ]
     },
     "IFNULL": {
@@ -2757,6 +3067,23 @@
                             "DECIMAL"
                         ]
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT IFNULL(NULL, 'default'), IFNULL('value', 'default');",
+                "result": [
+                    "default | value"
+                ]
+            },
+            {
+                "sql": "SELECT name, IFNULL(CASE WHEN number_of_moons > 1 THEN 'many' END, 'few') FROM $planets WHERE id <= 4;",
+                "result": [
+                    "Mercury | few",
+                    "Venus | few",
+                    "Earth | few",
+                    "Mars | many"
                 ]
             }
         ]
@@ -2857,6 +3184,17 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT name, IIF(number_of_moons > 0, 'has moons', 'no moons') FROM $planets WHERE id <= 4;",
+                "result": [
+                    "Mercury | no moons",
+                    "Venus | no moons",
+                    "Earth | has moons",
+                    "Mars | has moons"
+                ]
+            }
         ]
     },
     "INITCAP": {
@@ -2921,6 +3259,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT INITCAP('the quick brown fox');",
+                "result": [
+                    "The Quick Brown Fox"
                 ]
             }
         ]
@@ -3002,6 +3348,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT IP_TRUNC(CAST('192.168.17.42' AS IPV4), 24);",
+                "result": [
+                    "192.168.17.0"
+                ]
+            }
         ]
     },
     "JSONB_OBJECT_KEYS": {
@@ -3058,6 +3412,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT JSONB_OBJECT_KEYS('{\"name\": \"Earth\", \"moons\": 1}');",
+                "result": [
+                    "['name', 'moons']"
                 ]
             }
         ]
@@ -3120,6 +3482,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT LEAST([3, 9, 1]);",
+                "result": [
+                    "1"
                 ]
             }
         ]
@@ -3199,6 +3569,16 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT LEFT(name, 3) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mer",
+                    "Ven",
+                    "Ear"
                 ]
             }
         ]
@@ -3314,6 +3694,22 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT name, LENGTH(name) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury | 7",
+                    "Venus | 5",
+                    "Earth | 5"
+                ]
+            },
+            {
+                "sql": "SELECT LENGTH(CAST('Z\u00fcrich' AS NVARCHAR));",
+                "result": [
+                    "6"
+                ]
+            }
         ]
     },
     "LEVENSHTEIN": {
@@ -3391,6 +3787,20 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT LEVENSHTEIN('Mars', 'Mercury');",
+                "result": [
+                    "5"
+                ]
+            },
+            {
+                "sql": "SELECT name FROM $planets WHERE LEVENSHTEIN(name, 'Satrun') <= 2;",
+                "result": [
+                    "Saturn"
                 ]
             }
         ]
@@ -3472,6 +3882,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT LOG(100, 10), LOG(8, 2);",
+                "result": [
+                    "2.0 | 3.0"
+                ]
+            }
         ]
     },
     "LOWER": {
@@ -3536,6 +3954,16 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT LOWER(name) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "mercury",
+                    "venus",
+                    "earth"
                 ]
             }
         ]
@@ -3632,6 +4060,16 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT LPAD(CAST(id AS VARCHAR), 3, '0') FROM $planets WHERE id <= 3;",
+                "result": [
+                    "001",
+                    "002",
+                    "003"
+                ]
+            }
         ]
     },
     "LTRIM": {
@@ -3709,6 +4147,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT '[' || LTRIM('   Earth   ') || ']';",
+                "result": [
+                    "[Earth   ]"
                 ]
             }
         ]
@@ -3791,7 +4237,8 @@
                 ],
                 "notes": "Canonical form is `MATCH(str) AGAINST(pattern)`. Opteryx normalizes this syntax to an internal helper."
             }
-        ]
+        ],
+        "examples": []
     },
     "MD5": {
         "catalog_name": "MD5",
@@ -3853,6 +4300,22 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT MD5('Opteryx');",
+                "result": [
+                    "b43353f0768d9acb0c6b9d5301485547"
+                ]
+            },
+            {
+                "sql": "SELECT name, LEFT(MD5(name), 8) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury | 34dae487",
+                    "Venus | 0bdc508a",
+                    "Earth | 5cdd21c9"
                 ]
             }
         ]
@@ -3951,7 +4414,8 @@
                 "parameters": [],
                 "notes": "This function is volatile. The integer argument controls how many values are generated, not a seed."
             }
-        ]
+        ],
+        "examples": []
     },
     "NULLIF": {
         "catalog_name": "NULLIF",
@@ -4034,6 +4498,23 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT NULLIF(5, 5), NULLIF(5, 6);",
+                "result": [
+                    "NULL | 5"
+                ]
+            },
+            {
+                "sql": "SELECT name, NULLIF(number_of_moons, 0) FROM $planets WHERE id <= 4;",
+                "result": [
+                    "Mercury | NULL",
+                    "Venus | NULL",
+                    "Earth | 1",
+                    "Mars | 2"
+                ]
+            }
         ]
     },
     "OCTET_LENGTH": {
@@ -4100,6 +4581,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT OCTET_LENGTH('Z\u00fcrich');",
+                "result": [
+                    "7"
+                ]
+            }
         ]
     },
     "PHI": {
@@ -4148,6 +4637,14 @@
                 },
                 "parameters": []
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT PHI();",
+                "result": [
+                    "1.618033988749895"
+                ]
+            }
         ]
     },
     "PI": {
@@ -4195,6 +4692,14 @@
                     "cost_us_per_million": 1.0
                 },
                 "parameters": []
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT PI();",
+                "result": [
+                    "3.141592653589793"
+                ]
             }
         ]
     },
@@ -4276,6 +4781,17 @@
                 ],
                 "notes": "Canonical SQL-92 form is `POSITION(needle IN haystack)`. Opteryx also accepts `POSITION(needle, haystack)`."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT name, POSITION('r' IN name) FROM $planets WHERE id <= 4;",
+                "result": [
+                    "Mercury | 3",
+                    "Venus | 0",
+                    "Earth | 3",
+                    "Mars | 3"
+                ]
+            }
         ]
     },
     "POWER": {
@@ -4353,6 +4869,20 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT POWER(2, 10), POWER(9, 0.5);",
+                "result": [
+                    "1024.0 | 3.0"
+                ]
+            },
+            {
+                "sql": "SELECT ROUND(PI() * POWER(diameter / 2, 2)) FROM $planets WHERE name = 'Earth';",
+                "result": [
+                    "127796483.0"
                 ]
             }
         ]
@@ -4453,7 +4983,8 @@
                 "parameters": [],
                 "notes": "This function is volatile. The integer argument controls how many values are generated, not a seed."
             }
-        ]
+        ],
+        "examples": []
     },
     "RANDOM_STRING": {
         "catalog_name": "RANDOM_STRING",
@@ -4518,7 +5049,251 @@
                 ],
                 "notes": "This function is volatile. It returns `n` random bytes as `VARBINARY` for each row; the integer argument is the byte length, not a seed."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT OCTET_LENGTH(RANDOM_STRING(16));",
+                "result": [
+                    "16"
+                ]
+            }
         ]
+    },
+    "REGEXP_COUNT": {
+        "catalog_name": "REGEXP_COUNT",
+        "aliases": [],
+        "summary": "Count regex matches.",
+        "volatility": "immutable",
+        "deterministic": true,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "REGEXP_COUNT_2",
+                "label": "REGEXP_COUNT(string, pattern)",
+                "category": "String Functions",
+                "documentation": "Computes the number of non-overlapping matches of a regular expression: the replacements regexp_replace would make.",
+                "related_functions": [
+                    "LENGTH",
+                    "UPPER",
+                    "LOWER",
+                    "INITCAP",
+                    "TRIM"
+                ],
+                "return_type": "INTEGER",
+                "returns": {
+                    "type": "INTEGER",
+                    "documentation": "Returns the computed result as `INTEGER`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 26767.88
+                },
+                "parameters": [
+                    {
+                        "label": "string",
+                        "type": "varchar",
+                        "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "pattern",
+                        "type": "varchar",
+                        "documentation": "A regular expression in RE2 syntax, matched over bytes: `.` and a class member are one byte. Flags are written inline, as `(?i)` (ASCII only). Unicode classes (`\\p{...}`) and non-ASCII characters inside `[...]` are refused. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": "regex",
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": []
+    },
+    "REGEXP_EXTRACT": {
+        "catalog_name": "REGEXP_EXTRACT",
+        "aliases": [],
+        "summary": "Extract the first regex match.",
+        "volatility": "immutable",
+        "deterministic": true,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "REGEXP_EXTRACT_2",
+                "label": "REGEXP_EXTRACT(string, pattern)",
+                "category": "String Functions",
+                "documentation": "Computes a capture group of the first match of a regular expression: the first group when the pattern has groups, otherwise the whole match. null when nothing matches or the group took no part in the match.",
+                "related_functions": [
+                    "LENGTH",
+                    "UPPER",
+                    "LOWER",
+                    "INITCAP",
+                    "TRIM"
+                ],
+                "return_type": "VARCHAR",
+                "returns": {
+                    "type": "VARCHAR",
+                    "documentation": "Returns the computed result as `VARCHAR`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 26767.88
+                },
+                "parameters": [
+                    {
+                        "label": "string",
+                        "type": "varchar",
+                        "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "pattern",
+                        "type": "varchar",
+                        "documentation": "A regular expression in RE2 syntax, matched over bytes: `.` and a class member are one byte. Flags are written inline, as `(?i)` (ASCII only). Unicode classes (`\\p{...}`) and non-ASCII characters inside `[...]` are refused. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": "regex",
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            },
+            {
+                "id": "REGEXP_EXTRACT_3",
+                "label": "REGEXP_EXTRACT(string, pattern, group)",
+                "category": "String Functions",
+                "documentation": "Computes a capture group of the first match of a regular expression: the first group when the pattern has groups, otherwise the whole match. null when nothing matches or the group took no part in the match.",
+                "related_functions": [
+                    "LENGTH",
+                    "UPPER",
+                    "LOWER",
+                    "INITCAP",
+                    "TRIM"
+                ],
+                "return_type": "VARCHAR",
+                "returns": {
+                    "type": "VARCHAR",
+                    "documentation": "Returns the computed result as `VARCHAR`."
+                },
+                "arity": {
+                    "minimum": 3,
+                    "maximum": 3,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 26767.88
+                },
+                "parameters": [
+                    {
+                        "label": "string",
+                        "type": "varchar",
+                        "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "pattern",
+                        "type": "varchar",
+                        "documentation": "A regular expression in RE2 syntax, matched over bytes: `.` and a class member are one byte. Flags are written inline, as `(?i)` (ASCII only). Unicode classes (`\\p{...}`) and non-ASCII characters inside `[...]` are refused. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": "regex",
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "group",
+                        "type": "integer",
+                        "documentation": "The capture group to return: 0 is the whole match, 1 the first group. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": []
     },
     "REGEXP_REPLACE": {
         "catalog_name": "REGEXP_REPLACE",
@@ -4593,27 +5368,50 @@
                         "domain": [],
                         "minimum": null,
                         "maximum": null,
-                        "value_format": "dfa-regex",
+                        "value_format": "regex",
                         "element_of": null,
                         "excludes": []
                     },
                     {
                         "label": "replacement",
                         "type": "varchar",
-                        "documentation": "Only the whole-match capture reference `'\\1'` is supported. An arbitrary replacement template is refused. Must be a constant expression.",
+                        "documentation": "The text each match is replaced with. `\\0` is the whole match and `\\1` to `\\9` are capture groups; any other backslash sequence is refused. Must be a constant expression.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": true,
                         "null_handling": "strict",
-                        "domain": [
-                            "\\1"
-                        ],
+                        "domain": [],
                         "minimum": null,
                         "maximum": null,
                         "value_format": null,
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT REGEXP_REPLACE(name, '[aeiou]', '_') FROM $planets WHERE id <= 3;",
+                "result": [
+                    "M_rc_ry",
+                    "V_n_s",
+                    "E_rth"
+                ]
+            },
+            {
+                "sql": "SELECT REGEXP_REPLACE(name, '^(.)(.*)$', '\\2\\1') FROM $planets WHERE id <= 3;",
+                "result": [
+                    "ercuryM",
+                    "enusV",
+                    "arthE"
+                ]
+            },
+            {
+                "sql": "SELECT REGEXP_REPLACE(name, '(?i)^m', '<\\0>') FROM $planets WHERE id IN (1, 2);",
+                "result": [
+                    "<M>ercury",
+                    "Venus"
                 ]
             }
         ]
@@ -4710,6 +5508,15 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT REPLACE(name, 'ur', 'UR') FROM $planets WHERE id IN (1, 7);",
+                "result": [
+                    "MercURy",
+                    "Uranus"
+                ]
+            }
         ]
     },
     "REVERSE": {
@@ -4772,6 +5579,16 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT REVERSE(name) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "yrucreM",
+                    "suneV",
+                    "htraE"
                 ]
             }
         ]
@@ -4851,6 +5668,16 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT RIGHT(name, 3) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "ury",
+                    "nus",
+                    "rth"
                 ]
             }
         ]
@@ -4980,6 +5807,28 @@
                 ],
                 "notes": "Uses PyArrow's default half-to-even rule to break ties when a value falls exactly between two candidates."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT ROUND(2.5), ROUND(3.5), ROUND(-2.5);",
+                "result": [
+                    "3.0 | 4.0 | -3.0"
+                ]
+            },
+            {
+                "sql": "SELECT ROUND(3.14159, 2);",
+                "result": [
+                    "3.14"
+                ]
+            },
+            {
+                "sql": "SELECT name, ROUND(LOG(diameter, 10), 2) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury | 3.69",
+                    "Venus | 4.08",
+                    "Earth | 4.11"
+                ]
+            }
         ]
     },
     "RPAD": {
@@ -5074,6 +5923,16 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT RPAD(name, 8, '.') FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury.",
+                    "Venus...",
+                    "Earth..."
+                ]
+            }
         ]
     },
     "RTRIM": {
@@ -5153,6 +6012,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT '[' || RTRIM('   Earth   ') || ']';",
+                "result": [
+                    "[   Earth]"
+                ]
+            }
         ]
     },
     "SHA1": {
@@ -5215,6 +6082,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SHA1('Opteryx');",
+                "result": [
+                    "f574eb6fb2355eb457c76bfd186b8bc525e5dbb1"
                 ]
             }
         ]
@@ -5281,6 +6156,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SHA224('Opteryx');",
+                "result": [
+                    "6f6520176de3d1666ae7d37cfa50b7478e6601f4d1603576bdd5c733"
+                ]
+            }
         ]
     },
     "SHA256": {
@@ -5343,6 +6226,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SHA256('Opteryx');",
+                "result": [
+                    "39a2b965b4ce4fefa1839a9c3b728ea09310604f98b8f2e5ea92b4d61d1a71db"
                 ]
             }
         ]
@@ -5409,6 +6300,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SHA384('Opteryx');",
+                "result": [
+                    "1544191395ae67a65644b4a4fc2fd4a80278c2b1969a50274a968631a9945f488e7a08b89fa05a460f35312e41a4986b"
+                ]
+            }
         ]
     },
     "SHA512": {
@@ -5471,6 +6370,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SHA512('abc');",
+                "result": [
+                    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
                 ]
             }
         ]
@@ -5537,6 +6444,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SIGN(-12), SIGN(0), SIGN(4.5);",
+                "result": [
+                    "-1 | 0 | 1"
+                ]
+            }
         ]
     },
     "SORT": {
@@ -5597,6 +6512,20 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SORT([3, 9, 1, 4]);",
+                "result": [
+                    "[1, 3, 4, 9]"
+                ]
+            },
+            {
+                "sql": "SELECT SORT(SPLIT('Venus,Earth,Mars', ','));",
+                "result": [
+                    "['Earth', 'Mars', 'Venus']"
                 ]
             }
         ]
@@ -5661,6 +6590,16 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT name, SOUNDEX(name) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mercury | M626",
+                    "Venus | V520",
+                    "Earth | E630"
                 ]
             }
         ]
@@ -5818,6 +6757,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SPLIT('2026-12-08', '-');",
+                "result": [
+                    "['2026', '12', '08']"
+                ]
+            }
         ]
     },
     "SQRT": {
@@ -5840,7 +6787,7 @@
                 "id": "SQRT_1",
                 "label": "SQRT(num)",
                 "category": "Numeric Functions",
-                "documentation": "Calculates the square root of the input number.",
+                "documentation": "Computes the square root of the input as a FLOAT64. The result follows IEEE 754 like the rest of the engine's float arithmetic (`POWER`, `LOG`, `/`): a negative input, integer or DECIMAL included, gives `NaN` rather than an error.",
                 "related_functions": [
                     "ABS",
                     "CEILING",
@@ -5880,6 +6827,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SQRT(16), SQRT(2);",
+                "result": [
+                    "4.0 | 1.4142135623730951"
                 ]
             }
         ]
@@ -6041,6 +6996,24 @@
                 ],
                 "notes": "Canonical SQL-92 form is `SUBSTRING(str FROM start FOR length)`. Opteryx also accepts `SUBSTRING(str[, start[, length]])`."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT SUBSTRING(name, 1, 3) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "Mer",
+                    "Ven",
+                    "Ear"
+                ]
+            },
+            {
+                "sql": "SELECT SUBSTRING(name FROM 2 FOR 3) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "erc",
+                    "enu",
+                    "art"
+                ]
+            }
         ]
     },
     "TIMEDIFF": {
@@ -6048,7 +7021,7 @@
         "aliases": [
             "TIME_DIFF"
         ],
-        "summary": "Difference between two times.",
+        "summary": "Whole hours from time1 to time2.",
         "volatility": "immutable",
         "deterministic": true,
         "foldable": false,
@@ -6065,7 +7038,7 @@
                 "id": "TIMEDIFF_default",
                 "label": "TIMEDIFF(time1, time2)",
                 "category": "Date & Time Functions",
-                "documentation": "Difference between two times.",
+                "documentation": "Gives the whole hours from time1 to time2 (time2 minus time1) as an INTEGER: positive when time2 is later, negative when it is earlier. A part hour is dropped toward zero, so swapping the arguments only flips the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes DATE or TIMESTAMP values, not TIME. For other units use DATEDIFF.",
                 "related_functions": [
                     "CURRENT_DATE",
                     "CURRENT_TIME",
@@ -6093,7 +7066,7 @@
                     {
                         "label": "time1",
                         "type": "temporal",
-                        "documentation": "First date or timestamp value.",
+                        "documentation": "The start: a DATE or TIMESTAMP.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -6111,7 +7084,7 @@
                     {
                         "label": "time2",
                         "type": "temporal",
-                        "documentation": "Second date or timestamp value.",
+                        "documentation": "The end: a DATE or TIMESTAMP.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -6126,6 +7099,26 @@
                             "INTERVAL"
                         ]
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT TIMEDIFF(CAST('2026-12-08 09:00:00' AS TIMESTAMP), CAST('2026-12-09 09:00:00' AS TIMESTAMP));",
+                "result": [
+                    "24"
+                ]
+            },
+            {
+                "sql": "SELECT TIMEDIFF(CAST('2026-12-08 09:15:00' AS TIMESTAMP), CAST('2026-12-08 17:30:00' AS TIMESTAMP));",
+                "result": [
+                    "8"
+                ]
+            },
+            {
+                "sql": "SELECT TIMEDIFF(CAST('2026-12-08 17:30:00' AS TIMESTAMP), CAST('2026-12-08 09:15:00' AS TIMESTAMP));",
+                "result": [
+                    "-8"
                 ]
             }
         ]
@@ -6244,6 +7237,20 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT TIME_BUCKET(15, 'minute', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "result": [
+                    "2026-12-08 14:30:00+00:00"
+                ]
+            },
+            {
+                "sql": "SELECT TIME_BUCKET(1, 'week', CAST('2026-12-08' AS DATE));",
+                "result": [
+                    "2026-12-07 00:00:00+00:00"
+                ]
+            }
         ]
     },
     "TO_ASCII": {
@@ -6311,6 +7318,14 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT TO_ASCII('A');",
+                "result": [
+                    "65"
+                ]
+            }
         ]
     },
     "TO_CHAR": {
@@ -6375,6 +7390,14 @@
                         "element_of": null,
                         "excludes": []
                     }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT TO_CHAR(72);",
+                "result": [
+                    "H"
                 ]
             }
         ]
@@ -6456,6 +7479,20 @@
                     }
                 ],
                 "notes": "Canonical SQL-92 form is `TRIM([BOTH|LEADING|TRAILING] chars FROM str)`. Opteryx also accepts `TRIM(str[, chars])` as well as `LTRIM` and `RTRIM`. `chars` is a SET of characters, matched in any order and repeated: `TRIM(BOTH 'ab' FROM 'baXab')` is `X`. It must be constant, and over an `NVARCHAR` operand it is matched by codepoint, so a multibyte character is never split. Omit it (`TRIM(str)`) to strip ASCII whitespace; the direction-only spelling `TRIM(BOTH FROM str)` is not accepted."
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT '[' || TRIM('   Earth   ') || ']';",
+                "result": [
+                    "[Earth]"
+                ]
+            },
+            {
+                "sql": "SELECT TRIM('x' FROM 'xxEarthxx');",
+                "result": [
+                    "Earth"
+                ]
             }
         ]
     },
@@ -6697,6 +7734,32 @@
                 ],
                 "notes": "Truncates to the start of the specified unit. The `unit` argument must be a constant expression. Also spelled `DATE_TRUNC(unit, value)` - unit FIRST, the Postgres/Snowflake/DuckDB order - which is planned as this call."
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT TRUNC(2.987), TRUNC(-2.987);",
+                "result": [
+                    "2.0 | -2.0"
+                ]
+            },
+            {
+                "sql": "SELECT TRUNC(3.14159, 2);",
+                "result": [
+                    "3.14"
+                ]
+            },
+            {
+                "sql": "SELECT TRUNC(CAST('2026-12-08 14:35:12' AS TIMESTAMP), 'month');",
+                "result": [
+                    "2026-12-01 00:00:00+00:00"
+                ]
+            },
+            {
+                "sql": "SELECT TRUNC(CAST('2026-12-08' AS DATE), 'year');",
+                "result": [
+                    "2026-01-01 00:00:00+00:00"
+                ]
+            }
         ]
     },
     "UNIXTIME": {
@@ -6796,6 +7859,14 @@
                 },
                 "parameters": []
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT UNIXTIME(CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "result": [
+                    "1796740512"
+                ]
+            }
         ]
     },
     "UPPER": {
@@ -6862,6 +7933,16 @@
                     }
                 ]
             }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT UPPER(name) FROM $planets WHERE id <= 3;",
+                "result": [
+                    "MERCURY",
+                    "VENUS",
+                    "EARTH"
+                ]
+            }
         ]
     },
     "USER": {
@@ -6910,7 +7991,8 @@
                 },
                 "parameters": []
             }
-        ]
+        ],
+        "examples": []
     },
     "UTC_TIMESTAMP": {
         "catalog_name": "UTC_TIMESTAMP",
@@ -6952,6 +8034,7 @@
                 },
                 "parameters": []
             }
-        ]
+        ],
+        "examples": []
     }
 }

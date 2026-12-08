@@ -1,0 +1,114 @@
+# REGEXP_REPLACE with any pattern and replacement template runs on tyran
+# (docs/TYRAN_REGEX_ENGINE_DESIGN.md, 2026-12-08). Before, only whole-string
+# capture extraction with '\1' was accepted. The answers are RE2's.
+
+query TT
+SELECT name, REGEXP_REPLACE(name, '[aeiou]', '_') FROM $planets ORDER BY id
+----
+Mercury M_rc_ry
+Venus V_n_s
+Earth E_rth
+Mars M_rs
+Jupiter J_p_t_r
+Saturn S_t_rn
+Uranus Ur_n_s
+Neptune N_pt_n_
+Pluto Pl_t_
+
+# capture groups, in any order
+query T
+SELECT REGEXP_REPLACE(name, '^(.)(.*)$', '\2\1') FROM $planets WHERE id < 4 ORDER BY id
+----
+ercuryM
+enusV
+arthE
+
+# \0 is the whole match; (?i) is written inline
+query T
+SELECT REGEXP_REPLACE(name, '(?i)[a-m]+', '<\0>') FROM $planets WHERE id < 4 ORDER BY id
+----
+<Me>r<c>ury
+V<e>nus
+<Ea>rt<h>
+
+# a plain-text pattern and a run of one class take tyran's fast tiers
+query T
+SELECT REGEXP_REPLACE(name, 'ur', '<\0>') FROM $planets WHERE id IN (1, 6) ORDER BY id
+----
+Merc<ur>y
+Sat<ur>n
+
+query T
+SELECT REGEXP_REPLACE(name, '[aeiou]+', '-') FROM $planets WHERE id IN (3, 8) ORDER BY id
+----
+E-rth
+N-pt-n-
+
+# the alias
+query T
+SELECT REGEX_REPLACE(name, 's$', '') FROM $planets WHERE id IN (2, 4) ORDER BY id
+----
+Venu
+Mar
+
+# an empty match is replaced at every position, as RE2 GlobalReplace does
+query T
+SELECT REGEXP_REPLACE(name, 'x*', '-') FROM $planets WHERE id = 4
+----
+-M-a-r-s-
+
+# a repeated group keeps its last iteration
+query T
+SELECT REGEXP_REPLACE('banana', '(an)+', '<\1>')
+----
+b<an>a
+
+# `$1` is plain text
+query T
+SELECT REGEXP_REPLACE(name, 'a', '$1') FROM $planets WHERE id = 3
+----
+E$1rth
+
+# NULL in, NULL out
+query T
+SELECT REGEXP_REPLACE(CAST(NULL AS VARCHAR), 'a', 'x')
+----
+NULL
+
+# a result longer than the 12 bytes a string slot holds inline
+query T
+SELECT REGEXP_REPLACE(name, '(.)', '\1\1\1') FROM $planets WHERE id = 1
+----
+MMMeeerrrcccuuurrryyy
+
+# as a filter and as a grouping key
+query I
+SELECT COUNT(*) FROM $planets WHERE REGEXP_REPLACE(name, '[aeiou]', '') = 'Mrs'
+----
+1
+
+query TI
+SELECT REGEXP_REPLACE(name, '^[A-M].*$', 'early') AS n, COUNT(*) FROM $planets GROUP BY n ORDER BY n
+----
+Neptune 1
+Pluto 1
+Saturn 1
+Uranus 1
+Venus 1
+early 4
+
+# refusals name the problem
+query error invalid regular expression
+SELECT REGEXP_REPLACE(name, '(a', '-') FROM $planets
+
+query error invalid regular expression
+SELECT REGEXP_REPLACE(name, '\p{L}', '') FROM $planets
+
+query error has only 1 capture group
+SELECT REGEXP_REPLACE(name, '(a)', '\2') FROM $planets
+
+query error unknown escape
+SELECT REGEXP_REPLACE(name, 'a', '\n') FROM $planets
+
+query error must be a constant
+SELECT REGEXP_REPLACE(name, 'a', name) FROM $planets

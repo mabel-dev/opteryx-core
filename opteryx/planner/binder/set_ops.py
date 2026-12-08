@@ -479,15 +479,31 @@ def _branch_hidden_identities(self, node: PlanStep, relation_names: List[str]) -
     they stay in the branch's relation schema — and a width counted from that
     schema then includes columns the branch never declared. `(SELECT name FROM t
     ORDER BY mass) UNION (SELECT name FROM t)` counted two columns against one.
+
+    A CROSS JOIN UNNEST source is the same case: `visit_unnest` retains every column
+    its source expression reads (BindingContext.retained_columns) so the Project's
+    narrowing keeps it in the schema for the scan, without projecting it.
+    `SELECT id, s FROM t CROSS JOIN UNNEST(SPLIT(name, ',')) AS s` counted `name` too.
     """
+    project = None
+    unnest_sources = set()
     for cur_node in _branch_nodes(self, node, relation_names):
-        if cur_node.node_type == LogicalPlanStepType.Project:
-            return {
-                col.schema_column.identity
-                for col in (cur_node.passthrough_columns or [])
-                if col.schema_column is not None
-            }
-    return set()
+        if project is None and cur_node.node_type == LogicalPlanStepType.Project:
+            project = cur_node
+        elif cur_node.node_type == LogicalPlanStepType.Unnest:
+            unnest_sources.update(
+                identifier.schema_column.identity
+                for identifier in get_all_nodes_of_type(cur_node.unnest_column, (NodeType.IDENTIFIER,))
+                if identifier.schema_column is not None
+            )
+    if project is None:
+        return set()
+    projected = {col.schema_column.identity for col in (project.columns or []) if col.schema_column is not None}
+    return {
+        col.schema_column.identity
+        for col in (project.passthrough_columns or [])
+        if col.schema_column is not None
+    } | (unnest_sources - projected)
 
 
 def _branch_project_node(self, node: PlanStep, relation_names: List[str]):
@@ -503,8 +519,20 @@ def _branch_project_node(self, node: PlanStep, relation_names: List[str]):
     `.columns` are its order keys — and the leg-type coercion was cast onto the
     sort key instead of the leg's output: `(SELECT id FROM t ORDER BY id) UNION ALL
     (SELECT mass FROM t)` reached the executor with INT8 against FLOAT64.
+
+    A nested INTERSECT/EXCEPT, already rewritten to a semi/anti Join by
+    `_rewrite_setop_to_join`, emits its LEFT leg alone, so that leg's projection is
+    the branch's. The walk used to carry on below the Join and take whichever leg it
+    reached first: `SELECT id ... INTERSECT SELECT gravity ... UNION ALL SELECT mass
+    ...` cast the join's own probe key away ("a probe-side join key the engine could
+    not resolve here"), and taking the right leg would cast a leg nothing emits.
     """
     for cur_node in _branch_nodes(self, node, relation_names):
+        if (
+            cur_node.node_type in steps_with("setop_leg_columns")
+            and cur_node.setop_leg_columns is not None
+        ):
+            return _branch_project_node(self, cur_node, cur_node.left_relation_names)
         if cur_node.node_type in _PROJECTING_STEPS and any(
             col.schema_column is not None for col in (cur_node.columns or [])
         ):
@@ -768,9 +796,10 @@ def _coerce_branch_to(self, branch: PlanStep, context: BindingContext, coerced_t
     # the leg that orders by the original column can no longer find it
     # (`(SELECT id FROM t ORDER BY id) UNION ALL (SELECT mass FROM t)`). The original
     # rides through the Project as a pass-through, exactly as an ORDER BY column that
-    # was never projected does.
+    # was never projected does. A rewritten INTERSECT/EXCEPT above the leg reads its
+    # join key the same way.
     if branch.node_type == LogicalPlanStepType.Project:
-        read_above = _sort_key_identities_above(self, branch)
+        read_above = _identities_read_above(self, branch)
         carried = {col.schema_column.identity for col in (branch.passthrough_columns or [])}
         kept = [
             original
@@ -784,9 +813,10 @@ def _coerce_branch_to(self, branch: PlanStep, context: BindingContext, coerced_t
             branch.passthrough_columns = list(branch.passthrough_columns or []) + kept
 
 
-def _sort_key_identities_above(self, project: PlanStep) -> set:
-    """Identities of the ORDER BY keys of every sort between `project` and the set
-    operation it feeds — what the leg's own sort still reads off the Project."""
+def _identities_read_above(self, project: PlanStep) -> set:
+    """Identities read off `project` by the nodes between it and the set operation it
+    feeds: the ORDER BY keys of the leg's own sorts, and the ON keys of an INTERSECT/
+    EXCEPT already rewritten to a semi/anti Join (`_rewrite_setop_to_join`)."""
     graph = self.graph
     nid = None
     for candidate, step in graph.nodes(True):
@@ -808,6 +838,12 @@ def _sort_key_identities_above(self, project: PlanStep) -> set:
                 for col, _asc, _nulls_first in step.order_by
                 if col.schema_column is not None
             )
+        elif step.node_type in steps_with("setop_leg_columns") and step.setop_leg_columns is not None:
+            identities.update(
+                identifier.schema_column.identity
+                for identifier in get_all_nodes_of_type(step.on, (NodeType.IDENTIFIER,))
+                if identifier.schema_column is not None
+            )
     return identities
 
 
@@ -822,7 +858,7 @@ def _set_op_common_type(left_type, right_type):
     being reconciled in that case, so nothing should be cast.
 
     Only the identical case short-circuits — any genuine disagreement still goes to
-    `find_compatible_type` and gets its ladder (DECIMAL > FLOAT > INTEGER > BOOLEAN,
+    `find_compatible_type` and gets its ladder (FLOAT > DECIMAL > INTEGER > BOOLEAN,
     narrow ints to INT64).
     """
     if left_type is not None and left_type == right_type:

@@ -29,7 +29,17 @@
             "global": false,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT number_of_moons, ANY_VALUE(name) FROM $planets WHERE number_of_moons > 0 GROUP BY number_of_moons ORDER BY number_of_moons LIMIT 3;",
+                "result": [
+                    "1 | Earth",
+                    "2 | Mars",
+                    "5 | Pluto"
+                ]
+            }
+        ]
     },
     "APPROX_COUNT_DISTINCT": {
         "ast_symbol": "APPROX_COUNT_DISTINCT",
@@ -59,7 +69,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT APPROX_COUNT_DISTINCT(name) FROM $planets;",
+                "result": [
+                    "9"
+                ]
+            }
+        ]
     },
     "APPROX_PERCENTILE": {
         "ast_symbol": "APPROX_PERCENTILE",
@@ -98,7 +116,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT APPROX_PERCENTILE(number_of_moons, 0.5) FROM $planets;",
+                "result": [
+                    "5.0"
+                ]
+            }
+        ]
     },
     "ARRAY_AGG": {
         "ast_symbol": "ARRAY_AGG",
@@ -132,7 +158,23 @@
             "global": false,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT number_of_moons > 10 AS many_moons, ARRAY_AGG(name ORDER BY name) FROM $planets GROUP BY number_of_moons > 10 ORDER BY many_moons;",
+                "result": [
+                    "false | ['Earth', 'Mars', 'Mercury', 'Pluto', 'Venus']",
+                    "true | ['Jupiter', 'Neptune', 'Saturn', 'Uranus']"
+                ]
+            },
+            {
+                "sql": "SELECT id > 4 AS outer_planet, ARRAY_AGG(name ORDER BY name LIMIT 3) FROM $planets GROUP BY id > 4 ORDER BY outer_planet;",
+                "result": [
+                    "false | ['Earth', 'Mars', 'Mercury']",
+                    "true | ['Jupiter', 'Neptune', 'Pluto']"
+                ]
+            }
+        ]
     },
     "AVG": {
         "ast_symbol": "AVG",
@@ -162,7 +204,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT AVG(number_of_moons), AVG(NULLIF(number_of_moons, 0)) FROM $planets;",
+                "result": [
+                    "23.333333333333332 | 30.0"
+                ]
+            }
+        ]
     },
     "CIDR_AGG": {
         "ast_symbol": "CIDR_AGG",
@@ -192,7 +242,21 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT CIDR_AGG(CAST(ip AS IPV4)) FROM (SELECT '10.0.0.' || CAST(id AS VARCHAR) AS ip FROM $planets) AS s;",
+                "result": [
+                    "['10.0.0.1/32', '10.0.0.2/31', '10.0.0.4/30', '10.0.0.8/31']"
+                ]
+            },
+            {
+                "sql": "SELECT CIDR_AGG(CAST(ip AS IPV4)) FROM (SELECT '10.0.0.' || CAST(id - 1 AS VARCHAR) AS ip FROM $planets WHERE id <= 8) AS s;",
+                "result": [
+                    "['10.0.0.0/29']"
+                ]
+            }
+        ]
     },
     "CORR": {
         "ast_symbol": "CORR",
@@ -233,7 +297,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT ROUND(CORR(diameter, density), 3) FROM $planets;",
+                "result": [
+                    "-0.716"
+                ]
+            }
+        ]
     },
     "COUNT": {
         "ast_symbol": "COUNT",
@@ -264,7 +336,21 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT COUNT(*) AS planets, COUNT(NULLIF(number_of_moons, 0)) AS with_moons FROM $planets;",
+                "result": [
+                    "9 | 7"
+                ]
+            },
+            {
+                "sql": "SELECT COUNT(*) FROM $planets WHERE id > 100;",
+                "result": [
+                    "0"
+                ]
+            }
+        ]
     },
     "COUNT_DISTINCT": {
         "ast_symbol": "COUNT_DISTINCT",
@@ -294,7 +380,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT COUNT_DISTINCT(number_of_moons) FROM $planets;",
+                "result": [
+                    "8"
+                ]
+            }
+        ]
     },
     "MAX": {
         "ast_symbol": "MAX",
@@ -326,7 +420,21 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT MAX(gravity), MAX(name) FROM $planets;",
+                "result": [
+                    "23.1 | Venus"
+                ]
+            },
+            {
+                "sql": "SELECT MAX(number_of_moons) FROM $planets WHERE id > 100;",
+                "result": [
+                    "NULL"
+                ]
+            }
+        ]
     },
     "MEDIAN": {
         "ast_symbol": "MEDIAN",
@@ -358,7 +466,21 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT MEDIAN(number_of_moons) FROM $planets;",
+                "result": [
+                    "5.0"
+                ]
+            },
+            {
+                "sql": "SELECT MEDIAN(number_of_moons) FROM $planets WHERE id <= 4;",
+                "result": [
+                    "0.5"
+                ]
+            }
+        ]
     },
     "MIN": {
         "ast_symbol": "MIN",
@@ -390,7 +512,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT MIN(gravity), MIN(name) FROM $planets;",
+                "result": [
+                    "0.7 | Earth"
+                ]
+            }
+        ]
     },
     "PERCENTILE_CONT": {
         "ast_symbol": "PERCENTILE_CONT",
@@ -429,7 +559,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY number_of_moons) FROM $planets;",
+                "result": [
+                    "1.0"
+                ]
+            }
+        ]
     },
     "STDDEV": {
         "ast_symbol": "STDDEV",
@@ -461,7 +599,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT ROUND(STDDEV(CAST(gravity AS FLOAT)), 3) FROM $planets;",
+                "result": [
+                    "6.037"
+                ]
+            }
+        ]
     },
     "STDDEV_POP": {
         "ast_symbol": "STDDEV_POP",
@@ -493,7 +639,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT ROUND(STDDEV_POP(CAST(gravity AS FLOAT)), 3) FROM $planets;",
+                "result": [
+                    "6.037"
+                ]
+            }
+        ]
     },
     "STDDEV_SAMP": {
         "ast_symbol": "STDDEV_SAMP",
@@ -525,7 +679,21 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT ROUND(STDDEV_SAMP(CAST(gravity AS FLOAT)), 3) FROM $planets;",
+                "result": [
+                    "6.403"
+                ]
+            },
+            {
+                "sql": "SELECT STDDEV_SAMP(number_of_moons) FROM $planets WHERE id = 3;",
+                "result": [
+                    "NULL"
+                ]
+            }
+        ]
     },
     "SUM": {
         "ast_symbol": "SUM",
@@ -555,7 +723,22 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT number_of_moons > 10 AS many_moons, COUNT(*), SUM(number_of_moons) FROM $planets GROUP BY number_of_moons > 10 ORDER BY many_moons;",
+                "result": [
+                    "false | 5 | 8",
+                    "true | 4 | 202"
+                ]
+            },
+            {
+                "sql": "SELECT SUM(number_of_moons) FROM $planets WHERE id > 100;",
+                "result": [
+                    "NULL"
+                ]
+            }
+        ]
     },
     "VAR_POP": {
         "ast_symbol": "VAR_POP",
@@ -587,7 +770,15 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT ROUND(VAR_POP(number_of_moons), 2) FROM $planets;",
+                "result": [
+                    "1002.22"
+                ]
+            }
+        ]
     },
     "VAR_SAMP": {
         "ast_symbol": "VAR_SAMP",
@@ -619,6 +810,14 @@
             "global": true,
             "grouped": true,
             "strict_grouped": true
-        }
+        },
+        "examples": [
+            {
+                "sql": "SELECT ROUND(VAR_SAMP(number_of_moons), 2) FROM $planets;",
+                "result": [
+                    "1127.5"
+                ]
+            }
+        ]
     }
 }

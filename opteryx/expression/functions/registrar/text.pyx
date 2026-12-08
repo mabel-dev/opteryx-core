@@ -6,13 +6,11 @@ This module provides two public getters:
 - get_builtin_text_extended_functions()
 
 They return lists of FunctionDefinition objects wired to the implementation
-callables in opteryx.expression.functions.implementations.text and to a small
-set of compiled vector ops when available.
+callables in opteryx.expression.functions.implementations.text.
 """
 
 from typing import List
 
-from opteryx.compiled import vector_ops as compiled_vector_ops
 from opteryx.expression.functions import (
     FunctionDefinition,
     FunctionOverload,
@@ -193,7 +191,7 @@ def get_builtin_text_functions() -> List[FunctionDefinition]:
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
             summary="Concatenate strings.",
-            documentation="Concatenates multiple string arguments into a single string.",
+            documentation="Concatenates multiple string arguments into a single string. NULL arguments are skipped, unlike the `||` operator, where any NULL operand makes the result NULL.",
             # ONE OVERLOAD PER STRING TYPE. CONCAT concatenates a single string
             # type; VARCHAR, NVARCHAR and VARBINARY each get their own overload so
             # the catalog states two things the old single `any`-typed overload
@@ -334,7 +332,6 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
     Extended text functions (CONCAT_WS, POSITION, TRIM/LTRIM/RTRIM, REPLACE, REGEXP_REPLACE, etc.)
     Combined with the core group in one module for maintainability.
     """
-    from opteryx.compiled import vector_ops as compiled_vector_ops
 
     def _split_return_type(arg_nodes):
         """SPLIT(str, delim[, limit]): ARRAY<element> where element is the input's
@@ -357,35 +354,37 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
 
     # Parameter shortcuts
     _string = ParameterSpec(name="string", type_family="string")
-    # REGEXP_REPLACE is implemented ONLY as whole-match capture extraction: the
-    # optimizer rewrites REGEXP_REPLACE(s, pat, '\1') to _DFA_EXTRACT when `pat`
-    # compiles to an anchored DFA program, and everything else reaches
-    # implementations.text.regex_replace, which raises — RE2 was removed from the
-    # execution path and there is no general replacement kernel. The catalog
-    # declared the unrestricted three-argument form, so it claimed a capability
-    # the engine does not have. Both restrictions are now on the parameters.
+    # REGEXP_REPLACE runs on tyran (docs/TYRAN_REGEX_ENGINE_DESIGN.md): the optimizer
+    # compiles the constant pattern and replacement and rewrites the call to
+    # _TYRAN_REPLACE.
     _pattern = ParameterSpec(
         name="pattern",
         type_family="string",
         constant_only=True,
-        value_format="dfa-regex",
+        value_format="regex",
         documentation=(
-            "Must compile to a DFA program — anchored, consuming the whole input. "
-            "A pattern outside that subset is refused; there is no runtime regex matcher."
+            "A regular expression in RE2 syntax, matched over bytes: `.` and a class "
+            "member are one byte. Flags are written inline, as `(?i)` (ASCII only). "
+            "Unicode classes (`\\p{...}`) and non-ASCII characters inside `[...]` are refused."
         ),
     )
     _replacement = ParameterSpec(
         name="replacement",
         type_family="string",
         constant_only=True,
-        domain=("\\1",),
         documentation=(
-            "Only the whole-match capture reference `'\\1'` is supported. An arbitrary "
-            "replacement template is refused."
+            "The text each match is replaced with. `\\0` is the whole match and "
+            "`\\1` to `\\9` are capture groups; any other backslash sequence is refused."
         ),
     )
     _compiled_program = ParameterSpec(
         name="compiled_program", type_family="binary", constant_only=True
+    )
+    _group = ParameterSpec(
+        name="group",
+        type_family="integer",
+        constant_only=True,
+        documentation="The capture group to return: 0 is the whole match, 1 the first group.",
     )
     _search = ParameterSpec(name="search", type_family="string")
 
@@ -420,8 +419,6 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
         ),
     )
 
-    vector_dfa_extract = getattr(compiled_vector_ops, "vector_dfa_extract")
-
     return [
         FunctionDefinition(
             name="CONCAT_WS",
@@ -431,7 +428,12 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
             summary="Concatenate strings with separator.",
-            documentation="Concatenates strings with specified separator, skipping nulls.",
+            documentation=(
+                "Concatenates strings, putting the separator between each pair. NULL values "
+                "are skipped, along with the separator they would have brought; if every "
+                "value is NULL the result is an empty string. A NULL separator makes the "
+                "result NULL."
+            ),
             # One overload per string type, as CONCAT — and the SEPARATOR is bound
             # by the same rule, because it is concatenated into the result like any
             # other operand. `CONCAT_WS('-', b'a', b'b')` is refused: a VARCHAR
@@ -596,17 +598,17 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             ),
         ),
         FunctionDefinition(
-            name="_DFA_EXTRACT",
+            name="_TYRAN_REPLACE",
             aliases=(),
             category="text",
             volatility="immutable",
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
-            summary="Extract capture group using compiled DFA procedure.",
-            documentation="Internal Draken-native capture-group extraction for REGEXP_REPLACE(s, pat, '\\1') calls the optimizer compiled to a DFA program.",
+            summary="Replace regex matches using a compiled tyran program.",
+            documentation="Internal: REGEXP_REPLACE calls the optimizer compiled to a tyran program.",
             overloads=(
                 FunctionOverload(
-                    id="_DFA_EXTRACT_2",
+                    id="_TYRAN_REPLACE_2",
                     parameters=(
                         _string,
                         _compiled_program,
@@ -615,8 +617,93 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                     kernel=KernelSpec(
                         engine="draken",
                         id="default",
-                        cost_us_per_million=112.0,
+                        cost_us_per_million=26767.88,
                     ),
+                ),
+            ),
+        ),
+        FunctionDefinition(
+            name="REGEXP_EXTRACT",
+            aliases=(),
+            category="text",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
+            summary="Extract the first regex match.",
+            documentation=(
+                "Returns a capture group of the first match of a regular expression: the "
+                "first group when the pattern has groups, otherwise the whole match. NULL "
+                "when nothing matches or the group took no part in the match."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="REGEXP_EXTRACT_2",
+                    parameters=(_string, _pattern),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
+                ),
+                FunctionOverload(
+                    id="REGEXP_EXTRACT_3",
+                    parameters=(_string, _pattern, _group),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
+                ),
+            ),
+        ),
+        FunctionDefinition(
+            name="_TYRAN_EXTRACT",
+            aliases=(),
+            category="text",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
+            summary="Extract a regex match using a compiled tyran program.",
+            documentation="Internal: REGEXP_EXTRACT calls the optimizer compiled to a tyran program.",
+            overloads=(
+                FunctionOverload(
+                    id="_TYRAN_EXTRACT_3",
+                    parameters=(_string, _compiled_program, _group),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
+                ),
+            ),
+        ),
+        FunctionDefinition(
+            name="REGEXP_COUNT",
+            aliases=(),
+            category="text",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
+            summary="Count regex matches.",
+            documentation=(
+                "Returns the number of non-overlapping matches of a regular expression: "
+                "the replacements REGEXP_REPLACE would make."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="REGEXP_COUNT_2",
+                    parameters=(_string, _pattern),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
+                ),
+            ),
+        ),
+        FunctionDefinition(
+            name="_TYRAN_COUNT",
+            aliases=(),
+            category="text",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
+            summary="Count regex matches using a compiled tyran program.",
+            documentation="Internal: REGEXP_COUNT calls the optimizer compiled to a tyran program.",
+            overloads=(
+                FunctionOverload(
+                    id="_TYRAN_COUNT_2",
+                    parameters=(_string, _compiled_program),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
                 ),
             ),
         ),

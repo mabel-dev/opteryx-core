@@ -7,7 +7,7 @@ admits op codes 1-6, and there was no draken_rlike kernel or bind-time
 lowering arm). Now:
 
   - binder/pattern_compile.compile_rlike_pattern compiles a *literal* pattern
-    into a byte-DFA blob at bind time (RE2 parser only — vector_dfa_compile.pyx),
+    into a tyran program at bind time (RE2 parser only),
   - compiled_expression.pyx lowers RLike/NotRLike to the draken_rlike C-ABI
     kernel (BC_FUNCTION | BC_INSTR_C_NATIVE | BC_RESULT_WRAP_AS_BOOL),
   - draken_rlike (function_rlike.cpp) walks the blob per row — no RE2, no
@@ -220,7 +220,6 @@ def test_rlike_non_literal_pattern_refused():
         "(?!x)abc",       # negative lookahead
         "(?=abc)",        # positive lookahead
         r"(a)\1",         # backreference
-        "(?i)abc",        # inline case-fold
     ],
 )
 def test_rlike_unsupported_syntax_refused(pattern):
@@ -232,26 +231,34 @@ def test_rlike_unsupported_syntax_refused(pattern):
             pass
 
 
-def test_rlike_state_cap_overflow_refused():
-    """A pattern whose minimal DFA exceeds the state-count cap (the classic
-    'a exactly N chars from the end' exponential blowup) must be refused
-    cleanly at plan time — never a hang or an unbounded-memory compile."""
+def _matching(pattern):
+    sql = (
+        "SELECT s FROM (VALUES ('abcdefghij'), ('ABCDEFGHIJ'), ('xbcdefghij')) AS t(s) "
+        f"WHERE s RLIKE '{pattern}'"
+    )
+    return sorted(
+        s for m in opteryx.session().execute_to_morsels(sql) for s in m.column("s").to_pylist()
+    )
+
+
+def test_rlike_beyond_the_dfa_compiler_runs_on_tyran():
+    """What the DFA compiler does not take runs on tyran's general matcher
+    (docs/TYRAN_REGEX_ENGINE_DESIGN.md) instead of being refused."""
     # a.{9}$ needs the DFA to remember the last 9 bytes -> 2^9 states > cap.
-    with pytest.raises(NotSupportedError):
-        for _ in opteryx.session().execute_to_morsels(
-            "SELECT s FROM (VALUES ('abcdefghij')) AS t(s) WHERE s RLIKE 'a.{9}$'"
-        ):
-            pass
+    assert _matching("a.{9}$") == ["abcdefghij"]
+    assert _matching("(?i)ABC") == ["ABCDEFGHIJ", "abcdefghij"]
 
 
-def test_rlike_state_cap_boundary_compiles():
-    """The compiler itself: a small bounded window compiles, a large one is
-    refused (returns None) — the boundary is a real, deterministic cap, not
-    luck. Direct compiler check so the assertion doesn't depend on dataset."""
-    from opteryx.compiled.vector_ops import compile_rlike_dfa
+def test_rlike_table_state_cap_boundary():
+    """A small bounded window fits tyran's table tier; a large one is past its
+    state cap and runs on the general matcher — a real, deterministic cap."""
+    import tyran
 
-    assert compile_rlike_dfa(b"a.{3}$") is not None
-    assert compile_rlike_dfa(b"a.{12}$") is None
+    def tier(pattern):
+        return tyran.Regex(tyran.compile(pattern, match_only=True)).tier
+
+    assert tier(b"a.{3}$") == "table"
+    assert tier(b"a.{12}$") == "general"
 
 
 if __name__ == "__main__":  # pragma: no cover

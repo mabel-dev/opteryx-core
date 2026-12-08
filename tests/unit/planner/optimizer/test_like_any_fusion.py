@@ -92,6 +92,19 @@ def test_ored_likes_fuse_to_one_any_node(operand, table):
     assert " LIKE " not in filters[0], filters[0]
 
 
+def test_ored_contains_likes_fuse_to_one_tyran_node():
+    """A fused group with no exact/prefix/suffix pattern runs on tyran, as one
+    RLIKE alternation over a VARCHAR operand (rewrite_like_to_tyran)."""
+    predicate = " OR ".join(f"name LIKE '%{p}%'" for p in ("ar", "ep", "u_i"))
+    filters = _compiled_filters(f"SELECT * FROM $planets WHERE {predicate}")
+    assert len(filters) == 1, filters
+    assert filters[0].count(" RLIKE ") == 1, filters[0]
+    assert "ANYOPLIKE" not in filters[0], filters[0]
+    assert _names(f"SELECT name FROM $planets WHERE {predicate}") == {
+        "Mars", "Earth", "Neptune", "Jupiter"
+    }
+
+
 def _rows(sql: str) -> int:
     session = opteryx.session()
     return sum(m.num_rows for m in session.execute_to_morsels(sql))
@@ -190,6 +203,7 @@ def test_positive_and_negative_terms_are_not_conflated():
         "SELECT * FROM $planets WHERE name NOT LIKE 'M%' AND name LIKE '%s'"
     )
     joined = " ".join(filters)
+    assert "RLIKE" not in joined, filters
     assert "ALLOPNOTLIKE" not in joined, filters
     assert "ANYOPLIKE" not in joined, filters
     assert _names(

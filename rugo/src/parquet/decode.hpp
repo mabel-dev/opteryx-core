@@ -57,6 +57,14 @@ struct PageSearchOut {
   // entry of which passes — nothing to drop): the column was decoded exactly as
   // it would have been without it and `row_mask` is meaningless.
   bool applied = false;
+  // Input, string search only (string settlement, io_pipeline.hpp): decide the
+  // rows, decode no value. The column then holds nothing, whatever the outcome.
+  bool mask_only = false;
+  // Output under mask_only: every row was decided by the search, so the rows that
+  // pass the conjunct are exactly `row_mask` (applied) or every row the caller's
+  // mask selects (not applied). False: the search declined, or met a page it
+  // cannot decide (DELTA_BYTE_ARRAY) — decode the column again without mask_only.
+  bool decided = false;
 };
 
 // PageIndex page-jump plan (page_index.hpp). Built by the IO pipeline from the

@@ -172,6 +172,30 @@ def format_example_rows(session, sql):
     return rows
 
 
+def check_catalog_examples(session, examples_by_name):
+    """Run every example; return one line per example the engine no longer agrees with."""
+    failures = []
+    for name, examples in examples_by_name.items():
+        for example in examples:
+            try:
+                actual = format_example_rows(session, example.sql)
+            except Exception as err:  # noqa: BLE001 - the message is the report
+                failures.append(f"{name}: {example.sql} -> {type(err).__name__}: {err}")
+                continue
+            if len(actual) > MAX_EXAMPLE_ROWS:
+                failures.append(
+                    f"{name}: {example.sql} -> returns {len(actual)} rows; add a LIMIT "
+                    "so the page can show the whole answer"
+                )
+                continue
+            if list(example.result) != actual:
+                failures.append(
+                    f"{name}: {example.sql} -> catalog says {list(example.result)}, "
+                    f"engine says {actual}"
+                )
+    return failures
+
+
 @skip_if(is_version("3.9"))
 def test_operator_catalog_examples_run():
     """Every example on an operator's reference page executes, and still answers what the page says.
@@ -189,28 +213,48 @@ def test_operator_catalog_examples_run():
     from opteryx.expression.operator_catalog import OPERATOR_DEFINITIONS
 
     session = opteryx.session()
-    failures = []
-    for operator, definition in OPERATOR_DEFINITIONS.items():
-        for example in definition.examples:
-            try:
-                actual = format_example_rows(session, example.sql)
-            except Exception as err:  # noqa: BLE001 - the message is the report
-                failures.append(f"{operator}: {example.sql} -> {type(err).__name__}: {err}")
-                continue
-            if len(actual) > MAX_EXAMPLE_ROWS:
-                failures.append(
-                    f"{operator}: {example.sql} -> returns {len(actual)} rows; add a LIMIT "
-                    "so the page can show the whole answer"
-                )
-                continue
-            if list(example.result) != actual:
-                failures.append(
-                    f"{operator}: {example.sql} -> catalog says {list(example.result)}, "
-                    f"engine says {actual}"
-                )
+    failures = check_catalog_examples(
+        session,
+        {operator: definition.examples for operator, definition in OPERATOR_DEFINITIONS.items()},
+    )
     session.close()
 
     assert not failures, "operator examples which do not match the engine:\n" + "\n".join(failures)
+
+
+@skip_if(is_version("3.9"))
+def test_function_catalog_examples_run():
+    """Every example on a function's reference page executes, and still answers what the page says.
+
+    The pages under docs.opteryx `/reference/sql/functions/` are generated from
+    `reference/function_signatures.json`, whose examples come from
+    `reference/function_examples.py`. Same contract as the operator examples above.
+    """
+    import opteryx
+    from reference.function_examples import FUNCTION_EXAMPLES
+
+    session = opteryx.session()
+    failures = check_catalog_examples(session, FUNCTION_EXAMPLES)
+    session.close()
+
+    assert not failures, "function examples which do not match the engine:\n" + "\n".join(failures)
+
+
+@skip_if(is_version("3.9"))
+def test_aggregate_catalog_examples_run():
+    """Every example on the aggregates reference page executes, and still answers what the page says.
+
+    The examples come from `reference/aggregate_examples.py` via `aggregates.json`.
+    Same contract as the operator and function examples above.
+    """
+    import opteryx
+    from reference.aggregate_examples import AGGREGATE_EXAMPLES
+
+    session = opteryx.session()
+    failures = check_catalog_examples(session, AGGREGATE_EXAMPLES)
+    session.close()
+
+    assert not failures, "aggregate examples which do not match the engine:\n" + "\n".join(failures)
 
 
 if __name__ == "__main__":  # pragma: no cover

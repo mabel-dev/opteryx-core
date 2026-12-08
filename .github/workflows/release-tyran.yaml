@@ -1,0 +1,159 @@
+name: Release tyran to PyPI
+
+# Releasing tyran is a SEPARATE decision from releasing opteryx_core or rugo.
+# This runs only for tags prefixed `tyran-` (e.g. `tyran-0.1.0`). It is NOT
+# fired by `all-*`: that tag releases opteryx_core + rugo (release.yaml,
+# release-rugo.yaml), and adding tyran to it is a separate decision.
+#
+# The version comes from tyran/__version__.py, never from the tag.
+#
+#   Python  : 3.11, 3.12, 3.13, 3.14 (GIL)
+#   Platform: Linux x86-64 + aarch64 (manylinux), macOS arm64
+on:
+  push:
+    tags:
+      - 'tyran-*'
+
+jobs:
+  # ── Release floor: tyran's differential tests against RE2 (through PyArrow,
+  # a test-only dependency) MUST pass before any wheel is built or published.
+  floor:
+    name: tyran floor
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+
+      - name: Install requirements
+        run: |
+          python -m pip install --upgrade pip uv
+          python -m uv pip install --upgrade cython setuptools pyarrow pytest
+
+      - name: Compile tyran (tyran only — no opteryx, draken or rugo)
+        run: python tyran/setup.py build_ext --inplace
+
+      - name: Run the tyran tests
+        run: python -m pytest tests/unit/tyran -q
+
+  build-linux:
+    needs: floor
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        pybuild: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          # native ARM runner — no QEMU needed
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Make build scripts executable
+        run: chmod +x dev/build-tyran-wheels.sh dev/verify-tyran-wheel.sh
+
+      # The script also gates the wheel (contents + install + run); a failed
+      # gate fails this step, so no ungated wheel reaches the upload job.
+      - name: Build and gate tyran wheel (manylinux ${{ matrix.arch }}, py ${{ matrix.pybuild }})
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e PYTHON_VERSION=${{ matrix.pybuild }} \
+            -e OPTERYX_ENABLE_LTO=1 \
+            -v "$(pwd)":/io \
+            --workdir /io \
+            "quay.io/pypa/manylinux_2_34_${{ matrix.arch }}" \
+            /io/dev/build-tyran-wheels.sh
+
+      - name: Archive wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: tyran-linux-${{ matrix.arch }}-${{ matrix.pybuild }}
+          path: dist/tyran-*manylinux*.whl
+
+  build-macos:
+    needs: floor
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 = Apple Silicon (arm64) only.
+        os: [macos-15]
+        pybuild: ["3.11", "3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python ${{ matrix.pybuild }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.pybuild }}
+          allow-prereleases: true
+
+      - name: Make build scripts executable
+        run: chmod +x dev/build-tyran-wheels-macos.sh dev/verify-tyran-wheel.sh
+
+      - name: Build and gate tyran wheel (${{ matrix.os }}, py ${{ matrix.pybuild }})
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          OPTERYX_ENABLE_LTO: "1"
+        run: ./dev/build-tyran-wheels-macos.sh
+
+      - name: Archive wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: tyran-macos-${{ matrix.os }}-${{ matrix.pybuild }}
+          path: dist/delocated/tyran-*.whl
+
+  upload:
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all tyran wheels
+        uses: actions/download-artifact@v7
+        with:
+          path: dist-staging
+
+      - name: Stage wheels into dist/
+        run: |
+          mkdir -p dist
+          find dist-staging -name '*.whl' -exec mv -v {} dist/ \;
+          echo "=== wheels to publish ===" && ls -lh dist/
+
+      - name: Publish tyran 📦 to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Distinct token, scoped to the `tyran` PyPI project.
+          password: ${{ secrets.TYRAN_PYPI_API_TOKEN }}
+
+  # ── Mirror the release to mabel-dev/tyran, the public docs/releases repo for
+  # tyran. A NOTES-ONLY GitHub Release (no wheel assets — PyPI is the
+  # distribution channel), created only after the PyPI publish succeeds.
+  #
+  # The default GITHUB_TOKEN cannot write to another repo, so this needs a
+  # credential with `contents: write` on mabel-dev/tyran, stored here as the
+  # TYRAN_RELEASE_TOKEN secret. Creating the release also creates the tag
+  # (e.g. `tyran-0.1.0`) in mabel-dev/tyran, matching the tag used here.
+  github-release:
+    needs: upload
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create notes-only release on mabel-dev/tyran
+        env:
+          GH_TOKEN: ${{ secrets.TYRAN_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo mabel-dev/tyran \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

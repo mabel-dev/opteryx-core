@@ -172,12 +172,29 @@ AVRO_CSRCS := $(ROOT)/third_party/yyjson/src/yyjson.c \
               $(ROOT)/third_party/ulfjack/ryu/d2fixed.c
 CC ?= clang
 
+# --- tyran --------------------------------------------------------------------
+# Two harnesses. fuzz_tyran.cpp is DIFFERENTIAL: its oracle is RE2, whose answers
+# tyran promises, plus the sanitizers. fuzz_tyran_blob.cpp feeds the program
+# decoder arbitrary blobs, oracle the sanitizers. The full vendored RE2 is
+# compiled in: tyran's compiler uses its parser, the oracle its matchers.
+RE2_DIR    := $(ROOT)/third_party/re2
+TYRAN_INC  := -I$(ROOT)/tyran/include -I$(RE2_DIR) -pthread
+TYRAN_SRCS := $(ROOT)/tyran/src/program.cpp $(ROOT)/tyran/src/matcher.cpp $(ROOT)/tyran/src/compile.cpp \
+              $(addprefix $(RE2_DIR)/re2/,$(addsuffix .cc,bitstate compile dfa nfa onepass parse \
+                perl_groups prog re2 regexp simplify stringpiece tostring unicode_casefold unicode_groups)) \
+              $(RE2_DIR)/util/rune.cc $(RE2_DIR)/util/strutil.cc
+# UBSan reports and carries on by default; a tyran run must stop at the first.
+TYRAN_SAN  := -fno-sanitize-recover=all
+TYRAN_DEPS := $(TYRAN_SRCS) $(wildcard $(ROOT)/tyran/include/tyran/*.h)
+TYRAN_SECONDS ?= 60
+TYRAN_JOBS    ?= 4
+
 # Overridable so a release pipeline gates on its OWN parsers and nothing else:
 # skene's floor should not go red because a Parquet corpus input regressed, and
 # rugo's should not go red because a .skene one did.
 #   make replay TARGETS=skene
 #   make replay TARGETS="parquet jsonl csv"
-TARGETS ?= skene parquet jsonl csv avro
+TARGETS ?= skene parquet jsonl csv avro tyran tyran_blob
 
 # Rebuild when the code under test changes, not only when a harness does.
 # Without these a developer edits skene/reader.cpp, runs `make fuzz-native`, and
@@ -191,7 +208,7 @@ JSONL_DEPS   := $(JSONL_SRCS) $(wildcard $(ROOT)/rugo/src/jsonl/core/*.hpp)
 CSV_DEPS     := $(CSV_SRCS) $(wildcard $(ROOT)/rugo/src/csv/core/*.hpp)
 AVRO_DEPS    := $(filter-out %.S,$(AVRO_SRCS)) $(AVRO_CSRCS) $(wildcard $(ROOT)/rugo/src/avro/*.hpp)
 
-.PHONY: all replay fuzz run clean check-fuzzer corpus-dirs
+.PHONY: all replay fuzz run clean check-fuzzer corpus-dirs tyran-search
 
 all: replay
 
@@ -223,6 +240,12 @@ COBJS = @rm -rf $(BUILD)/$(1)_c && mkdir -p $(BUILD)/$(1)_c && for f in $(2); do
 $(BUILD)/avro_replay: fuzz_avro.cpp replay_main.cpp $(AVRO_DEPS) | $(BUILD)
 	$(call COBJS,avro,$(AVRO_CSRCS),$(AVRO_INC))
 	$(CXX) $(BASE) $(AVRO_INC) fuzz_avro.cpp replay_main.cpp $(AVRO_SRCS) $(BUILD)/avro_c/*.o -o $@
+
+$(BUILD)/tyran_replay: fuzz_tyran.cpp replay_main.cpp $(TYRAN_DEPS) | $(BUILD)
+	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) fuzz_tyran.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
+
+$(BUILD)/tyran_blob_replay: fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_DEPS) | $(BUILD)
+	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
 
 REPLAY_BINS := $(addprefix $(BUILD)/,$(addsuffix _replay,$(TARGETS)))
 
@@ -272,6 +295,12 @@ $(BUILD)/avro_fuzz: fuzz_avro.cpp $(AVRO_DEPS) | $(BUILD)
 	$(call COBJS,avro,$(AVRO_CSRCS),$(AVRO_INC))
 	$(CXX) $(BASE) -fsanitize=fuzzer $(AVRO_INC) $< $(AVRO_SRCS) $(BUILD)/avro_c/*.o -o $@
 
+$(BUILD)/tyran_fuzz: fuzz_tyran.cpp $(TYRAN_DEPS) | $(BUILD)
+	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_SAN) $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
+
+$(BUILD)/tyran_blob_fuzz: fuzz_tyran_blob.cpp $(TYRAN_DEPS) | $(BUILD)
+	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_SAN) $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
+
 FUZZ_BINS := $(addprefix $(BUILD)/,$(addsuffix _fuzz,$(TARGETS)))
 
 fuzz: check-fuzzer $(FUZZ_BINS)
@@ -288,6 +317,29 @@ run: fuzz corpus-dirs
 	    -artifact_prefix=$(CORPUS)/$$t/ || fail=1; \
 	done; \
 	if [ $$fail -ne 0 ]; then echo "FUZZING FOUND A CRASH — see corpus/ for the input"; exit 1; fi
+
+# ---------------------------------------------------------------------------
+# tyran's grammar-driven search: runs on the Mac, no libFuzzer needed.
+# ---------------------------------------------------------------------------
+# Byte mutation rarely makes a regex that parses, so tyran_gen_main.cpp writes
+# patterns from a grammar instead and runs them through the same harnesses.
+# TYRAN_JOBS of each harness for TYRAN_SECONDS; a failing input lands in
+# corpus/<target>/crash-<seed>-<n>, where `make replay` picks it up.
+$(BUILD)/tyran_gen: tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_DEPS) | $(BUILD)
+	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_SRCS) -o $@
+
+$(BUILD)/tyran_blob_gen: tyran_gen_main.cpp fuzz_tyran_blob.cpp $(TYRAN_DEPS) | $(BUILD)
+	$(CXX) $(BASE) $(TYRAN_SAN) -DTYRAN_GEN_BLOB $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran_blob.cpp $(TYRAN_SRCS) -o $@
+
+tyran-search: $(BUILD)/tyran_gen $(BUILD)/tyran_blob_gen
+	@mkdir -p $(CORPUS)/tyran $(CORPUS)/tyran_blob
+	@fail=0; pids=""; base=$$(date +%s); \
+	for j in $$(seq 1 $(TYRAN_JOBS)); do \
+	  $(BUILD)/tyran_gen $$((base + j)) $(TYRAN_SECONDS) $(CORPUS)/tyran & pids="$$pids $$!"; \
+	  $(BUILD)/tyran_blob_gen $$((base + j)) $(TYRAN_SECONDS) $(CORPUS)/tyran_blob & pids="$$pids $$!"; \
+	done; \
+	for p in $$pids; do wait $$p || fail=1; done; \
+	if [ $$fail -ne 0 ]; then echo "TYRAN SEARCH FOUND A FAILURE: see corpus/tyran*/crash-*"; exit 1; fi
 
 corpus-dirs:
 	@for t in $(TARGETS); do mkdir -p $(CORPUS)/$$t; done

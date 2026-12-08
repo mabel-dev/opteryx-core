@@ -82,20 +82,27 @@ Mercury-Mercury
 
 # ---------------------------------------------------------------------------
 
-# A NULL-valued (but typed) operand still short-circuits to NULL rather than
-# being stringified to the literal text "None"/"null".
+# CONCAT skips NULL arguments (unlike `||`): a NULL-valued (but typed) operand
+# contributes nothing, and is never stringified to the literal text "None"/"null".
 query T rowsort
 SELECT CONCAT(CASE WHEN id = 3 THEN NULL ELSE name END, '!') AS c FROM $planets WHERE id <= 3
 ----
+!
 Mercury!
-NULL
 Venus!
 
-# An untyped NULL literal operand also short-circuits.
+# An untyped NULL literal operand is skipped too.
 query T rowsort
 SELECT CONCAT(name, NULL) AS c FROM $planets WHERE id = 1
 ----
-NULL
+Mercury
+
+# CONCAT_WS skips a NULL value together with its separator.
+query T rowsort
+SELECT CONCAT_WS('-', CASE WHEN id = 2 THEN NULL ELSE 'x' END, name) AS c FROM $planets WHERE id <= 2
+----
+Venus
+x-Mercury
 
 # ---------------------------------------------------------------------------
 # RANDOM_STRING — n random BYTES per row as VARBINARY, volatile. Values are

@@ -1958,29 +1958,28 @@ def _grouped_reference_keys(node) -> tuple:
     return tuple(_keys)
 
 
-def _refuse_ungrouped_column(node) -> None:
+def _refuse_ungrouped_column(column: str, where: str, grouped: bool) -> None:
     """The standard's rule, for a column read above a grouping that did not group by it.
 
-    Reached from the window-over-grouped-result lowering, where the offending column is
-    most often written inside the WINDOW rather than in the SELECT list —
-    `SUM(mass) OVER ()` beside `SUM(mass)` reads a raw `mass` at a level where only the
-    group keys and the aggregates exist. DuckDB and PostgreSQL both refuse it in the same
-    terms, and this is the wording Opteryx already uses for the un-windowed spelling.
-
-    Named by `query_column`, the display form every identifier carries from the builders:
-    `source_column` has already lost any qualifier the caller wrote.
+    One wording for every clause that reads the grouped rows. `where` names the place the
+    caller wrote the column (`the **ORDER BY** clause`, `a window's **PARTITION BY**`),
+    because the column alone does not tell them which mention to fix. `column` is the
+    display form the caller wrote, never the minted `$win_` name. Without a GROUP BY the
+    aggregate leaves one row, so the remedy is to add one rather than to extend it.
     """
     from opteryx.exceptions import SqlError
 
-    _column = node.query_column or node.source_column
+    _remedy = "add it to the **GROUP BY** list" if grouped else "add a **GROUP BY** clause naming it"
     raise SqlError(
-        f"Column '{_column}' must appear in the `GROUP BY` clause or must be part of an "
-        f"aggregate function. Either add it to the `GROUP BY` list, or add an "
-        f"aggregation such as `MIN({_column})`."
+        f"Column {md_code(column)} in {where} must appear in the **GROUP BY** clause or must "
+        f"be part of an aggregate function. Either {_remedy}, or add an aggregation such as "
+        f"`MIN({column})`."
     )
 
 
-def _rebase_over_aggregate(tree, names: dict, skipped: set, passthrough: set, memo: dict):
+def _rebase_over_aggregate(
+    tree, names: dict, skipped: set, passthrough: set, memo: dict, where: str, grouped: bool
+):
     """Re-point an expression written over the PRE-aggregation rows at the grouped rows.
 
     Everything above the grouping — the SELECT list, HAVING, QUALIFY, ORDER BY, and a
@@ -2055,17 +2054,21 @@ def _rebase_over_aggregate(tree, names: dict, skipped: set, passthrough: set, me
         # level where only the group keys and the aggregates exist.
         if (tree.source_column or "").lower() in passthrough:
             return tree
-        _refuse_ungrouped_column(tree)
+        _refuse_ungrouped_column(tree.query_column or tree.source_column, where, grouped)
 
     tree.map_children(
-        lambda _child: _rebase_over_aggregate(_child, names, skipped, passthrough, memo)
+        lambda _child: _rebase_over_aggregate(
+            _child, names, skipped, passthrough, memo, where, grouped
+        )
     )
     memo[id(tree)] = tree
     return tree
 
 
-def _refuse_ungrouped_select_expression(projection: list, groups: list, window_outputs: set) -> None:
-    """Refuse a SELECT expression that a grouped row has no single value for.
+def _refuse_ungrouped_select_expression(
+    projection: list, order_by: list, groups: list, window_outputs: set
+) -> None:
+    """Refuse a SELECT or ORDER BY expression that a grouped row has no single value for.
 
     Every SELECT item over a GROUP BY must be, or be built only from, group keys,
     aggregates and literals. An item that equals a key's rendering is that key
@@ -2085,7 +2088,7 @@ def _refuse_ungrouped_select_expression(projection: list, groups: list, window_o
         if _key.node_type == NodeType.IDENTIFIER
     ]
 
-    def _walk(_node):
+    def _walk(_node, _clause):
         if _node.node_type in (NodeType.AGGREGATOR, NodeType.LITERAL):
             return
         if format_expression(_node).lower() in _key_renderings:
@@ -2099,18 +2102,16 @@ def _refuse_ungrouped_select_expression(projection: list, groups: list, window_o
                 for _key_name, _source in _key_columns
             ):
                 return
-            from opteryx.exceptions import SqlError
-
-            raise SqlError(
-                f"Column {md_code(format_expression(_node))} must appear in the **GROUP BY** clause "
-                "or must be part of an aggregate function. Either add it to the **GROUP BY** list, "
-                f"or add an aggregation such as `MIN({format_expression(_node)})`."
+            _refuse_ungrouped_column(
+                format_expression(_node), f"the **{_clause}** clause", bool(groups)
             )
         for _child in _node.children():
-            _walk(_child)
+            _walk(_child, _clause)
 
     for _column in projection:
-        _walk(_column)
+        _walk(_column, "SELECT")
+    for _column in order_by:
+        _walk(_column, "ORDER BY")
 
 
 def _group_by_all_keys(projection: list, window_outputs: set) -> list:
@@ -3026,31 +3027,38 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         # statement, so a node reachable from two clauses stays one object.
         _rebase_memo: dict = {}
 
-        def _rebase(_node):
+        _grouped = bool(_grouped_keys)
+
+        def _rebase(_node, _where):
             return _rebase_over_aggregate(
-                _node, _grouped_names, _hoisted_windows, _above_grouping, _rebase_memo
+                _node, _grouped_names, _hoisted_windows, _above_grouping, _rebase_memo,
+                _where, _grouped,
             )
 
+        _IN_PARTITION_BY = "a window's **PARTITION BY**"
+        _IN_WINDOW_ORDER_BY = "a window's **ORDER BY**"
+        _IN_WINDOW_ARGUMENT = "a window function's arguments"
         for _index, _column in enumerate(_projection):
-            _projection[_index] = _rebase(_column)
-        _having = _rebase(_having)
-        _qualify = _rebase(_qualify)
+            _projection[_index] = _rebase(_column, "the **SELECT** clause")
+        _having = _rebase(_having, "the **HAVING** clause")
+        _qualify = _rebase(_qualify, "the **QUALIFY** clause")
         if isinstance(_order_by, list):
             _order_by = [
-                (_rebase(_expression), _ascending, _nulls_first)
+                (_rebase(_expression, "the **ORDER BY** clause"), _ascending, _nulls_first)
                 for _expression, _ascending, _nulls_first in _order_by
             ]
             _order_by_columns = [_item[0] for _item in _order_by]
         for _index, (_agg_node, _partition_by, _wob, _frame) in enumerate(_window_specs):
             _agg_node.parameters = [
-                _rebase(_parameter) for _parameter in (_agg_node.parameters or [])
+                _rebase(_parameter, _IN_WINDOW_ARGUMENT) for _parameter in (_agg_node.parameters or [])
             ]
             _rebased_wob = (
-                [(_rebase(_column), _ascending, _nulls_first) for _column, _ascending, _nulls_first in _wob]
+                [(_rebase(_column, _IN_WINDOW_ORDER_BY), _ascending, _nulls_first)
+                 for _column, _ascending, _nulls_first in _wob]
                 if _wob else _wob
             )
             _window_specs[_index] = (
-                _agg_node, [_rebase(_pb) for _pb in _partition_by], _rebased_wob, _frame
+                _agg_node, [_rebase(_pb, _IN_PARTITION_BY) for _pb in _partition_by], _rebased_wob, _frame
             )
         for _index, (
             _kind,
@@ -3061,11 +3069,11 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         ) in enumerate(_ranking_specs):
             _ranking_specs[_index] = (
                 _kind,
-                [_rebase(_pb) for _pb in _partition_by],
-                [(_rebase(_column), _ascending, _nulls_first)
+                [_rebase(_pb, _IN_PARTITION_BY) for _pb in _partition_by],
+                [(_rebase(_column, _IN_WINDOW_ORDER_BY), _ascending, _nulls_first)
                  for _column, _ascending, _nulls_first in _window_order_by],
                 _win_alias,
-                [_rebase(_parameter) for _parameter in (_params or [])],
+                [_rebase(_parameter, _IN_WINDOW_ARGUMENT) for _parameter in (_params or [])],
             )
 
         if _grouped_keys:
@@ -3320,7 +3328,9 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         if _groups == NodeType.WILDCARD:
             _groups = _group_by_all_keys(_projection, _window_output_aliases)
 
-        _refuse_ungrouped_select_expression(_projection, _groups, _window_output_aliases)
+        _refuse_ungrouped_select_expression(
+            _projection, _order_by_columns, _groups, _window_output_aliases
+        )
 
         group_step = AggregateAndGroupStep()
         group_step.groups = _groups
@@ -3338,28 +3348,9 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         aggregate_step.groups = _groups
         aggregate_step.aggregates = _aggregates
 
-        known_columns = {
-            hash(n) for n in get_all_nodes_of_type(_groups + _aggregates, (NodeType.IDENTIFIER,))
-        }
-        project_columns = [
-            n
-            for n in get_all_nodes_of_type(_projection, (NodeType.IDENTIFIER,))
-            if hash(n) not in known_columns
-        ]
-
-        if len(project_columns) > 0:
-            from opteryx.exceptions import SqlError
-
-            # The name the caller WROTE, not the internal one. `source_column` is the
-            # bare identity — for a hoisted window reference it is the minted `$win_`
-            # join key (random per execution, and a column nobody typed), and for a
-            # qualified column it has already lost its qualifier. `query_column` is the
-            # display form every identifier carries from the builders, and is the only
-            # spelling safe to put in front of a caller.
-            _offending = project_columns.pop()
-            column = _offending.query_column or _offending.source_column
-            error = f"Column '{column}' must appear in the `GROUP BY` clause or must be part of an aggregate function. Either add it to the `GROUP BY` list, or add an aggregation such as `MIN({column})`."
-            raise SqlError(error)
+        _refuse_ungrouped_select_expression(
+            _projection, _order_by_columns, [], _window_output_aliases
+        )
 
         previous_step_id, step_id = step_id, inner_plan.add_node(aggregate_step)
         if previous_step_id is not None:

@@ -38,6 +38,7 @@ from build_common import (
     is_mac,
     is_win,
     skene_extensions,
+    tyran_extensions,
     write_draken_abi_modules,
     write_rugo_build_identity,
 )
@@ -616,6 +617,8 @@ extensions = [
     *draken_rugo_extensions(parquet_created_by=RUGO_PARQUET_CREATED_BY),
     # skene file-format extension (skene depends on draken alone; disjoint from rugo).
     *skene_extensions(),
+    # tyran regex engine (depends on nothing in opteryx or draken).
+    *tyran_extensions(),
     # Third-party libraries.
     #
     # The mabel codec C libraries live at the repo root (third_party/mabel/base*):
@@ -1439,10 +1442,7 @@ extensions.extend(
             sources=(
                 ["opteryx/compiled/vector_ops/vector_ops.pyx"]
                 + sorted(
-                    glob.glob("third_party/re2/re2/*.cc")
-                    + [
-                        "third_party/re2/util/strutil.cc",
-                        "third_party/re2/util/rune.cc",
+                    [
                         "draken/simd/simd_env.cpp",
                         "src/cpp/simd_search.cpp",
                         # src/cpp/simd_datepart.cpp is deliberately NOT here: its
@@ -1692,12 +1692,12 @@ def discover_packages():
     base = set(
         find_packages(
             include=[LIBRARY, f"{LIBRARY}.*", "draken", "draken.*", "rugo", "rugo.*",
-                     "skene", "skene.*"],
+                     "skene", "skene.*", "tyran", "tyran.*"],
             exclude=["draken.tests", "draken.tests.*", "rugo.tests", "rugo.tests.*",
                      "skene.tests", "skene.tests.*"],
         )
     )
-    for root in (LIBRARY, "draken", "rugo", "skene"):
+    for root in (LIBRARY, "draken", "rugo", "skene", "tyran"):
         for dirpath, _dirnames, filenames in os.walk(root):
             parts = dirpath.split(os.sep)
             if "tests" in parts:

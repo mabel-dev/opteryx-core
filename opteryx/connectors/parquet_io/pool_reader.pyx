@@ -3945,7 +3945,8 @@ cdef class NativeScanPlan:
             # in the decode workers / kept (docs/VELOX_BORROW_PLAN.md item 1).
             "key_filter_rows_in": self.pipeline_ptr.key_filter_rows_in(),
             "key_filter_rows_out": self.pipeline_ptr.key_filter_rows_out(),
-            # Range settlement: rows proven ALL-PASS by statistics, never evaluated.
+            # Settlement: rows proven to pass without the predicate running — by
+            # statistics (range) or by the page search alone (string).
             "settled_rows": self.pipeline_ptr.settled_rows(),
             # The submission window this scan actually ran — the read-back that
             # proves `parquet_io_in_flight_limit` reached the NATIVE path, which
@@ -4023,6 +4024,17 @@ cdef class NativeScanPlan:
         if self.pipeline_ptr == NULL:
             return
         self.pipeline_ptr.set_range_settle(True)
+
+    def set_string_settle(self):
+        """Arm string settlement (ParquetIOPipeline::set_string_settle): the
+        prefilter's predicate is EXACTLY one contains / not-contains conjunct over
+        one predicate column nothing downstream reads — the caller
+        (compiler._arm_scan_prefilter) proved both. The page search then decides
+        that column's rows without materialising it or re-running the predicate.
+        Raises if the pipeline does not hold a searched kind 4/5 conjunct for it."""
+        if self.pipeline_ptr == NULL:
+            return
+        self.pipeline_ptr.set_string_settle()
 
     cpdef void drain(self):
         """Cancel the IO pipeline and wait until nothing is in flight — including a

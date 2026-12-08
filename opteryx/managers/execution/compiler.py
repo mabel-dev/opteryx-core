@@ -1154,6 +1154,9 @@ class _Compiler:
         # ranges ARE the whole pushed predicate (range_conjuncts_exact), else
         # absent. _native_scan_plan -> _arm_scan_prefilter.
         self._range_settle_cols: dict = {}
+        # String settlement: per native scan identity, the one column whose
+        # contains / not-contains conjunct IS the whole pushed predicate, else absent.
+        self._string_settle_cols: dict = {}
         # Per native scan identity, {column identity: the name rugo reads it by} for the
         # VARIANT paths pushed into it (`->>` and `::INT64`). _native_scan_plan ->
         # _arm_scan_prefilter, whose predicate columns are named the same way.
@@ -1713,6 +1716,11 @@ class _Compiler:
         if node.node_type == NodeType.FUNCTION:
             params = node.parameters or []
             if (node.value or "").upper() in self._ARRAY_CONSUMING_FNS and len(params) == 1:
+                # A LITERAL array binds straight to the kernel (the reducer reads its
+                # child off the literal); projecting it would make a constant-shaped
+                # ARRAY column, which has no dense materialization.
+                if params[0].node_type == NodeType.LITERAL:
+                    return None
                 return params[0]
             return None
         if node.node_type == NodeType.EXTRACTION_OPERATOR and node.value == "MapAccess":
@@ -4505,6 +4513,16 @@ class _Compiler:
                 settle_cols = range_conjuncts_exact([t for ts in per_node for t in ts])
                 if settle_cols:
                     self._range_settle_cols[scan.identity] = settle_cols
+            # String settlement's proof: ONE pushed node, a contains / not-contains
+            # the page search decides exactly — case-sensitive bytes, or the ASCII
+            # fold where that is the kernel's own (VARCHAR / VARBINARY, not NVARCHAR).
+            if len(predicates) == 1 and len(per_node[0]) == 1:
+                col, op, needle = per_node[0][0]
+                if needle and (op in ("InStr", "NotInStr") or (
+                        op in ("IInStr", "NotIInStr")
+                        and _physical_type(next(sc for sc in read_scs if sc.name == col)).name
+                        in ("VARCHAR", "VARBINARY"))):
+                    self._string_settle_cols[scan.identity] = {col}
         # LC_DATE (3, native_parquet_scan_source.hpp) only re-TAGS the stored int32
         # day count as DATE32 - the value is the footer's. Every other retag moves
         # the value (timestamp units, DECIMAL scale) or carries a descriptor.
@@ -4708,10 +4726,13 @@ class _Compiler:
         # Range settlement: the predicate IS the int ranges over exactly these
         # columns (_native_scan_plan), and none of them is emitted — so a row
         # group / page the statistics prove ALL-PASS needs neither decoded.
+        # String settlement: likewise, with the page search deciding the one column.
         emitted = set(emit_indices)
-        if (self._range_settle_cols.get(scan_identity) == pred_names
-                and not any(is_pred[k] and k in emitted for k in range(len(read_scs)))):
+        filter_only = not any(is_pred[k] and k in emitted for k in range(len(read_scs)))
+        if filter_only and self._range_settle_cols.get(scan_identity) == pred_names:
             splan.set_range_settle()
+        elif filter_only and self._string_settle_cols.get(scan_identity) == pred_names:
+            splan.set_string_settle()
         return True
 
     def _latmat_scan_plan(self, scan):

@@ -318,3 +318,77 @@ def test_ci_nvarchar_non_ascii_needle_declines(nv_dataset, needle, negate):
     assert [r[0] for r in rows] == expected, (needle, op)
     assert not searched, (needle, op)
     assert expected, "the Unicode fold must find something here, or this tests nothing"
+
+
+# ── String settlement (ParquetIOPipeline::set_string_settle) ──────────────────
+# With the searched column filter-only and its conjunct the whole predicate, the
+# search alone answers: the column is never materialised, the predicate never
+# re-run. Every shape above, plus DELTA_BYTE_ARRAY, whose pages the search cannot
+# decide — that row group must fall back to the ordinary prefilter.
+
+
+def _settled(tmp, ws, sql):
+    cwd = os.getcwd()
+    os.chdir(tmp)
+    try:
+        opteryx.register_workspace(ws, DiskConnector)
+        session = opteryx.session()
+        rows = [r for m in session.execute_to_morsels(sql.format(T=f"{ws}.t"))
+                for r in zip(*[m.column(n).to_pylist() for n in m.column_names])]
+        return rows, sum(d.get("settled_rows", 0) for d in session.telemetry["io_scan_diagnostics"])
+    finally:
+        os.chdir(cwd)
+
+
+@pytest.mark.parametrize("negate", [False, True], ids=["like", "not_like"])
+@pytest.mark.parametrize("needle", NEEDLES)
+def test_string_settlement_matches_per_value_oracle(dataset, needle, negate):
+    shape, tmp, ws, vals = dataset
+    op = "NOT LIKE" if negate else "LIKE"
+    expected = _oracle(vals, needle, negate)
+    rows, settled = _settled(tmp, ws, f"SELECT k FROM {{T}} WHERE s {op} '%{needle}%' ORDER BY k")
+    assert [r[0] for r in rows] == expected, (shape, needle, op)
+    assert settled == len(expected), (shape, needle, op, settled)
+    rows, _ = _settled(tmp, ws, f"SELECT COUNT(*) FROM {{T}} WHERE s {op} '%{needle}%'")
+    assert rows == [(len(expected),)], (shape, needle, op)
+
+
+@pytest.mark.parametrize("negate", [False, True], ids=["ilike", "not_ilike"])
+@pytest.mark.parametrize("needle", CI_NEEDLES)
+def test_string_settlement_ci_matches_per_value_oracle(ci_dataset, needle, negate):
+    shape, tmp, ws, vals = ci_dataset
+    op = "NOT ILIKE" if negate else "ILIKE"
+    expected = _oracle(vals, needle, negate, fold="ascii")
+    rows, settled = _settled(tmp, ws, f"SELECT k FROM {{T}} WHERE s {op} '%{_lit(needle)}%' ORDER BY k")
+    assert [r[0] for r in rows] == expected, (shape, needle, op)
+    assert settled == len(expected), (shape, needle, op, settled)
+
+
+@pytest.mark.parametrize("negate", [False, True], ids=["like", "not_like"])
+def test_string_settlement_not_armed_when_the_column_is_read(dataset, negate):
+    shape, tmp, ws, vals = dataset
+    op = "NOT LIKE" if negate else "LIKE"
+    rows, settled = _settled(tmp, ws, f"SELECT k, s FROM {{T}} WHERE s {op} '%ab%' ORDER BY k")
+    assert [r[0] for r in rows] == _oracle(vals, "ab", negate), (shape, op)
+    assert settled == 0, (shape, op)
+
+
+@pytest.mark.parametrize("negate", [False, True], ids=["like", "not_like"])
+def test_string_settlement_undecidable_pages_fall_back(negate):
+    """DELTA_BYTE_ARRAY pages are not searched: no row group settles, and the
+    ordinary prefilter still gives the oracle's rows."""
+    vals = _values(7, 0.15, ALPHABET, LENGTHS)
+    tbl = pa.table({"k": pa.array(range(N), type=pa.int64()), "s": pa.array(vals, type=pa.string())})
+    _WS_COUNTER[0] += 1
+    ws = f"ws_pagesearch_{_WS_COUNTER[0]}"
+    tmp = tempfile.mkdtemp()
+    data_dir = os.path.join(tmp, ws, "t")
+    os.makedirs(data_dir)
+    path = os.path.join(data_dir, "data.parquet")
+    pq.write_table(tbl, path, use_dictionary=False, column_encoding={"s": "DELTA_BYTE_ARRAY"},
+                   row_group_size=2_500, data_page_size=2_048, compression="none")
+    assert "DELTA_BYTE_ARRAY" in pq.ParquetFile(path).metadata.row_group(0).column(1).encodings
+    op = "NOT LIKE" if negate else "LIKE"
+    rows, settled = _settled(tmp, ws, f"SELECT k FROM {{T}} WHERE s {op} '%ab%' ORDER BY k")
+    assert [r[0] for r in rows] == _oracle(vals, "ab", negate), op
+    assert settled == 0, op

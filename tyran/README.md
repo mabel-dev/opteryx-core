@@ -1,0 +1,74 @@
+<p align="center"><img src="https://raw.githubusercontent.com/mabel-dev/tyran/main/icon.png" alt="tyran" width="180"></p>
+
+# tyran
+
+A small regex engine written for SQL engines. It is the regex engine of
+[Opteryx](https://github.com/mabel-dev/opteryx-core), packaged on its own, with
+no install dependencies.
+
+## What it is
+
+- **RE2 syntax, RE2 answers.** Patterns are parsed by RE2's parser. The match is
+  the one RE2 would give: leftmost, first alternative wins, greedy unless
+  written lazy. RE2's matchers are not used; tyran runs the pattern itself.
+- **Bytes.** Patterns and subjects are `bytes`. `.` is one byte and a class
+  member is one byte. Text is matched as its UTF-8 bytes.
+- **Linear time.** No backtracking: `(a*)*b` against 20,000 `a`s returns at once.
+- **Compiled once.** `tyran.compile` turns a pattern, and optionally a
+  replacement template, into a program (a `bytes` blob). `tyran.Regex` runs a
+  program. The compiler picks the program's execution tier (`general`,
+  `literal` or `class-run`) and `Regex.tier` reports it.
+
+## What it is not
+
+- No lookahead or lookbehind.
+- No backreferences in patterns (`(a)\1`), and no possessive quantifiers.
+- No Unicode classes (`\p{...}`), and no non-ASCII character inside `[...]`.
+- `\d`, `\w`, `\s`, `\b` and POSIX classes have their ASCII meaning, and `(?i)`
+  folds ASCII letters only. A non-ASCII literal under `(?i)` is refused.
+- Because matching is over bytes, `.` and `[^x]` can match half of a multi-byte
+  character.
+- Repeat counts over 1000 and very large patterns are refused.
+
+A refused pattern or template raises `ValueError` from `tyran.compile`, naming
+the reason.
+
+## Use
+
+```python
+import tyran
+
+# match and count
+regex = tyran.Regex(tyran.compile(rb"\d+"))
+regex.is_match(b"order 66")        # True
+regex.count(b"1, 22, 333")         # 3
+
+# replace every non-overlapping match
+swap = tyran.Regex(tyran.compile(rb"(\d{4})-(\d{2})-(\d{2})", rb"\3/\2/\1"))
+swap.replace(b"on 2026-12-08.")    # b"on 08/12/2026."
+
+# extract a group of the first match
+host = tyran.Regex(tyran.compile(rb"^https?://(?:www\.)?([^/]+)/"))
+host.extract(b"https://example.com/", 1)   # b"example.com"
+host.group_count                           # 1
+```
+
+- `compile(pattern, replacement=None)` returns the program. `replace` needs a
+  program compiled with a replacement.
+- In a replacement, `\0` is the whole match, `\1` to `\9` are groups and `\\` is
+  a backslash. Any other backslash sequence, or a group the pattern does not
+  have, is refused. `$1` is plain text. A group the match did not use inserts
+  nothing.
+- `replace` returns the subject unchanged when nothing matches. Empty matches
+  are replaced as RE2 does: `x*` with `-` turns `abc` into `-a-b-c-`.
+- `extract(subject, group=0)` returns `None` when there is no match or the match
+  did not use that group.
+- Flags are written inline: `(?i)`, `(?s)`, `(?m)`, `(?U)`.
+- A `Regex` is not thread-safe; use one per thread. The program blob is plain
+  `bytes` and can be shared.
+
+## Licence
+
+Apache 2.0. The wheel includes RE2's parser, which is BSD 3-Clause licensed by
+The RE2 Authors; two of its files carry a Lucent Technologies notice,
+reproduced in `NOTICE`.

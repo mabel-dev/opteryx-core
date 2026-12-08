@@ -9,6 +9,8 @@ from typing import Any
 
 from opteryx.operators.aggregate.helpers import AGGREGATE_SUMMARIES
 from opteryx.operators.aggregate.helpers import AGGREGATORS
+from reference.aggregate_examples import aggregate_examples_for
+from reference.aggregate_examples import check_aggregate_example_names
 
 # ARRAY_AGG is NOT here. visit_aggregate_and_group
 # (opteryx/planner/binder/aggregate.py) rejects it without a GROUP BY —
@@ -285,7 +287,11 @@ def export_aggregate_catalog() -> OrderedDict[str, dict[str, Any]]:
             "parameters": _aggregate_parameters(aggregate),
             "deterministic": aggregate not in _NON_DETERMINISTIC,
             "support": _aggregate_support(aggregate),
+            # Curated, executed examples (reference/aggregate_examples.py);
+            # tests/unit/test_documentation.py re-runs every one.
+            "examples": aggregate_examples_for(aggregate),
         }
+    check_aggregate_example_names(exported)
 
     ordered = OrderedDict()
     for name in sorted(exported):

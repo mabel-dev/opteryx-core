@@ -324,6 +324,13 @@ def get_builtin_array_misc_functions() -> List[FunctionDefinition]:
             ),
             cost=107778.29,
             summary="Format number in human-readable form.",
+            documentation=(
+                "Format number in human-readable form. The default 'words' mode "
+                "spells out whole units: a number below 1,000 prints as itself, "
+                "larger ones as thousand, million, billion or trillion to one "
+                "decimal place, and a value that rounds to 1,000.0 of a unit moves "
+                "to the next (999,999 is '1.0 million')."
+            ),
         ),
         FunctionDefinition(
             "COSINE_SIMILARITY",

@@ -137,7 +137,11 @@ def get_builtin_arithmetic_functions() -> list[FunctionDefinition]:
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
             summary="Square root.",
-            documentation="Returns square root of input number.",
+            documentation=(
+                "Computes the square root of the input as a FLOAT64. The result follows IEEE 754 "
+                "like the rest of the engine's float arithmetic (`POWER`, `LOG`, `/`): a negative "
+                "input, integer or DECIMAL included, gives `NaN` rather than an error."
+            ),
             overloads=(
                 FunctionOverload(
                     id="SQRT_1",
