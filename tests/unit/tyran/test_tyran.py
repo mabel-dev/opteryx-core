@@ -189,6 +189,49 @@ def test_extract_no_match_and_unused_group():
         regex.extract(b"b", 3)
 
 
+def test_groups_are_numbered_as_parsed():
+    # Simplify copies a group under a counted repeat and drops one under {0};
+    # the group count is RE2's, from the pattern as written.
+    regex = tyran.Regex(tyran.compile(b"(.){1,3}"))
+    assert regex.group_count == 1
+    assert regex.extract(b"xyz", 1) == b"z"
+    with pytest.raises(ValueError, match="only 1 capture group"):
+        tyran.compile(b"(.){1,3}", rb"\3")
+    for pattern in (b"(a){0}(b)", b"(?:(a)){0}(b)", b"(a){0,0}?(b)"):
+        regex = tyran.Regex(tyran.compile(pattern))
+        assert regex.group_count == 2
+        assert regex.extract(b"xb", 1) is None
+        assert regex.extract(b"xb", 2) == b"b"
+    assert tyran.Regex(tyran.compile(b"(a)(b){0}")).group_count == 2
+
+
+def test_match_only_literal_with_a_newline():
+    # The literal-program walker searches newline-free windows, so a literal
+    # newline stays out of it.
+    for pattern, subject in ((rb"\n-.*?/", b"\n-/"), (rb"(?:\n).+?a", b"\n+a"), (rb"\xe9\n.*ab", b"\xe9\nab")):
+        assert tyran.Regex(tyran.compile(pattern, match_only=True)).is_match(subject), pattern
+
+
+def test_match_only_table_optional_group_around_a_loop():
+    # The x+ loop jumps back to the group's first state; `?` must not make that
+    # state an exit, or "bx" leaves the group without its `a`.
+    regex = tyran.Regex(tyran.compile(rb"b(?:x+a)?c", match_only=True))
+    assert regex.tier == "table"
+    assert not regex.is_match(b"bxc")
+    assert regex.is_match(b"bxxac")
+    assert regex.is_match(b"bc")
+
+
+def test_thread_list_search_after_a_skip():
+    # Long enough that find leaves BitState for the thread-list simulation. After
+    # the A thread dies at offset 1 the search skips to the next B; the \b it
+    # tried at offset 1 must be tried again there.
+    subject = b"Aa{B" + b"." * 50_000
+    regex = tyran.Regex(tyran.compile(rb"A?\bB"))
+    assert regex.count(subject) == 1
+    assert regex.extract(subject, 0) == b"B"
+
+
 @pytest.mark.parametrize(
     "pattern, message",
     [

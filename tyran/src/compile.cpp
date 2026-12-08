@@ -571,6 +571,8 @@ bool build_literal_program(Regexp* re, std::string& out) {
         std::string bytes;
         if (plain_literal(part, bytes)) {
             if (!expect_literal) return false;
+            // The walker searches newline-free windows: a literal newline is never in one.
+            if (bytes.find('\n') != std::string::npos) return false;
             segments.push_back(std::move(bytes));
             expect_literal = false;
         } else if (const char gap = line_gap(part)) {
@@ -686,9 +688,13 @@ struct Nfa {
         for (uint32_t x : a.accepts) states[x].eps.push_back(a.start);
         return a;
     }
+    // A fresh entry: `a.start` may be a loop target inside `a` (`(?:x+a)?`), and
+    // making it an exit would leave the fragment mid-match.
     Fragment quest(Fragment a) {
-        a.accepts.push_back(a.start);
-        return a;
+        const uint32_t s = add();
+        states[s].eps.push_back(a.start);
+        a.accepts.push_back(s);
+        return {s, std::move(a.accepts)};
     }
 };
 
@@ -911,6 +917,10 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
         error = "invalid regular expression: " + status.Text();
         return false;
     }
+    // Groups are counted on the parsed tree, as RE2 counts them: Simplify copies a
+    // group under a counted repeat (`(x){1,3}`) and drops one under `{0}`, but every
+    // copy keeps its parse-time number, which is what the emitter's slots use.
+    const int group_count = parsed->NumCaptures();
     Regexp* simplified = parsed->Simplify();
     parsed->Decref();
     if (simplified == nullptr) {
@@ -919,7 +929,7 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
     }
 
     Program program;
-    program.group_count = static_cast<uint32_t>(simplified->NumCaptures());
+    program.group_count = static_cast<uint32_t>(group_count);
     program.anchored_start =
         simplified->op() == re2::kRegexpBeginText ||
         (simplified->op() == re2::kRegexpConcat && simplified->nsub() > 0 &&

@@ -41,11 +41,13 @@ cdef extern from "tyran/matcher.h" namespace "tyran" nogil:
 
     cdef cppclass Matcher:
         Matcher(const Program& program) except +
-        cbool is_match(const uint8_t* subject, size_t length)
-        size_t count(const uint8_t* subject, size_t length)
-        cbool replace_all(const uint8_t* subject, size_t length, string& out)
+        # These throw for a program they cannot run (a match-only tier, impossible
+        # match bounds in a hand-made blob); `except +` raises it in Python.
+        cbool is_match(const uint8_t* subject, size_t length) except +
+        size_t count(const uint8_t* subject, size_t length) except +
+        cbool replace_all(const uint8_t* subject, size_t length, string& out) except +
         cbool extract(const uint8_t* subject, size_t length, uint32_t group, size_t& begin,
-                      size_t& size)
+                      size_t& size) except +
 
 
 def compile(bytes pattern not None, bytes replacement=None, *, cbool match_only=False):

@@ -25,6 +25,15 @@ constexpr size_t kMaxDfaStates = 2048;
 // find_backtrack's bitmap, in bits (RE2's BitState uses the same bound): 32 KiB.
 constexpr size_t kBitStateBits = 256 * 1024;
 
+// A compiled program always reports from <= begin <= end <= length and saves a
+// group's start before its end. A decoded blob is only checked for layout (the
+// paths through its instructions are not), so the consumers of a match check
+// it: otherwise replace_all appends a wrapped length and count walks backwards.
+void check_span(size_t from, size_t begin, size_t end, size_t length) {
+    if (begin < from || end < begin || end > length)
+        throw std::runtime_error("tyran: malformed program: impossible match bounds");
+}
+
 inline bool is_word(uint8_t c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
@@ -584,8 +593,12 @@ bool Matcher::find_nfa(const uint8_t* subject, size_t length, size_t start, size
     for (size_t pos = start;; ++pos) {
         // No thread alive: jump to the next byte a match can begin with.
         if (!found && current->size == 0 && can_skip_ && !program_.anchored_start) {
-            pos = next_start(subject, length, pos);
-            if (pos >= length) break;
+            const size_t skipped_to = next_start(subject, length, pos);
+            if (skipped_to >= length) break;
+            // The list's marks belong to `pos`: an instruction tried there (an
+            // assertion that failed) may hold at the new position.
+            if (skipped_to != pos) clear(*current);
+            pos = skipped_to;
         }
         // A match may begin here, at lower priority than every thread already
         // running — but not once a match has been found (leftmost wins).
@@ -645,6 +658,7 @@ size_t Matcher::sweep(const uint8_t* subject, size_t length, std::string* out) {
         if (!find(subject, length, pos, matched_.data(), slots)) break;
         const size_t begin = matched_[0];
         const size_t end = matched_[1];
+        check_span(pos, begin, end, length);
         if (begin == last_end && end == begin) {
             if (out != nullptr && pos < length) out->push_back(static_cast<char>(subject[pos]));
             ++pos;
@@ -657,6 +671,7 @@ size_t Matcher::sweep(const uint8_t* subject, size_t length, std::string* out) {
                     out->append(program_.literals, segment.offset, segment.length);
                 } else if (matched_[2 * segment.group] != kNoPosition) {
                     const size_t from = matched_[2 * segment.group];
+                    check_span(0, from, matched_[2 * segment.group + 1], length);
                     out->append(reinterpret_cast<const char*>(subject) + from,
                                 matched_[2 * segment.group + 1] - from);
                 }
@@ -685,6 +700,7 @@ bool Matcher::extract(const uint8_t* subject, size_t length, uint32_t group, siz
     matched_.resize(slots);
     if (!find(subject, length, 0, matched_.data(), slots)) return false;
     begin = matched_[2 * group];
+    if (begin != kNoPosition) check_span(0, begin, matched_[2 * group + 1], length);
     size = begin == kNoPosition ? 0 : matched_[2 * group + 1] - begin;
     return true;
 }

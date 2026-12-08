@@ -153,6 +153,16 @@ bool decode(const uint8_t* blob, size_t size, Program& out, std::string& error) 
         table::DfaProgram table;
         if (!table::decode(walk, program.walk.size(), &table))
             return fail(error, "malformed table");
+        // table::decode checks only the layout (kernels call it per morsel); the
+        // walker indexes by these, so this boundary checks them once.
+        for (size_t i = 0; i < size_t{table.num_states} * 256; ++i) {
+            uint16_t entry;
+            std::memcpy(&entry, table.table + i, sizeof entry);
+            if (entry != table::kDead && (entry & table::kStateMask) >= table.num_states)
+                return fail(error, "table transition out of range");
+        }
+        for (size_t s = 0; s < table.num_states; ++s)
+            if (table.accel[s * 4] > 3) return fail(error, "table escape count out of range");
     } else if (program.tier == Tier::kLiteralProgram) {
         literal_program::LikeProgram literal;
         if (!literal_program::decode(walk, program.walk.size(), &literal))

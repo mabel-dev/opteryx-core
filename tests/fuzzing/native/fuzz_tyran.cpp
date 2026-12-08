@@ -27,11 +27,22 @@
 #include <vector>
 
 #include "re2/re2.h"
+#include "re2/regexp.h"
 #include "tyran/compile.h"
 #include "tyran/matcher.h"
 #include "tyran/program.h"
 
 namespace {
+
+// Whether the parsed tree holds a literal above 0x7F, raw or escaped.
+bool non_ascii_literal(re2::Regexp* re) {
+    if (re->op() == re2::kRegexpLiteral) return re->rune() > 0x7F;
+    if (re->op() == re2::kRegexpLiteralString)
+        return std::any_of(re->runes(), re->runes() + re->nrunes(), [](re2::Rune r) { return r > 0x7F; });
+    for (int i = 0; i < re->nsub(); ++i)
+        if (non_ascii_literal(re->sub()[i])) return true;
+    return false;
+}
 
 std::string show(std::string_view s) {
     std::string out = "\"";
@@ -157,9 +168,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     // The vendored RE2 misses matches when an alternation factors out a leading
     // non-ASCII literal: `\xe9|\xe9_` never matches "\xe9" (its prefix
     // accelerator searches for the wrong bytes; google-re2 1.1 gets it right).
-    // A leading always-true `(?:\b|\B)` changes no answer and no group number but
-    // keeps that accelerator off.
-    const std::string oracle_pattern = "(?:\\b|\\B)" + std::string(pattern);
+    // A leading always-true `(?:\b|\B)` keeps that accelerator off and moves no
+    // group number, but it trips another vendored-RE2 fault: with it,
+    // `(?:|\n\B*)*` on "\nb" prefers `\n` at 0 over the empty match RE2 gives
+    // without it. So the prefix goes only where the first fault can bite.
+    const auto parse_flags = static_cast<re2::Regexp::ParseFlags>(
+        (re2::Regexp::LikePerl & ~re2::Regexp::UnicodeGroups) | re2::Regexp::Latin1);
+    re2::Regexp* tree = re2::Regexp::Parse(std::string(pattern), parse_flags, nullptr);
+    const bool needs_prefix = tree != nullptr && non_ascii_literal(tree);
+    if (tree != nullptr) tree->Decref();
+    const std::string oracle_pattern = (needs_prefix ? "(?:\\b|\\B)" : "") + std::string(pattern);
     RE2 re(oracle_pattern, options);
     if (!re.ok()) {
         return 0; // RE2 parsed it (tyran did) but could not build it within budget
