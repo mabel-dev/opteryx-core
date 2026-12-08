@@ -118,6 +118,8 @@ jobs:
   upload:
     needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # PyPI trusted publishing (OIDC); no stored token
     steps:
       - name: Download all tyran wheels
         uses: actions/download-artifact@v7
@@ -132,9 +134,6 @@ jobs:
 
       - name: Publish tyran 📦 to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          # Distinct token, scoped to the `tyran` PyPI project.
-          password: ${{ secrets.TYRAN_PYPI_API_TOKEN }}
 
   # ── Mirror the release to mabel-dev/tyran, the public docs/releases repo for
   # tyran. A NOTES-ONLY GitHub Release (no wheel assets — PyPI is the

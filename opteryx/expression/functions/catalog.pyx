@@ -435,7 +435,7 @@ class FunctionCatalog:
                 "varchar": "VARCHAR",
                 "nvarchar": "NVARCHAR",
                 "varbinary": "VARBINARY",
-                "numeric": "DOUBLE",
+                "numeric": "FLOAT64",
                 "integer": "INTEGER",
                 "boolean": "BOOLEAN",
                 "temporal": "TIMESTAMP",

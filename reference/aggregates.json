@@ -266,7 +266,7 @@
         "status": "active",
         "summary": "Computes the Pearson correlation coefficient between two numeric columns.",
         "description": "Computes the Pearson correlation coefficient between two numeric columns.",
-        "documentation": "Pearson correlation over (x, y) pairs where both values are non-null. Returns DOUBLE in [-1, 1]; NULL when undefined (no pairs, or zero variance in either input). DECIMAL inputs must be CAST to DOUBLE first.",
+        "documentation": "Pearson correlation over (x, y) pairs where both values are non-null. Returns DOUBLE in [-1, 1]; NULL when undefined (no pairs, or zero variance in either input). DECIMAL inputs must be CAST to FLOAT64 first.",
         "sql_forms": [
             "CORR(x, y)"
         ],
@@ -577,7 +577,7 @@
         "status": "active",
         "summary": "Computes the population standard deviation of the input values.",
         "description": "Computes the population standard deviation of the input values.",
-        "documentation": "Population standard deviation (N denominator, not N-1/sample). Ignores nulls. DECIMAL inputs must be CAST to DOUBLE first.",
+        "documentation": "Population standard deviation (N denominator, not N-1/sample). Ignores nulls. DECIMAL inputs must be CAST to FLOAT64 first.",
         "sql_forms": [
             "STDDEV(expr)",
             "STDDEV(DISTINCT expr)"
@@ -617,7 +617,7 @@
         "status": "active",
         "summary": "Computes the population standard deviation of the input values.",
         "description": "Computes the population standard deviation of the input values.",
-        "documentation": "Population standard deviation (N denominator). Identical to STDDEV \u2014 an alternate SQL spelling of the same function. Ignores nulls. DECIMAL inputs must be CAST to DOUBLE first.",
+        "documentation": "Population standard deviation (N denominator). Identical to STDDEV \u2014 an alternate SQL spelling of the same function. Ignores nulls. DECIMAL inputs must be CAST to FLOAT64 first.",
         "sql_forms": [
             "STDDEV_POP(expr)",
             "STDDEV_POP(DISTINCT expr)"
@@ -657,7 +657,7 @@
         "status": "active",
         "summary": "Computes the sample standard deviation of the input values.",
         "description": "Computes the sample standard deviation of the input values.",
-        "documentation": "Sample standard deviation (N-1 denominator, Bessel's correction). Ignores nulls. NULL for a group with fewer than 2 non-null values (N-1 == 0 is undefined). DECIMAL inputs must be CAST to DOUBLE first.",
+        "documentation": "Sample standard deviation (N-1 denominator, Bessel's correction). Ignores nulls. NULL for a group with fewer than 2 non-null values (N-1 == 0 is undefined). DECIMAL inputs must be CAST to FLOAT64 first.",
         "sql_forms": [
             "STDDEV_SAMP(expr)",
             "STDDEV_SAMP(DISTINCT expr)"
@@ -748,7 +748,7 @@
         "status": "active",
         "summary": "Computes the population variance of the input values.",
         "description": "Computes the population variance of the input values.",
-        "documentation": "Population variance (N denominator) \u2014 STDDEV_POP without the final square root. Ignores nulls. DECIMAL inputs must be CAST to DOUBLE first.",
+        "documentation": "Population variance (N denominator) \u2014 STDDEV_POP without the final square root. Ignores nulls. DECIMAL inputs must be CAST to FLOAT64 first.",
         "sql_forms": [
             "VAR_POP(expr)",
             "VAR_POP(DISTINCT expr)"
@@ -788,7 +788,7 @@
         "status": "active",
         "summary": "Computes the sample variance of the input values.",
         "description": "Computes the sample variance of the input values.",
-        "documentation": "Sample variance (N-1 denominator, Bessel's correction) \u2014 STDDEV_SAMP without the final square root. Ignores nulls. NULL for a group with fewer than 2 non-null values. DECIMAL inputs must be CAST to DOUBLE first.",
+        "documentation": "Sample variance (N-1 denominator, Bessel's correction) \u2014 STDDEV_SAMP without the final square root. Ignores nulls. NULL for a group with fewer than 2 non-null values. DECIMAL inputs must be CAST to FLOAT64 first.",
         "sql_forms": [
             "VAR_SAMP(expr)",
             "VAR_SAMP(DISTINCT expr)"

@@ -120,7 +120,7 @@ _DOCUMENTATION = {
     "ARRAY_AGG": "Supports DISTINCT, ORDER BY, and LIMIT forms in the aggregate surface.",
     "CIDR_AGG": "Returns ARRAY<VARCHAR> of CIDR blocks, ascending and non-overlapping. The cover is MINIMAL and unique: adjacent addresses fold into the largest aligned block, so 10.0.0.0-10.0.0.7 becomes a single 10.0.0.0/29. The operand must be IPV4 (a plain integer column is rejected). Duplicate addresses are free - the set deduplicates on insert - and NULLs are not members, so a group with no addresses returns an empty array rather than NULL. Works with and without GROUP BY. Bounded by two independent budgets, one on the collected address set and one on the emitted text: see @@cidr_agg_state_budget_bytes and @@cidr_agg_emit_budget_bytes.",
     "AVG": "Ignores nulls and divides the running sum by the number of non-null values.",
-    "CORR": "Pearson correlation over (x, y) pairs where both values are non-null. Returns DOUBLE in [-1, 1]; NULL when undefined (no pairs, or zero variance in either input). DECIMAL inputs must be CAST to DOUBLE first.",
+    "CORR": "Pearson correlation over (x, y) pairs where both values are non-null. Returns DOUBLE in [-1, 1]; NULL when undefined (no pairs, or zero variance in either input). DECIMAL inputs must be CAST to FLOAT64 first.",
     "COUNT": "COUNT(*) counts rows, while COUNT(expr) counts non-null values.",
     "COUNT_DISTINCT": "Exact distinct count over the non-null input values.",
     "MAX": "Returns the greatest comparable non-null value encountered.",
@@ -128,11 +128,11 @@ _DOCUMENTATION = {
     "MIN": "Returns the smallest comparable non-null value encountered.",
     "PERCENTILE_CONT": "The SQL-standard ordered-set aggregate. The argument is the fraction, a numeric literal between 0 and 1; the values come from WITHIN GROUP (ORDER BY expr), ascending or DESC. Linear interpolation between the two nearest ranks (position fraction * (n - 1)), matching PostgreSQL and DuckDB. Result type is FLOAT; NULLs are ignored and a group with no non-null values is NULL. Exact: buffers every non-null value, bounded by the global memory budget shared with MEDIAN (see @@median_memory_budget_bytes). Several percentiles of the same column in one query share a single buffer. Decimal inputs must be CAST to FLOAT; PERCENTILE_DISC is not supported.",
     "SUM": "Nulls are ignored; non-null values are accumulated.",
-    "STDDEV": "Population standard deviation (N denominator, not N-1/sample). Ignores nulls. DECIMAL inputs must be CAST to DOUBLE first.",
-    "STDDEV_POP": "Population standard deviation (N denominator). Identical to STDDEV — an alternate SQL spelling of the same function. Ignores nulls. DECIMAL inputs must be CAST to DOUBLE first.",
-    "STDDEV_SAMP": "Sample standard deviation (N-1 denominator, Bessel's correction). Ignores nulls. NULL for a group with fewer than 2 non-null values (N-1 == 0 is undefined). DECIMAL inputs must be CAST to DOUBLE first.",
-    "VAR_POP": "Population variance (N denominator) — STDDEV_POP without the final square root. Ignores nulls. DECIMAL inputs must be CAST to DOUBLE first.",
-    "VAR_SAMP": "Sample variance (N-1 denominator, Bessel's correction) — STDDEV_SAMP without the final square root. Ignores nulls. NULL for a group with fewer than 2 non-null values. DECIMAL inputs must be CAST to DOUBLE first.",
+    "STDDEV": "Population standard deviation (N denominator, not N-1/sample). Ignores nulls. DECIMAL inputs must be CAST to FLOAT64 first.",
+    "STDDEV_POP": "Population standard deviation (N denominator). Identical to STDDEV — an alternate SQL spelling of the same function. Ignores nulls. DECIMAL inputs must be CAST to FLOAT64 first.",
+    "STDDEV_SAMP": "Sample standard deviation (N-1 denominator, Bessel's correction). Ignores nulls. NULL for a group with fewer than 2 non-null values (N-1 == 0 is undefined). DECIMAL inputs must be CAST to FLOAT64 first.",
+    "VAR_POP": "Population variance (N denominator) — STDDEV_POP without the final square root. Ignores nulls. DECIMAL inputs must be CAST to FLOAT64 first.",
+    "VAR_SAMP": "Sample variance (N-1 denominator, Bessel's correction) — STDDEV_SAMP without the final square root. Ignores nulls. NULL for a group with fewer than 2 non-null values. DECIMAL inputs must be CAST to FLOAT64 first.",
 }
 
 _SQL_FORMS = {

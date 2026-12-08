@@ -369,7 +369,7 @@ def _and_conjuncts(node):
 # compute the wrong numbers' statistics. One constant so the three cannot drift.
 _NUMERIC_ONLY = (
     "Only numeric columns are accepted here - cast a DECIMAL column to "
-    "`DOUBLE` first, for example `column::DOUBLE`"
+    "`FLOAT64` first, for example `column::FLOAT64`"
 )
 
 
@@ -2413,13 +2413,13 @@ class _Compiler:
                     DrakenType.DECIMAL, DrakenType.DECIMAL128):
                 # The sink never descales DECIMAL's unscaled integer for the
                 # STDDEV family — reading it as a raw double would compute the
-                # wrong numbers' variance. CAST to DOUBLE first (same posture as
+                # wrong numbers' variance. CAST to FLOAT64 first (same posture as
                 # the sink's own fail-loud guard — this is just the friendlier
                 # plan-time version).
                 _unsupported(
                     f"{md_syntax(func)} over a column of type {md_code(_type_name(psc, pt))}",
-                    f"Cast the column to {md_code('DOUBLE')} first, for example "
-                    f"{md_code(f'{func}(column::DOUBLE)')}",
+                    f"Cast the column to {md_code('FLOAT64')} first, for example "
+                    f"{md_code(f'{func}(column::FLOAT64)')}",
                 )
             if func in self._QUANTILE_FUNCS:
                 if pt not in self._MEDIAN_OPERAND_TYPES:

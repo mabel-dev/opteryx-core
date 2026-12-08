@@ -50,7 +50,7 @@ def get_builtin_logical_functions() -> List[FunctionDefinition]:
             documentation=(
                 "A branch value. All branches must share one blendable family — all "
                 "BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not "
-                "blendable; CAST it to DOUBLE first."
+                "blendable; CAST it to FLOAT64 first."
             ),
         )
 

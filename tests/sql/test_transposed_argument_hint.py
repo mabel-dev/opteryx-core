@@ -92,7 +92,7 @@ def test_single_bad_argument_still_gets_its_cast_suggestion():
 
     assert "wrong order" not in message, message
     assert "arg1 ('name')" in message, message
-    assert "`name::DOUBLE`" in message, message
+    assert "`name::FLOAT64`" in message, message
 
 
 def test_single_bad_argument_in_a_later_position_still_gets_its_cast():

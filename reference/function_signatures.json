@@ -511,7 +511,7 @@
                     {
                         "label": "arg0",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -2945,7 +2945,7 @@
                     {
                         "label": "value",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -2962,7 +2962,7 @@
                     {
                         "label": "result",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -3036,7 +3036,7 @@
                     {
                         "label": "value",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -3053,7 +3053,7 @@
                     {
                         "label": "default",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -3151,7 +3151,7 @@
                     {
                         "label": "true_value",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -3168,7 +3168,7 @@
                     {
                         "label": "false_value",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -4465,7 +4465,7 @@
                     {
                         "label": "value",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
@@ -4482,7 +4482,7 @@
                     {
                         "label": "compare",
                         "type": "any",
-                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to DOUBLE first.",
+                        "documentation": "A branch value. All branches must share one blendable family \u2014 all BOOLEAN, all string, or a numeric/temporal scalar mix. DECIMAL is not blendable; CAST it to FLOAT64 first.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,
