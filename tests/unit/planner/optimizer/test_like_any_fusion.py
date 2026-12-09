@@ -211,6 +211,42 @@ def test_positive_and_negative_terms_are_not_conflated():
     ) == {"Venus", "Uranus"}
 
 
+# --- LIKE ANY / NOT LIKE ALL into a file scan ------------------------------
+
+
+@pytest.mark.parametrize(
+    "predicate, scan_op, names",
+    [
+        # anchored: draken_like_any inside the scan
+        ("name LIKE ANY ('M%', '%n')", "AnyOpLike", {"Mercury", "Mars", "Saturn"}),
+        ("name NOT LIKE ALL ('M%', '%n')", "AllOpNotLike",
+         {"Venus", "Earth", "Jupiter", "Uranus", "Neptune", "Pluto"}),
+        # unanchored: pushed as LIKE ANY, then compiled to tyran inside the scan
+        ("name LIKE ANY ('%a%e%', 'J_p%')", "RLike", {"Jupiter"}),
+    ],
+)
+def test_like_any_is_pushed_into_a_file_scan(monkeypatch, predicate, scan_op, names):
+    """The pattern list is an ARRAY literal, an operator detail like an IN list, so
+    pushdown must not judge the scan by it; LikeToTyranStrategy, after pushdown,
+    swaps an unanchored set for tyran inside the scan rather than above it."""
+    from opteryx.planner import optimizer
+
+    plans = []
+    original = optimizer.do_optimizer
+
+    def capture(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(optimizer, "do_optimizer", capture)
+    sql = f"SELECT name FROM testdata.planets WHERE {predicate}"
+    assert _names(sql) == names
+    steps = {type(node).__name__: node for _, node in plans[-1].nodes(True)}
+    assert "FilterStep" not in steps, predicate
+    assert [p.value for p in steps["ScanStep"].predicates] == [scan_op]
+
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 

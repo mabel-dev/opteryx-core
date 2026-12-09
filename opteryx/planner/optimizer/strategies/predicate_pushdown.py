@@ -608,6 +608,43 @@ _LEFT_RIGHT_NODE_TYPES = frozenset(
     }
 )
 
+
+def scan_path_ids(node):
+    """The `->>` VARIANT paths this scan itself reads (ParquetVariantExtractionStrategy)."""
+    return (
+        set(node.parquet_physical_by_identity or {})
+        if node.node_type in steps_with("parquet_physical_by_identity")
+        and not config.features.disable_variant_path_pushdown
+        else set()
+    )
+
+
+def connector_accepts(node, predicate, path_ids) -> bool:
+    """Whether scan `node`'s connector takes Filter step `predicate` into the scan: the
+    pushdown gate, also asked by LikeToTyranStrategy of a pushed predicate's compiled form."""
+    types = set()
+    if predicate.condition.node_type == NodeType.UNARY_OPERATOR:
+        if predicate.condition.centre and predicate.condition.centre.schema_column:
+            types.add(_scan_category(predicate.condition.centre.schema_column, path_ids))
+    elif predicate.condition.node_type in _LEFT_RIGHT_NODE_TYPES:
+        if predicate.condition.left and predicate.condition.left.schema_column:
+            types.add(_scan_category(predicate.condition.left.schema_column, path_ids))
+        # For InList/NotInList (and LIKE ANY / NOT LIKE ALL's pattern list) the right
+        # side is always an ARRAY literal; its type is an implementation detail of the
+        # operator, not a column type the connector needs to handle. Including it causes can_push to spuriously
+        # return False (ARRAY not in PUSHABLE_TYPES), leaving the column out of
+        # pass-1 and breaking two-pass late-materialization for downstream filters.
+        if predicate.condition.right and predicate.condition.right.schema_column:
+            if predicate.condition.value not in ("InList", "NotInList", "AnyOpLike", "AllOpNotLike"):
+                types.add(_scan_category(predicate.condition.right.schema_column, path_ids))
+    # Only a scan reading `->>` paths passes text_paths; no other connector sees it.
+    return node.connector.supports_predicate_pushdown and (
+        node.connector.can_push(predicate, types, text_paths=path_ids)
+        if path_ids
+        else node.connector.can_push(predicate, types)
+    )
+
+
 # The expression types with a `centre` operand.
 _CENTRE_NODE_TYPES = frozenset(
     {NodeType.UNARY_OPERATOR, NodeType.NOT, NodeType.NESTED, NodeType.BETWEEN}
@@ -1987,13 +2024,7 @@ class PredicatePushdownStrategy(OptimizationStrategy):
         # "does this scan actually emit every column this predicate needs".
         _emit_memo = {}
         emitted_ids = _emitted_identities(context.optimized_plan, context.node_id, _emit_memo)
-        # The `->>` VARIANT paths this scan itself reads (ParquetVariantExtractionStrategy).
-        path_ids = (
-            set(node.parquet_physical_by_identity or {})
-            if node.node_type in steps_with("parquet_physical_by_identity")
-            and not config.features.disable_variant_path_pushdown
-            else set()
-        )
+        path_ids = scan_path_ids(node)
 
         for predicate in context.collected_predicates:
             predicate_ids = _predicate_column_ids(predicate)
@@ -2019,27 +2050,7 @@ class PredicatePushdownStrategy(OptimizationStrategy):
             if normalized is not None:
                 predicate.condition = normalized
 
-            types = set()
-            if predicate.condition.node_type == NodeType.UNARY_OPERATOR:
-                if predicate.condition.centre and predicate.condition.centre.schema_column:
-                    types.add(_scan_category(predicate.condition.centre.schema_column, path_ids))
-            elif predicate.condition.node_type in _LEFT_RIGHT_NODE_TYPES:
-                if predicate.condition.left and predicate.condition.left.schema_column:
-                    types.add(_scan_category(predicate.condition.left.schema_column, path_ids))
-                # For InList/NotInList the right side is always an ARRAY literal; its type
-                # is an implementation detail of the IN operator, not a column type the
-                # connector needs to handle. Including it causes can_push to spuriously
-                # return False (ARRAY not in PUSHABLE_TYPES), leaving the column out of
-                # pass-1 and breaking two-pass late-materialization for downstream filters.
-                if predicate.condition.right and predicate.condition.right.schema_column:
-                    if predicate.condition.value not in ("InList", "NotInList"):
-                        types.add(_scan_category(predicate.condition.right.schema_column, path_ids))
-            # Only a scan reading `->>` paths passes text_paths; no other connector sees it.
-            pushable = node.connector.supports_predicate_pushdown and (
-                node.connector.can_push(predicate, types, text_paths=path_ids)
-                if path_ids
-                else node.connector.can_push(predicate, types)
-            )
+            pushable = connector_accepts(node, predicate, path_ids)
             if pushable:
                 if predicate.condition.node_type == NodeType.UNARY_OPERATOR:
                     metadata_to_push.append((predicate, predicate.condition))

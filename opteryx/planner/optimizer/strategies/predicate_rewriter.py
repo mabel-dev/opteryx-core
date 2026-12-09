@@ -462,12 +462,13 @@ def _anchored_affix(pattern):
     return b"%" not in body
 
 
-def rewrite_like_to_tyran(predicate, telemetry, *, plan_context):
+def rewrite_like_to_tyran(predicate, *, plan_context):
     """A case-sensitive LIKE with a constant pattern over VARCHAR or VARBINARY
     (byte semantics: `_` is one byte; NVARCHAR's `_` is a character), as an RLIKE on
     a compiled tyran program; LIKE ANY and NOT LIKE ALL as one alternation. None
-    when `predicate` is not one of those. Runs after the LIKE rewrites above, so
-    the exact/prefix/suffix/contains shapes keep their own kernels."""
+    when `predicate` is not one of those. Applied by LikeToTyranStrategy, after
+    pushdown and after the LIKE rewrites above, so the exact/prefix/suffix/contains
+    shapes keep their own kernels and a connector is offered the LIKE itself."""
     op = _TYRAN_LIKE_OPS.get(predicate.value)
     if op is None or predicate.right.node_type != NodeType.LITERAL:
         return None
@@ -501,7 +502,6 @@ def rewrite_like_to_tyran(predicate, telemetry, *, plan_context):
         plan_context=plan_context,
     )
     program.rlike_compiled = True
-    telemetry.optimization_predicate_rewriter_like_to_tyran += 1
     return predicate.with_fields(value=op, right=program)
 
 
@@ -2075,10 +2075,6 @@ def _rewrite_predicate(predicate, telemetry: QueryTelemetry, *, plan_context):
         # Transformed to a FUNCTION or NOT node: nothing below applies to it.
         if predicate.node_type in {NodeType.FUNCTION, NodeType.NOT}:
             return predicate
-
-    rewritten = rewrite_like_to_tyran(predicate, telemetry, plan_context=plan_context)
-    if rewritten is not None:
-        return rewritten
 
     if predicate.value == "AnyOpEq":
         if predicate.right.node_type == NodeType.LITERAL:

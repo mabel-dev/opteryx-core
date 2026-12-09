@@ -29,6 +29,7 @@ from .limit_pushdown import LimitPushdownStrategy
 from .manifest_pruning import ManifestPruningStrategy
 from .operator_fusion import OperatorFusionStrategy
 from .predicate_compaction import PredicateCompactionStrategy
+from .like_to_tyran import LikeToTyranStrategy
 from .predicate_ordering import PredicateOrderingStrategy
 from .predicate_pushdown import PredicatePushdownStrategy
 from .function_rewriter import FunctionRewriteStrategy
@@ -81,6 +82,7 @@ __all__ = [
     "ManifestPruningStrategy",
     "OperatorFusionStrategy",
     "PredicateCompactionStrategy",
+    "LikeToTyranStrategy",
     "PredicateOrderingStrategy",
     "PredicatePushdownStrategy",
     "FunctionRewriteStrategy",

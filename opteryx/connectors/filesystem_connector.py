@@ -167,6 +167,10 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         "NotInList": True,
         "RLike": True,
         "NotRLike": True,
+        # LIKE ANY / NOT LIKE ALL lower to draken_like_any (or, unanchored, to a
+        # tyran RLIKE after pushdown) - the same c-native VM a Filter runs.
+        "AnyOpLike": True,
+        "AllOpNotLike": True,
         "Between": True,
         "IsNull": True,
         "IsNotNull": True,

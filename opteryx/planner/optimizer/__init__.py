@@ -73,6 +73,7 @@ from opteryx.planner.optimizer.strategies import (
     ManifestPruningStrategy,
     OperatorFusionStrategy,
     PredicateCompactionStrategy,
+    LikeToTyranStrategy,
     PredicateOrderingStrategy,
     PredicatePushdownStrategy,
     PredicateRewriteStrategy,
@@ -141,6 +142,7 @@ _STRATEGY_DISABLE_FLAGS = {
     "ManifestPruningStrategy": lambda: config.features.disable_manifest_pruning,
     "OperatorFusionStrategy": lambda: config.features.disable_operator_fusion,
     "PredicateCompactionStrategy": lambda: config.features.disable_predicate_compaction,
+    "LikeToTyranStrategy": lambda: config.features.disable_predicate_rewrite,
     "PredicateOrderingStrategy": lambda: config.features.disable_predicate_ordering,
     "PredicatePushdownStrategy": lambda: config.features.disable_predicate_pushdown,
     "PredicateRewriteStrategy": lambda: config.features.disable_predicate_rewrite,
@@ -355,6 +357,9 @@ class OptimizerVisitor:
             LimitPushdownStrategy(telemetry),
             LimitFilesPruningStrategy(telemetry),  # Prune files for LIMIT queries (after pushdown)
             #            EmptyTableStrategy(telemetry),
+            # LIKE compiled to tyran once every pushdown has offered the LIKE itself to
+            # its connector (a SQL connector renders it); before ordering, which costs it.
+            LikeToTyranStrategy(telemetry),
             PredicateOrderingStrategy(telemetry),
             # Strips no-op Subquery boundary nodes (among other redundant nodes) —
             # a `FROM (SELECT ...)` leaves a Subquery node between the two Project

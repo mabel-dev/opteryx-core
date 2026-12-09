@@ -1053,9 +1053,11 @@ def test_the_optimizer_still_lowers_like_into_the_shapes_the_renderer_spells(mon
     assert _pushed("name NOT LIKE 'Ea%'") == [('(NOT ("name" LIKE $1))', ["Ea%"])]
     assert _pushed("name NOT LIKE '%th'") == [('(NOT ("name" LIKE $1))', ["%th"])]
     assert _pushed("name NOT LIKE '%art%'") == [('(NOT ("name" LIKE $1))', ["%art%"])]
-    # A pattern with no single anchor is not lowered at all and pushes as the
-    # LIKE it still is.
-    assert _pushed("name LIKE 'E%r%h'") == [('("name" LIKE $1)', ["E%r%h"])]
+    # A pattern with no single anchor pushes as the LIKE it still is. After
+    # pushdown, LikeToTyranStrategy offers the scan its tyran-compiled RLIKE,
+    # which PostgreSQL declines (the None), so its scan keeps the LIKE.
+    assert _pushed("name LIKE 'E%r%h'") == [('("name" LIKE $1)', ["E%r%h"]), None]
+    assert _pushed("name NOT LIKE 'E%r%h'") == [('("name" NOT LIKE $1)', ["E%r%h"]), None]
     # ILIKE lowers to the case-insensitive twins, which are declined.
     assert _pushed("name ILIKE 'ea%'") == [None]
     assert _pushed("name IN ('Earth','Mars')") == [('("name" IN ($1, $2))', ["Earth", "Mars"])]
