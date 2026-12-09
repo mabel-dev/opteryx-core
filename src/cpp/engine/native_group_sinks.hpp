@@ -3158,7 +3158,10 @@ struct UngroupedAggSink : Sink {
             }
         }
         // One row group per (spec, partition): its distinct hashes as INT64. Each set
-        // is freed once copied; a unit is cut every kGBSpillUnitMaxBytes of hashes.
+        // is freed once copied; a unit is cut every kUCDSpillUnitBytes of hashes. Small:
+        // every worker spills at once, each holding its pile and the unit's encode
+        // buffer — 128 MiB units held +2.4 GiB RSS at 4 workers (2026-12-09).
+        constexpr size_t kUCDSpillUnitBytes = size_t(8) << 20;
         std::vector<MorselPtr> pile;
         std::vector<std::pair<uint32_t, uint8_t>> tags;
         size_t pile_bytes = 0;
@@ -3200,7 +3203,7 @@ struct UngroupedAggSink : Sink {
                 pile.push_back(std::move(m));
                 tags.emplace_back(static_cast<uint32_t>(s), static_cast<uint8_t>(p));
                 pile_bytes += n * 8u;
-                if (pile_bytes >= kGBSpillUnitMaxBytes && !write_unit()) return;
+                if (pile_bytes >= kUCDSpillUnitBytes && !write_unit()) return;
             }
         }
         if (!write_unit()) return;
