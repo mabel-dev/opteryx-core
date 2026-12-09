@@ -3290,6 +3290,68 @@ cpdef list fetch_footer_key_values_many(
     return out
 
 
+cpdef list row_group_sort_claims(
+    object filesystem,
+    list paths,
+    str column,
+    dict file_sizes = None,
+    ParquetFooterBytesCache footer_bytes_cache = None,
+):
+    """What each file's footer claims about its order on top-level `column`, for the
+    sort-aware OPTIMIZE's merge-or-sort choice (docs/COMPACTION_SORTED_MERGE_DESIGN.md).
+
+    A list parallel to `paths` of (claim, max_row_group_bytes): `claim` is
+    (descending, nulls_first) when EVERY row group claims sorting on `column` the same
+    way, else None. A claim is read only from rugo-written files (ColumnStats.is_sorted's
+    own gate), and it is a claim: the merge verifies it. `max_row_group_bytes` is the
+    largest row group's uncompressed size, what one resident row group of the file
+    costs. Same signed, batched, cached acquisition as `fetch_column_stats_many`."""
+    cdef list out = []
+    cdef dict orig_to_cpp
+    cdef ParquetFooterMap footer_map
+    cdef ParquetFooterRef footer
+    cdef str path
+    cdef bytes name = column.encode("utf-8")
+    cdef size_t g, c
+    cdef const RowGroupStats* rg
+    cdef const ColumnStats* cs
+    cdef object claim
+    cdef object rg_claim
+    cdef long long biggest
+
+    if not paths:
+        return out
+
+    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    versions = _object_versions(filesystem, paths)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
+    _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
+                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
+
+    for path in paths:
+        footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
+                                       epoch, _native_auth_header(filesystem), versions)
+        claim = None
+        biggest = 0
+        for g in range(deref(footer).row_groups.size()):
+            rg = &deref(footer).row_groups[g]
+            if deref(rg).total_byte_size > biggest:
+                biggest = deref(rg).total_byte_size
+            rg_claim = None
+            for c in range(deref(rg).columns.size()):
+                cs = &deref(rg).columns[c]
+                if deref(cs).name == name and deref(cs).is_sorted:
+                    rg_claim = (bool(deref(cs).sort_descending), bool(deref(cs).sort_nulls_first))
+                    break
+            if rg_claim is None or (g > 0 and rg_claim != claim):
+                claim = None
+                break
+            claim = rg_claim
+        out.append((claim, biggest))
+
+    return out
+
+
 cdef extern from "metadata.hpp":
     bint StatsLogicalIsUnsigned(const string&)
 

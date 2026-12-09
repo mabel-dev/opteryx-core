@@ -1620,12 +1620,6 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     void submit_block(const NativeParquetScanGlobal& g, int first, int last, ErrCtx& err) {
         const size_t idx0 = static_cast<size_t>(g.item_index(first));
         const std::string& path = (*work_items)[idx0].first;
-        auto fit = footer_map->find(path);
-        if (fit == footer_map->end()) {
-            err.code = 1;
-            err.msg = "NativeParquetScanSource: work item path missing from footer_map";
-            return;
-        }
         std::vector<int> rg_idxs;
         rg_idxs.reserve(static_cast<size_t>(last - first));
         for (int u = first; u < last; ++u) {
@@ -1637,6 +1631,20 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
             rg_idxs.push_back((*work_items)[idx].second);
         }
         if (rg_idxs.empty()) return;   // every member skipped when walked
+        submit_row_groups(path, rg_idxs, err);
+    }
+
+    // Submit row groups `rg_idxs` of `path` as ONE pipeline submission, one result
+    // each. The scan's own walk reaches it through submit_block; the sorted-merge
+    // Source (native_sorted_merge_source.hpp) calls it per file, in row-group order.
+    void submit_row_groups(const std::string& path, const std::vector<int>& rg_idxs,
+                           ErrCtx& err) {
+        auto fit = footer_map->find(path);
+        if (fit == footer_map->end()) {
+            err.code = 1;
+            err.msg = "NativeParquetScanSource: work item path missing from footer_map";
+            return;
+        }
         // Row admission: one mask per member, parallel to rg_idxs (empty = every row).
         std::vector<std::vector<uint8_t>> masks;
         if (admission_ != nullptr) {
@@ -1948,271 +1956,286 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 err.msg = "NativeParquetScanSource: pipeline drained with result(s) missing";
                 return SourceResult::FINISHED;
             }
-            if (!result.success) {
-                err.code = result.read_failed ? kErrCodeReadError : 1;
-                if (result.error.empty()) {
-                    err.msg = "NativeParquetScanSource: parquet pipeline decode error";
-                } else {
-                    // Surface the pipeline's specific reason (e.g. a decompression
-                    // error) verbatim. ErrCtx::msg is a bare const char* that must
-                    // outlive this call and `result` is local, so stash it in a
-                    // thread_local (not a member: pull() runs on every dop worker
-                    // concurrently — a member would race).
-                    static thread_local std::string decode_err_buf;
-                    decode_err_buf = "NativeParquetScanSource: " + result.error;
-                    err.msg = decode_err_buf.c_str();
-                }
-                return SourceResult::FINISHED;
-            }
-            if (result.empty_filtered) continue;  // Phase 2 dict-skip; no rows — pull again
-
-            const size_t ncols = column_names->size();
-            // Schema evolution: the columns this file lacks were never read. Re-slot
-            // the result to the projection — an empty placeholder where each one goes —
-            // so `i` addresses the same column in the result and in every per-column
-            // flag array; the placeholders are filled with NULL below, never built.
-            const std::vector<uint8_t>* absent = absent_for(result.path);
-            size_t n_present = ncols;
-            if (absent != nullptr)
-                n_present -= static_cast<size_t>(std::count(absent->begin(), absent->end(), uint8_t{1}));
-            if (result.columns.size() != n_present) {
-                err.code = 1;
-                err.msg = "NativeParquetScanSource: decoded column count does not "
-                          "match the columns the file holds";
-                return SourceResult::FINISHED;
-            }
-            if (absent != nullptr) {
-                std::vector<rugo::ColumnOut> slotted(ncols);
-                size_t r = 0;
-                for (size_t i = 0; i < ncols; ++i)
-                    if ((*absent)[i] == 0) slotted[i] = result.columns[r++];
-                result.columns = std::move(slotted);
-            }
-            auto is_absent = [&](size_t i) { return absent != nullptr && (*absent)[i] != 0; };
-            // The rows a result kept, for row identity: the pipeline's record, or — for
-            // a file holding no projected column, which the pipeline never read — the
-            // row admission's mask (nullptr = every row of the row group).
-            const uint8_t* kept_ptr = result.kept_rows.empty() ? nullptr : result.kept_rows.data();
-            size_t kept_len = result.kept_rows.size();
-            // Rows in a result with no column read: the row group's, less what the row
-            // admission (merge-on-read deletes) excludes.
-            int64_t unread_rows = -1;
-            if (n_present == 0) {
-                auto fit = footer_map->find(result.path);
-                if (fit == footer_map->end() || result.rg_idx < 0 ||
-                    static_cast<size_t>(result.rg_idx) >= fit->second->row_groups.size()) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: an unread row group is missing from its footer";
-                    return SourceResult::FINISHED;
-                }
-                unread_rows = fit->second->row_groups[static_cast<size_t>(result.rg_idx)].num_rows;
-                const std::vector<uint8_t>* am =
-                    admission_ != nullptr ? admission_->mask(result.path, result.rg_idx) : nullptr;
-                if (am != nullptr) {
-                    unread_rows = static_cast<int64_t>(std::count(am->begin(), am->end(), uint8_t{1}));
-                    kept_ptr = am->data();
-                    kept_len = am->size();
-                }
-                if (unread_rows > static_cast<int64_t>(UINT32_MAX)) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: row group exceeds the 2^32-1 row morsel limit";
-                    return SourceResult::FINISHED;
-                }
-                if (unread_rows == 0) continue;
-            }
-
-            auto m = std::make_shared<CxxMorsel>();
-            m->names = *column_names;
-            m->columns.reserve(ncols);
-            auto build_err = [&]() {
-                if (err.code == 0) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: unsupported column encoding "
-                              "(not a fixed-width numeric direct/dict column, and not "
-                              "a decimal column recognized via decimal_columns)";
-                }
-            };
-            if (result.settled) {
-                // Range settlement (ParquetIOPipeline::set_range_settle): the worker
-                // applied the whole predicate; every non-predicate column holds the
-                // survivors and the predicate columns were never emitted. Those are
-                // filter-only by the planner's proof (compiler._arm_scan_prefilter),
-                // so the Select after this Source drops them: they ride as all-NULL
-                // constant placeholders only to keep the read-set layout.
-                if (!prefilter_ || prefilter_is_pred_.size() != ncols ||
-                    result.settled_rows <= 0 ||
-                    result.settled_rows > static_cast<int64_t>(UINT32_MAX)) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: a settled result without an armed "
-                              "prefilter, or with an impossible row count";
-                    return SourceResult::FINISHED;
-                }
-                const uint32_t n = static_cast<uint32_t>(result.settled_rows);
-                for (size_t i = 0; i < ncols; ++i) {
-                    if (prefilter_is_pred_[i]) {
-                        m->columns.push_back(null_constant_column(settled_placeholder(), n));
-                        continue;
-                    }
-                    if (is_absent(i)) {
-                        CxxColumn fill = absent_fill(i, n, err);
-                        if (err.code != 0) return SourceResult::FINISHED;
-                        m->columns.push_back(std::move(fill));
-                        continue;
-                    }
-                    CxxColumn col;
-                    if (!build_column(result, i, col, err)) { build_err(); return SourceResult::FINISHED; }
-                    if (col.view.length != n) {
-                        err.code = 1;
-                        err.msg = "NativeParquetScanSource: a settled column's length does not "
-                                  "match the settled row count";
-                        return SourceResult::FINISHED;
-                    }
-                    m->columns.push_back(std::move(col));
-                }
-                if (!identity_kinds_.empty() &&
-                    !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
-                    return SourceResult::FINISHED;
-            } else if (prefilter_ && !result.survivor_mask.empty()) {
-                // The worker ran the predicate: the predicate columns are full
-                // length, every other column already holds the survivors only.
-                if (prefilter_is_pred_.size() != ncols) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: prefilter column flags do not "
-                              "match the read set";
-                    return SourceResult::FINISHED;
-                }
-                auto pm = std::make_shared<CxxMorsel>();
-                std::vector<int> p_pos(ncols, -1);
-                for (size_t i = 0; i < ncols; ++i) {
-                    if (!prefilter_is_pred_[i]) continue;
-                    if (is_absent(i)) {
-                        // The worker evaluates only over columns it decoded, so a
-                        // survivor mask over a column the file lacks cannot exist.
-                        err.code = 1;
-                        err.msg = "NativeParquetScanSource: a survivor mask over a "
-                                  "predicate column the file does not hold";
-                        return SourceResult::FINISHED;
-                    }
-                    CxxColumn col;
-                    if (!build_column(result, i, col, err)) { build_err(); return SourceResult::FINISHED; }
-                    p_pos[i] = static_cast<int>(pm->columns.size());
-                    pm->columns.push_back(std::move(col));
-                }
-                if (pm->columns.empty()) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: prefilter has no predicate column "
-                              "in the read set";
-                    return SourceResult::FINISHED;
-                }
-                const uint32_t np = pm->columns[0].view.length;
-                DrakenVector mv = draken_vector_from_dense(result.survivor_mask.data(), np,
-                                                           DRAKEN_BOOL, nullptr);
-                CxxMorsel* masked = cxx_mask_c(pm.get(), &mv);
-                if (masked == nullptr) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: prefilter gather failed";
-                    return SourceResult::FINISHED;
-                }
-                std::unique_ptr<CxxMorsel, void (*)(CxxMorsel*)> masked_owner(masked,
-                                                                             cxx_morsel_delete);
-                const uint32_t n_survivors = static_cast<uint32_t>(masked->num_rows());
-                for (size_t i = 0; i < ncols; ++i) {
-                    if (p_pos[i] >= 0) {
-                        m->columns.push_back(masked->columns[static_cast<size_t>(p_pos[i])]);
-                        continue;
-                    }
-                    if (is_absent(i)) {
-                        CxxColumn fill = absent_fill(i, n_survivors, err);
-                        if (err.code != 0) return SourceResult::FINISHED;
-                        m->columns.push_back(std::move(fill));
-                        continue;
-                    }
-                    CxxColumn col;
-                    if (!build_column(result, i, col, err)) { build_err(); return SourceResult::FINISHED; }
-                    m->columns.push_back(std::move(col));
-                }
-                if (!identity_kinds_.empty() &&
-                    !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
-                    return SourceResult::FINISHED;
-                if (!apply_key_mask(result, m, err)) return SourceResult::FINISHED;
-                if (m->num_rows() == 0) continue;
-            } else {
-                m->columns.resize(ncols);
-                // The fill's length: any column that was read, else the unread count.
-                int64_t nrows = unread_rows;
-                for (size_t i = 0; i < ncols; ++i) {
-                    if (is_absent(i)) continue;
-                    if (!build_column(result, i, m->columns[i], err)) { build_err(); return SourceResult::FINISHED; }
-                    nrows = m->columns[i].view.length;
-                }
-                for (size_t i = 0; i < ncols; ++i) {
-                    if (!is_absent(i)) continue;
-                    m->columns[i] = absent_fill(i, static_cast<uint32_t>(nrows), err);
-                    if (err.code != 0) return SourceResult::FINISHED;
-                }
-                // Before the Source's own prefilter, which filters them with the rest.
-                if (!identity_kinds_.empty() &&
-                    !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
-                    return SourceResult::FINISHED;
-                // The key mask is over the rows as assembled here, BEFORE the serial
-                // prefilter below narrows them.
-                if (!apply_key_mask(result, m, err)) return SourceResult::FINISHED;
-                if (m->num_rows() == 0) continue;
-                if (prefilter_) {
-                    // The worker declined: run the program over the whole row group.
-                    CxxMorsel* filtered = nullptr;
-                    int err_op = 0;
-                    const char* kernel_msg = nullptr;
-                    const int rc = prefilter_fn_(
-                        prefilter_prog_.instrs, prefilter_prog_.count, m.get(),
-                        prefilter_prog_.col_idx.data(), prefilter_prog_.lit_dv.data(),
-                        prefilter_prog_.const_col_idx.data(),
-                        prefilter_prog_.const_scalar_dv.data(),
-                        static_cast<int>(prefilter_prog_.const_col_idx.size()),
-                        &filtered, &err_op, &kernel_msg);
-                    if (rc != 0) {
-                        set_span_error(err, "NativeParquetScanSource: prefilter evaluation failed",
-                                       rc, err_op, kernel_msg);
-                        return SourceResult::FINISHED;
-                    }
-                    std::shared_ptr<CxxMorsel> fm(filtered);
-                    if (fm == nullptr || fm->num_rows() == 0) continue;
-                    m = std::move(fm);
-                }
-            }
-            // Every survivor dropped (a morsel with no rows is never emitted).
-            if (prefilter_ && m->num_rows() == 0) continue;
-            // R2: claim this morsel's share of the scan-pushed LIMIT. The claim and
-            // the truncation must be one atomic decision across workers, otherwise
-            // two workers each see "room for 5" and 10 rows escape.
-            if (row_limit >= 0) {
-                const int64_t nrows = static_cast<int64_t>(m->num_rows());
-                int64_t take;
-                {
-                    std::lock_guard<std::mutex> lock(g.mtx);
-                    const int64_t remaining = row_limit - g.rows_emitted;
-                    if (remaining <= 0) continue;  // another worker filled the quota
-                    take = (nrows < remaining) ? nrows : remaining;
-                    g.rows_emitted += take;
-                }
-                if (take < nrows) {
-                    // Keep the first `take` rows. cxx_slice_c resolves from
-                    // draken_native at load time, the same dynamic-lookup path
-                    // native_unnest.hpp's cxx_unnest_c uses.
-                    CxxMorsel* sliced = cxx_slice_c(m.get(), 0u, static_cast<uint32_t>(take));
-                    if (sliced == nullptr) {
-                        err.code = 1;
-                        err.msg = "NativeParquetScanSource: LIMIT slice failed";
-                        return SourceResult::FINISHED;
-                    }
-                    auto sm = std::make_shared<CxxMorsel>(std::move(*sliced));
-                    cxx_morsel_delete(sliced);
-                    m = std::move(sm);
-                }
-            }
-            out = std::move(m);
-            return SourceResult::HAVE_MORE;
+            const ResultBuild built = build_result(g, result, out, err);
+            if (built == ResultBuild::SKIP) continue;
+            return built == ResultBuild::EMITTED ? SourceResult::HAVE_MORE
+                                                 : SourceResult::FINISHED;
         }
+    }
+
+    // What one pipeline result became: a morsel in `out`, nothing to emit (every row
+    // filtered or admitted away — pull the next), or a failure recorded in `err`.
+    enum class ResultBuild { EMITTED, SKIP, FAILED };
+
+    // One pipeline result -> the morsel this Source emits for it: schema-evolution
+    // fill, row identity, key mask, prefilter, LIMIT share. get_morsel's per-result
+    // half; the sorted-merge Source builds each file's row groups through it too.
+    ResultBuild build_result(NativeParquetScanGlobal& g, rugo::MorselRef& result,
+                             MorselPtr& out, ErrCtx& err) {
+        if (!result.success) {
+            err.code = result.read_failed ? kErrCodeReadError : 1;
+            if (result.error.empty()) {
+                err.msg = "NativeParquetScanSource: parquet pipeline decode error";
+            } else {
+                // Surface the pipeline's specific reason (e.g. a decompression
+                // error) verbatim. ErrCtx::msg is a bare const char* that must
+                // outlive this call and `result` is local, so stash it in a
+                // thread_local (not a member: pull() runs on every dop worker
+                // concurrently — a member would race).
+                static thread_local std::string decode_err_buf;
+                decode_err_buf = "NativeParquetScanSource: " + result.error;
+                err.msg = decode_err_buf.c_str();
+            }
+            return ResultBuild::FAILED;
+        }
+        if (result.empty_filtered) return ResultBuild::SKIP;  // Phase 2 dict-skip; no rows — pull again
+
+        const size_t ncols = column_names->size();
+        // Schema evolution: the columns this file lacks were never read. Re-slot
+        // the result to the projection — an empty placeholder where each one goes —
+        // so `i` addresses the same column in the result and in every per-column
+        // flag array; the placeholders are filled with NULL below, never built.
+        const std::vector<uint8_t>* absent = absent_for(result.path);
+        size_t n_present = ncols;
+        if (absent != nullptr)
+            n_present -= static_cast<size_t>(std::count(absent->begin(), absent->end(), uint8_t{1}));
+        if (result.columns.size() != n_present) {
+            err.code = 1;
+            err.msg = "NativeParquetScanSource: decoded column count does not "
+                      "match the columns the file holds";
+            return ResultBuild::FAILED;
+        }
+        if (absent != nullptr) {
+            std::vector<rugo::ColumnOut> slotted(ncols);
+            size_t r = 0;
+            for (size_t i = 0; i < ncols; ++i)
+                if ((*absent)[i] == 0) slotted[i] = result.columns[r++];
+            result.columns = std::move(slotted);
+        }
+        auto is_absent = [&](size_t i) { return absent != nullptr && (*absent)[i] != 0; };
+        // The rows a result kept, for row identity: the pipeline's record, or — for
+        // a file holding no projected column, which the pipeline never read — the
+        // row admission's mask (nullptr = every row of the row group).
+        const uint8_t* kept_ptr = result.kept_rows.empty() ? nullptr : result.kept_rows.data();
+        size_t kept_len = result.kept_rows.size();
+        // Rows in a result with no column read: the row group's, less what the row
+        // admission (merge-on-read deletes) excludes.
+        int64_t unread_rows = -1;
+        if (n_present == 0) {
+            auto fit = footer_map->find(result.path);
+            if (fit == footer_map->end() || result.rg_idx < 0 ||
+                static_cast<size_t>(result.rg_idx) >= fit->second->row_groups.size()) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: an unread row group is missing from its footer";
+                return ResultBuild::FAILED;
+            }
+            unread_rows = fit->second->row_groups[static_cast<size_t>(result.rg_idx)].num_rows;
+            const std::vector<uint8_t>* am =
+                admission_ != nullptr ? admission_->mask(result.path, result.rg_idx) : nullptr;
+            if (am != nullptr) {
+                unread_rows = static_cast<int64_t>(std::count(am->begin(), am->end(), uint8_t{1}));
+                kept_ptr = am->data();
+                kept_len = am->size();
+            }
+            if (unread_rows > static_cast<int64_t>(UINT32_MAX)) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: row group exceeds the 2^32-1 row morsel limit";
+                return ResultBuild::FAILED;
+            }
+            if (unread_rows == 0) return ResultBuild::SKIP;
+        }
+
+        auto m = std::make_shared<CxxMorsel>();
+        m->names = *column_names;
+        m->columns.reserve(ncols);
+        auto build_err = [&]() {
+            if (err.code == 0) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: unsupported column encoding "
+                          "(not a fixed-width numeric direct/dict column, and not "
+                          "a decimal column recognized via decimal_columns)";
+            }
+        };
+        if (result.settled) {
+            // Range settlement (ParquetIOPipeline::set_range_settle): the worker
+            // applied the whole predicate; every non-predicate column holds the
+            // survivors and the predicate columns were never emitted. Those are
+            // filter-only by the planner's proof (compiler._arm_scan_prefilter),
+            // so the Select after this Source drops them: they ride as all-NULL
+            // constant placeholders only to keep the read-set layout.
+            if (!prefilter_ || prefilter_is_pred_.size() != ncols ||
+                result.settled_rows <= 0 ||
+                result.settled_rows > static_cast<int64_t>(UINT32_MAX)) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: a settled result without an armed "
+                          "prefilter, or with an impossible row count";
+                return ResultBuild::FAILED;
+            }
+            const uint32_t n = static_cast<uint32_t>(result.settled_rows);
+            for (size_t i = 0; i < ncols; ++i) {
+                if (prefilter_is_pred_[i]) {
+                    m->columns.push_back(null_constant_column(settled_placeholder(), n));
+                    continue;
+                }
+                if (is_absent(i)) {
+                    CxxColumn fill = absent_fill(i, n, err);
+                    if (err.code != 0) return ResultBuild::FAILED;
+                    m->columns.push_back(std::move(fill));
+                    continue;
+                }
+                CxxColumn col;
+                if (!build_column(result, i, col, err)) { build_err(); return ResultBuild::FAILED; }
+                if (col.view.length != n) {
+                    err.code = 1;
+                    err.msg = "NativeParquetScanSource: a settled column's length does not "
+                              "match the settled row count";
+                    return ResultBuild::FAILED;
+                }
+                m->columns.push_back(std::move(col));
+            }
+            if (!identity_kinds_.empty() &&
+                !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
+                return ResultBuild::FAILED;
+        } else if (prefilter_ && !result.survivor_mask.empty()) {
+            // The worker ran the predicate: the predicate columns are full
+            // length, every other column already holds the survivors only.
+            if (prefilter_is_pred_.size() != ncols) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: prefilter column flags do not "
+                          "match the read set";
+                return ResultBuild::FAILED;
+            }
+            auto pm = std::make_shared<CxxMorsel>();
+            std::vector<int> p_pos(ncols, -1);
+            for (size_t i = 0; i < ncols; ++i) {
+                if (!prefilter_is_pred_[i]) continue;
+                if (is_absent(i)) {
+                    // The worker evaluates only over columns it decoded, so a
+                    // survivor mask over a column the file lacks cannot exist.
+                    err.code = 1;
+                    err.msg = "NativeParquetScanSource: a survivor mask over a "
+                              "predicate column the file does not hold";
+                    return ResultBuild::FAILED;
+                }
+                CxxColumn col;
+                if (!build_column(result, i, col, err)) { build_err(); return ResultBuild::FAILED; }
+                p_pos[i] = static_cast<int>(pm->columns.size());
+                pm->columns.push_back(std::move(col));
+            }
+            if (pm->columns.empty()) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: prefilter has no predicate column "
+                          "in the read set";
+                return ResultBuild::FAILED;
+            }
+            const uint32_t np = pm->columns[0].view.length;
+            DrakenVector mv = draken_vector_from_dense(result.survivor_mask.data(), np,
+                                                       DRAKEN_BOOL, nullptr);
+            CxxMorsel* masked = cxx_mask_c(pm.get(), &mv);
+            if (masked == nullptr) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: prefilter gather failed";
+                return ResultBuild::FAILED;
+            }
+            std::unique_ptr<CxxMorsel, void (*)(CxxMorsel*)> masked_owner(masked,
+                                                                         cxx_morsel_delete);
+            const uint32_t n_survivors = static_cast<uint32_t>(masked->num_rows());
+            for (size_t i = 0; i < ncols; ++i) {
+                if (p_pos[i] >= 0) {
+                    m->columns.push_back(masked->columns[static_cast<size_t>(p_pos[i])]);
+                    continue;
+                }
+                if (is_absent(i)) {
+                    CxxColumn fill = absent_fill(i, n_survivors, err);
+                    if (err.code != 0) return ResultBuild::FAILED;
+                    m->columns.push_back(std::move(fill));
+                    continue;
+                }
+                CxxColumn col;
+                if (!build_column(result, i, col, err)) { build_err(); return ResultBuild::FAILED; }
+                m->columns.push_back(std::move(col));
+            }
+            if (!identity_kinds_.empty() &&
+                !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
+                return ResultBuild::FAILED;
+            if (!apply_key_mask(result, m, err)) return ResultBuild::FAILED;
+            if (m->num_rows() == 0) return ResultBuild::SKIP;
+        } else {
+            m->columns.resize(ncols);
+            // The fill's length: any column that was read, else the unread count.
+            int64_t nrows = unread_rows;
+            for (size_t i = 0; i < ncols; ++i) {
+                if (is_absent(i)) continue;
+                if (!build_column(result, i, m->columns[i], err)) { build_err(); return ResultBuild::FAILED; }
+                nrows = m->columns[i].view.length;
+            }
+            for (size_t i = 0; i < ncols; ++i) {
+                if (!is_absent(i)) continue;
+                m->columns[i] = absent_fill(i, static_cast<uint32_t>(nrows), err);
+                if (err.code != 0) return ResultBuild::FAILED;
+            }
+            // Before the Source's own prefilter, which filters them with the rest.
+            if (!identity_kinds_.empty() &&
+                !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
+                return ResultBuild::FAILED;
+            // The key mask is over the rows as assembled here, BEFORE the serial
+            // prefilter below narrows them.
+            if (!apply_key_mask(result, m, err)) return ResultBuild::FAILED;
+            if (m->num_rows() == 0) return ResultBuild::SKIP;
+            if (prefilter_) {
+                // The worker declined: run the program over the whole row group.
+                CxxMorsel* filtered = nullptr;
+                int err_op = 0;
+                const char* kernel_msg = nullptr;
+                const int rc = prefilter_fn_(
+                    prefilter_prog_.instrs, prefilter_prog_.count, m.get(),
+                    prefilter_prog_.col_idx.data(), prefilter_prog_.lit_dv.data(),
+                    prefilter_prog_.const_col_idx.data(),
+                    prefilter_prog_.const_scalar_dv.data(),
+                    static_cast<int>(prefilter_prog_.const_col_idx.size()),
+                    &filtered, &err_op, &kernel_msg);
+                if (rc != 0) {
+                    set_span_error(err, "NativeParquetScanSource: prefilter evaluation failed",
+                                   rc, err_op, kernel_msg);
+                    return ResultBuild::FAILED;
+                }
+                std::shared_ptr<CxxMorsel> fm(filtered);
+                if (fm == nullptr || fm->num_rows() == 0) return ResultBuild::SKIP;
+                m = std::move(fm);
+            }
+        }
+        // Every survivor dropped (a morsel with no rows is never emitted).
+        if (prefilter_ && m->num_rows() == 0) return ResultBuild::SKIP;
+        // R2: claim this morsel's share of the scan-pushed LIMIT. The claim and
+        // the truncation must be one atomic decision across workers, otherwise
+        // two workers each see "room for 5" and 10 rows escape.
+        if (row_limit >= 0) {
+            const int64_t nrows = static_cast<int64_t>(m->num_rows());
+            int64_t take;
+            {
+                std::lock_guard<std::mutex> lock(g.mtx);
+                const int64_t remaining = row_limit - g.rows_emitted;
+                if (remaining <= 0) return ResultBuild::SKIP;  // another worker filled the quota
+                take = (nrows < remaining) ? nrows : remaining;
+                g.rows_emitted += take;
+            }
+            if (take < nrows) {
+                // Keep the first `take` rows. cxx_slice_c resolves from
+                // draken_native at load time, the same dynamic-lookup path
+                // native_unnest.hpp's cxx_unnest_c uses.
+                CxxMorsel* sliced = cxx_slice_c(m.get(), 0u, static_cast<uint32_t>(take));
+                if (sliced == nullptr) {
+                    err.code = 1;
+                    err.msg = "NativeParquetScanSource: LIMIT slice failed";
+                    return ResultBuild::FAILED;
+                }
+                auto sm = std::make_shared<CxxMorsel>(std::move(*sliced));
+                cxx_morsel_delete(sliced);
+                m = std::move(sm);
+            }
+        }
+        out = std::move(m);
+        return ResultBuild::EMITTED;
     }
 };
 

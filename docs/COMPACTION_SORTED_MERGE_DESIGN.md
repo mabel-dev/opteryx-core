@@ -1,6 +1,9 @@
 # Compaction — Merge Pre-Sorted Inputs Instead of Sorting Them
 
-**Status: PROPOSED 2026-12-09. Nothing built. Decisions D-1 … D-6 (§9) are the architect's.**
+**Status: BUILT 2026-12-09 ("Build as proposed": D-1 … D-6 as in §9).** Measured on the
+two production `common_crawl_one_crawl` inputs (10,158,080 rows), 6.5 GiB / 2 workers:
+charged peak 3.97–4.18 GB → **0.91 GB**, RSS peak 5.6–5.7 → 2.5 GiB, 16 s → 7.5 s, no
+spill. 14.5 GiB / 4 workers: 0.92 GB, 7.8 s.
 
 A sort-aware `OPTIMIZE` pass whose input files are each already sorted on the
 clustering key does not need a sort. It needs a streaming k-way merge of the
@@ -242,5 +245,5 @@ instead, is D-5.
 | D-2 | A false `is_sorted` claim found mid-merge | Fail the statement loud; no fallback to the sort |
 | D-3 | Multi-column clustering keys | Out of scope: the writer claims only the primary column, so a multi-column pass takes the sort path |
 | D-4 | Run `merge_sorted_runs` on a Source thread, or restructure it into a stateful `next_chunk()` merger it is itself rebuilt on | Restructure: one merge, no extra thread |
-| D-5 | Read-ahead/eligibility budget for k inputs | Derived from the container, like `GROUPBY_SPILL_BYTES`; or selection caps k |
+| D-5 | Read-ahead/eligibility budget for k inputs | Derived from the container, like `GROUPBY_SPILL_BYTES`; or selection caps k. Built: `SORTED_MERGE_BYTES`, unset = container / 8; the resident estimate is the sum of each file's largest row group (footer `total_byte_size`) |
 | D-6 | Where eligibility is decided | `CompactionPlanningStrategy`, so EXPLAIN shows it |

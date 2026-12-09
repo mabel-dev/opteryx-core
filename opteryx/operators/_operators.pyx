@@ -842,6 +842,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void add_band_probe(size_t p, size_t ref, cppvector[size_t] key_idx,
                             cppvector[size_t] payload_idx, int lo_idx,
                             int hi_idx, bint lower_closed, bint upper_closed)
+        void set_sorted_merge_source(size_t p, cppvector[SortKeySpec] spec, int readahead) except +
         void set_sort_sink(size_t p, cppvector[SortKeySpec] spec, size_t buf,
                            bint emit_prune, cppvector[uint32_t] emit_cols)
         void set_topn_sink(size_t p, cppvector[SortKeySpec] spec, size_t n, size_t buf,
@@ -3790,6 +3791,14 @@ cdef class NativePlan:
         """Force pipeline ``p``'s degree (order-sensitive consumers of a sorted
         buffer run at 1). DOP is a number, never a code-path selector."""
         self._e.set_pipeline_dop(p, dop)
+
+    def set_sorted_merge_source(self, size_t p, list spec, int readahead):
+        """Replace pipeline ``p``'s native parquet scan (already wired) with a k-way merge
+        of its files, each read in row-group order — for a sort-aware OPTIMIZE whose
+        inputs are each sorted on the key (docs/COMPACTION_SORTED_MERGE_DESIGN.md).
+        ``spec`` as in :meth:`set_sort_sink`; ``readahead`` = row groups submitted per
+        file beyond the one being merged (0 or 1). Pins ``p`` to one worker."""
+        self._e.set_sorted_merge_source(p, _sort_spec_from_list(spec), readahead)
 
     def set_sort_sink(self, size_t p, list spec, size_t buf, list emit=None):
         """``spec`` = [(col_idx:int, ascending:bool), ...] most significant first.

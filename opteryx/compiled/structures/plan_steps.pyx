@@ -8634,12 +8634,29 @@ cdef class OrderStep(PlanStep):
 
     cdef str _alias
     cdef tuple _order_by
+    cdef object _sorted_merge_readahead
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, order_by=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, order_by=None, sorted_merge_readahead=None):
         self.node_type = _step_types().Order
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
         self.order_by = order_by
+        self.sorted_merge_readahead = sorted_merge_readahead
+
+    @property
+    def sorted_merge_readahead(self):
+        """None: the rows are sorted. 0 or 1: they are a sort-aware OPTIMIZE's files,
+        each already sorted on the key, and are MERGED instead, with that many row
+        groups read ahead per file (CompactionPlanningStrategy;
+        docs/COMPACTION_SORTED_MERGE_DESIGN.md)."""
+        return self._sorted_merge_readahead
+
+    @sorted_merge_readahead.setter
+    def sorted_merge_readahead(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        if value is not None and value not in (0, 1):
+            raise ValueError(f"OrderStep.sorted_merge_readahead must be None, 0 or 1, not {value!r}")
+        self._sorted_merge_readahead = value
 
     @property
     def alias(self):
@@ -8674,6 +8691,7 @@ cdef class OrderStep(PlanStep):
         cdef dict out = self._common_values()
         out["alias"] = self._alias
         out["order_by"] = self._order_by
+        out["sorted_merge_readahead"] = self._sorted_merge_readahead
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -8688,6 +8706,7 @@ cdef class OrderStep(PlanStep):
         self._copy_common_into(new, memo)
         new._alias = _copy_field(self._alias, memo)
         new._order_by = _copy_field(self._order_by, memo)
+        new._sorted_merge_readahead = self._sorted_merge_readahead
         new._sync_row()
         return new
 
@@ -8697,6 +8716,7 @@ cdef class OrderStep(PlanStep):
         self._share_common_into(new)
         new._alias = self._alias
         new._order_by = self._order_by
+        new._sorted_merge_readahead = self._sorted_merge_readahead
         new._row[0] = self._row[0]
         return new
 

@@ -257,6 +257,15 @@ COMPACTION_DISK_BYTES: int = int(get("COMPACTION_DISK_BYTES", 25 * 1024 * 1024 *
 estimate - an upper bound on the lz4 sort spill that pass writes to local disk
 (ruled 2026-11-04, sized for the 4 vCPU / 16 GB / 25 GB-disk worker)."""
 
+SORTED_MERGE_BYTES: Optional[int] = (
+    None if get("SORTED_MERGE_BYTES") is None else int(get("SORTED_MERGE_BYTES")))
+"""How many bytes of decoded row groups a sort-aware OPTIMIZE may hold when it merges
+input files that are each already sorted on the key, instead of sorting them
+(docs/COMPACTION_SORTED_MERGE_DESIGN.md, D-5). It holds one row group per file, two
+when k x 2 x the largest row group fits (read-ahead 1); a pass where even one per
+file does not fit is sorted. Unset: an eighth of the container (cgroup limit when
+set, else physical RAM) - 832 MiB on the 6.5 GiB node, 1.8 GiB on the 14.5 GiB one."""
+
 PARQUET_WRITE_NARROW_CHUNK_BYTES: int = int(get("PARQUET_WRITE_NARROW_CHUNK_BYTES", 0))
 """Per-column block size for every parquet data file the engine writes (INSERT,
 CTAS, MERGE, OPTIMIZE): columns whose first block's largest encoded chunk is at or

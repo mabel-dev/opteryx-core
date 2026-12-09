@@ -2928,6 +2928,19 @@ class _Compiler:
             self._order_pins.add(p2)
             return p2, layout
 
+        if kind == "SortedMergeNode":
+            # A sort-aware OPTIMIZE over files each sorted on the key: the scan's
+            # pipeline merges its files instead of feeding a sort
+            # (docs/COMPACTION_SORTED_MERGE_DESIGN.md). The engine refuses any child
+            # but a bare native parquet scan; the key must be a column it reads.
+            (p, layout) = self._compile_only_child(in_edges, kind, node)
+            if any(col.node_type != NodeType.IDENTIFIER for col, _a, _n in node.step.order_by):
+                _unsupported("a sorted merge on a computed key")
+            spec, layout = self._sort_spec(p, node.step.order_by, layout)
+            self.nplan.set_sorted_merge_source(p, spec, int(node.step.sorted_merge_readahead))
+            self._order_pins.add(p)
+            return p, layout
+
         if kind == "HeapSortNode":
             (p, layout) = self._compile_only_child(in_edges, kind, node)
             self._lift_order_pin(p)

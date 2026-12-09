@@ -577,6 +577,11 @@ def _create_limit_node(logical_node, query_properties, registry):
 
 
 def _create_order_node(logical_node, query_properties, registry):
+    # A sort-aware OPTIMIZE whose files are each sorted on the key merges them instead
+    # (CompactionPlanningStrategy; docs/COMPACTION_SORTED_MERGE_DESIGN.md). It emits
+    # every column it reads, so it takes no emit set.
+    if logical_node.sorted_merge_readahead is not None:
+        return registry.create_step("Sorted Merge", query_properties, logical_node)
     # pre_update_columns: the sort's ORDER BY keys are not in it (it is
     # snapshotted before the node's own columns are collected), so it is
     # precisely the set the sort must still emit — what lets the sink drop a

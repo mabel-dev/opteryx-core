@@ -305,6 +305,8 @@ _OPERATOR_LABELS = {
     "UngroupedAggregateNode": "UNGROUPED AGGREGATE",
     "DistinctNode": "DISTINCT",
     "SortNode": "SORT",
+    # OPTIMIZE over files each already sorted on the key: merged, not sorted.
+    "SortedMergeNode": "SORTED MERGE",
     # A heap sort IS a top-N — it exists only because a LIMIT sits above an
     # ORDER BY. Naming both halves says what the operator did; "heap" named
     # the data structure it used to do it.
@@ -614,7 +616,7 @@ def collect_plan_telemetry(plan: PhysicalPlan) -> dict:
             # a key can itself contain a comma (a two-argument function call),
             # so it cannot be split back apart reliably.
             order_by = []
-            if node.kind in ("SortNode", "HeapSortNode"):
+            if node.kind in ("SortNode", "SortedMergeNode", "HeapSortNode"):
                 order_by = node.step.order_by or []
             if order_by:
                 from opteryx.expression import format_expression

@@ -52,6 +52,7 @@ cdef dict _NAMES = {
     "GroupedAggregateHashedNode": "Grouped Aggregate (Hashed)",
     "DistinctNode": "Distinction",
     "SortNode": "Sort",
+    "SortedMergeNode": "Sorted Merge",
     "HeapSortNode": "Heap Sort",
     "WindowNode": "Window",
     "FramedWindowNode": "Framed Window",
@@ -110,6 +111,12 @@ cdef object _config(PhysicalStep node):
             f"{column.value} {'ASC' if ascending else 'DESC'}{_null_placement_suffix(ascending, nulls_first)}"
             for column, ascending, nulls_first in step.order_by or []
         )
+    if kind == "SortedMergeNode":
+        order = ", ".join(
+            f"{column.value} {'ASC' if ascending else 'DESC'}{_null_placement_suffix(ascending, nulls_first)}"
+            for column, ascending, nulls_first in step.order_by or []
+        )
+        return f"{order}, read-ahead {step.sorted_merge_readahead}"
     if kind == "HeapSortNode":
         order = ", ".join(
             f"{column.schema_column.name} {'ASC' if ascending else 'DESC'}"

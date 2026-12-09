@@ -2468,91 +2468,194 @@ inline bool sort_morsels_streamed(const std::vector<MorselPtr>& ms,
     return true;
 }
 
-// K-way merge of sorted runs into chunks of `chunk_rows`, handed to `emit` in order.
-// `next(r, block)` yields run r's next block in its sorted order: 1 = a block, 0 = the
-// run is exhausted, -1 = failed (the caller has recorded why). Rows compare through
-// sort_key_less, the one definition of the order; ties go to the lower run index (runs
-// are numbered in arrival order), matching the stability sort_perm gives within a run.
+// K-way merge of sorted runs, one output chunk at a time. `next(r, block)` yields run
+// r's next block in its sorted order: 1 = a block, 0 = the run is exhausted, -1 =
+// failed (the caller has recorded why). Rows compare through sort_key_less, the one
+// definition of the order; ties go to the lower run index (runs are numbered in arrival
+// order), matching the stability sort_perm gives within a run.
 //
-// The ordering loop only decides WHICH rows make each chunk; the gathers — the cost —
-// run on a team of `nthreads`, a wave of chunks at a time, and are emitted in order.
-// Resident: each run's current block and key lanes, plus up to `nthreads` planned
-// chunks with the blocks they read — never a run's whole contents.
+// plan_next only decides WHICH rows make the next chunk; gather — the cost — builds it,
+// and distinct plans may be gathered concurrently. Resident: each run's current block
+// and key lanes, plus the blocks the plans not yet gathered read — never a run's whole
+// contents.
+//
+// `verify_order`: the runs are an input's CLAIM to be sorted (a file's sorting_columns,
+// which nothing verifies at write), not sorted by construction. Every block is checked
+// as it loads — each row against the one before it, the first against the run's
+// previous block's last — and a row out of order fails the merge: what was claimed
+// sorted is not, and merging it would emit an unsorted result stamped sorted.
+// order_violation_run/row then say where.
+template <class Next>
+class SortedRunMerger {
+  public:
+    // One output chunk, decided but not yet gathered.
+    struct Plan {
+        std::vector<MorselPtr> live;
+        std::vector<uint32_t> row_m, row_r;
+        bool empty() const { return row_m.empty(); }
+    };
+
+    SortedRunMerger(size_t nruns, const std::vector<SortKeySpec>& spec, size_t chunk_rows,
+                    const std::vector<uint32_t>* emit_cols, Next next, bool verify_order)
+        : spec_(spec), chunk_rows_(chunk_rows), emit_cols_(emit_cols), next_(std::move(next)),
+          verify_(verify_order), cur_(nruns), order_(chunk_rows),
+          sorted_out_idx_(sorted_output_index(spec, emit_cols)) {
+        for (size_t i = 0; i < chunk_rows; ++i) order_[i] = static_cast<uint32_t>(i);
+    }
+
+    // Load every run's first block. Once, before plan_next.
+    bool start(ErrCtx& err) {
+        for (size_t r = 0; r < cur_.size(); ++r) {
+            bool got;
+            if (!load_(r, got, err)) return false;
+            if (got) heap_.push_back(static_cast<uint32_t>(r));
+        }
+        std::make_heap(heap_.begin(), heap_.end(), After{&cur_});
+        return true;
+    }
+
+    // Decide the next chunk of up to chunk_rows rows into `plan`. An empty plan: done.
+    bool plan_next(Plan& plan, ErrCtx& err) {
+        plan = Plan();
+        plan.row_m.reserve(chunk_rows_);
+        plan.row_r.reserve(chunk_rows_);
+        const After after{&cur_};
+        while (!heap_.empty() && plan.row_m.size() < chunk_rows_) {
+            std::pop_heap(heap_.begin(), heap_.end(), after);
+            const uint32_t r = heap_.back();
+            Cursor& c = cur_[r];
+            plan.row_m.push_back(c.slot);
+            plan.row_r.push_back(c.row);
+            if (++c.row == c.rows) {
+                bool got;
+                if (!load_(r, got, err)) return false;
+                if (got) std::push_heap(heap_.begin(), heap_.end(), after);
+                else heap_.pop_back();
+            } else {
+                std::push_heap(heap_.begin(), heap_.end(), after);
+            }
+        }
+        if (plan.row_m.empty()) return true;
+        // The chunk keeps the blocks it reads; `live` restarts with only the blocks a
+        // cursor still reads.
+        plan.live = live_;
+        std::vector<MorselPtr> kept;
+        kept.reserve(heap_.size());
+        for (uint32_t r : heap_) {
+            cur_[r].slot = static_cast<uint32_t>(kept.size());
+            kept.push_back(cur_[r].block);
+        }
+        live_.swap(kept);
+        return true;
+    }
+
+    // Build a planned chunk, stamped sorted. Reads only the plan and immutable state.
+    MorselPtr gather(const Plan& plan, ErrCtx& err) const {
+        MorselPtr chunk = gather_rows(plan.live, order_, 0, plan.row_m.size(), plan.row_m,
+                                      plan.row_r, names_, err, emit_cols_);
+        if (err.code == 0) stamp_sorted_chunk(*chunk, sorted_out_idx_, spec_[0].ascending);
+        return chunk;
+    }
+
+    size_t order_violation_run() const { return bad_run_; }
+    uint32_t order_violation_row() const { return bad_row_; }
+
+  private:
+    struct Cursor {
+        MorselPtr block;
+        std::vector<SortKeyColumn> keys;
+        uint32_t row = 0, rows = 0, slot = 0;   // slot: the block's index in `live_`
+    };
+    // Heap order: x's current row sorts AFTER y's (std heaps keep the "largest" on top).
+    struct After {
+        const std::vector<Cursor>* cur;
+        bool operator()(uint32_t x, uint32_t y) const {
+            const Cursor& a = (*cur)[x];
+            const Cursor& b = (*cur)[y];
+            if (sort_key_less(b.keys, b.row, a.keys, a.row)) return true;
+            if (sort_key_less(a.keys, a.row, b.keys, b.row)) return false;
+            return x > y;
+        }
+    };
+
+    bool load_(size_t r, bool& got, ErrCtx& err) {
+        got = false;
+        for (;;) {
+            MorselPtr b;
+            const int rc = next_(r, b);
+            if (rc < 0) return false;
+            if (rc == 0) return true;
+            if (b->num_rows() == 0) continue;
+            Cursor& c = cur_[r];
+            const std::vector<MorselPtr> one{b};
+            std::vector<SortKeyColumn> keys;
+            if (!build_sort_keys(one, spec_, keys, err)) return false;
+            const uint32_t rows = static_cast<uint32_t>(b->num_rows());
+            if (verify_ && !verify_block_(r, c, keys, rows, err)) return false;
+            if (names_.empty()) names_ = b->names;
+            c.keys = std::move(keys);
+            c.block = std::move(b);
+            c.row = 0;
+            c.rows = rows;
+            c.slot = static_cast<uint32_t>(live_.size());
+            live_.push_back(c.block);
+            got = true;
+            return true;
+        }
+    }
+
+    // `c` still holds the run's previous block (if any) when the next one is checked.
+    bool verify_block_(size_t r, const Cursor& c, const std::vector<SortKeyColumn>& keys,
+                       uint32_t rows, ErrCtx& err) {
+        uint32_t bad = UINT32_MAX;
+        if (c.block != nullptr && sort_key_less(keys, 0, c.keys, c.rows - 1)) bad = 0;
+        for (uint32_t i = 1; bad == UINT32_MAX && i < rows; ++i)
+            if (sort_key_less(keys, i, keys, i - 1)) bad = i;
+        if (bad == UINT32_MAX) return true;
+        bad_run_ = r;
+        bad_row_ = bad;
+        err.code = 1;
+        err.msg = "merge: a run claimed sorted holds a row out of order";
+        return false;
+    }
+
+    const std::vector<SortKeySpec>& spec_;
+    const size_t chunk_rows_;
+    const std::vector<uint32_t>* emit_cols_;
+    Next next_;
+    const bool verify_;
+    std::vector<Cursor> cur_;
+    std::vector<uint32_t> heap_;
+    std::vector<MorselPtr> live_;
+    std::vector<std::string> names_;
+    std::vector<uint32_t> order_;
+    const size_t sorted_out_idx_;
+    size_t bad_run_ = SIZE_MAX;
+    uint32_t bad_row_ = UINT32_MAX;
+};
+
+// merge_sorted_runs into chunks of `chunk_rows`, handed to `emit` in order: the
+// gathers run on a team of `nthreads`, a wave of chunks at a time. The runs are
+// sorted by construction (the external sort's own spill runs), so not verified.
 template <class Next, class Stage, class Emit>
 inline bool merge_sorted_runs(size_t nruns, const std::vector<SortKeySpec>& spec,
                               size_t chunk_rows, unsigned nthreads,
                               const std::vector<uint32_t>* emit_cols,
                               Next next, Stage stage, Emit emit, ErrCtx& err) {
-    struct Cursor {
-        MorselPtr block;
-        std::vector<SortKeyColumn> keys;
-        uint32_t row = 0, rows = 0, slot = 0;   // slot: the block's index in `live`
-    };
-    // One output chunk, decided but not yet gathered.
-    struct Plan {
-        std::vector<MorselPtr> live;
-        std::vector<uint32_t> row_m, row_r;
-    };
-    std::vector<Cursor> cur(nruns);
-    std::vector<MorselPtr> live;
-    std::vector<std::string> names;
-    const size_t sorted_out_idx = sorted_output_index(spec, emit_cols);
+    using Merger = SortedRunMerger<Next>;
+    Merger merger(nruns, spec, chunk_rows, emit_cols, std::move(next), false);
+    if (!merger.start(err)) return false;
     const unsigned width = nthreads < 1 ? 1u : nthreads;
-
-    auto load = [&](size_t r, bool& got) -> bool {
-        got = false;
-        for (;;) {
-            MorselPtr b;
-            const int rc = next(r, b);
-            if (rc < 0) return false;
-            if (rc == 0) return true;
-            if (b->num_rows() == 0) continue;
-            Cursor& c = cur[r];
-            const std::vector<MorselPtr> one{b};
-            if (!build_sort_keys(one, spec, c.keys, err)) return false;
-            if (names.empty()) names = b->names;
-            c.block = std::move(b);
-            c.row = 0;
-            c.rows = c.block->num_rows();
-            c.slot = static_cast<uint32_t>(live.size());
-            live.push_back(c.block);
-            got = true;
-            return true;
-        }
-    };
-    // Heap order: x's current row sorts AFTER y's (std heaps keep the "largest" on top).
-    auto after = [&cur](uint32_t x, uint32_t y) {
-        const Cursor& a = cur[x];
-        const Cursor& b = cur[y];
-        if (sort_key_less(b.keys, b.row, a.keys, a.row)) return true;
-        if (sort_key_less(a.keys, a.row, b.keys, b.row)) return false;
-        return x > y;
-    };
-
-    std::vector<uint32_t> heap;
-    for (size_t r = 0; r < nruns; ++r) {
-        bool got;
-        if (!load(r, got)) return false;
-        if (got) heap.push_back(static_cast<uint32_t>(r));
-    }
-    std::make_heap(heap.begin(), heap.end(), after);
-
-    std::vector<Plan> wave;
+    std::vector<typename Merger::Plan> wave;
     wave.reserve(width);
-    std::vector<uint32_t> order(chunk_rows);
-    for (size_t i = 0; i < chunk_rows; ++i) order[i] = static_cast<uint32_t>(i);
     auto gather_wave = [&]() -> bool {
         const unsigned n = static_cast<unsigned>(wave.size());
         if (n == 0) return true;
         std::vector<ErrCtx> out_err(n);
         sort_team_run(n, [&](unsigned t) {
-            Plan& plan = wave[t];
-            MorselPtr chunk = gather_rows(plan.live, order, 0, plan.row_m.size(),
-                                          plan.row_m, plan.row_r, names, out_err[t],
-                                          emit_cols);
-            plan = Plan();   // release this chunk's sources as soon as it is gathered
+            MorselPtr chunk = merger.gather(wave[t], out_err[t]);
+            wave[t] = typename Merger::Plan();   // release this chunk's sources once gathered
             if (out_err[t].code != 0) return;
-            stamp_sorted_chunk(*chunk, sorted_out_idx, spec[0].ascending);
             stage(std::move(chunk), t);
         });
         wave.clear();
@@ -2562,44 +2665,12 @@ inline bool merge_sorted_runs(size_t nruns, const std::vector<SortKeySpec>& spec
         }
         return true;
     };
-
-    Plan plan;
-    plan.row_m.reserve(chunk_rows);
-    plan.row_r.reserve(chunk_rows);
-    // Close the chunk being planned: it keeps the blocks it reads, and `live` restarts
-    // with only the blocks a cursor still reads.
-    auto close_plan = [&]() -> bool {
-        if (plan.row_m.empty()) return true;
-        plan.live = live;
+    for (;;) {
+        typename Merger::Plan plan;
+        if (!merger.plan_next(plan, err)) return false;
+        if (plan.empty()) break;
         wave.push_back(std::move(plan));
-        plan = Plan();
-        plan.row_m.reserve(chunk_rows);
-        plan.row_r.reserve(chunk_rows);
-        std::vector<MorselPtr> kept;
-        kept.reserve(heap.size());
-        for (uint32_t r : heap) {
-            cur[r].slot = static_cast<uint32_t>(kept.size());
-            kept.push_back(cur[r].block);
-        }
-        live.swap(kept);
-        return wave.size() < width || gather_wave();
-    };
-
-    while (!heap.empty()) {
-        std::pop_heap(heap.begin(), heap.end(), after);
-        const uint32_t r = heap.back();
-        Cursor& c = cur[r];
-        plan.row_m.push_back(c.slot);
-        plan.row_r.push_back(c.row);
-        if (++c.row == c.rows) {
-            bool got;
-            if (!load(r, got)) return false;
-            if (got) std::push_heap(heap.begin(), heap.end(), after);
-            else heap.pop_back();
-        } else {
-            std::push_heap(heap.begin(), heap.end(), after);
-        }
-        if (plan.row_m.size() == chunk_rows && !close_plan()) return false;
+        if (wave.size() == width && !gather_wave()) return false;
     }
-    return close_plan() && gather_wave();
+    return gather_wave();
 }

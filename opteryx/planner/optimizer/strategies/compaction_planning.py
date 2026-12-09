@@ -183,6 +183,8 @@ class CompactionPlanningStrategy(OptimizationStrategy):
                 # wasted work on files chosen precisely because sorting them is
                 # not worth it yet.
                 self._drop_order(plan, nid)
+            else:
+                self._choose_merge(plan, nid, sink, scan, manifest, files, positions)
 
             self.record_decision(
                 "compaction",
@@ -264,6 +266,62 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             f"layout debt on {sink.relation_name}: {stale} of {len(parquet)} parquet "
             f"file(s) written without narrow_chunk_bytes="
             f"{config.PARQUET_WRITE_NARROW_CHUNK_BYTES}",
+        )
+
+    def _choose_merge(self, plan, sink_nid, sink, scan, manifest, files, positions) -> None:
+        """Merge the selected files instead of sorting them, when each is already
+        sorted on the key (docs/COMPACTION_SORTED_MERGE_DESIGN.md).
+
+        Eligible when: the ORDER BY is the one key; every selected file is parquet and
+        its footer claims, in every row group, sorting on that key in the ORDER BY's
+        direction and null placement; and one decoded row group per file fits
+        SORTED_MERGE_BYTES. Read-ahead is 1 when two per file fit, else 0. The claim
+        is not proof: the merge verifies it and fails the statement on a false one.
+        Otherwise the pass sorts, and the reason is recorded."""
+        from opteryx.connectors.parquet_io.pool_reader import row_group_sort_claims
+        from opteryx.operators._operators import resolve_scan_filesystem
+        from opteryx.operators._operators import scan_footer_bytes_cache
+
+        order_id, order = _source_below(plan, sink_nid, LogicalPlanStepType.Order)
+        name = sink.relation_name
+
+        def sort(reason):
+            self.record_decision("compaction", f"sort on {name}: {reason}")
+
+        if order is None or len(order.order_by) != 1:
+            return sort("the clustering key is not one column")
+        _, ascending, nulls_first = order.order_by[0]
+        column = self._sort_column(sink, scan)
+        formats = list(manifest.file_formats())
+        if any(str(formats[row]).upper() != "PARQUET" for row in positions):
+            return sort("an input file is not parquet")
+        paths = [files[row].file_path for row in positions]
+        sizes = {}
+        for path, size in zip(manifest.get_file_paths(), manifest.file_sizes(), strict=True):
+            if isinstance(size, int) and size > 0:
+                sizes[path] = size
+        filesystem, _ = resolve_scan_filesystem(scan.connector, paths)
+        claims = row_group_sort_claims(
+            filesystem, paths, column, sizes or None, scan_footer_bytes_cache())
+        wanted = (not ascending, bool(nulls_first))
+        unsorted = sum(1 for claim, _ in claims if claim != wanted)
+        if unsorted:
+            return sort(f"{unsorted} of {len(paths)} input file(s) not sorted on {column}")
+        budget = config.SORTED_MERGE_BYTES
+        if budget is None:
+            budget = config._container_bytes() // 8
+        resident = sum(biggest for _, biggest in claims)
+        if resident > budget:
+            return sort(
+                f"{len(paths)} files' row groups ({resident >> 20} MB) exceed the merge "
+                f"budget ({budget >> 20} MB)")
+        order.sorted_merge_readahead = 1 if 2 * resident <= budget else 0
+        plan[order_id] = order
+        self.record_decision(
+            "compaction",
+            f"sorted merge on {name}: {len(paths)} files each sorted on {column}, "
+            f"{resident >> 20} MB of row groups resident, read-ahead "
+            f"{order.sorted_merge_readahead}, budget {budget >> 20} MB",
         )
 
     def _sort_column(self, sink, scan) -> Optional[str]:

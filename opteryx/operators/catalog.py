@@ -296,6 +296,11 @@ def _build_registry() -> OperatorRegistry:
         category=OperatorCategory.SORT,
     )
     r.register_step(
+        "SortedMergeNode",
+        name="Sorted Merge",
+        category=OperatorCategory.SORT,
+    )
+    r.register_step(
         "HeapSortNode",
         name="Heap Sort",
         category=OperatorCategory.SORT,

@@ -35,6 +35,7 @@
 #include "native_join2.hpp"         // Join2BuildSink/Probe — multi-key, semi/anti/outer
 #include "native_groupjoin.hpp"      // GroupJoinAccumSink/Source — join fused with its aggregate
 #include "native_parquet_scan_source.hpp"  // NativeParquetScanSource (zero-Python pull)
+#include "native_sorted_merge_source.hpp"  // NativeSortedMergeSource (OPTIMIZE over sorted files)
 #include "native_latmat_scan_source.hpp"   // LatmatScanSource (R3 two-pass late-mat)
 #include "native_skene_scan_source.hpp"    // NativeSkeneScanSource (zero-Python skene)
 #include "native_skene_latmat_scan_source.hpp"  // NativeSkeneLatmatScanSource (two-pass skene)
@@ -1350,6 +1351,33 @@ public:
         src->window_bytes = window_bytes;
         uint32_t node_id = set_source_(p, std::move(src));
         if (pipeline != nullptr) pipeline->set_trace_node_id(node_id);
+    }
+    // Sort-aware OPTIMIZE over files each sorted on the key
+    // (docs/COMPACTION_SORTED_MERGE_DESIGN.md): pipeline `p`'s native parquet scan, already
+    // wired, moves inside a NativeSortedMergeSource that reads it file by file and merges.
+    // The merge reads the scan's own rows, so nothing may sit between them; and its order
+    // is the pipeline's output order, so the pipeline runs on one worker.
+    void set_sorted_merge_source(size_t p, std::vector<SortKeySpec> spec, int readahead) {
+        PipelineNode& node = *pipelines[p];
+        auto* scan = dynamic_cast<NativeParquetScanSource*>(node.source.get());
+        if (scan == nullptr)
+            throw std::runtime_error("set_sorted_merge_source: pipeline source is not a native parquet scan");
+        if (!node.operators.empty())
+            throw std::runtime_error("set_sorted_merge_source: an operator sits between the scan and the merge");
+        if (scan->row_limit >= 0 || scan->column_names->empty())
+            throw std::runtime_error("set_sorted_merge_source: the scan carries a LIMIT or reads no column");
+        if (readahead < 0 || readahead > 1)
+            throw std::runtime_error("set_sorted_merge_source: readahead must be 0 or 1");
+        std::unique_ptr<NativeParquetScanSource> owned(
+            static_cast<NativeParquetScanSource*>(node.source.release()));
+        auto merge = std::make_unique<NativeSortedMergeSource>(std::move(owned), std::move(spec),
+                                                               readahead);
+        // The scan's plan identity and trace node id (stats are atomics: not copyable).
+        merge->stats.identity = merge->scan->stats.identity;
+        merge->stats.display_name = merge->scan->stats.display_name;
+        merge->stats.node_id = merge->scan->stats.node_id;
+        node.source = std::move(merge);
+        node.dop_override = 1;
     }
     // R3 (`fused_topn`): the two-pass late-materialization scan Source. Everything the
     // Source borrows lives either on the caller's two NativeScanPlans (the pipelines,
