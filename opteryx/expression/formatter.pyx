@@ -197,7 +197,7 @@ cdef str _format_literal(root):
     if physical == DrakenType.DATE32 and isinstance(value, int):
         return "DATE '" + _format_date_days(value) + "'"
 
-    if (physical == DrakenType.TIME32 or physical == DrakenType.TIME64) and type(value) is int:
+    if physical == DrakenType.TIME64 and type(value) is int:
         # a TIME literal holds its physical value, microseconds since midnight
         seconds, microsecond = divmod(value, 1_000_000)
         minutes, second = divmod(seconds, 60)

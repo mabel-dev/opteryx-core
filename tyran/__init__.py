@@ -9,6 +9,8 @@ package is the Python boundary only.
 """
 
 from tyran.tyran_native import Regex
+from tyran.tyran_native import RegexSet
 from tyran.tyran_native import compile
+from tyran.tyran_native import compile_set
 
-__all__ = ("Regex", "compile")
+__all__ = ("Regex", "RegexSet", "compile", "compile_set")

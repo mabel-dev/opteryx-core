@@ -212,6 +212,34 @@ def test_match_only_literal_with_a_newline():
         assert tyran.Regex(tyran.compile(pattern, match_only=True)).is_match(subject), pattern
 
 
+def test_general_tier_match_end_is_leftmost_first():
+    # find runs the ordered DFA to the match end, then step 3 up to it: the DFA
+    # cuts lower priority at a match, stops restarting once one is found, and
+    # step 3 judges `$` against the whole subject, not the end it was given.
+    for pattern, subject, first, count in (
+        (rb"a|", b"xa", b"", 2),
+        (rb"a$|a", b"ab", b"a", 1),
+        (rb"b|bc", b"abc", b"b", 1),
+        (rb"x*|a", b"ab", b"", 3),
+        (rb"(?:a|ab)(?:c|bcd)", b"abcd", b"abcd", 1),
+        # a thread left waiting only at `$` after the last byte still matches
+        (rb"b$|c", b"ab", b"b", 1),
+        (rb"a$|", b"xa", b"", 2),
+    ):
+        regex = tyran.Regex(tyran.compile(pattern))
+        assert regex.tier == "general", pattern
+        assert regex.extract(subject, 0) == first, pattern
+        assert regex.count(subject) == count, pattern
+
+
+def test_match_only_literal_trailing_plus_takes_a_byte():
+    # `b.+$` needs a byte after the last b; the literal program once read it as `b.*$`.
+    regex = tyran.Regex(tyran.compile(rb"b.+?$", match_only=True))
+    assert regex.tier == "literal-program"
+    assert not regex.is_match(b"b0\n\nb")
+    assert regex.is_match(b"x\nbc")
+
+
 def test_match_only_table_optional_group_around_a_loop():
     # The x+ loop jumps back to the group's first state; `?` must not make that
     # state an exit, or "bx" leaves the group without its `a`.

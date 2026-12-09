@@ -39,9 +39,8 @@ def _column_type(column: dict) -> ColumnType:
     if kind == _LOGICAL_TIMESTAMP:
         return _lt.TIMESTAMP(_lt.TimestampUnit.MICROSECONDS)
     if kind == _LOGICAL_TIME:
-        # Declared TIME, as READ_PARQUET declares a time column; the scan returns INT64 microseconds
-        # since midnight carrying the TIME logical type (parquet's convention).
-        return _lt.TIME(_lt.TimestampUnit.MICROSECONDS)
+        # Declared TIME, as READ_PARQUET declares a time column: TIME64 microseconds since midnight.
+        return _lt.TIME()
     if kind == _LOGICAL_DECIMAL:
         return _lt.DECIMAL(column["precision"], column["scale"])
     physical = DrakenType(column["type"])
@@ -129,8 +128,6 @@ def _avro_type(column_type: ColumnType, type_name: str):
             return None
         return {"type": "long", "logicalType": "timestamp-micros"}
     if physical == DrakenType.TIME64:
-        if column_type.logical.unit != _lt.TimestampUnit.MICROSECONDS:
-            return None
         return {"type": "long", "logicalType": "time-micros"}
     if physical == DrakenType.UUID:
         # Iceberg's Avro writer: fixed(16) with the uuid logical type.

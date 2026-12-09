@@ -775,6 +775,8 @@ namespace {
 enum {
     FK_PART_YEAR = 1, FK_PART_MONTH = 2, FK_PART_DAY = 3, FK_PART_QUARTER = 4,
     FK_PART_HOUR = 5, FK_PART_MINUTE = 6, FK_PART_SECOND = 7,
+    // The fraction of the second, as a field (BigQuery): 0-999 / 0-999999.
+    FK_PART_MILLISECOND = 8, FK_PART_MICROSECOND = 9,
 };
 
 inline int64_t fk_floor_div(int64_t a, int64_t b) {
@@ -812,6 +814,8 @@ inline int64_t fk_days_from_civil(int64_t y, unsigned m, unsigned d) {
 template <int64_t DIV, int PART>
 inline int64_t fk_ts_part(int64_t x) {
     const int64_t secs = fk_floor_div(x, DIV);
+    if constexpr (PART == FK_PART_MILLISECOND) return (x - secs * DIV) * 1000 / DIV;
+    if constexpr (PART == FK_PART_MICROSECOND) return (x - secs * DIV) * 1000000 / DIV;
     const int64_t days = fk_floor_div(secs, 86400);
     const int64_t sod = secs - days * 86400;   // seconds-of-day
     if constexpr (PART == FK_PART_YEAR) return fk_civil_from_days(days).y;
@@ -841,6 +845,8 @@ void fk_ts_part_rows_unit(const DrakenVector* v, int part, int64_t* out, uint32_
         case FK_PART_QUARTER: fk_ts_part_rows<DIV, FK_PART_QUARTER>(v, out, n); break;
         case FK_PART_HOUR:    fk_ts_part_rows<DIV, FK_PART_HOUR>(v, out, n); break;
         case FK_PART_MINUTE:  fk_ts_part_rows<DIV, FK_PART_MINUTE>(v, out, n); break;
+        case FK_PART_MILLISECOND: fk_ts_part_rows<DIV, FK_PART_MILLISECOND>(v, out, n); break;
+        case FK_PART_MICROSECOND: fk_ts_part_rows<DIV, FK_PART_MICROSECOND>(v, out, n); break;
         default:              fk_ts_part_rows<DIV, FK_PART_SECOND>(v, out, n); break;
     }
 }
@@ -863,24 +869,29 @@ VecResult draken_date_part(void* ctx, const DrakenVector* const* args, uint32_t 
     const auto* c = static_cast<const binary_op_ctx*>(ctx);
     const int part = c->op_code;
     const DrakenVector* v = args[0];
-    if (v->type != DRAKEN_DATE32 && v->type != DRAKEN_TIMESTAMP64)
-        return draken_error_sentinel("draken_date_part: DATE/TIMESTAMP input required");
-    if (v->type == DRAKEN_DATE32 &&
-        (part == FK_PART_HOUR || part == FK_PART_MINUTE || part == FK_PART_SECOND))
+    if (v->type != DRAKEN_DATE32 && v->type != DRAKEN_TIMESTAMP64 && v->type != DRAKEN_TIME64)
+        return draken_error_sentinel("draken_date_part: DATE/TIMESTAMP/TIME input required");
+    if (v->type == DRAKEN_DATE32 && part >= FK_PART_HOUR)
         return draken_error_sentinel("draken_date_part: sub-day part of a DATE");
+    // A TIME (us since midnight) is read as the TIMESTAMP on 1970-01-01; only its
+    // time-of-day parts mean anything.
+    if (v->type == DRAKEN_TIME64 && part < FK_PART_HOUR)
+        return draken_error_sentinel("draken_date_part: calendar part of a TIME");
 
     static const int64_t unit_div[4] = {1, 1000, 1000000, 1000000000};
     const int64_t div = unit_div[c->left_unit & 3];
 
-    if (part < FK_PART_YEAR || part > FK_PART_SECOND)
+    if (part < FK_PART_YEAR || part > FK_PART_MICROSECOND)
         return draken_error_sentinel("draken_date_part: unsupported part id");
     // One value's part — shared by the compressed (per value) and row loops.
     auto part_of = [v, div, part](uint32_t phys) -> int64_t {
-        int64_t days, sod = 0;   // sod = seconds-of-day
+        int64_t days, sod = 0, sub = 0;   // sod = seconds-of-day, sub = ticks past the second
         if (v->type == DRAKEN_DATE32) {
             days = static_cast<const int32_t*>(v->data)[phys];
         } else {
-            int64_t secs = fk_floor_div(static_cast<const int64_t*>(v->data)[phys], div);
+            const int64_t x = static_cast<const int64_t*>(v->data)[phys];
+            int64_t secs = fk_floor_div(x, div);
+            sub = x - secs * div;
             days = fk_floor_div(secs, 86400);
             sod = secs - days * 86400;
         }
@@ -891,6 +902,8 @@ VecResult draken_date_part(void* ctx, const DrakenVector* const* args, uint32_t 
             case FK_PART_QUARTER: return (fk_civil_from_days(days).m - 1) / 3 + 1;
             case FK_PART_HOUR:    return sod / 3600;
             case FK_PART_MINUTE:  return (sod / 60) % 60;
+            case FK_PART_MILLISECOND: return sub * 1000 / div;
+            case FK_PART_MICROSECOND: return sub * 1000000 / div;
             default:              return sod % 60;   // FK_PART_SECOND (range checked above)
         }
     };
@@ -899,7 +912,7 @@ VecResult draken_date_part(void* ctx, const DrakenVector* const* args, uint32_t 
     uint32_t n = v->length;
     auto* out = static_cast<int64_t*>(draken_malloc((n > 0 ? n : 1) * sizeof(int64_t)));
     if (out == nullptr) return draken_error_sentinel("allocation failed");
-    if (v->type == DRAKEN_TIMESTAMP64) {
+    if (v->type == DRAKEN_TIMESTAMP64 || v->type == DRAKEN_TIME64) {
         switch (c->left_unit & 3) {
             case 0:  fk_ts_part_rows_unit<1>(v, part, out, n); break;
             case 1:  fk_ts_part_rows_unit<1000>(v, part, out, n); break;
@@ -926,9 +939,14 @@ VecResult draken_date_trunc(void* ctx, const DrakenVector* const* args, uint32_t
     const auto* c = static_cast<const binary_op_ctx*>(ctx);
     const int part = c->op_code;
     const DrakenVector* v = args[0];
-    if (v->type != DRAKEN_TIMESTAMP64 && v->type != DRAKEN_DATE32)
-        return draken_error_sentinel("draken_date_trunc: DATE or TIMESTAMP input required");
+    if (v->type != DRAKEN_TIMESTAMP64 && v->type != DRAKEN_DATE32 && v->type != DRAKEN_TIME64)
+        return draken_error_sentinel("draken_date_trunc: DATE, TIMESTAMP or TIME input required");
     const bool is_date = v->type == DRAKEN_DATE32;
+    // A TIME (us since midnight) truncates as the TIMESTAMP on 1970-01-01 and stays
+    // a TIME, so only boundaries inside one day apply.
+    const DrakenType out_type = v->type == DRAKEN_TIME64 ? DRAKEN_TIME64 : DRAKEN_TIMESTAMP64;
+    if (out_type == DRAKEN_TIME64 && part != FK_TR_SECOND && part != FK_TR_MINUTE && part != FK_TR_HOUR)
+        return draken_error_sentinel("draken_date_trunc: a TIME truncates to hour, minute or second only");
 
     // A compressed operand truncates each of its data_length values once and the
     // result keeps the operand's encoding; a dense operand truncates per row.
@@ -990,7 +1008,7 @@ VecResult draken_date_trunc(void* ctx, const DrakenVector* const* args, uint32_t
     }
     VecResult r{};
     if (comp) {
-        r.data = out; r.type = DRAKEN_TIMESTAMP64; r.validity_embedded = 0u;
+        r.data = out; r.type = out_type; r.validity_embedded = 0u;
         try {
             kernel_preserve_shape(r, v);
         } catch (...) {
@@ -998,7 +1016,7 @@ VecResult draken_date_trunc(void* ctx, const DrakenVector* const* args, uint32_t
             return draken_error_sentinel("allocation failed");
         }
     } else {
-        r = fk_numeric_result(v, out, n, DRAKEN_TIMESTAMP64);
+        r = fk_numeric_result(v, out, n, out_type);
     }
     // fk_numeric_result leaves ts_unit at its VecResult default (0xFF = unset),
     // which vecresult_to_owner() (draken_native.cpp) reads as "no LogicalType" —
@@ -2395,6 +2413,7 @@ VecResult draken_in_list(void* ctx, const DrakenVector* const* args, uint32_t na
             case DRAKEN_INT64:
             case DRAKEN_DECIMAL:
             case DRAKEN_TIMESTAMP64:
+            case DRAKEN_TIME64:
                 ok = run(static_cast<const int64_t*>(v->data)); break;
             case DRAKEN_BOOL: {
                 // BOOL is bit-packed: value `phys` is bit `phys`; the set holds 0/1.

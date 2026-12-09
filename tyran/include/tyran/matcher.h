@@ -74,6 +74,12 @@ private:
         uint32_t slot; // kNoSlot: explore pc; otherwise restore caps[slot] = saved
         size_t saved;
     };
+    struct EState {
+        uint32_t waiting_begin; // into end_waiting_: in priority order, kRestart last if kept
+        uint32_t waiting_count;
+        bool match;     // the closure reached kMatch: a match ends here, lower priority cut
+        bool match_end; // a match ends here if this is the end of the subject
+    };
     struct DState {
         uint32_t waiting_begin; // into dfa_waiting_: the byte-consuming pcs reached
         uint32_t waiting_count;
@@ -82,14 +88,19 @@ private:
         bool dead;      // no match can follow
     };
 
-    // Step 3, depth-first with a visited bitmap: for subjects that fit kBitStateBits.
-    bool find_backtrack(const uint8_t* subject, size_t length, size_t start, size_t* caps,
-                        uint32_t slot_count);
-    bool backtrack_from(const uint8_t* subject, size_t length, size_t begin, size_t start,
-                        size_t width, size_t* caps, uint32_t slot_count);
+    // Step 3, depth-first with a visited bitmap: for spans that fit kBitStateBits.
+    // Step 3 consumes no byte at or past `limit` (the match end the ordered DFA
+    // found, else `length`); assertions are still judged against `length`.
+    bool find_backtrack(const uint8_t* subject, size_t length, size_t limit, size_t start,
+                        size_t* caps, uint32_t slot_count);
+    bool backtrack_from(const uint8_t* subject, size_t length, size_t limit, size_t begin,
+                        size_t start, size_t width, size_t* caps, uint32_t slot_count);
     // Step 3, the thread-list simulation.
-    bool find_nfa(const uint8_t* subject, size_t length, size_t start, size_t* caps,
+    bool find_nfa(const uint8_t* subject, size_t length, size_t limit, size_t start, size_t* caps,
                   uint32_t slot_count);
+    // BitState when the span fits, else the thread-list simulation.
+    bool find_bounded(const uint8_t* subject, size_t length, size_t limit, size_t start,
+                      size_t* caps, uint32_t slot_count);
     bool prefilter_rejects(const uint8_t* subject, size_t length, size_t start) const;
     // First position >= pos where a match could begin; `length` when there is none.
     size_t next_start(const uint8_t* subject, size_t length, size_t pos) const;
@@ -100,6 +111,14 @@ private:
                      std::vector<uint32_t>* waiting);
     int32_t dfa_state(std::vector<uint32_t>& kernel, bool begin);
     int32_t dfa_step(int32_t state, uint8_t byte);
+    // The ordered (leftmost-first) DFA: where the leftmost-first match found
+    // from `start` ends; kNoPosition when there is none. Sets end_dfa_usable_
+    // false and returns kNoPosition when it outgrows its budget.
+    size_t dfa_match_end(const uint8_t* subject, size_t length, size_t start);
+    bool end_closure(const std::vector<uint32_t>& kernel, bool begin, bool end,
+                     std::vector<uint32_t>* waiting);
+    int32_t end_state(const std::vector<uint32_t>& kernel, bool begin);
+    int32_t end_step(int32_t state, uint8_t byte);
 
     // The step tier's find: only at offset 0, and every match spans the subject.
     bool find_steps(const uint8_t* subject, size_t length, size_t start, size_t* caps,
@@ -141,6 +160,19 @@ private:
     std::vector<uint32_t> dfa_stack_;
     std::vector<uint32_t> dfa_kernel_;
     std::string dfa_key_;
+
+    // Ordered DFA, for unanchored programs the lazy DFA takes. Its own budget.
+    bool end_dfa_usable_ = false;
+    uint32_t restart_pc_ = 0; // the sentinel for "a match may begin here": insts.size()
+    std::vector<EState> end_states_;
+    // 256 per state: the target, kSpecial set when it is a match state or has
+    // no thread left; kUnbuilt until first taken.
+    std::vector<uint32_t> end_next_;
+    std::vector<uint32_t> end_waiting_;
+    std::unordered_map<std::string, int32_t> end_index_;
+    int32_t end_start_[2] = {-1, -1}; // [1]: at offset 0, where ^ holds
+    int32_t end_idle_ = -1;           // the state holding only kRestart, past offset 0
+    std::vector<uint32_t> end_scratch_; // end_state's closure, before it is known new
 
     // find_backtrack: one bit per (instruction, position), and its job stack.
     std::vector<uint64_t> visited_;

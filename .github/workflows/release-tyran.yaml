@@ -140,8 +140,8 @@ jobs:
   # distribution channel), created only after the PyPI publish succeeds.
   #
   # The default GITHUB_TOKEN cannot write to another repo, so this needs a
-  # credential with `contents: write` on mabel-dev/tyran, stored here as the
-  # TYRAN_RELEASE_TOKEN secret. Creating the release also creates the tag
+  # credential with `contents: write` on mabel-dev/tyran: the same
+  # RUGO_DEV_RELEASE_TOKEN secret rugo's release uses. Creating the release also creates the tag
   # (e.g. `tyran-0.1.0`) in mabel-dev/tyran, matching the tag used here.
   github-release:
     needs: upload
@@ -149,7 +149,7 @@ jobs:
     steps:
       - name: Create notes-only release on mabel-dev/tyran
         env:
-          GH_TOKEN: ${{ secrets.TYRAN_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.RUGO_DEV_RELEASE_TOKEN }}
         run: |
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" \

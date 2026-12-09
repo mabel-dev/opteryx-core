@@ -32,7 +32,7 @@
         },
         "examples": [
             {
-                "sql": "SELECT number_of_moons, ANY_VALUE(name) FROM $planets WHERE number_of_moons > 0 GROUP BY number_of_moons ORDER BY number_of_moons LIMIT 3;",
+                "sql": "SELECT number_of_moons, ANY_VALUE(name)\nFROM $planets\nWHERE number_of_moons > 0\nGROUP BY number_of_moons\nORDER BY number_of_moons\nLIMIT 3;",
                 "result": [
                     "1 | Earth",
                     "2 | Mars",
@@ -161,14 +161,14 @@
         },
         "examples": [
             {
-                "sql": "SELECT number_of_moons > 10 AS many_moons, ARRAY_AGG(name ORDER BY name) FROM $planets GROUP BY number_of_moons > 10 ORDER BY many_moons;",
+                "sql": "SELECT number_of_moons > 10 AS many_moons, ARRAY_AGG(name ORDER BY name)\nFROM $planets\nGROUP BY number_of_moons > 10\nORDER BY many_moons;",
                 "result": [
                     "false | ['Earth', 'Mars', 'Mercury', 'Pluto', 'Venus']",
                     "true | ['Jupiter', 'Neptune', 'Saturn', 'Uranus']"
                 ]
             },
             {
-                "sql": "SELECT id > 4 AS outer_planet, ARRAY_AGG(name ORDER BY name LIMIT 3) FROM $planets GROUP BY id > 4 ORDER BY outer_planet;",
+                "sql": "SELECT id > 4 AS outer_planet, ARRAY_AGG(name ORDER BY name LIMIT 3)\nFROM $planets\nGROUP BY id > 4\nORDER BY outer_planet;",
                 "result": [
                     "false | ['Earth', 'Mars', 'Mercury']",
                     "true | ['Jupiter', 'Neptune', 'Pluto']"
@@ -207,7 +207,7 @@
         },
         "examples": [
             {
-                "sql": "SELECT AVG(number_of_moons), AVG(NULLIF(number_of_moons, 0)) FROM $planets;",
+                "sql": "SELECT AVG(number_of_moons), AVG(NULLIF(number_of_moons, 0))\nFROM $planets;",
                 "result": [
                     "23.333333333333332 | 30.0"
                 ]
@@ -245,13 +245,13 @@
         },
         "examples": [
             {
-                "sql": "SELECT CIDR_AGG(CAST(ip AS IPV4)) FROM (SELECT '10.0.0.' || CAST(id AS VARCHAR) AS ip FROM $planets) AS s;",
+                "sql": "SELECT CIDR_AGG(CAST(ip AS IPV4))\nFROM (SELECT '10.0.0.' || CAST(id AS VARCHAR) AS ip FROM $planets) AS s;",
                 "result": [
                     "['10.0.0.1/32', '10.0.0.2/31', '10.0.0.4/30', '10.0.0.8/31']"
                 ]
             },
             {
-                "sql": "SELECT CIDR_AGG(CAST(ip AS IPV4)) FROM (SELECT '10.0.0.' || CAST(id - 1 AS VARCHAR) AS ip FROM $planets WHERE id <= 8) AS s;",
+                "sql": "SELECT CIDR_AGG(CAST(ip AS IPV4))\nFROM (\n    SELECT '10.0.0.' || CAST(id - 1 AS VARCHAR) AS ip\n    FROM $planets\n    WHERE id <= 8\n) AS s;",
                 "result": [
                     "['10.0.0.0/29']"
                 ]
@@ -339,7 +339,7 @@
         },
         "examples": [
             {
-                "sql": "SELECT COUNT(*) AS planets, COUNT(NULLIF(number_of_moons, 0)) AS with_moons FROM $planets;",
+                "sql": "SELECT\n    COUNT(*) AS planets,\n    COUNT(NULLIF(number_of_moons, 0)) AS with_moons\nFROM $planets;",
                 "result": [
                     "9 | 7"
                 ]
@@ -562,7 +562,7 @@
         },
         "examples": [
             {
-                "sql": "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY number_of_moons) FROM $planets;",
+                "sql": "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY number_of_moons)\nFROM $planets;",
                 "result": [
                     "1.0"
                 ]
@@ -726,7 +726,7 @@
         },
         "examples": [
             {
-                "sql": "SELECT number_of_moons > 10 AS many_moons, COUNT(*), SUM(number_of_moons) FROM $planets GROUP BY number_of_moons > 10 ORDER BY many_moons;",
+                "sql": "SELECT\n    number_of_moons > 10 AS many_moons,\n    COUNT(*),\n    SUM(number_of_moons)\nFROM $planets\nGROUP BY number_of_moons > 10\nORDER BY many_moons;",
                 "result": [
                     "false | 5 | 8",
                     "true | 4 | 202"

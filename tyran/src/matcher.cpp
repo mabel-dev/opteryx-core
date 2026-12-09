@@ -102,6 +102,8 @@ Matcher::Matcher(const Program& program) : program_(program) {
             inst.arg != static_cast<uint8_t>(Assert::kBeginText) &&
             inst.arg != static_cast<uint8_t>(Assert::kEndText))
             dfa_usable_ = false;
+    end_dfa_usable_ = dfa_usable_ && !program.anchored_start;
+    restart_pc_ = static_cast<uint32_t>(count);
 
     // The bytes a match can begin with: every assertion taken as holding, so the
     // set can only be too large, never too small.
@@ -309,6 +311,159 @@ bool Matcher::dfa_may_match(const uint8_t* subject, size_t length, size_t start)
     return dfa_states_[state].match_end;
 }
 
+// The ordered DFA's closure: `kernel` in priority order, each entry followed
+// depth-first as Matcher::add does (Split's x before y; first sight of a pc
+// wins). kRestart (restart_pc_) stands for "a match may begin here": it expands
+// to pc 0 and stays in the list, last. Reaching kMatch ends the walk: every pc
+// not yet listed is lower priority than that match and can no longer win.
+// Collects the byte-consuming pcs, and kRestart, into `waiting` when given.
+bool Matcher::end_closure(const std::vector<uint32_t>& kernel, bool begin, bool end,
+                          std::vector<uint32_t>* waiting) {
+    if (++dfa_generation_ == 0) {
+        std::fill(dfa_marks_.begin(), dfa_marks_.end(), 0u);
+        dfa_generation_ = 1;
+    }
+    const Inst* insts = program_.insts.data();
+    for (const uint32_t entry : kernel) {
+        dfa_stack_.assign(1, entry == restart_pc_ ? 0u : entry);
+        while (!dfa_stack_.empty()) {
+            const uint32_t pc = dfa_stack_.back();
+            dfa_stack_.pop_back();
+            if (dfa_marks_[pc] == dfa_generation_) continue;
+            dfa_marks_[pc] = dfa_generation_;
+            const Inst& inst = insts[pc];
+            switch (static_cast<Op>(inst.op)) {
+            case Op::kSplit:
+                dfa_stack_.push_back(inst.y);
+                dfa_stack_.push_back(inst.x);
+                break;
+            case Op::kJump:
+            case Op::kSave:
+                dfa_stack_.push_back(inst.x);
+                break;
+            case Op::kAssert:
+                if (inst.arg == static_cast<uint8_t>(Assert::kBeginText) ? begin : end)
+                    dfa_stack_.push_back(inst.x);
+                break;
+            case Op::kMatch:
+                return true;
+            case Op::kByte:
+            case Op::kClass:
+                if (waiting != nullptr) waiting->push_back(pc);
+                break;
+            case Op::kFail:
+                break;
+            }
+        }
+        if (entry == restart_pc_ && waiting != nullptr) waiting->push_back(restart_pc_);
+    }
+    return false;
+}
+
+// The state whose threads stand at `kernel`, in priority order; built on first
+// sight. States are keyed by what the closure leaves (the flags and the ordered
+// waiting list), so kernels that close to the same threads share one state.
+// -1 when building it would pass the budget.
+int32_t Matcher::end_state(const std::vector<uint32_t>& kernel, bool begin) {
+    end_scratch_.clear();
+    const bool match = end_closure(kernel, begin, false, &end_scratch_);
+    const bool match_end = match || end_closure(kernel, begin, true, nullptr);
+    dfa_key_.assign(1, static_cast<char>((match ? 1 : 0) | (match_end ? 2 : 0)));
+    dfa_key_.append(reinterpret_cast<const char*>(end_scratch_.data()),
+                    end_scratch_.size() * sizeof(uint32_t));
+    const auto known = end_index_.find(dfa_key_);
+    if (known != end_index_.end()) return known->second;
+    if (end_states_.size() >= kMaxDfaStates) return -1;
+
+    EState state{};
+    state.waiting_begin = static_cast<uint32_t>(end_waiting_.size());
+    state.waiting_count = static_cast<uint32_t>(end_scratch_.size());
+    state.match = match;
+    state.match_end = match_end;
+    end_waiting_.insert(end_waiting_.end(), end_scratch_.begin(), end_scratch_.end());
+
+    const int32_t id = static_cast<int32_t>(end_states_.size());
+    end_states_.push_back(state);
+    end_next_.resize(end_next_.size() + 256, kUnbuilt);
+    end_index_.emplace(dfa_key_, id);
+    return id;
+}
+
+int32_t Matcher::end_step(int32_t from, uint8_t byte) {
+    const Inst* insts = program_.insts.data();
+    const EState state = end_states_[from];
+    dfa_kernel_.clear();
+    for (uint32_t i = 0; i < state.waiting_count; ++i) {
+        const uint32_t pc = end_waiting_[state.waiting_begin + i];
+        if (pc == restart_pc_) {
+            dfa_kernel_.push_back(restart_pc_);
+            continue;
+        }
+        const Inst& inst = insts[pc];
+        const bool takes = static_cast<Op>(inst.op) == Op::kByte ? byte == inst.arg
+                                                                 : program_.classes[inst.y].has(byte);
+        if (takes) dfa_kernel_.push_back(inst.x);
+    }
+    const int32_t to = end_state(dfa_kernel_, false);
+    if (to < 0) return to;
+    const EState& target = end_states_[to];
+    end_next_[size_t(from) * 256 + byte] =
+        static_cast<uint32_t>(to) | (target.match || target.waiting_count == 0 ? kSpecial : 0u);
+    return to;
+}
+
+size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t start) {
+    const int at_begin = start == 0 ? 1 : 0;
+    if (end_start_[at_begin] < 0) {
+        dfa_kernel_.assign(1, restart_pc_);
+        end_start_[at_begin] = end_state(dfa_kernel_, at_begin == 1);
+        if (end_start_[at_begin] < 0) {
+            end_dfa_usable_ = false;
+            return kNoPosition;
+        }
+    }
+    if (end_idle_ < 0 && can_skip_) {
+        dfa_kernel_.assign(1, restart_pc_);
+        end_idle_ = end_state(dfa_kernel_, false);
+        if (end_idle_ < 0) {
+            end_dfa_usable_ = false;
+            return kNoPosition;
+        }
+    }
+    int32_t state = end_start_[at_begin];
+    size_t last = end_states_[state].match ? start : kNoPosition;
+    const uint32_t* next = end_next_.data();
+    size_t pos = start;
+    for (; pos < length; ++pos) {
+        // Only kRestart left and no empty match possible: jump to where one can begin.
+        if (state == end_idle_) {
+            pos = next_start(subject, length, pos);
+            if (pos >= length) break;
+        }
+        uint32_t to = next[size_t(state) * 256 + subject[pos]];
+        if (to == kUnbuilt) {
+            if (end_step(state, subject[pos]) < 0) {
+                end_dfa_usable_ = false;
+                return kNoPosition;
+            }
+            next = end_next_.data(); // end_step may have grown the table
+            to = next[size_t(state) * 256 + subject[pos]];
+        }
+        state = static_cast<int32_t>(to & ~kSpecial);
+        if (to & kSpecial) {
+            const EState& reached = end_states_[state];
+            if (reached.match) last = pos + 1;
+            if (reached.waiting_count == 0) { // no thread waits on a byte
+                // but one may stand at `$`: it matches if this was the last byte
+                if (pos + 1 == length && reached.match_end) last = length;
+                return last;
+            }
+        }
+    }
+    if (pos >= length && end_states_[state].match_end) last = length;
+    return last;
+}
+
 // Optional literals are the only choice points: each one taken leaves a resume
 // point (skip it instead), tried in turn when what follows fails.
 bool Matcher::find_steps(const uint8_t* subject, size_t length, size_t start, size_t* caps,
@@ -478,28 +633,48 @@ bool Matcher::find(const uint8_t* subject, size_t length, size_t start, size_t* 
                    uint32_t slot_count) {
     if (program_.tier != Tier::kGeneral) return find_fast(subject, length, start, caps, slot_count);
     if (prefilter_rejects(subject, length, start)) return false;
+    if (end_dfa_usable_) {
+        const size_t end = dfa_match_end(subject, length, start);
+        if (end_dfa_usable_) {
+            if (end == kNoPosition) return false;
+            // Step 3 only fills in the groups of the match the DFA found. A compiled
+            // program always agrees; a decoded blob's paths are not checked (see
+            // check_span), and one that saves slot 1 mid-way would not.
+            if (!find_bounded(subject, length, end, start, caps, slot_count) ||
+                (slot_count >= 2 && caps[1] != end))
+                throw std::runtime_error(
+                    "tyran: malformed program: step 3 and the DFA disagree on the match end");
+            return true;
+        }
+    }
     // An anchored pattern is tried at one position only, so a no-match row costs
     // the search little and the DFA pass would only add to rows that match.
     if (dfa_usable_ && !program_.anchored_start && !dfa_may_match(subject, length, start))
         return false;
-    if (program_.insts.size() * (length - start + 1) <= kBitStateBits)
-        return find_backtrack(subject, length, start, caps, slot_count);
-    return find_nfa(subject, length, start, caps, slot_count);
+    return find_bounded(subject, length, length, start, caps, slot_count);
 }
 
-bool Matcher::find_backtrack(const uint8_t* subject, size_t length, size_t start, size_t* caps,
-                             uint32_t slot_count) {
-    const size_t width = length - start + 1;
+bool Matcher::find_bounded(const uint8_t* subject, size_t length, size_t limit, size_t start,
+                           size_t* caps, uint32_t slot_count) {
+    if (program_.insts.size() * (limit - start + 1) <= kBitStateBits)
+        return find_backtrack(subject, length, limit, start, caps, slot_count);
+    return find_nfa(subject, length, limit, start, caps, slot_count);
+}
+
+bool Matcher::find_backtrack(const uint8_t* subject, size_t length, size_t limit, size_t start,
+                             size_t* caps, uint32_t slot_count) {
+    const size_t width = limit - start + 1;
     visited_.assign((program_.insts.size() * width + 63) / 64, 0);
     trial_.assign(slot_count, kNoPosition);
     if (program_.anchored_start)
-        return start == 0 && backtrack_from(subject, length, 0, start, width, caps, slot_count);
-    for (size_t begin = start; begin <= length; ++begin) {
+        return start == 0 && backtrack_from(subject, length, limit, 0, start, width, caps, slot_count);
+    for (size_t begin = start; begin <= limit; ++begin) {
         if (can_skip_) {
-            begin = next_start(subject, length, begin);
-            if (begin >= length) return false; // no empty match: none can begin at the end
+            begin = next_start(subject, limit, begin);
+            if (begin >= limit) return false; // no empty match: none can begin at the end
         }
-        if (backtrack_from(subject, length, begin, start, width, caps, slot_count)) return true;
+        if (backtrack_from(subject, length, limit, begin, start, width, caps, slot_count))
+            return true;
     }
     return false;
 }
@@ -508,8 +683,8 @@ bool Matcher::find_backtrack(const uint8_t* subject, size_t length, size_t start
 // reached is the leftmost-first match beginning at `begin`. An (instruction,
 // position) pair tried before, from this or an earlier beginning, led to no
 // match then and cannot now, so it is never tried twice.
-bool Matcher::backtrack_from(const uint8_t* subject, size_t length, size_t begin, size_t start,
-                             size_t width, size_t* caps, uint32_t slot_count) {
+bool Matcher::backtrack_from(const uint8_t* subject, size_t length, size_t limit, size_t begin,
+                             size_t start, size_t width, size_t* caps, uint32_t slot_count) {
     const Inst* insts = program_.insts.data();
     const ByteSet* classes = program_.classes.data();
     jobs_.clear();
@@ -530,14 +705,14 @@ bool Matcher::backtrack_from(const uint8_t* subject, size_t length, size_t begin
             const Inst& inst = insts[pc];
             switch (static_cast<Op>(inst.op)) {
             case Op::kByte:
-                if (pos < length && subject[pos] == inst.arg) {
+                if (pos < limit && subject[pos] == inst.arg) {
                     pc = inst.x;
                     ++pos;
                     continue;
                 }
                 break;
             case Op::kClass:
-                if (pos < length && classes[inst.y].has(subject[pos])) {
+                if (pos < limit && classes[inst.y].has(subject[pos])) {
                     pc = inst.x;
                     ++pos;
                     continue;
@@ -574,8 +749,8 @@ bool Matcher::backtrack_from(const uint8_t* subject, size_t length, size_t begin
     return false;
 }
 
-bool Matcher::find_nfa(const uint8_t* subject, size_t length, size_t start, size_t* caps,
-                       uint32_t slot_count) {
+bool Matcher::find_nfa(const uint8_t* subject, size_t length, size_t limit, size_t start,
+                       size_t* caps, uint32_t slot_count) {
     slot_count_ = slot_count;
     const size_t cap_cells = program_.insts.size() * slot_count;
     for (ThreadList& list : lists_) {
@@ -593,8 +768,8 @@ bool Matcher::find_nfa(const uint8_t* subject, size_t length, size_t start, size
     for (size_t pos = start;; ++pos) {
         // No thread alive: jump to the next byte a match can begin with.
         if (!found && current->size == 0 && can_skip_ && !program_.anchored_start) {
-            const size_t skipped_to = next_start(subject, length, pos);
-            if (skipped_to >= length) break;
+            const size_t skipped_to = next_start(subject, limit, pos);
+            if (skipped_to >= limit) break;
             // The list's marks belong to `pos`: an instruction tried there (an
             // assertion that failed) may hold at the new position.
             if (skipped_to != pos) clear(*current);
@@ -616,7 +791,7 @@ bool Matcher::find_nfa(const uint8_t* subject, size_t length, size_t start, size
                 found = true;
                 break; // threads after this one are lower priority: cut them
             }
-            if (pos >= length) continue;
+            if (pos >= limit) continue;
             const uint8_t c = subject[pos];
             const bool takes = static_cast<Op>(inst.op) == Op::kByte ? c == inst.arg
                                                                      : classes[inst.y].has(c);
@@ -625,7 +800,7 @@ bool Matcher::find_nfa(const uint8_t* subject, size_t length, size_t start, size
         ThreadList* swap = current;
         current = next;
         next = swap;
-        if (pos >= length) break;
+        if (pos >= limit) break;
     }
     return found;
 }
@@ -641,9 +816,7 @@ bool Matcher::is_match(const uint8_t* subject, size_t length) {
         const bool may = dfa_may_match(subject, length, 0);
         if (dfa_usable_) return may;
     }
-    if (program_.insts.size() * (length + 1) <= kBitStateBits)
-        return find_backtrack(subject, length, 0, nullptr, 0);
-    return find_nfa(subject, length, 0, nullptr, 0);
+    return find_bounded(subject, length, length, 0, nullptr, 0);
 }
 
 // RE2::GlobalReplace's loop: an empty match directly after the previous match

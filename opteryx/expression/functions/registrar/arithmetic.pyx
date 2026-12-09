@@ -246,6 +246,25 @@ def get_builtin_arithmetic_extended_functions() -> list[FunctionDefinition]:
                     ),
                 ),
                 FunctionOverload(
+                    id="TRUNC_time",
+                    parameters=(
+                        ParameterSpec(name="value", type_family="time"),
+                        ParameterSpec(
+                            name="unit",
+                            type_family="string",
+                            constant_only=True,
+                            # A TIME stays a TIME: only boundaries inside one day.
+                            domain=("hour", "hours", "minute", "minutes", "second", "seconds"),
+                        ),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_TIME()),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="time",
+                        cost_us_per_million=1035.01,
+                    ),
+                ),
+                FunctionOverload(
                     id="TRUNC_timestamp",
                     parameters=(
                         _timestamp_value,

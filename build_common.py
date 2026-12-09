@@ -1221,6 +1221,7 @@ def tyran_extensions():
                 "tyran/include/tyran/program.h",
                 "tyran/include/tyran/matcher.h",
                 "tyran/include/tyran/compile.h",
+                "tyran/include/tyran/set_walk.h",
             ],
             language="c++",
             extra_compile_args=CPP_FLAGS,

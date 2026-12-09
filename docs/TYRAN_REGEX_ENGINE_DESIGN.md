@@ -83,6 +83,10 @@ Cheapest first; each step only runs when the one before cannot answer:
    never tries an (instruction, position) pair twice (RE2's BitState), while
    instructions x subject length fits 256 Kbit; past that, the thread-list
    simulation. Both jump over positions where no match can begin.
+   **Since 2026-12-09** a second, ordered lazy DFA first finds where the
+   leftmost-first match ends, and step 3 runs only up to there
+   ([TYRAN_MATCH_END_DFA_DESIGN.md](TYRAN_MATCH_END_DFA_DESIGN.md)). It takes
+   the patterns step 2 takes, unanchored only.
 
 Measured on 100M ClickBench rows, Mac, before -> after these three steps,
 answers identical:

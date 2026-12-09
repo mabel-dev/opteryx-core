@@ -156,6 +156,8 @@ def _c_native_cast(source_physical, target_type, bint safe=False, bint source_is
             return ("draken_cast_bool_to_int64", 0)
         if s == "TIMESTAMP64":
             return ("draken_cast_timestamp_to_int64", 0)
+        if s == "TIME64":
+            return ("draken_cast_time64_to_int64", 0)
         if s == "DATE32":
             return ("draken_cast_date32_to_int64", 0)
         # E33 — reverse direction: any unsigned source -> INT64, range-checked
@@ -412,11 +414,13 @@ def _c_native_cast(source_physical, target_type, bint safe=False, bint source_is
             # per the DECIMAL/DATE/TIMESTAMP comment above).
             return ("draken_cast_time_to_string", 0) if t == "VARCHAR" else None
         return None
-    # → TIME (fixed-width TIME64; only string sources are reachable from SQL —
-    # TIME() always resolves to TIME64/microseconds, see logical_type.TIME()).
+    # → TIME (TIME64 microseconds, the engine's only TIME). A TIMESTAMP gives its
+    # time of day (the source unit rides in the lowering's ctx).
     if t == "TIME":
         if s in _CAST_STRINGS:
             return ("draken_cast_string_to_time64", 0)
+        if s == "TIMESTAMP64":
+            return ("draken_cast_timestamp_to_time64", 0)
         return None
     # → NVARCHAR: validates UTF-8 per row (raises on the first invalid row) then
     # retags — see draken_cast_string_to_nvarchar in cast_string.cpp. Only

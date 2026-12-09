@@ -1188,6 +1188,10 @@ def rewrite_date_trunc_to_range(predicate, telemetry: QueryTelemetry, *, plan_co
     # first, falling back to parse_iso for strings / datetimes.
     literal_value = literal_node.value
     literal_cat = None if literal_node.type is None else literal_node.type.category
+    # A TIME bucket has no calendar range to rewrite to (the hour after 23:00 is no
+    # TIME), and a TIME prunes nothing, so the comparison stays as written.
+    if literal_cat == LogicalCategory.TIME:
+        return predicate
     if (
         isinstance(literal_value, int)
         and not isinstance(literal_value, bool)

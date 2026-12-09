@@ -286,7 +286,7 @@ public:
     std::string span_err_text_;
     SpillEnv spill_env;   // shared spill config/store for every buffer this run
     size_t sort_run_bytes_ = 0;   // set_sort_run_bytes; 0 until the plan sets it
-    size_t groupby_spill_bytes_ = 0;   // set_groupby_spill_bytes; 0 = GROUP BY never spills
+    size_t groupby_spill_bytes_ = 0;   // set_groupby_spill_bytes; 0 = GROUP BY / COUNT(DISTINCT) never spill
     std::vector<std::unique_ptr<Join2Ref>> join2_refs;
     std::vector<std::unique_ptr<GroupJoinState>> groupjoin_states;
     // Runtime min/max join filter slots. unique_ptr because a probe Source holds
@@ -1746,9 +1746,11 @@ public:
     // emit zero rows (see UngroupedAggSink).
     void set_agg_sink(size_t p, std::vector<AggSpec2> specs, size_t buf,
                       std::vector<AggSeed> seed, bool zero_key_group) {
-        set_sink_(p,
-            std::make_unique<UngroupedAggSink>(std::move(specs), sink_buffer_(buf),
-                                               std::move(seed), zero_key_group));
+        auto sink = std::make_unique<UngroupedAggSink>(std::move(specs), sink_buffer_(buf),
+                                                       std::move(seed), zero_key_group);
+        sink->spill_env = &spill_env;
+        sink->spill_bytes = groupby_spill_bytes_;   // COUNT(DISTINCT) sets spill past it
+        set_sink_(p, std::move(sink));
     }
     // `key_emit` has one entry per key_idx entry: false = the key is hashed to
     // separate the groups but its values are never stored or emitted.

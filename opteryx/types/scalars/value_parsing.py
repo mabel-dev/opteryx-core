@@ -113,21 +113,24 @@ def _parse_date(value):
     raise ValueError(f"Cannot parse {value} as date")
 
 
+# Mirrors parse_iso_time in draken/ops/kernels/cast_temporal.cpp, which the column
+# cast uses, so a literal and a column holding the same text cannot disagree:
+# HH:MM[:SS[.f{1,6}]], one or two digits per field, no surrounding space. More than
+# six fractional digits is refused, not truncated — a TIME holds microseconds.
+_TIME_RE = re.compile(r"(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,6}))?)?", re.ASCII)
+
+
 def _parse_time(value):
     if isinstance(value, datetime.time):
         return value
     if isinstance(value, str):
-        parts = value.strip().split(":")
-        if len(parts) >= 2:
-            second = 0
-            microsecond = 0
-            if len(parts) > 2:
-                sec_str, dot, frac_str = parts[2].partition(".")
-                second = int(sec_str)
-                if dot:
-                    microsecond = int((frac_str + "000000")[:6])
-            return datetime.time(int(parts[0]), int(parts[1]), second, microsecond)
-    raise ValueError(f"Cannot parse {value} as time")
+        match = _TIME_RE.fullmatch(value)
+        if match is not None:
+            hour, minute, second, frac = match.groups()
+            return datetime.time(
+                int(hour), int(minute), int(second or 0), int(((frac or "") + "000000")[:6])
+            )
+    raise ValueError(f"Cannot parse {value} as time: expected HH:MM:SS[.ffffff]")
 
 
 # Mirrors draken/core/iso_datetime.h parse_iso_timestamp, which the column

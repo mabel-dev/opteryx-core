@@ -436,6 +436,12 @@ cdef class Vector:
         # char_class_stats binding for the class table and contract.
         return self._nb.char_class_stats()
 
+    def pattern_profile(self, set_blob, splits, no_split_mask=0):
+        # What a VARCHAR/NVARCHAR/VARBINARY vector holds: each value walked
+        # through a tyran pattern set (tyran.compile_set), counted by mask --
+        # see draken_native.cpp's pattern_profile binding for the contract.
+        return self._nb.pattern_profile(set_blob, splits, no_split_mask)
+
     def exact_sum(self):
         # (sum, valid) of the non-null values, or None for a type with no exact
         # sum -- see draken_native.cpp's exact_sum binding / ops/exact_sum.h.

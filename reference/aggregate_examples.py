@@ -27,8 +27,12 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
         # Requires a GROUP BY; each group here has one member, so the answer is fixed.
         Example(
             sql=(
-                "SELECT number_of_moons, ANY_VALUE(name) FROM $planets WHERE number_of_moons > 0 "
-                "GROUP BY number_of_moons ORDER BY number_of_moons LIMIT 3;"
+                "SELECT number_of_moons, ANY_VALUE(name)\n"
+                "FROM $planets\n"
+                "WHERE number_of_moons > 0\n"
+                "GROUP BY number_of_moons\n"
+                "ORDER BY number_of_moons\n"
+                "LIMIT 3;"
             ),
             result=("1 | Earth", "2 | Mars", "5 | Pluto"),
         ),
@@ -42,8 +46,10 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "ARRAY_AGG": (
         Example(
             sql=(
-                "SELECT number_of_moons > 10 AS many_moons, ARRAY_AGG(name ORDER BY name) "
-                "FROM $planets GROUP BY number_of_moons > 10 ORDER BY many_moons;"
+                "SELECT number_of_moons > 10 AS many_moons, ARRAY_AGG(name ORDER BY name)\n"
+                "FROM $planets\n"
+                "GROUP BY number_of_moons > 10\n"
+                "ORDER BY many_moons;"
             ),
             result=(
                 "false | ['Earth', 'Mars', 'Mercury', 'Pluto', 'Venus']",
@@ -52,8 +58,10 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
         ),
         Example(
             sql=(
-                "SELECT id > 4 AS outer_planet, ARRAY_AGG(name ORDER BY name LIMIT 3) "
-                "FROM $planets GROUP BY id > 4 ORDER BY outer_planet;"
+                "SELECT id > 4 AS outer_planet, ARRAY_AGG(name ORDER BY name LIMIT 3)\n"
+                "FROM $planets\n"
+                "GROUP BY id > 4\n"
+                "ORDER BY outer_planet;"
             ),
             result=(
                 "false | ['Earth', 'Mars', 'Mercury']",
@@ -64,7 +72,10 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "AVG": (
         # NULLs are left out of both the sum and the count.
         Example(
-            sql="SELECT AVG(number_of_moons), AVG(NULLIF(number_of_moons, 0)) FROM $planets;",
+            sql=(
+                "SELECT AVG(number_of_moons), AVG(NULLIF(number_of_moons, 0))\n"
+                "FROM $planets;"
+            ),
             result=("23.333333333333332 | 30.0",),
         ),
     ),
@@ -72,15 +83,19 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
         # 10.0.0.1 to 10.0.0.9 is covered by four aligned blocks.
         Example(
             sql=(
-                "SELECT CIDR_AGG(CAST(ip AS IPV4)) "
+                "SELECT CIDR_AGG(CAST(ip AS IPV4))\n"
                 "FROM (SELECT '10.0.0.' || CAST(id AS VARCHAR) AS ip FROM $planets) AS s;"
             ),
             result=("['10.0.0.1/32', '10.0.0.2/31', '10.0.0.4/30', '10.0.0.8/31']",),
         ),
         Example(
             sql=(
-                "SELECT CIDR_AGG(CAST(ip AS IPV4)) "
-                "FROM (SELECT '10.0.0.' || CAST(id - 1 AS VARCHAR) AS ip FROM $planets WHERE id <= 8) AS s;"
+                "SELECT CIDR_AGG(CAST(ip AS IPV4))\n"
+                "FROM (\n"
+                "    SELECT '10.0.0.' || CAST(id - 1 AS VARCHAR) AS ip\n"
+                "    FROM $planets\n"
+                "    WHERE id <= 8\n"
+                ") AS s;"
             ),
             result=("['10.0.0.0/29']",),
         ),
@@ -94,7 +109,12 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "COUNT": (
         # COUNT(*) counts rows; COUNT(expr) skips NULLs.
         Example(
-            sql="SELECT COUNT(*) AS planets, COUNT(NULLIF(number_of_moons, 0)) AS with_moons FROM $planets;",
+            sql=(
+                "SELECT\n"
+                "    COUNT(*) AS planets,\n"
+                "    COUNT(NULLIF(number_of_moons, 0)) AS with_moons\n"
+                "FROM $planets;"
+            ),
             result=("9 | 7",),
         ),
         Example(sql="SELECT COUNT(*) FROM $planets WHERE id > 100;", result=("0",)),
@@ -118,7 +138,10 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
     ),
     "PERCENTILE_CONT": (
         Example(
-            sql="SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY number_of_moons) FROM $planets;",
+            sql=(
+                "SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY number_of_moons)\n"
+                "FROM $planets;"
+            ),
             result=("1.0",),
         ),
     ),
@@ -146,8 +169,13 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "SUM": (
         Example(
             sql=(
-                "SELECT number_of_moons > 10 AS many_moons, COUNT(*), SUM(number_of_moons) "
-                "FROM $planets GROUP BY number_of_moons > 10 ORDER BY many_moons;"
+                "SELECT\n"
+                "    number_of_moons > 10 AS many_moons,\n"
+                "    COUNT(*),\n"
+                "    SUM(number_of_moons)\n"
+                "FROM $planets\n"
+                "GROUP BY number_of_moons > 10\n"
+                "ORDER BY many_moons;"
             ),
             result=("false | 5 | 8", "true | 4 | 202"),
         ),

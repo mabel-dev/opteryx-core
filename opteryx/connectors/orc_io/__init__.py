@@ -31,9 +31,8 @@ def _column_type(column: dict) -> ColumnType:
     if physical == DrakenType.TIMESTAMP64:
         return _lt.TIMESTAMP(_lt.TimestampUnit.MICROSECONDS)
     if physical == DrakenType.TIME64:
-        # Declared TIME, as READ_PARQUET declares a time column; the scan returns INT64 microseconds
-        # since midnight carrying the TIME logical type (parquet's convention).
-        return _lt.TIME(_lt.TimestampUnit.MICROSECONDS)
+        # Declared TIME, as READ_PARQUET declares a time column: TIME64 microseconds since midnight.
+        return _lt.TIME()
     if physical == DrakenType.ARRAY:
         array = ColumnType(DrakenType(column["child_type"]))
         for _ in range(column["array_depth"]):
@@ -70,7 +69,9 @@ def _reader_type(column_type: ColumnType):
                     DrakenType.VARCHAR, DrakenType.VARBINARY, DrakenType.DATE32, DrakenType.UUID,
                     DrakenType.NVARCHAR):
         return physical.value, 0, 0, DrakenType.INT64.value, 1
-    if physical in (DrakenType.TIMESTAMP64, DrakenType.TIME64):
+    if physical == DrakenType.TIME64:
+        return physical.value, 0, 0, DrakenType.INT64.value, 1
+    if physical == DrakenType.TIMESTAMP64:
         if column_type.logical.unit != _lt.TimestampUnit.MICROSECONDS:
             return None
         return physical.value, 0, 0, DrakenType.INT64.value, 1

@@ -553,7 +553,7 @@
                 ]
             },
             {
-                "sql": "SELECT name, COALESCE(CASE WHEN number_of_moons > 0 THEN number_of_moons END, -1) FROM $planets WHERE id <= 4;",
+                "sql": "SELECT\n    name,\n    COALESCE(CASE WHEN number_of_moons > 0 THEN number_of_moons END, -1)\nFROM $planets\nWHERE id <= 4;",
                 "result": [
                     "Mercury | -1",
                     "Venus | -1",
@@ -816,7 +816,7 @@
         ],
         "examples": [
             {
-                "sql": "SELECT CONCAT(name, ' has ', CAST(number_of_moons AS VARCHAR), ' moons') FROM $planets WHERE id <= 3;",
+                "sql": "SELECT CONCAT(name, ' has ', CAST(number_of_moons AS VARCHAR), ' moons')\nFROM $planets\nWHERE id <= 3;",
                 "result": [
                     "Mercury has 0 moons",
                     "Venus has 0 moons",
@@ -1084,7 +1084,7 @@
                 ]
             },
             {
-                "sql": "SELECT CONCAT_WS(', ', name, CAST(number_of_moons AS VARCHAR)) FROM $planets WHERE id <= 3;",
+                "sql": "SELECT CONCAT_WS(', ', name, CAST(number_of_moons AS VARCHAR))\nFROM $planets\nWHERE id <= 3;",
                 "result": [
                     "Mercury, 0",
                     "Venus, 0",
@@ -1098,7 +1098,7 @@
                 ]
             },
             {
-                "sql": "SELECT name, CONCAT_WS(' / ', name, CASE WHEN number_of_moons > 0 THEN 'has moons' END) FROM $planets WHERE id IN (2, 3);",
+                "sql": "SELECT\n    name,\n    CONCAT_WS(\n        ' / ',\n        name,\n        CASE WHEN number_of_moons > 0 THEN 'has moons' END\n    )\nFROM $planets\nWHERE id IN (2, 3);",
                 "result": [
                     "Venus | Venus",
                     "Earth | Earth / has moons"
@@ -1476,7 +1476,14 @@
                 "notes": "Canonical SQL-92 form is `CURRENT_DATE`. Opteryx also accepts `CURRENT_DATE()`."
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT CURRENT_DATE = CAST(CURRENT_TIMESTAMP AS DATE);",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     },
     "CURRENT_TIME": {
         "catalog_name": "CURRENT_TIME",
@@ -1526,7 +1533,14 @@
                 "notes": "Canonical SQL-92 form is `CURRENT_TIME`. Opteryx also accepts `CURRENT_TIME()`."
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT CAST(CURRENT_TIME AS VARCHAR) LIKE '__:__:__%';",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     },
     "CURRENT_TIMESTAMP": {
         "catalog_name": "CURRENT_TIMESTAMP",
@@ -1578,7 +1592,20 @@
                 "notes": "Canonical SQL-92 form is `CURRENT_TIMESTAMP`. Opteryx also accepts `CURRENT_TIMESTAMP()`."
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT NOW() = CURRENT_TIMESTAMP;",
+                "result": [
+                    "true"
+                ]
+            },
+            {
+                "sql": "SELECT CURRENT_TIMESTAMP > CAST('2020-01-01' AS TIMESTAMP);",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     },
     "DATABASE": {
         "catalog_name": "DATABASE",
@@ -1627,7 +1654,14 @@
                 "parameters": []
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT DATABASE() IS NOT NULL;",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     },
     "DATEDIFF": {
         "catalog_name": "DATEDIFF",
@@ -1753,19 +1787,19 @@
         ],
         "examples": [
             {
-                "sql": "SELECT DATEDIFF('days', CAST('2026-01-01' AS DATE), CAST('2026-12-08' AS DATE));",
+                "sql": "SELECT DATEDIFF(\n    'days',\n    CAST('2026-01-01' AS DATE),\n    CAST('2026-12-08' AS DATE)\n);",
                 "result": [
                     "341"
                 ]
             },
             {
-                "sql": "SELECT DATEDIFF('years', CAST('2025-12-31' AS DATE), CAST('2026-01-01' AS DATE));",
+                "sql": "SELECT DATEDIFF(\n    'years',\n    CAST('2025-12-31' AS DATE),\n    CAST('2026-01-01' AS DATE)\n);",
                 "result": [
                     "1"
                 ]
             },
             {
-                "sql": "SELECT DATEDIFF('days', CAST('2026-12-08' AS DATE), CAST('2026-12-01' AS DATE));",
+                "sql": "SELECT DATEDIFF(\n    'days',\n    CAST('2026-12-08' AS DATE),\n    CAST('2026-12-01' AS DATE)\n);",
                 "result": [
                     "-7"
                 ]
@@ -1848,7 +1882,7 @@
                 "id": "EXTRACT_2",
                 "label": "EXTRACT(part FROM date)",
                 "category": "Date & Time Functions",
-                "documentation": "Extracts a named part from a date or timestamp. The supported parts are year, quarter, month, day, hour, minute, second and epoch - the list is closed, and a part outside it is refused.",
+                "documentation": "Extracts a named part from a date or timestamp. The supported parts are year, quarter, month, day, hour, minute, second and epoch - the list is closed, and a part outside it is refused. From a TIME: hour, minute, second, millisecond and microsecond.",
                 "related_functions": [
                     "TRUNC",
                     "DATEDIFF",
@@ -1917,11 +1951,79 @@
                     }
                 ],
                 "notes": "Canonical SQL-92 form is `EXTRACT(part FROM date)`. The supported parts are `year`, `quarter`, `month`, `day`, `hour`, `minute`, `second` and `epoch`; each returns an `integer`. `epoch` is whole Unix epoch seconds - `EXTRACT(EPOCH FROM ts)` is the same value as `TO_UNIXTIME(ts)`, and is planned as that call. Sub-day parts require a TIMESTAMP operand."
+            },
+            {
+                "id": "EXTRACT_time",
+                "label": "EXTRACT(part FROM date)",
+                "category": "Date & Time Functions",
+                "documentation": "Extracts a named part from a date or timestamp. The supported parts are year, quarter, month, day, hour, minute, second and epoch - the list is closed, and a part outside it is refused. From a TIME: hour, minute, second, millisecond and microsecond.",
+                "related_functions": [
+                    "TRUNC",
+                    "DATEDIFF",
+                    "TIME_BUCKET",
+                    "CURRENT_DATE",
+                    "CURRENT_TIME"
+                ],
+                "return_type": "integer",
+                "returns": {
+                    "type": "integer",
+                    "documentation": "Returns the requested part as an `integer`; `epoch` returns whole Unix epoch seconds."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "time",
+                    "engine": "draken",
+                    "cost_us_per_million": 4761.27
+                },
+                "parameters": [
+                    {
+                        "label": "part",
+                        "type": "varchar",
+                        "documentation": "Date or time part to extract: `year`, `quarter`, `month`, `day`, `hour`, `minute`, `second` or `epoch`. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [
+                            "hour",
+                            "minute",
+                            "second",
+                            "millisecond",
+                            "microsecond"
+                        ],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "time",
+                        "type": "time",
+                        "documentation": "Input value of type `time`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ],
+                "notes": "Canonical SQL-92 form is `EXTRACT(part FROM date)`. The supported parts are `year`, `quarter`, `month`, `day`, `hour`, `minute`, `second` and `epoch`; each returns an `integer`. `epoch` is whole Unix epoch seconds - `EXTRACT(EPOCH FROM ts)` is the same value as `TO_UNIXTIME(ts)`, and is planned as that call. Sub-day parts require a TIMESTAMP operand."
             }
         ],
         "examples": [
             {
-                "sql": "SELECT EXTRACT(YEAR FROM CAST('2026-12-08' AS DATE)), EXTRACT(QUARTER FROM CAST('2026-12-08' AS DATE));",
+                "sql": "SELECT\n    EXTRACT(YEAR FROM CAST('2026-12-08' AS DATE)),\n    EXTRACT(QUARTER FROM CAST('2026-12-08' AS DATE));",
                 "result": [
                     "2026 | 4"
                 ]
@@ -2052,7 +2154,7 @@
                 "id": "FORMAT_TIMESTAMP_default",
                 "label": "FORMAT_TIMESTAMP(pattern, date)",
                 "category": "Date & Time Functions",
-                "documentation": "Format date/timestamp as string (BigQuery FORMAT_TIMESTAMP/FORMAT_DATE convention: pattern first).",
+                "documentation": "Formats a DATE, TIMESTAMP or TIME with a strftime pattern, pattern first. `%f` is the microseconds, six digits. A TIME takes only time-of-day specifiers (%H %k %I %l %M %S %f %p %P %T %R %r %X); a date specifier is refused.",
                 "related_functions": [
                     "CURRENT_DATE",
                     "CURRENT_TIME",
@@ -2111,17 +2213,78 @@
                         ]
                     }
                 ]
+            },
+            {
+                "id": "FORMAT_TIMESTAMP_time",
+                "label": "FORMAT_TIMESTAMP(pattern, time)",
+                "category": "Date & Time Functions",
+                "documentation": "Formats a DATE, TIMESTAMP or TIME with a strftime pattern, pattern first. `%f` is the microseconds, six digits. A TIME takes only time-of-day specifiers (%H %k %I %l %M %S %f %p %P %T %R %r %X); a date specifier is refused.",
+                "related_functions": [
+                    "CURRENT_DATE",
+                    "CURRENT_TIME",
+                    "CURRENT_TIMESTAMP",
+                    "DATE",
+                    "EXTRACT"
+                ],
+                "return_type": "VARCHAR",
+                "returns": {
+                    "type": "VARCHAR",
+                    "documentation": "Returns the computed result as `VARCHAR`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "time",
+                    "engine": "draken",
+                    "cost_us_per_million": 33455.82
+                },
+                "parameters": [
+                    {
+                        "label": "pattern",
+                        "type": "varchar",
+                        "documentation": "Format string used to render the temporal value as text. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "time",
+                        "type": "time",
+                        "documentation": "Input value of type `time`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
             }
         ],
         "examples": [
             {
-                "sql": "SELECT FORMAT_TIMESTAMP('%Y-%m-%d', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "sql": "SELECT FORMAT_TIMESTAMP(\n    '%Y-%m-%d',\n    CAST('2026-12-08 14:35:12' AS TIMESTAMP)\n);",
                 "result": [
                     "2026-12-08"
                 ]
             },
             {
-                "sql": "SELECT FORMAT_TIMESTAMP('%A %d %B %Y, %H:%M', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "sql": "SELECT FORMAT_TIMESTAMP(\n    '%A %d %B %Y, %H:%M',\n    CAST('2026-12-08 14:35:12' AS TIMESTAMP)\n);",
                 "result": [
                     "Tuesday 08 December 2026, 14:35"
                 ]
@@ -2890,7 +3053,7 @@
                 ]
             },
             {
-                "sql": "SELECT HUMANIZE(1536, 'bytes'), HUMANIZE(1234567, 'compact'), HUMANIZE(3725, 'clock'), HUMANIZE(0.256, 'percent'), HUMANIZE(0.25, 'odds');",
+                "sql": "SELECT\n    HUMANIZE(1536, 'bytes'),\n    HUMANIZE(1234567, 'compact'),\n    HUMANIZE(3725, 'clock'),\n    HUMANIZE(0.256, 'percent'),\n    HUMANIZE(0.25, 'odds');",
                 "result": [
                     "1.5 KiB | 1.2M | 01:02:05 | 25.6% | 1 in 4"
                 ]
@@ -3078,7 +3241,7 @@
                 ]
             },
             {
-                "sql": "SELECT name, IFNULL(CASE WHEN number_of_moons > 1 THEN 'many' END, 'few') FROM $planets WHERE id <= 4;",
+                "sql": "SELECT\n    name,\n    IFNULL(CASE WHEN number_of_moons > 1 THEN 'many' END, 'few')\nFROM $planets\nWHERE id <= 4;",
                 "result": [
                     "Mercury | few",
                     "Venus | few",
@@ -3187,7 +3350,7 @@
         ],
         "examples": [
             {
-                "sql": "SELECT name, IIF(number_of_moons > 0, 'has moons', 'no moons') FROM $planets WHERE id <= 4;",
+                "sql": "SELECT name, IIF(number_of_moons > 0, 'has moons', 'no moons')\nFROM $planets\nWHERE id <= 4;",
                 "result": [
                     "Mercury | no moons",
                     "Venus | no moons",
@@ -4415,7 +4578,14 @@
                 "notes": "This function is volatile. The integer argument controls how many values are generated, not a seed."
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT ABS(AVG(n)) < 0.5\nFROM (SELECT NORMAL() AS n FROM GENERATE_SERIES(1, 10000));",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     },
     "NULLIF": {
         "catalog_name": "NULLIF",
@@ -4880,7 +5050,7 @@
                 ]
             },
             {
-                "sql": "SELECT ROUND(PI() * POWER(diameter / 2, 2)) FROM $planets WHERE name = 'Earth';",
+                "sql": "SELECT ROUND(PI() * POWER(diameter / 2, 2))\nFROM $planets\nWHERE name = 'Earth';",
                 "result": [
                     "127796483.0"
                 ]
@@ -4984,7 +5154,20 @@
                 "notes": "This function is volatile. The integer argument controls how many values are generated, not a seed."
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT RANDOM() >= 0 AND RANDOM() < 1;",
+                "result": [
+                    "true"
+                ]
+            },
+            {
+                "sql": "SELECT COUNT(*), COUNT(DISTINCT n)\nFROM (SELECT RANDOM() AS n FROM $planets);",
+                "result": [
+                    "9 | 9"
+                ]
+            }
+        ]
     },
     "RANDOM_STRING": {
         "catalog_name": "RANDOM_STRING",
@@ -5137,7 +5320,29 @@
                 ]
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT REGEXP_COUNT('banana', 'an');",
+                "result": [
+                    "2"
+                ]
+            },
+            {
+                "sql": "SELECT REGEXP_COUNT('aaaa', 'aa');",
+                "result": [
+                    "2"
+                ]
+            },
+            {
+                "sql": "SELECT name, REGEXP_COUNT(name, '[aeiou]')\nFROM $planets\nWHERE id <= 4\nORDER BY id;",
+                "result": [
+                    "Mercury | 2",
+                    "Venus | 2",
+                    "Earth | 1",
+                    "Mars | 1"
+                ]
+            }
+        ]
     },
     "REGEXP_EXTRACT": {
         "catalog_name": "REGEXP_EXTRACT",
@@ -5293,7 +5498,26 @@
                 ]
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT REGEXP_EXTRACT('order-4521-B', '[0-9]+');",
+                "result": [
+                    "4521"
+                ]
+            },
+            {
+                "sql": "SELECT REGEXP_EXTRACT('user@example.com', '@(.+)$');",
+                "result": [
+                    "example.com"
+                ]
+            },
+            {
+                "sql": "SELECT REGEXP_EXTRACT('no digits', '[0-9]+');",
+                "result": [
+                    "NULL"
+                ]
+            }
+        ]
     },
     "REGEXP_REPLACE": {
         "catalog_name": "REGEXP_REPLACE",
@@ -5400,7 +5624,7 @@
                 ]
             },
             {
-                "sql": "SELECT REGEXP_REPLACE(name, '^(.)(.*)$', '\\2\\1') FROM $planets WHERE id <= 3;",
+                "sql": "SELECT REGEXP_REPLACE(name, '^(.)(.*)$', '\\2\\1')\nFROM $planets\nWHERE id <= 3;",
                 "result": [
                     "ercuryM",
                     "enusV",
@@ -5408,7 +5632,7 @@
                 ]
             },
             {
-                "sql": "SELECT REGEXP_REPLACE(name, '(?i)^m', '<\\0>') FROM $planets WHERE id IN (1, 2);",
+                "sql": "SELECT REGEXP_REPLACE(name, '(?i)^m', '<\\0>')\nFROM $planets\nWHERE id IN (1, 2);",
                 "result": [
                     "<M>ercury",
                     "Venus"
@@ -7038,7 +7262,7 @@
                 "id": "TIMEDIFF_default",
                 "label": "TIMEDIFF(time1, time2)",
                 "category": "Date & Time Functions",
-                "documentation": "Gives the whole hours from time1 to time2 (time2 minus time1) as an INTEGER: positive when time2 is later, negative when it is earlier. A part hour is dropped toward zero, so swapping the arguments only flips the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes DATE or TIMESTAMP values, not TIME. For other units use DATEDIFF.",
+                "documentation": "Gives the whole hours from time1 to time2 (time2 minus time1) as an INTEGER: positive when time2 is later, negative when it is earlier. A part hour is dropped toward zero, so swapping the arguments only flips the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes two DATE or TIMESTAMP values, or two TIME values; a TIME has no day, so 23:00 to 01:00 is -22. For other units use DATEDIFF.",
                 "related_functions": [
                     "CURRENT_DATE",
                     "CURRENT_TIME",
@@ -7100,23 +7324,84 @@
                         ]
                     }
                 ]
+            },
+            {
+                "id": "TIMEDIFF_time",
+                "label": "TIMEDIFF(time1, time2)",
+                "category": "Date & Time Functions",
+                "documentation": "Gives the whole hours from time1 to time2 (time2 minus time1) as an INTEGER: positive when time2 is later, negative when it is earlier. A part hour is dropped toward zero, so swapping the arguments only flips the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes two DATE or TIMESTAMP values, or two TIME values; a TIME has no day, so 23:00 to 01:00 is -22. For other units use DATEDIFF.",
+                "related_functions": [
+                    "CURRENT_DATE",
+                    "CURRENT_TIME",
+                    "CURRENT_TIMESTAMP",
+                    "DATE",
+                    "EXTRACT"
+                ],
+                "return_type": "INTEGER",
+                "returns": {
+                    "type": "INTEGER",
+                    "documentation": "Returns the computed result as `INTEGER`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "time",
+                    "engine": "draken",
+                    "cost_us_per_million": 2331.7
+                },
+                "parameters": [
+                    {
+                        "label": "time1",
+                        "type": "time",
+                        "documentation": "The start: a TIME.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "time2",
+                        "type": "time",
+                        "documentation": "The end: a TIME.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
             }
         ],
         "examples": [
             {
-                "sql": "SELECT TIMEDIFF(CAST('2026-12-08 09:00:00' AS TIMESTAMP), CAST('2026-12-09 09:00:00' AS TIMESTAMP));",
+                "sql": "SELECT TIMEDIFF(\n    CAST('2026-12-08 09:00:00' AS TIMESTAMP),\n    CAST('2026-12-09 09:00:00' AS TIMESTAMP)\n);",
                 "result": [
                     "24"
                 ]
             },
             {
-                "sql": "SELECT TIMEDIFF(CAST('2026-12-08 09:15:00' AS TIMESTAMP), CAST('2026-12-08 17:30:00' AS TIMESTAMP));",
+                "sql": "SELECT TIMEDIFF(\n    CAST('2026-12-08 09:15:00' AS TIMESTAMP),\n    CAST('2026-12-08 17:30:00' AS TIMESTAMP)\n);",
                 "result": [
                     "8"
                 ]
             },
             {
-                "sql": "SELECT TIMEDIFF(CAST('2026-12-08 17:30:00' AS TIMESTAMP), CAST('2026-12-08 09:15:00' AS TIMESTAMP));",
+                "sql": "SELECT TIMEDIFF(\n    CAST('2026-12-08 17:30:00' AS TIMESTAMP),\n    CAST('2026-12-08 09:15:00' AS TIMESTAMP)\n);",
                 "result": [
                     "-8"
                 ]
@@ -7240,7 +7525,7 @@
         ],
         "examples": [
             {
-                "sql": "SELECT TIME_BUCKET(15, 'minute', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+                "sql": "SELECT TIME_BUCKET(\n    15,\n    'minute',\n    CAST('2026-12-08 14:35:12' AS TIMESTAMP)\n);",
                 "result": [
                     "2026-12-08 14:30:00+00:00"
                 ]
@@ -7656,6 +7941,75 @@
                 "notes": "Truncates to the start of the specified unit. The `unit` argument must be a constant expression. This overload is reachable only for a DATE LITERAL, which is constant-folded at plan time: over a DATE COLUMN there is no native kernel and the call is refused with \"outside the c-native kernel set\". Cast the column to TIMESTAMP to truncate it. Also spelled `DATE_TRUNC(unit, value)` - unit FIRST."
             },
             {
+                "id": "TRUNC_time",
+                "label": "TRUNC(value, unit)",
+                "category": "Numeric Functions",
+                "documentation": "Truncates a numeric value toward zero at the requested scale.",
+                "related_functions": [
+                    "ROUND",
+                    "CEILING",
+                    "FLOOR",
+                    "ABS",
+                    "SIGN"
+                ],
+                "return_type": "TIME[US]",
+                "returns": {
+                    "type": "TIME[US]",
+                    "documentation": "Returns the computed result as `TIME[US]`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "time",
+                    "engine": "draken",
+                    "cost_us_per_million": 1035.01
+                },
+                "parameters": [
+                    {
+                        "label": "value",
+                        "type": "time",
+                        "documentation": "Date or timestamp value to truncate.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "unit",
+                        "type": "varchar",
+                        "documentation": "Granularity to truncate to, such as `day`, `month`, or `year`. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [
+                            "hour",
+                            "hours",
+                            "minute",
+                            "minutes",
+                            "second",
+                            "seconds"
+                        ],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ],
+                "notes": "Truncation is performed toward zero rather than toward negative infinity."
+            },
+            {
                 "id": "TRUNC_timestamp",
                 "label": "TRUNC(value, unit)",
                 "category": "Date & Time Functions",
@@ -7992,7 +8346,14 @@
                 "parameters": []
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT USER() IS NOT NULL;",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     },
     "UTC_TIMESTAMP": {
         "catalog_name": "UTC_TIMESTAMP",
@@ -8035,6 +8396,13 @@
                 "parameters": []
             }
         ],
-        "examples": []
+        "examples": [
+            {
+                "sql": "SELECT DATEDIFF('hours', UTC_TIMESTAMP(), NOW()) BETWEEN -14 AND 14;",
+                "result": [
+                    "true"
+                ]
+            }
+        ]
     }
 }

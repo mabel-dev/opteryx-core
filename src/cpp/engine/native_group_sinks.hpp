@@ -2766,6 +2766,27 @@ struct GBCountDistinct {
     }
 };
 
+// A spill unit is cut once the windows behind it hold this much: a quarter of the
+// budget shared across the workers (each holds one unit's windows while it fills, and
+// about twice that again while it encodes), within these bounds.
+constexpr size_t kGBSpillUnitMinBytes = size_t(1) << 20;
+constexpr size_t kGBSpillUnitMaxBytes = size_t(128) << 20;
+
+// An n-row INT64 column of raw containers for the caller to fill through `data`.
+inline CxxColumn gb_spill_i64_column(uint32_t n, int64_t*& data) {
+    data = static_cast<int64_t*>(draken_malloc(static_cast<size_t>(n == 0 ? 1 : n) * 8u));
+    uint8_t* no_validity = nullptr;
+    DrakenVector v;
+    v.data = data; v.selection = draken_identity_sel(n); v.data_length = n; v.length = n;
+    v.validity = nullptr; v.type = DRAKEN_INT64;
+    v.flags = DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION;
+    CxxColumn c;
+    c.own = std::make_shared<VectorOwner>(v, OwnedBuffer<void>(data),
+                                          OwnedBuffer<uint8_t>(no_validity));
+    c.view = c.own->vec;
+    return c;
+}
+
 // Ungrouped COUNT(DISTINCT): per-spec, per-hash-partition dedup of distinct VALUE
 // hashes (draken owns the value hash via cxx_hash_c). Partitioned by hash so the
 // distinct sets union in parallel at finalize; `distinct` keeps the set's hashes
@@ -2778,6 +2799,11 @@ struct UCDPartition {
     std::vector<int64_t>  raw;
     std::vector<__int128> raw128;
     size_t size() const { return distinct.size(); }
+    // Bytes this set holds: the CarcharSet's control byte + hash per slot, and the
+    // distinct list's capacity. What the COUNT(DISTINCT) spill budget counts.
+    int64_t bytes() const {
+        return static_cast<int64_t>(seen.capacity() * 9 + distinct.capacity() * 8);
+    }
     bool insert(uint64_t h) {
         if (seen.insert_or_ignore(h)) { distinct.push_back(h); return true; }
         return false;
@@ -2866,6 +2892,7 @@ struct UngroupedAggLocal : LocalSinkState {
     // COUNT(DISTINCT): per-spec, hash-partitioned CarcharSet dedup on draken value
     // hashes (partitioned for the parallel union at finalize).
     std::vector<std::array<UCDPartition, kGBParts>> dparts;
+    int64_t dbytes_reported = 0;   // this worker's share of UngroupedAggGlobal::dbytes
     std::vector<AggColMeta> meta;
     uint64_t rows_seen = 0;   // every input row, read only by a zero-key GROUP BY
     bool init = false;
@@ -2887,6 +2914,14 @@ struct UngroupedAggGlobal : GlobalSinkState {
     // per spec, per partition: queued worker tables (disjoint by hash — merged
     // AND counted in parallel at finalize, mirroring GroupBySink).
     std::vector<std::array<std::vector<UCDPartition>, kGBParts>> dpending;
+    // COUNT(DISTINCT) spill: bytes the workers' sets hold (each worker publishes its
+    // own), the spilled runs (one claim per (spec, partition) run), and each claim's
+    // (spec, partition), parallel to the claims. dspill_tag under mtx.
+    std::atomic<int64_t> dbytes{0};
+    MorselBuffer dspill;
+    bool dspill_on = false;                                  // mtx
+    std::vector<std::pair<uint32_t, uint8_t>> dspill_tag;    // mtx
+    std::string dspill_err;                                  // mtx; first failure
     std::vector<AggColMeta> meta;
     uint64_t rows_seen = 0;
     bool init = false;
@@ -2953,6 +2988,12 @@ struct UngroupedAggSink : Sink {
     // over every row, so it follows the GROUP BY rule - zero input rows emit zero
     // rows, never the ungrouped aggregate's one row of COUNT()=0 / NULLs.
     bool zero_key_group;
+
+    // COUNT(DISTINCT) spill (set by the engine at plan time): the query's spill
+    // environment and GROUPBY_SPILL_BYTES, the bytes of distinct sets the workers
+    // hold before they write them to spill. 0 = never spill.
+    SpillEnv* spill_env = nullptr;
+    size_t spill_bytes = 0;
 
     UngroupedAggSink(std::vector<AggSpec2> s, MorselBuffer* b, std::vector<AggSeed> seeds,
                      bool zero_key)
@@ -3076,7 +3117,98 @@ struct UngroupedAggSink : Sink {
         return true;
     }
 
-    SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls,
+    // A COUNT(DISTINCT) spec whose set may spill: it carries hashes only. The
+    // distinct-operand aggregates (SUM/AVG/... DISTINCT) carry values and stay in memory.
+    bool d_spillable(size_t s) const {
+        return specs[s].fn == AggFn::CountDistinct && !specs[s].distinct_operand;
+    }
+
+    // COUNT(DISTINCT) budget (GROUPBY_SPILL_BYTES): publish this worker's set bytes;
+    // once every worker's together pass the budget, a worker holding at least half its
+    // share writes its sets to spill and starts empty. Some worker always holds that
+    // much (if none did, the total would be under half the budget), so resident sets
+    // stay near the budget. Exact: finalize unions every run of a partition.
+    void d_account(UngroupedAggGlobal& g, UngroupedAggLocal& l, ErrCtx& err) {
+        if (spill_bytes == 0 || l.dparts.empty()) return;
+        int64_t mine = 0;
+        for (size_t s = 0; s < specs.size(); ++s) {
+            if (!d_spillable(s)) continue;
+            for (const UCDPartition& d : l.dparts[s]) mine += d.bytes();
+        }
+        if (mine == 0 && l.dbytes_reported == 0) return;   // no COUNT(DISTINCT) state here
+        const int64_t delta = mine - l.dbytes_reported;
+        const int64_t total = g.dbytes.fetch_add(delta, std::memory_order_relaxed) + delta;
+        l.dbytes_reported = mine;
+        const int64_t budget = static_cast<int64_t>(spill_bytes);
+        const int64_t dop = g.exec_dop > 0 ? g.exec_dop : 1;
+        if (total < budget || mine < budget / (2 * dop)) return;
+        if (spill_env == nullptr || spill_env->root.empty()) {
+            err.code = 1;
+            err.msg = "COUNT(DISTINCT) state passed GROUPBY_SPILL_BYTES and spill is not "
+                      "configured: set KVSTORE_LOCATION to a local directory (file:// or "
+                      "a bare path), or use APPROX_COUNT_DISTINCT";
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g.mtx);
+            if (!g.dspill_on) {
+                g.dspill.configure(spill_env);
+                g.dspill.set_label("COUNT(DISTINCT) spill");
+                g.dspill_on = true;
+            }
+        }
+        // One row group per (spec, partition): its distinct hashes as INT64. Each set
+        // is freed once copied; a unit is cut every kGBSpillUnitMaxBytes of hashes.
+        std::vector<MorselPtr> pile;
+        std::vector<std::pair<uint32_t, uint8_t>> tags;
+        size_t pile_bytes = 0;
+        auto write_unit = [&]() -> bool {
+            if (pile.empty()) return true;
+            MorselBuffer::SpillUnit unit;
+            std::string msg;
+            const bool encoded = g.dspill.encode_unit(pile, unit, msg);
+            std::lock_guard<std::mutex> lk(g.mtx);
+            if (encoded && g.dspill.add_unit(std::move(unit))) {
+                g.dspill_tag.insert(g.dspill_tag.end(), tags.begin(), tags.end());
+                pile.clear(); tags.clear(); pile_bytes = 0;
+                return true;
+            }
+            if (g.dspill_err.empty())
+                g.dspill_err = encoded ? g.dspill.error() : "COUNT(DISTINCT) spill: " + msg;
+            err.code = 1;
+            err.msg = g.dspill_err.c_str();
+            return false;
+        };
+        for (size_t s = 0; s < specs.size(); ++s) {
+            if (!d_spillable(s)) continue;
+            for (size_t p = 0; p < kGBParts; ++p) {
+                UCDPartition& d = l.dparts[s][p];
+                const size_t n = d.size();
+                if (n == 0) continue;
+                if (n > UINT32_MAX) {
+                    err.code = 1;
+                    err.msg = "COUNT(DISTINCT) spill: one partition passes 2^32 values";
+                    return;
+                }
+                int64_t* dst;
+                auto m = std::make_shared<CxxMorsel>();
+                m->zero_col_rows = static_cast<uint32_t>(n);
+                m->columns.push_back(gb_spill_i64_column(static_cast<uint32_t>(n), dst));
+                m->names.emplace_back();
+                std::memcpy(dst, d.distinct.data(), n * 8u);
+                d = UCDPartition();
+                pile.push_back(std::move(m));
+                tags.emplace_back(static_cast<uint32_t>(s), static_cast<uint8_t>(p));
+                pile_bytes += n * 8u;
+                if (pile_bytes >= kGBSpillUnitMaxBytes && !write_unit()) return;
+            }
+        }
+        if (!write_unit()) return;
+        g.dbytes.fetch_sub(l.dbytes_reported, std::memory_order_relaxed);
+        l.dbytes_reported = 0;
+    }
+
+    SinkResult sink(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState& ls,
                     ErrCtx& err) override {
         auto& l = static_cast<UngroupedAggLocal&>(ls);
         // An empty filter result can arrive as a zero-row (possibly zero-column)
@@ -3291,6 +3423,7 @@ struct UngroupedAggSink : Sink {
                 }
             }
         }
+        d_account(static_cast<UngroupedAggGlobal&>(gs), l, err);
         return SinkResult::CONTINUE;
     }
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx& err) override {
@@ -3446,15 +3579,33 @@ struct UngroupedAggSink : Sink {
         std::vector<std::pair<size_t, size_t>> items;   // (spec, partition)
         std::vector<UCDPartition> item_sets;            // distinct_operand items only
         {
+            // Spilled COUNT(DISTINCT) runs, by (spec, partition): claim indices.
+            std::vector<std::vector<size_t>> dclaims;
+            if (g.dspill.spilled()) {
+                if (!g.dspill.seal() || g.dspill.claim_count() != g.dspill_tag.size()) {
+                    err.code = 1;
+                    err.msg = g.dspill.failed() ? g.dspill.error().c_str()
+                                                : "COUNT(DISTINCT) spill: claims do not match the runs written";
+                    return;
+                }
+                dclaims.resize(specs.size() * kGBParts);
+                for (size_t i = 0; i < g.dspill_tag.size(); ++i)
+                    dclaims[g.dspill_tag[i].first * kGBParts + g.dspill_tag[i].second].push_back(i);
+            }
+            auto claims_of = [&dclaims](size_t s, size_t part) -> const std::vector<size_t>* {
+                return dclaims.empty() ? nullptr : &dclaims[s * kGBParts + part];
+            };
             size_t queued = 0;
             for (size_t s = 0; s < specs.size(); ++s) {
                 if (specs[s].fn != AggFn::CountDistinct && !specs[s].distinct_operand)
                     continue;
                 for (size_t part = 0; part < kGBParts; ++part) {
-                    if (!g.dpending[s][part].empty()) {
+                    const std::vector<size_t>* cl = claims_of(s, part);
+                    if (!g.dpending[s][part].empty() || (cl != nullptr && !cl->empty())) {
                         items.emplace_back(s, part);
                         for (const UCDPartition& d : g.dpending[s][part])
                             queued += d.size();
+                        if (cl != nullptr) queued += 65536 * cl->size();   // never inline a spilled read-back
                     }
                 }
             }
@@ -3464,32 +3615,59 @@ struct UngroupedAggSink : Sink {
                 if (nt > items.size()) nt = static_cast<unsigned>(items.size());
                 if (queued < 65536) nt = 1;   // small distinct: inline
                 std::atomic<size_t> next{0};
+                std::atomic<bool> read_failed{false};
                 auto worker = [&](unsigned) {
                     for (;;) {
                         size_t it = next.fetch_add(1);
-                        if (it >= items.size()) break;
+                        if (it >= items.size() || read_failed.load(std::memory_order_relaxed)) break;
                         size_t sp = items[it].first;
                         size_t part = items[it].second;
                         auto& list = g.dpending[sp][part];
-                        // Size the union once from the exact sum of worker sets: no doubling
-                        // rehashes. Q04 0.94x Mac / 0.94x x86 (2026-10-30 A/B); a largest-set
-                        // base on top measured nothing (0.999-1.011) and was dropped.
+                        const std::vector<size_t>* cl = claims_of(sp, part);
+                        const bool has_runs = cl != nullptr && !cl->empty();
                         size_t total = 0;
                         for (const UCDPartition& d : list) total += d.size();
-                        UCDPartition merged = std::move(list[0]);
-                        merged.seen.reserve(total);
-                        merged.distinct.reserve(total);
+                        UCDPartition merged;
+                        if (!list.empty()) merged = std::move(list[0]);
+                        if (!has_runs) {
+                            // Size the union once from the exact sum of worker sets: no doubling
+                            // rehashes. Q04 0.94x Mac / 0.94x x86 (2026-10-30 A/B); a largest-set
+                            // base on top measured nothing (0.999-1.011) and was dropped. Not with
+                            // spilled runs: their sum counts every repeat across spills.
+                            merged.seen.reserve(total);
+                            merged.distinct.reserve(total);
+                        }
                         int64_t cnt = static_cast<int64_t>(merged.size());
                         for (size_t i = 1; i < list.size(); ++i) {
                             cnt += merged.absorb(list[i]);
                             list[i] = UCDPartition();
+                        }
+                        if (has_runs) {
+                            for (size_t idx : *cl) {
+                                MorselPtr m;
+                                if (!g.dspill.get(idx, m) || m->columns.size() != 1) {
+                                    read_failed.store(true, std::memory_order_relaxed);
+                                    return;
+                                }
+                                const DrakenVector& v = m->columns[0].view;
+                                const uint64_t* h = static_cast<const uint64_t*>(v.data);
+                                for (uint32_t r = 0; r < v.length; ++r)
+                                    if (merged.insert(h[v.selection[r]])) cnt += 1;
+                            }
                         }
                         dcounts[sp].fetch_add(cnt);
                         if (specs[sp].distinct_operand) item_sets[it] = std::move(merged);
                     }
                 };
                 fork_join(nt, worker);
+                if (read_failed.load()) {
+                    err.code = 1;
+                    err.msg = g.dspill.failed() ? g.dspill.error().c_str()
+                                                : "COUNT(DISTINCT) spill: a read-back run is not one hash column";
+                    return;
+                }
             }
+            g.dspill.release();
         }
         // Fold each distinct_operand spec's merged sets into its cell, in (spec,
         // partition) order. Serial: one sequential pass over the distinct values,
@@ -4383,11 +4561,6 @@ struct GBPartition : GBPartData {
 // lane and every fixed-width lane its kinds use, each lane as raw 8-byte containers (an
 // int128 lane as two) so nothing is re-derived on the way back.
 
-// A spill unit is cut once the windows behind it hold this much: a quarter of the
-// budget shared across the workers (each holds one unit's windows while it fills, and
-// about twice that again while it encodes), within these bounds.
-constexpr size_t kGBSpillUnitMinBytes = size_t(1) << 20;
-constexpr size_t kGBSpillUnitMaxBytes = size_t(128) << 20;
 constexpr int kGBSpillI128Bit = 15;
 // Bits [0, kGBSpillI64Lanes) are gb_each_i64_lane's positions. A MinMaxPair record
 // spills as three INT64 columns, one bit each: min key, max key, count.
@@ -4441,21 +4614,6 @@ inline uint16_t gb_spill_lane_mask(GBKind k) {
     if (!T.mm.empty()) m |= kGBSpillMMBits;
     if (!T.i128.empty()) m |= static_cast<uint16_t>(1u << kGBSpillI128Bit);
     return m;
-}
-
-// An n-row INT64 column of raw containers for the caller to fill through `data`.
-inline CxxColumn gb_spill_i64_column(uint32_t n, int64_t*& data) {
-    data = static_cast<int64_t*>(draken_malloc(static_cast<size_t>(n == 0 ? 1 : n) * 8u));
-    uint8_t* no_validity = nullptr;
-    DrakenVector v;
-    v.data = data; v.selection = draken_identity_sel(n); v.data_length = n; v.length = n;
-    v.validity = nullptr; v.type = DRAKEN_INT64;
-    v.flags = DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION;
-    CxxColumn c;
-    c.own = std::make_shared<VectorOwner>(v, OwnedBuffer<void>(data),
-                                          OwnedBuffer<uint8_t>(no_validity));
-    c.view = c.own->vec;
-    return c;
 }
 
 // One morsel holding every group of `wins` — one partition's windows, all of one sink

@@ -232,14 +232,12 @@ def TIMESTAMP(
     )
 
 
-def TIME(unit: TimestampUnit = TimestampUnit.MICROSECONDS) -> ColumnType:
-    # TIME32 holds second/millisecond resolution; TIME64 holds micro/nanosecond.
-    physical = (
-        DrakenType.TIME32
-        if unit in (TimestampUnit.SECONDS, TimestampUnit.MILLISECONDS)
-        else DrakenType.TIME64
+def TIME() -> ColumnType:
+    # The engine has one TIME: TIME64, microseconds since midnight (ruled 2026-12-09).
+    return ColumnType(
+        DrakenType.TIME64,
+        LogicalType(kind=LogicalKind.TIME, unit=TimestampUnit.MICROSECONDS),
     )
-    return ColumnType(physical, LogicalType(kind=LogicalKind.TIME, unit=unit))
 
 
 def VECTOR(dimensions: int, base_type: ColumnType = FLOAT32) -> ColumnType:
@@ -373,9 +371,10 @@ def try_parse_column_type(s: str) -> Optional[ColumnType]:
     if upper.startswith("TIMESTAMP[") and upper.endswith("]"):
         _u = _SQL_TO_UNIT.get(upper[len("TIMESTAMP[") : -1].strip().lower())
         return None if _u is None else TIMESTAMP(_u)
+    # TIME has one unit, so only TIME[us] is a TIME; TIME[s|ms|ns] is not recognized.
     if upper.startswith("TIME[") and upper.endswith("]"):
         _u = _SQL_TO_UNIT.get(upper[len("TIME[") : -1].strip().lower())
-        return None if _u is None else TIME(_u)
+        return TIME() if _u == TimestampUnit.MICROSECONDS else None
     if upper == "TIMESTAMP":
         return TIMESTAMP()
     if upper == "TIME":
@@ -469,7 +468,14 @@ def column_type_from_vector(vector) -> ColumnType:
                     f"{physical!r} column carries a {kind!r} descriptor with an "
                     f"unrecognized unit {nb.logical_type_unit!r}"
                 )
-            return TIMESTAMP(unit) if kind == LogicalKind.TIMESTAMP else TIME(unit)
+            if kind == LogicalKind.TIMESTAMP:
+                return TIMESTAMP(unit)
+            if physical != DrakenType.TIME64 or unit != TimestampUnit.MICROSECONDS:
+                raise ValueError(
+                    f"{physical!r} column carries a TIME descriptor in {nb.logical_type_unit!r}; "
+                    "the engine's TIME is TIME64 microseconds"
+                )
+            return TIME()
         raise NotImplementedError(f"no ColumnType for logical kind {kind!r}")
 
     if physical == DrakenType.ARRAY:

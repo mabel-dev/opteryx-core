@@ -23,6 +23,7 @@ from opteryx.compiled.structures.expressions import Expression
 from opteryx.exceptions import (
     ArrayWithMixedTypesError,
     FunctionNotFoundError,
+    NotSupportedError,
     SqlError,
     UnsupportedSyntaxError,
     compose,
@@ -1419,6 +1420,35 @@ def _cast_literal_value(literal_node, target_type: str, kind: str, alias, params
         return Literal(
             value=tuple(_vals), type=_CT_ARRAY_OF(_element_ct), alias=alias, 
         arena=literal_node.arena)
+
+    # A cast to or from TIME answers exactly as the column does: a pair with no
+    # column kernel is refused with the column's message, never parsed from the raw
+    # integer (which gave "Cannot parse 1767288600000000 as time"). String sources
+    # and the VARCHAR target fall through to the parsing/formatting below.
+    if _node_cat == LogicalCategory.TIME or base_type == "TIME":
+        from opteryx.expression.casts import _c_native_cast
+
+        _src_phys = literal_node.type.physical.name
+        if _node_cat == LogicalCategory.TIME and base_type == "TIME":
+            return Literal(type=_CT_TIME(), value=literal_node.value, alias=alias, arena=literal_node.arena)
+        if _c_native_cast(_src_phys, base_type) is None:
+            raise NotSupportedError(f"CAST {_src_phys} → {base_type} is not supported")
+        if _node_cat == LogicalCategory.TIMESTAMP:
+            # The time of day in UTC, as draken_cast_timestamp_to_time64 computes it.
+            _logical = literal_node.type.logical
+            if _logical.offset_minutes:
+                raise NotSupportedError("CAST of a TIMESTAMP with a UTC offset to TIME is not supported")
+            _tps = {
+                TimestampUnit.SECONDS: 1,
+                TimestampUnit.MILLISECONDS: 1_000,
+                TimestampUnit.MICROSECONDS: 1_000_000,
+                TimestampUnit.NANOSECONDS: 1_000_000_000,
+            }[_logical.unit]
+            _of_day = int(literal_node.value) % (_tps * 86_400)
+            _micros = _of_day // (_tps // 1_000_000) if _tps >= 1_000_000 else _of_day * (1_000_000 // _tps)
+            return Literal(type=_CT_TIME(), value=_micros, alias=alias, arena=literal_node.arena)
+        if _node_cat == LogicalCategory.TIME and base_type in ("INTEGER", "BIGINT", "INT64"):
+            return Literal(type=_CT_INT64, value=int(literal_node.value), alias=alias, arena=literal_node.arena)
 
     # Extract unit from internal temporal type forms
     unit = None

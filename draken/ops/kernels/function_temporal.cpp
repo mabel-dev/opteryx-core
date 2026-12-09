@@ -302,14 +302,14 @@ void ft_gather_diff_operand(const DrakenVector* v, uint32_t n, int ctx_unit,
             out_flat[i] = ft_row_valid(v, i)
                 ? static_cast<int64_t>(d[v->selection[i]]) * US_PER_DAY : 0;
         *out_unit_code = 2;
-    } else if (v->type == DRAKEN_TIMESTAMP64) {
+    } else if (v->type == DRAKEN_TIMESTAMP64 || v->type == DRAKEN_TIME64) {   // TIME64: us since midnight
         const int64_t* d = static_cast<const int64_t*>(v->data);
         for (uint32_t i = 0u; i < n; ++i)
             out_flat[i] = ft_row_valid(v, i) ? d[v->selection[i]] : 0;
         *out_unit_code = ctx_unit;
     } else {
         char msg[128];
-        std::snprintf(msg, sizeof(msg), "%s: operand must be DATE32 or TIMESTAMP64", who);
+        std::snprintf(msg, sizeof(msg), "%s: operand must be DATE32, TIMESTAMP64 or TIME64", who);
         throw std::invalid_argument(msg);
     }
 }
@@ -323,13 +323,13 @@ void ft_gather_diff_values(const DrakenVector* v, uint32_t count, int ctx_unit,
         const int32_t* d = static_cast<const int32_t*>(v->data);
         for (uint32_t j = 0u; j < count; ++j) out_flat[j] = static_cast<int64_t>(d[j]) * US_PER_DAY;
         *out_unit_code = 2;
-    } else if (v->type == DRAKEN_TIMESTAMP64) {
+    } else if (v->type == DRAKEN_TIMESTAMP64 || v->type == DRAKEN_TIME64) {   // TIME64: us since midnight
         const int64_t* d = static_cast<const int64_t*>(v->data);
         for (uint32_t j = 0u; j < count; ++j) out_flat[j] = d[j];
         *out_unit_code = ctx_unit;
     } else {
         char msg[128];
-        std::snprintf(msg, sizeof(msg), "%s: operand must be DATE32 or TIMESTAMP64", who);
+        std::snprintf(msg, sizeof(msg), "%s: operand must be DATE32, TIMESTAMP64 or TIME64", who);
         throw std::invalid_argument(msg);
     }
 }
@@ -698,9 +698,9 @@ VecResult draken_date_format(void* ctx, const DrakenVector* const* args, uint32_
         if (ctx == nullptr) return draken_error_sentinel("draken_date_format: missing ctx (pattern)");
         const auto* c = static_cast<const format_ctx*>(ctx);
         const DrakenVector* v = args[0];
-        if (v->type != DRAKEN_TIMESTAMP64 && v->type != DRAKEN_DATE32)
+        if (v->type != DRAKEN_TIMESTAMP64 && v->type != DRAKEN_DATE32 && v->type != DRAKEN_TIME64)
             return draken_error_sentinel_fmt(
-                "draken_date_format: expected TIMESTAMP64 or DATE32, got DrakenType %d",
+                "draken_date_format: expected TIMESTAMP64, DATE32 or TIME64, got DrakenType %d",
                 static_cast<int>(v->type));
 
         // Pattern bytes are NOT NUL-terminated (format_ctx doc) — tf_compile needs
@@ -712,6 +712,12 @@ VecResult draken_date_format(void* ctx, const DrakenVector* const* args, uint32_
                 "draken_date_format: unsupported format token '%%%c' (or trailing '%%')",
                 bad_spec ? bad_spec : '?');
         }
+        // A TIME (us since midnight) formats as the TIMESTAMP on 1970-01-01, so a
+        // date token would print that made-up date: refused.
+        if (v->type == DRAKEN_TIME64 && !tf_validate_time(fmt.c_str(), &bad_spec))
+            return draken_error_sentinel_fmt(
+                "FORMAT_TIMESTAMP over a TIME: '%%%c' formats a date part, and a TIME has no date",
+                bad_spec);
 
         const bool is_date32 = (v->type == DRAKEN_DATE32);
         const int  unit_code = is_date32 ? 2 : c->ts_unit;
@@ -751,7 +757,7 @@ VecResult draken_date_format(void* ctx, const DrakenVector* const* args, uint32_
             if (phys ? (lv != nullptr && !lv[i]) : !ft_row_valid(v, i)) { str_init_null(&slots[i]); continue; }
             const uint32_t at = phys ? i : v->selection[i];
 
-            int64_t days, secs_in_day;
+            int64_t days, secs_in_day, sub = 0;
             if (is_date32) {
                 const int32_t* src = static_cast<const int32_t*>(v->data);
                 days        = static_cast<int64_t>(src[at]);
@@ -759,11 +765,13 @@ VecResult draken_date_format(void* ctx, const DrakenVector* const* args, uint32_
             } else {
                 const int64_t* src = static_cast<const int64_t*>(v->data);
                 const int64_t  sec = ta_floor_div(src[at], tps);
+                sub         = src[at] - sec * tps;
                 days        = ta_floor_div(sec, 86400LL);
                 secs_in_day = sec - days * 86400LL;
             }
 
-            const TfFields f = tf_decompose(days, secs_in_day);
+            TfFields f = tf_decompose(days, secs_in_day);
+            f.micro = static_cast<int>(sub * 1000000LL / tps);
 
             char* p = row_buf;
             for (const TfToken& tok : prog) {

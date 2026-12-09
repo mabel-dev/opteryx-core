@@ -231,7 +231,11 @@ OPERATOR_DEFINITIONS = {
         ),
         examples=(
             ExampleDefinition(
-                "SELECT name FROM $planets WHERE (gravity > 5) XOR (number_of_moons > 10);",
+                (
+                    "SELECT name\n"
+                    "FROM $planets\n"
+                    "WHERE (gravity > 5) XOR (number_of_moons > 10);"
+                ),
                 ("Venus", "Earth"),
             ),
             ExampleDefinition(
@@ -751,7 +755,11 @@ OPERATOR_DEFINITIONS = {
                 ("Mercury | 9758", "Venus | 24208", "Earth | 25512"),
             ),
             ExampleDefinition(
-                "SELECT id, CAST('2026-01-31' AS TIMESTAMP) + INTERVAL '1' MONTH * id FROM $planets LIMIT 3;",
+                (
+                    "SELECT id, CAST('2026-01-31' AS TIMESTAMP) + INTERVAL '1' MONTH * id\n"
+                    "FROM $planets\n"
+                    "LIMIT 3;"
+                ),
                 ("1 | 2026-02-28 00:00:00+00:00", "2 | 2026-03-31 00:00:00+00:00", "3 | 2026-04-30 00:00:00+00:00"),
             ),
         ),

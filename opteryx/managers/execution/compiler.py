@@ -520,9 +520,9 @@ def _estimate_to_int64(value, what: str) -> int:
 
 
 # Physical types the native scan reads through its plain "int" kind: every integer
-# width and signedness, plus TIME32/TIME64 (parquet TIME binds to a TIME32/TIME64
-# schema type but decodes as a plain int stream — the binder models no TIME
-# coercion, so the trampoline emits it as an int too).
+# width and signedness, plus TIME32/TIME64 (parquet TIME binds to a TIME64 schema
+# type but decodes as a plain int stream; `_time_coerce` has the native Source
+# rescale and retag it TIME64).
 _INT_KIND_TYPES = frozenset((
     DrakenType.INT8, DrakenType.INT16, DrakenType.INT32, DrakenType.INT64,
     DrakenType.UINT8, DrakenType.UINT16, DrakenType.UINT32, DrakenType.UINT64,
@@ -609,13 +609,10 @@ def _null_fill_type(sc):
     is the FILE's, not the schema's, so no fill can be typed without a file to read: an
     ARRAY whose element type the schema does not resolve. An ARRAY with a resolved
     element chain is filled with typed all-NULL rows built from it (the element chain
-    rides with the fill). TIME is emitted as INT64 + LogicalKind.TIME in the DECLARED
-    unit (`_time_coerce`), so its fill is typed the same way."""
+    rides with the fill)."""
     pt = _physical_type(sc)
     if pt is None:
         return None
-    if pt in (DrakenType.TIME32, DrakenType.TIME64):
-        return DrakenType.INT64.value, (int(LogicalKind.TIME.value), _wp11_unit(sc), 0, 0, 0)
     if pt == DrakenType.ARRAY:
         if not _element_chain(sc.column_type):
             return None
@@ -666,9 +663,9 @@ _LC_ARRAY_TIMESTAMP = 5
 # nonetheless carried rather than treated as droppable.
 _LC_IPV4 = 6
 # (Named TIMEOFDAY because <locale.h> defines LC_TIME as a macro / enum.)
-# Parquet TIME: retagged INT64 + LogicalKind.TIME in the DECLARED unit (packed in
-# bits [4:8], as for TIMESTAMP). The file stores ms / us / ns per file, so the
-# native scan rescales from the file's own footer unit -- see ColumnOut::time_unit.
+# Parquet TIME: retagged TIME64 + LogicalKind.TIME, microseconds. The file stores
+# ms / us / ns per file, so the native scan rescales from the file's own footer
+# unit -- see ColumnOut::time_unit.
 _LC_TIMEOFDAY = 7
 # A parquet FINITE_VECTOR(n) of FLOAT16 -> VECTOR_FP16. The declared n rides bits
 # [8:31] (no unit / precision / scale); the native decoder refuses a file whose own
@@ -706,12 +703,10 @@ def _time_coerce(sc, pt):
 
     A TIME column takes the ordinary int decode path (the footer gate admits the
     `time[...]` annotation as kind "int"); the native Source then rescales the stored
-    integers from the file's unit to the declared one and attaches the TIME
-    descriptor. The unit is packed here because the plan knows what the schema
-    DECLARED, while only the file knows what it STORED."""
-    if pt not in (DrakenType.TIME32, DrakenType.TIME64):
+    integers from the file's unit to microseconds and attaches the TIME descriptor."""
+    if pt != DrakenType.TIME64:
         return 0
-    return _LC_TIMEOFDAY | (_wp11_unit(sc) << 4)
+    return _LC_TIMEOFDAY
 
 
 def _widen_target(sc, pt):
@@ -3617,10 +3612,10 @@ class _Compiler:
         for sc in read_scs:
             pt = _physical_type(sc)
             coerce = _wp11_logical_coerce(sc, pt)
-            # WP-11: parquet TIME binds to a TIME32/TIME64 schema type. It decodes
+            # WP-11: parquet TIME binds to a TIME64 schema type. It decodes
             # through the int path (the "int" footer gate admits the time[...]
             # logical annotation); `_time_coerce` then has the native Source rescale
-            # it to the declared unit and emit INT64 + LogicalKind.TIME.
+            # it to microseconds and emit TIME64 + LogicalKind.TIME.
             if pt in _INT_KIND_TYPES:
                 # Every integer width, signed and unsigned. The schema declares the
                 # column's REAL width now (see _rugo_schema._integer_column_type),

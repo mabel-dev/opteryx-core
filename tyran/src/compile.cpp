@@ -8,6 +8,7 @@
 #include "re2/stringpiece.h"
 #include "tyran/literal_program.h"
 #include "tyran/program.h"
+#include "tyran/set_walk.h"
 
 namespace tyran {
 
@@ -609,6 +610,7 @@ bool build_literal_program(Regexp* re, std::string& out) {
         }
     }
     if (a.end) {
+        if (trailing_gap && gaps.back() == '+') ops.push_back({LMOP_SKIP, 1, {}}); // `.+` takes a byte
         if (trailing_gap) ops.push_back({LMOP_TAIL_NO_NEWLINE, 0, {}});
         else if (segments.size() == 1 && a.begin) ops.push_back({LMOP_END, 0, {}});
         // otherwise the last op is already a terminal SUFFIX
@@ -893,6 +895,106 @@ bool build_table(Regexp* re, std::string& out) {
     return true;
 }
 
+// Several patterns as ONE byte-DFA whose states carry a mask of the patterns
+// they accept (set_walk.h, blob version 4). The NFA and subset construction
+// are build_table's; only the accept differs. Every pattern is whole-subject:
+// its outer `^`/`$`, if written, change nothing.
+bool build_set(const std::vector<Regexp*>& patterns, std::string& out, std::string& error) {
+    Nfa nfa;
+    const uint32_t start = nfa.add();
+    std::vector<std::pair<uint32_t, uint32_t>> tagged; // (NFA accept state, pattern bit)
+    for (size_t i = 0; i < patterns.size(); ++i) {
+        Anchored a;
+        bool ok = split_anchors(patterns[i], a);
+        Nfa::Fragment pattern;
+        if (ok && a.body.empty()) {
+            const uint32_t s = nfa.add();
+            pattern = {s, {s}};
+        }
+        for (size_t j = 0; ok && j < a.body.size(); ++j) {
+            Nfa::Fragment f;
+            ok = build_fragment(nfa, a.body[j], f);
+            if (ok) pattern = j == 0 ? std::move(f) : nfa.concat(std::move(pattern), std::move(f));
+        }
+        if (!ok) {
+            error = "pattern " + std::to_string(i) +
+                    " cannot be part of a set: sets take no assertions other than an outer ^ "
+                    "and $, and no case-insensitive matching";
+            return false;
+        }
+        nfa.states[start].eps.push_back(pattern.start);
+        for (uint32_t s : pattern.accepts) tagged.emplace_back(s, uint32_t{1} << i);
+    }
+    std::vector<uint32_t> accepting(nfa.states.size(), 0);
+    for (const auto& [state, bit] : tagged) accepting[state] |= bit;
+
+    const auto closure = [&nfa](std::vector<uint32_t> seed) {
+        std::vector<uint8_t> in(nfa.states.size(), 0);
+        std::vector<uint32_t> stack = seed;
+        for (uint32_t s : seed) in[s] = 1;
+        while (!stack.empty()) {
+            const uint32_t s = stack.back();
+            stack.pop_back();
+            for (uint32_t t : nfa.states[s].eps)
+                if (!in[t]) {
+                    in[t] = 1;
+                    seed.push_back(t);
+                    stack.push_back(t);
+                }
+        }
+        std::sort(seed.begin(), seed.end());
+        return seed;
+    };
+
+    std::map<std::vector<uint32_t>, uint32_t> index;
+    std::vector<std::vector<uint32_t>> sets{closure({start})};
+    index.emplace(sets[0], 0);
+    std::vector<std::vector<int32_t>> next; // -1: dead
+    for (size_t d = 0; d < sets.size(); ++d) {
+        std::vector<int32_t> row(256, -1);
+        for (int b = 0; b < 256; ++b) {
+            std::vector<uint32_t> targets;
+            for (uint32_t s : sets[d])
+                if (nfa.states[s].target != 0xFFFFFFFFu && nfa.states[s].bytes.has(static_cast<uint8_t>(b)))
+                    targets.push_back(nfa.states[s].target);
+            if (targets.empty()) continue;
+            std::vector<uint32_t> set = closure(std::move(targets));
+            auto found = index.find(set);
+            if (found == index.end()) {
+                if (sets.size() >= set::kMaxSetStates) {
+                    error = "the pattern set needs more than " + std::to_string(set::kMaxSetStates) +
+                            " states";
+                    return false;
+                }
+                found = index.emplace(set, static_cast<uint32_t>(sets.size())).first;
+                sets.push_back(std::move(set));
+            }
+            row[b] = static_cast<int32_t>(found->second);
+        }
+        next.push_back(std::move(row));
+    }
+
+    const size_t count = sets.size();
+    out.clear();
+    out.push_back(static_cast<char>(set::kVersion));
+    out.push_back(static_cast<char>(patterns.size()));
+    out.push_back(static_cast<char>(count & 0xFF));
+    out.push_back(static_cast<char>(count >> 8));
+    for (size_t d = 0; d < count; ++d) {
+        uint32_t mask = 0;
+        for (uint32_t s : sets[d]) mask |= accepting[s];
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((mask >> (8 * i)) & 0xFF));
+    }
+    for (size_t d = 0; d < count; ++d)
+        for (int b = 0; b < 256; ++b) {
+            const int32_t to = next[d][b];
+            const uint16_t entry = to < 0 ? set::kDead : static_cast<uint16_t>(to);
+            out.push_back(static_cast<char>(entry & 0xFF));
+            out.push_back(static_cast<char>(entry >> 8));
+        }
+    return true;
+}
+
 bool compile_program(std::string_view pattern, const std::string_view* replacement,
                      bool match_only, std::string& blob, std::string& error) {
     if (non_ascii_in_class(pattern)) {
@@ -994,6 +1096,47 @@ bool compile(std::string_view pattern, const std::string_view* replacement, std:
 
 bool compile_for_match(std::string_view pattern, std::string& blob, std::string& error) {
     return compile_program(pattern, nullptr, true, blob, error);
+}
+
+bool compile_set(const std::vector<std::string_view>& patterns, std::string& blob,
+                 std::string& error) {
+    if (patterns.empty() || patterns.size() > set::kMaxPatterns) {
+        error = "a pattern set holds 1 to " + std::to_string(set::kMaxPatterns) + " patterns";
+        return false;
+    }
+    const auto flags = static_cast<Regexp::ParseFlags>(
+        (Regexp::LikePerl & ~Regexp::UnicodeGroups) | Regexp::Latin1);
+    std::vector<Regexp*> parsed;
+    const auto release = [&parsed]() {
+        for (Regexp* re : parsed) re->Decref();
+    };
+    for (size_t i = 0; i < patterns.size(); ++i) {
+        const std::string_view pattern = patterns[i];
+        if (non_ascii_in_class(pattern) || has_non_ascii(pattern)) {
+            error = "pattern " + std::to_string(i) +
+                    ": sets take ASCII patterns only (patterns match bytes)";
+            release();
+            return false;
+        }
+        re2::RegexpStatus status;
+        Regexp* re = Regexp::Parse(re2::StringPiece(pattern.data(), pattern.size()), flags, &status);
+        if (re == nullptr) {
+            error = "pattern " + std::to_string(i) + ": invalid regular expression: " + status.Text();
+            release();
+            return false;
+        }
+        Regexp* simplified = re->Simplify();
+        re->Decref();
+        if (simplified == nullptr) {
+            error = "pattern " + std::to_string(i) + ": could not be simplified";
+            release();
+            return false;
+        }
+        parsed.push_back(simplified);
+    }
+    const bool ok = build_set(parsed, blob, error);
+    release();
+    return ok;
 }
 
 } // namespace tyran

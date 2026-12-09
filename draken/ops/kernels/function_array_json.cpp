@@ -965,15 +965,23 @@ VecResult array_reduce(void* ctx, const DrakenVector* const* args, uint32_t narg
                 r.ts_unit = static_cast<const binary_op_ctx*>(ctx)->left_unit;
             return r;
         }
+        case DRAKEN_TIME64: {
+            // Every engine TIME is microseconds since midnight, so raw order is
+            // time-of-day order and the descriptor needs no bind-time ctx.
+            VecResult r = reduce_numeric_child<int64_t>(parent, child, DRAKEN_TIME64, want_max);
+            if (r.data != nullptr)
+                r.ts_unit = static_cast<uint8_t>(TimestampUnit::MICROSECONDS);
+            return r;
+        }
         default:
-            // DECIMAL/DATE32/TIME/nested-ARRAY/INTERVAL are absent for the SAME
+            // DECIMAL/DATE32/nested-ARRAY/INTERVAL are absent for the SAME
             // reasons draken_sort documents: unreachable as array children today
             // (rugo can't decode list<decimal>; only the timestamp leaf is
             // retagged), each would need its descriptor threaded through ctx, and
             // INTERVAL is not totally orderable. Fail loud rather than guess.
             return draken_error_sentinel_fmt(
                 "%s: element type %d not supported (numeric / BOOL / string-family / "
-                "TIMESTAMP only)", who, (int)child->type);
+                "TIMESTAMP / TIME only)", who, (int)child->type);
     }
 }
 

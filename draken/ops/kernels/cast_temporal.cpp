@@ -684,16 +684,13 @@ VecResult draken_cast_string_to_time64(void* ctx, const DrakenVector* v) {
 // inline threshold, so this needs an arena, like the TIMESTAMP64 formatter
 // above). Values are int64 microseconds-since-midnight; the source unit is
 // always microseconds (draken_cast_string_to_time64 is TIME64's only
-// producer reachable from SQL CAST — TIME32 has no cast path).
-//
-// INT64 is accepted alongside TIME64, as the timestamp rescale below accepts it: parquet is the
-// engine's canon, and a parquet TIME column (and every other format's, which fold into it) is an
-// INT64 vector of microseconds carrying LogicalKind::TIME - the same 8-byte payload.
+// producer reachable from SQL CAST — TIME32 has no cast path). Every engine TIME
+// is TIME64 microseconds (ruled 2026-12-09), scans included.
 VecResult draken_cast_time_to_string(void* ctx, const DrakenVector* v) {
     DRAKEN_KERNEL_TRY({
         if (!v) return draken_error_sentinel("Input vector is null");
-        if (v->type != DRAKEN_TIME64 && v->type != DRAKEN_INT64)
-            return draken_error_sentinel_fmt("cast time->string: expected TIME64/INT64, got %d", v->type);
+        if (v->type != DRAKEN_TIME64)
+            return draken_error_sentinel_fmt("cast time->string: expected TIME64, got %d", v->type);
         const uint32_t k = v->data_length;
         const int64_t* src = static_cast<const int64_t*>(v->data);
 
@@ -815,6 +812,26 @@ inline void fk_ts_to_date32(const DrakenVector* v, int unit_code, int32_t* out) 
     });
 }
 
+// The time of day of each instant, in microseconds since midnight: the tick count
+// past the start of its day (floor, so a pre-epoch instant still lands in 0..day),
+// then scaled to microseconds (a nanosecond source drops its sub-microsecond part).
+template <bool Phys>
+inline void fk_ts_to_time64(const DrakenVector* v, int unit_code, int64_t* out) {
+    const int64_t* const src = static_cast<const int64_t*>(v->data);
+    const uint32_t* const sel = v->selection;
+    const uint32_t n = fk_ts_count(v, Phys);
+    ta_with_ticks_per_second(unit_code, [src, sel, n, out](auto k) {
+        constexpr int64_t tps = decltype(k)::value;
+        constexpr int64_t tpd = tps * 86400LL;
+        for (uint32_t j = 0u; j < n; ++j) {
+            const int64_t t = fk_ts_at<Phys>(src, sel, j);
+            const int64_t of_day = t - ta_floor_div(t, tpd) * tpd;
+            if constexpr (tps >= 1000000LL) out[j] = of_day / (tps / 1000000LL);
+            else                            out[j] = of_day * (1000000LL / tps);
+        }
+    });
+}
+
 }  // namespace
 }  // extern "C++"
 
@@ -879,6 +896,45 @@ VecResult draken_cast_timestamp_to_date32(void* ctx, const DrakenVector* v) {
         if (phys) fk_ts_to_date32<true>(v, unit_code, out);
         else      fk_ts_to_date32<false>(v, unit_code, out);
         return fk_ts_emit(out, DRAKEN_DATE32, 0xFFu, v, phys);
+    });
+}
+
+// TIMESTAMP64 → TIME64: the time of day, microseconds since midnight (the
+// engine's only TIME form). ctx = binary_op_ctx: left_unit = source
+// TimestampUnit, as for draken_cast_timestamp_to_date32. The instant is read in
+// UTC: the binder refuses a source carrying a non-zero offset.
+VecResult draken_cast_timestamp_to_time64(void* ctx, const DrakenVector* v) {
+    DRAKEN_KERNEL_TRY({
+        if (!v) return draken_error_sentinel("Input vector is null");
+        if (v->type != DRAKEN_TIMESTAMP64)
+            return draken_error_sentinel_fmt("cast timestamp->time64: expected TIMESTAMP64, got %d", v->type);
+        if (!ctx) return draken_error_sentinel("cast timestamp->time64: missing ctx (source unit)");
+        const int unit_code = static_cast<const binary_op_ctx*>(ctx)->left_unit;
+
+        const bool phys = draken_is_compressed(v);
+        const uint32_t n = fk_ts_count(v, phys);
+        int64_t* out = static_cast<int64_t*>(draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t)));
+        if (!out) return draken_error_sentinel("Allocation failed");
+        if (phys) fk_ts_to_time64<true>(v, unit_code, out);
+        else      fk_ts_to_time64<false>(v, unit_code, out);
+        return fk_ts_emit(out, DRAKEN_TIME64, static_cast<uint8_t>(TimestampUnit::MICROSECONDS), v, phys);
+    });
+}
+
+// TIME64 → INT64: the microseconds since midnight, as the folded literal gives.
+VecResult draken_cast_time64_to_int64(void* ctx, const DrakenVector* v) {
+    DRAKEN_KERNEL_TRY({
+        if (!v) return draken_error_sentinel("Input vector is null");
+        if (v->type != DRAKEN_TIME64)
+            return draken_error_sentinel_fmt("cast time64->int64: expected TIME64, got %d", v->type);
+        const uint32_t k = v->data_length;
+        int64_t* out = static_cast<int64_t*>(draken_malloc((k > 0u ? k : 1u) * sizeof(int64_t)));
+        if (!out) return draken_error_sentinel("Allocation failed");
+        std::memcpy(out, v->data, static_cast<size_t>(k) * sizeof(int64_t));
+        VecResult r;
+        r.data = out; r.type = DRAKEN_INT64; r.validity_embedded = 0u; r.ts_unit = 0xFFu;
+        kernel_preserve_shape(r, v);
+        return r;
     });
 }
 

@@ -48,6 +48,7 @@ struct TfFields {
     int64_t days;     // days since 1970-01-01
     int year, month, day;
     int hour, minute, second;
+    int micro;        // microseconds past the second (%f)
     int yday0;        // 0-based day of year
     int wday;         // 0=Sunday … 6=Saturday
 };
@@ -123,6 +124,7 @@ static inline char* tf_emit_spec(char* p, char c, const TfFields& f) {
         case 'l': return tf_put2sp(p, ((f.hour + 11) % 12) + 1);
         case 'M': return tf_put2(p, f.minute);
         case 'S': return tf_put2(p, f.second);
+        case 'f': { p = tf_put3(p, f.micro / 1000); return tf_put3(p, f.micro % 1000); }
         case 'p': return tf_puts(p, f.hour < 12 ? "AM" : "PM");
         case 'P': return tf_puts(p, f.hour < 12 ? "am" : "pm");
         case 'j': return tf_put3(p, f.yday0 + 1);
@@ -186,6 +188,7 @@ static inline uint32_t tf_spec_max_width(char c) {
         case 'z': return 5;
         case 'a': case 'b': case 'Z': case 'j': return 3;
         case 'R': return 5;
+        case 'f': return 6;
         case 'X': case 'x': return 10;  // "HH:MM:SS" / "MM/DD/YY"
         case 'c': return 32;        // "Thu Jan  1 00:00:00 1970" (+ slack for extreme years)
         case 'w': case 'q': case 'u': return 2;  // 1 digit (2 is safe)
@@ -234,13 +237,28 @@ static inline std::vector<TfToken> tf_compile(const char* fmt, size_t* max_len) 
 static inline bool tf_validate(const char* fmt, char* bad_spec) {
     // POSIX/C99 strftime specifiers (BigQuery FORMAT_TIMESTAMP/FORMAT_DATE
     // convention), plus %q (Opteryx quarter extension — see file header).
-    static const char* known = "YymdHIMSpjAaBbZenwtuVUWcxXFTRrzGgklPq";
+    // %f = microseconds, 6 digits (Python strftime's spelling).
+    static const char* known = "YymdHIMSfpjAaBbZenwtuVUWcxXFTRrzGgklPq";
     for (const char* p = fmt; *p; ++p) {
         if (*p != '%') continue;
         ++p;
         if (!*p) { *bad_spec = '\0'; return false; }   // trailing '%'
         if (*p == '%' || *p == 'n' || *p == 't') continue;  // %% %n %t always ok
         if (!std::strchr(known, *p)) { *bad_spec = *p; return false; }
+    }
+    return true;
+}
+
+// For a TIME operand: true when every specifier formats a time-of-day field (or
+// is %% %n %t). Otherwise *bad_spec is the first date specifier. Run after
+// tf_validate, so every specifier here is a known one.
+static inline bool tf_validate_time(const char* fmt, char* bad_spec) {
+    static const char* time_only = "HkIlMSfpPTRrX";
+    for (const char* p = fmt; *p; ++p) {
+        if (*p != '%') continue;
+        ++p;
+        if (*p == '%' || *p == 'n' || *p == 't') continue;
+        if (!std::strchr(time_only, *p)) { *bad_spec = *p; return false; }
     }
     return true;
 }
@@ -254,6 +272,7 @@ static inline TfFields tf_decompose(int64_t days, int64_t secs_in_day) {
     f.hour   = static_cast<int>(secs_in_day / 3600LL);
     f.minute = static_cast<int>((secs_in_day % 3600LL) / 60LL);
     f.second = static_cast<int>(secs_in_day % 60LL);
+    f.micro  = 0;
     f.yday0  = static_cast<int>(days - ta_ymd_to_days(f.year, 1, 1));
     f.wday   = static_cast<int>(((days % 7) + 7 + 4) % 7);  // 1970-01-01 = Thu
     return f;

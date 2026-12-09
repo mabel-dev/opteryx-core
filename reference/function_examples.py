@@ -39,7 +39,11 @@ from opteryx.expression.operator_catalog import ExampleDefinition as Example
 FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "CONCAT": (
         Example(
-            sql="SELECT CONCAT(name, ' has ', CAST(number_of_moons AS VARCHAR), ' moons') FROM $planets WHERE id <= 3;",
+            sql=(
+                "SELECT CONCAT(name, ' has ', CAST(number_of_moons AS VARCHAR), ' moons')\n"
+                "FROM $planets\n"
+                "WHERE id <= 3;"
+            ),
             result=("Mercury has 0 moons", "Venus has 0 moons", "Earth has 1 moons"),
         ),
         # NULL arguments are skipped - where `'Opteryx' || NULL` is NULL.
@@ -51,7 +55,11 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
             result=("2026-12-08",),
         ),
         Example(
-            sql="SELECT CONCAT_WS(', ', name, CAST(number_of_moons AS VARCHAR)) FROM $planets WHERE id <= 3;",
+            sql=(
+                "SELECT CONCAT_WS(', ', name, CAST(number_of_moons AS VARCHAR))\n"
+                "FROM $planets\n"
+                "WHERE id <= 3;"
+            ),
             result=("Mercury, 0", "Venus, 0", "Earth, 1"),
         ),
         # NULL values are skipped together with their separator - the reason to
@@ -59,8 +67,15 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
         Example(sql="SELECT CONCAT_WS('-', 'a', NULL, 'c');", result=("a-c",)),
         Example(
             sql=(
-                "SELECT name, CONCAT_WS(' / ', name, CASE WHEN number_of_moons > 0 "
-                "THEN 'has moons' END) FROM $planets WHERE id IN (2, 3);"
+                "SELECT\n"
+                "    name,\n"
+                "    CONCAT_WS(\n"
+                "        ' / ',\n"
+                "        name,\n"
+                "        CASE WHEN number_of_moons > 0 THEN 'has moons' END\n"
+                "    )\n"
+                "FROM $planets\n"
+                "WHERE id IN (2, 3);"
             ),
             result=("Venus | Venus", "Earth | Earth / has moons"),
         ),
@@ -122,11 +137,19 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
             result=("M_rc_ry", "V_n_s", "E_rth"),
         ),
         Example(
-            sql="SELECT REGEXP_REPLACE(name, '^(.)(.*)$', '\\2\\1') FROM $planets WHERE id <= 3;",
+            sql=(
+                "SELECT REGEXP_REPLACE(name, '^(.)(.*)$', '\\2\\1')\n"
+                "FROM $planets\n"
+                "WHERE id <= 3;"
+            ),
             result=("ercuryM", "enusV", "arthE"),
         ),
         Example(
-            sql="SELECT REGEXP_REPLACE(name, '(?i)^m', '<\\0>') FROM $planets WHERE id IN (1, 2);",
+            sql=(
+                "SELECT REGEXP_REPLACE(name, '(?i)^m', '<\\0>')\n"
+                "FROM $planets\n"
+                "WHERE id IN (1, 2);"
+            ),
             result=("<M>ercury", "Venus"),
         ),
     ),
@@ -245,7 +268,11 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
         Example(sql="SELECT POWER(2, 10), POWER(9, 0.5);", result=("1024.0 | 3.0",)),
         # The area of Earth's disc, in square kilometres.
         Example(
-            sql="SELECT ROUND(PI() * POWER(diameter / 2, 2)) FROM $planets WHERE name = 'Earth';",
+            sql=(
+                "SELECT ROUND(PI() * POWER(diameter / 2, 2))\n"
+                "FROM $planets\n"
+                "WHERE name = 'Earth';"
+            ),
             result=("127796483.0",),
         ),
     ),
@@ -270,8 +297,11 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
         Example(sql="SELECT COALESCE(NULL, NULL, 'third', 'fourth');", result=("third",)),
         Example(
             sql=(
-                "SELECT name, COALESCE(CASE WHEN number_of_moons > 0 THEN number_of_moons END, -1) "
-                "FROM $planets WHERE id <= 4;"
+                "SELECT\n"
+                "    name,\n"
+                "    COALESCE(CASE WHEN number_of_moons > 0 THEN number_of_moons END, -1)\n"
+                "FROM $planets\n"
+                "WHERE id <= 4;"
             ),
             result=("Mercury | -1", "Venus | -1", "Earth | 1", "Mars | 2"),
         ),
@@ -285,8 +315,11 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
         ),
         Example(
             sql=(
-                "SELECT name, IFNULL(CASE WHEN number_of_moons > 1 THEN 'many' END, 'few') "
-                "FROM $planets WHERE id <= 4;"
+                "SELECT\n"
+                "    name,\n"
+                "    IFNULL(CASE WHEN number_of_moons > 1 THEN 'many' END, 'few')\n"
+                "FROM $planets\n"
+                "WHERE id <= 4;"
             ),
             result=("Mercury | few", "Venus | few", "Earth | few", "Mars | many"),
         ),
@@ -308,7 +341,11 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     ),
     "IIF": (
         Example(
-            sql="SELECT name, IIF(number_of_moons > 0, 'has moons', 'no moons') FROM $planets WHERE id <= 4;",
+            sql=(
+                "SELECT name, IIF(number_of_moons > 0, 'has moons', 'no moons')\n"
+                "FROM $planets\n"
+                "WHERE id <= 4;"
+            ),
             result=("Mercury | no moons", "Venus | no moons", "Earth | has moons", "Mars | has moons"),
         ),
     ),
@@ -380,22 +417,44 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     # ---- date and time ---------------------------------------------------------
     "DATEDIFF": (
         Example(
-            sql="SELECT DATEDIFF('days', CAST('2026-01-01' AS DATE), CAST('2026-12-08' AS DATE));",
+            sql=(
+                "SELECT DATEDIFF(\n"
+                "    'days',\n"
+                "    CAST('2026-01-01' AS DATE),\n"
+                "    CAST('2026-12-08' AS DATE)\n"
+                ");"
+            ),
             result=("341",),
         ),
         # Boundaries crossed, not whole units elapsed: one day apart is one year.
         Example(
-            sql="SELECT DATEDIFF('years', CAST('2025-12-31' AS DATE), CAST('2026-01-01' AS DATE));",
+            sql=(
+                "SELECT DATEDIFF(\n"
+                "    'years',\n"
+                "    CAST('2025-12-31' AS DATE),\n"
+                "    CAST('2026-01-01' AS DATE)\n"
+                ");"
+            ),
             result=("1",),
         ),
         Example(
-            sql="SELECT DATEDIFF('days', CAST('2026-12-08' AS DATE), CAST('2026-12-01' AS DATE));",
+            sql=(
+                "SELECT DATEDIFF(\n"
+                "    'days',\n"
+                "    CAST('2026-12-08' AS DATE),\n"
+                "    CAST('2026-12-01' AS DATE)\n"
+                ");"
+            ),
             result=("-7",),
         ),
     ),
     "EXTRACT": (
         Example(
-            sql="SELECT EXTRACT(YEAR FROM CAST('2026-12-08' AS DATE)), EXTRACT(QUARTER FROM CAST('2026-12-08' AS DATE));",
+            sql=(
+                "SELECT\n"
+                "    EXTRACT(YEAR FROM CAST('2026-12-08' AS DATE)),\n"
+                "    EXTRACT(QUARTER FROM CAST('2026-12-08' AS DATE));"
+            ),
             result=("2026 | 4",),
         ),
         Example(
@@ -406,11 +465,21 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "FORMAT_TIMESTAMP": (
         # The pattern comes FIRST.
         Example(
-            sql="SELECT FORMAT_TIMESTAMP('%Y-%m-%d', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+            sql=(
+                "SELECT FORMAT_TIMESTAMP(\n"
+                "    '%Y-%m-%d',\n"
+                "    CAST('2026-12-08 14:35:12' AS TIMESTAMP)\n"
+                ");"
+            ),
             result=("2026-12-08",),
         ),
         Example(
-            sql="SELECT FORMAT_TIMESTAMP('%A %d %B %Y, %H:%M', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+            sql=(
+                "SELECT FORMAT_TIMESTAMP(\n"
+                "    '%A %d %B %Y, %H:%M',\n"
+                "    CAST('2026-12-08 14:35:12' AS TIMESTAMP)\n"
+                ");"
+            ),
             result=("Tuesday 08 December 2026, 14:35",),
         ),
     ),
@@ -427,7 +496,13 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "TIME_BUCKET": (
         # Magnitude and unit first, the value last.
         Example(
-            sql="SELECT TIME_BUCKET(15, 'minute', CAST('2026-12-08 14:35:12' AS TIMESTAMP));",
+            sql=(
+                "SELECT TIME_BUCKET(\n"
+                "    15,\n"
+                "    'minute',\n"
+                "    CAST('2026-12-08 14:35:12' AS TIMESTAMP)\n"
+                ");"
+            ),
             result=("2026-12-08 14:30:00+00:00",),
         ),
         # Weeks start on Monday: Tuesday 8 December falls in the week of the 7th.
@@ -439,16 +514,31 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "TIMEDIFF": (
         # Whole hours from the first value to the second.
         Example(
-            sql="SELECT TIMEDIFF(CAST('2026-12-08 09:00:00' AS TIMESTAMP), CAST('2026-12-09 09:00:00' AS TIMESTAMP));",
+            sql=(
+                "SELECT TIMEDIFF(\n"
+                "    CAST('2026-12-08 09:00:00' AS TIMESTAMP),\n"
+                "    CAST('2026-12-09 09:00:00' AS TIMESTAMP)\n"
+                ");"
+            ),
             result=("24",),
         ),
         # A part hour is dropped toward zero: 8 h 15 min is 8 one way, -8 the other.
         Example(
-            sql="SELECT TIMEDIFF(CAST('2026-12-08 09:15:00' AS TIMESTAMP), CAST('2026-12-08 17:30:00' AS TIMESTAMP));",
+            sql=(
+                "SELECT TIMEDIFF(\n"
+                "    CAST('2026-12-08 09:15:00' AS TIMESTAMP),\n"
+                "    CAST('2026-12-08 17:30:00' AS TIMESTAMP)\n"
+                ");"
+            ),
             result=("8",),
         ),
         Example(
-            sql="SELECT TIMEDIFF(CAST('2026-12-08 17:30:00' AS TIMESTAMP), CAST('2026-12-08 09:15:00' AS TIMESTAMP));",
+            sql=(
+                "SELECT TIMEDIFF(\n"
+                "    CAST('2026-12-08 17:30:00' AS TIMESTAMP),\n"
+                "    CAST('2026-12-08 09:15:00' AS TIMESTAMP)\n"
+                ");"
+            ),
             result=("-8",),
         ),
     ),
@@ -479,8 +569,12 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
         Example(sql="SELECT HUMANIZE(999);", result=("999",)),
         Example(
             sql=(
-                "SELECT HUMANIZE(1536, 'bytes'), HUMANIZE(1234567, 'compact'), "
-                "HUMANIZE(3725, 'clock'), HUMANIZE(0.256, 'percent'), HUMANIZE(0.25, 'odds');"
+                "SELECT\n"
+                "    HUMANIZE(1536, 'bytes'),\n"
+                "    HUMANIZE(1234567, 'compact'),\n"
+                "    HUMANIZE(3725, 'clock'),\n"
+                "    HUMANIZE(0.256, 'percent'),\n"
+                "    HUMANIZE(0.25, 'odds');"
             ),
             result=("1.5 KiB | 1.2M | 01:02:05 | 25.6% | 1 in 4",),
         ),
@@ -500,6 +594,81 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
     "RANDOM_STRING": (
         # The bytes differ on every run; their count does not.
         Example(sql="SELECT OCTET_LENGTH(RANDOM_STRING(16));", result=("16",)),
+    ),
+    # --- Regular expressions ---------------------------------------------------
+    "REGEXP_COUNT": (
+        Example(sql="SELECT REGEXP_COUNT('banana', 'an');", result=("2",)),
+        # Matches do not overlap: 'aa' fits twice in 'aaaa', not three times.
+        Example(sql="SELECT REGEXP_COUNT('aaaa', 'aa');", result=("2",)),
+        # Matching is case-sensitive, so the capital E of Earth is not counted.
+        Example(
+            sql=(
+                "SELECT name, REGEXP_COUNT(name, '[aeiou]')\n"
+                "FROM $planets\n"
+                "WHERE id <= 4\n"
+                "ORDER BY id;"
+            ),
+            result=("Mercury | 2", "Venus | 2", "Earth | 1", "Mars | 1"),
+        ),
+    ),
+    "REGEXP_EXTRACT": (
+        Example(sql="SELECT REGEXP_EXTRACT('order-4521-B', '[0-9]+');", result=("4521",)),
+        # With a capture group, the group is returned rather than the whole match.
+        Example(
+            sql="SELECT REGEXP_EXTRACT('user@example.com', '@(.+)$');",
+            result=("example.com",),
+        ),
+        Example(sql="SELECT REGEXP_EXTRACT('no digits', '[0-9]+');", result=("NULL",)),
+    ),
+    # --- The clock ---------------------------------------------------------------
+    # The values change every run, so these show what holds for any run.
+    "CURRENT_DATE": (
+        Example(sql="SELECT CURRENT_DATE = CAST(CURRENT_TIMESTAMP AS DATE);", result=("true",)),
+    ),
+    "CURRENT_TIME": (
+        Example(sql="SELECT CAST(CURRENT_TIME AS VARCHAR) LIKE '__:__:__%';", result=("true",)),
+    ),
+    "CURRENT_TIMESTAMP": (
+        # NOW() is an alias, and every call in one query sees the same instant.
+        Example(sql="SELECT NOW() = CURRENT_TIMESTAMP;", result=("true",)),
+        Example(
+            sql="SELECT CURRENT_TIMESTAMP > CAST('2020-01-01' AS TIMESTAMP);",
+            result=("true",),
+        ),
+    ),
+    "UTC_TIMESTAMP": (
+        # Any timezone offset is within 14 hours of UTC.
+        Example(
+            sql="SELECT DATEDIFF('hours', UTC_TIMESTAMP(), NOW()) BETWEEN -14 AND 14;",
+            result=("true",),
+        ),
+    ),
+    # --- Session ---------------------------------------------------------------
+    # Both depend on who runs the query and where, so the page can only show that
+    # there is a value.
+    "DATABASE": (Example(sql="SELECT DATABASE() IS NOT NULL;", result=("true",)),),
+    "USER": (Example(sql="SELECT USER() IS NOT NULL;", result=("true",)),),
+    # --- Random numbers -----------------------------------------------------------
+    "RANDOM": (
+        Example(sql="SELECT RANDOM() >= 0 AND RANDOM() < 1;", result=("true",)),
+        # A fresh value for every row.
+        Example(
+            sql=(
+                "SELECT COUNT(*), COUNT(DISTINCT n)\n"
+                "FROM (SELECT RANDOM() AS n FROM $planets);"
+            ),
+            result=("9 | 9",),
+        ),
+    ),
+    "NORMAL": (
+        # Standard normal draws: the mean of 10,000 of them sits very close to 0.
+        Example(
+            sql=(
+                "SELECT ABS(AVG(n)) < 0.5\n"
+                "FROM (SELECT NORMAL() AS n FROM GENERATE_SERIES(1, 10000));"
+            ),
+            result=("true",),
+        ),
     ),
 }
 

@@ -1508,12 +1508,7 @@ def build_column_donor(column_name: str, column_type: "ColumnType", value: objec
     elif logical is not None and logical.kind == LogicalKind.TIME:
         if value is not None:
             values = [(datetime.datetime.min + datetime.timedelta(microseconds=value)).time()]
-        builder = (
-            _draken.vector_time32_from_sequence
-            if physical == _draken.DrakenType.TIME32
-            else _draken.vector_time64_from_sequence
-        )
-        vector = builder(values, _UNIT_TO_SQL[logical.unit])
+        vector = _draken.vector_time64_from_sequence(values, "us")
     elif physical == _draken.DrakenType.DATE32:
         from opteryx.types.timestamps._datetime_conversion import int64_days_to_date
 

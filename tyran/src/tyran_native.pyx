@@ -7,9 +7,10 @@
 # The engine is C++ (tyran/src/*.cpp). No logic lives here — it marshals bytes
 # in and results out, and turns a refusal into a ValueError.
 
-from libc.stdint cimport uint8_t, uint32_t
+from libc.stdint cimport uint8_t, uint16_t, uint32_t
 from libcpp cimport bool as cbool
 from libcpp.string cimport string
+from libcpp.vector cimport vector
 
 from cpython.bytes cimport PyBytes_FromStringAndSize
 
@@ -25,6 +26,18 @@ cdef extern from "tyran/compile.h" namespace "tyran" nogil:
                                      string& blob, string& error)
     cbool c_compile_for_match "tyran::compile_for_match"(string_view pattern, string& blob,
                                                          string& error)
+    cbool c_compile_set "tyran::compile_set"(const vector[string_view]& patterns, string& blob,
+                                             string& error)
+
+
+cdef extern from "tyran/set_walk.h" nogil:
+    cdef cppclass SetProgram "tyran::set::SetProgram":
+        uint16_t num_states
+        uint8_t pattern_count
+
+    int set_decode "tyran::set::decode"(const uint8_t* blob, size_t blob_len, SetProgram* p)
+    uint32_t set_match_mask "tyran::set::match_mask"(const SetProgram& p, const uint8_t* subject,
+                                                     size_t length)
 
 
 cdef extern from "tyran/program.h" namespace "tyran" nogil:
@@ -135,3 +148,47 @@ cdef class Regex:
         if begin == kNoPosition:
             return None
         return subject[begin:begin + size]
+
+
+def compile_set(patterns):
+    """Compile up to 31 patterns into one set program blob (blob version 4).
+
+    A walk of a subject answers which patterns match the WHOLE subject, as a
+    bitmask: bit i is patterns[i]. Patterns are bytes and ASCII-only, and take
+    no assertions other than an outer ^ and $ (which change nothing) and no
+    case-insensitive matching. Raises ValueError, naming the pattern, when one
+    is refused or the set needs too many states."""
+    cdef list held = [bytes(p) for p in patterns]
+    cdef vector[string_view] views
+    cdef bytes p
+    cdef string blob
+    cdef string error
+    for p in held:
+        views.push_back(string_view(<const char*>p, len(p)))
+    if not c_compile_set(views, blob, error):
+        raise ValueError(error.decode("utf8", "replace"))
+    return PyBytes_FromStringAndSize(blob.data(), blob.size())
+
+
+cdef class RegexSet:
+    """A decoded set program. Read-only after construction, so shareable."""
+
+    cdef bytes _blob
+    cdef SetProgram _program
+
+    def __cinit__(self, bytes blob not None):
+        self._blob = blob  # the program points into it
+        if not set_decode(<const uint8_t*><const char*>self._blob, len(self._blob), &self._program):
+            raise ValueError("tyran: not a pattern set program")
+
+    @property
+    def pattern_count(self):
+        return self._program.pattern_count
+
+    @property
+    def state_count(self):
+        return self._program.num_states
+
+    def match_mask(self, bytes subject not None):
+        """Bitmask of the patterns that match the whole of `subject`."""
+        return set_match_mask(self._program, <const uint8_t*><const char*>subject, len(subject))

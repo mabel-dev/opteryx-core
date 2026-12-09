@@ -54,6 +54,7 @@
 #include "ops/bool_reductions.h"
 #include "ops/hash.h"               // includes decimal_arith.h transitively (E.32)
 #include "ops/column_profile.h"     // char_class_stats / ordinal_min_max / histogram_bucket
+#include "ops/pattern_profile.h"    // pattern_profile (content types: a tyran pattern set per value)
 #include "ops/exact_sum.h"          // exact_sum (ANALYZE column sums)
 #include "parvi.hpp"                 // opteryx::parvi::ParviSet — Vector.unique() fast path (<=16 distinct)
 #include "ops/int64_arithmetic.h"   // i64_neg (used by bridge round-trip test)
@@ -7153,6 +7154,49 @@ NB_MODULE(draken_native, m) {
                 : nb::none();
             return nb::make_tuple(counts_list, nb::int_(stats.total_bytes), length_range);
         })
+        // ----------------------------------------------------------------
+        // pattern_profile(set_blob, splits, no_split_mask): what a string
+        // column holds, per draken/ops/pattern_profile.h. `set_blob` is a
+        // tyran pattern set (tyran.compile_set); `splits` is a list of
+        // (pattern bit, delimiter byte) marking list values, tried in order;
+        // a value matching any `no_split_mask` bit is never split. Returns
+        // ({(value_mask << 32) | element_mask: count}, list_values,
+        // list_elements, element_bytes, element_sketch) where element_sketch
+        // is the ascending list of the 32 smallest distinct element hashes.
+        // NULL rows are skipped.
+        .def("pattern_profile", [](const VectorOwner& v, nb::bytes set_blob, nb::list splits,
+                                   uint32_t no_split_mask) -> nb::object {
+            if (!draken::ops::is_string_type(v.vec.type))
+                throw std::invalid_argument(
+                    "pattern_profile: expected a string Vector (VARCHAR, NVARCHAR, or VARBINARY)");
+            tyran::set::SetProgram set;
+            if (!tyran::set::decode(reinterpret_cast<const uint8_t*>(set_blob.c_str()),
+                                    set_blob.size(), &set))
+                throw std::invalid_argument("pattern_profile: not a tyran pattern set program");
+            std::vector<draken::ops::PatternSplit> split_rules;
+            for (nb::handle item : splits) {
+                nb::tuple rule = nb::cast<nb::tuple>(item);
+                const uint32_t bit = nb::cast<uint32_t>(rule[0]);
+                const uint32_t delimiter = nb::cast<uint32_t>(rule[1]);
+                if (bit >= set.pattern_count || delimiter > 0xFF)
+                    throw std::invalid_argument("pattern_profile: a split names no pattern or no byte");
+                split_rules.push_back({bit, static_cast<uint8_t>(delimiter)});
+            }
+            draken::ops::PatternProfile profile;
+            {
+                nb::gil_scoped_release _gil;
+                draken::ops::pattern_profile(v.vec, set, split_rules.data(),
+                                             static_cast<uint32_t>(split_rules.size()),
+                                             no_split_mask, profile);
+            }
+            nb::dict counts;
+            for (const auto& [key, count] : profile.counts) counts[nb::int_(key)] = nb::int_(count);
+            nb::list sketch;
+            for (uint64_t h : profile.smallest) sketch.append(nb::int_(h));
+            return nb::make_tuple(counts, nb::int_(profile.list_values),
+                                  nb::int_(profile.list_elements), nb::int_(profile.element_bytes),
+                                  sketch);
+        }, nb::arg("set_blob"), nb::arg("splits"), nb::arg("no_split_mask") = 0)
         // ----------------------------------------------------------------
         // exact_sum(): (sum, valid) — the EXACT sum of the non-null values and
         // their count, per draken/ops/exact_sum.h (integer family and DECIMAL,

@@ -500,7 +500,7 @@ from draken.core.buffers cimport DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINA
 from draken.core.buffers cimport DRAKEN_DECIMAL, DRAKEN_DECIMAL128, DRAKEN_TIMESTAMP64
 from draken.core.buffers cimport DRAKEN_INTERVAL
 from draken.core.buffers cimport DRAKEN_FLOAT32, DRAKEN_FLOAT64, DRAKEN_DATE32
-from draken.core.buffers cimport DRAKEN_TIME32, DRAKEN_TIME64, DRAKEN_SEL_PERMUTATION
+from draken.core.buffers cimport DRAKEN_SEL_PERMUTATION
 from draken.core.buffers cimport DrakenStringArena, DrakenStringSlot
 from draken.core.buffers cimport str_length, str_is_inline, str_data, str_clone_with_offset
 from draken.core.buffers cimport draken_zero_sel, draken_zero_validity, draken_identity_sel

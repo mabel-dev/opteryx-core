@@ -11,6 +11,10 @@ They are now declared over the `datetime` family (DATE or TIMESTAMP), so the
 binder refuses the call with IncompatibleTypesError - and does not suggest a
 `::TIMESTAMP` cast, because TIME and INTERVAL have none.
 
+TIMEDIFF, EXTRACT and FORMAT_TIMESTAMP have since gained a TIME overload of their
+own (tests/unit/connectors/test_time_functions.py), so only the other three still
+refuse a TIME; every one of them still refuses an INTERVAL.
+
 Run as a script (CLAUDE.md §10) or under pytest.
 """
 
@@ -38,6 +42,12 @@ CALLS = [
     "TIME_BUCKET(15, 'minute', {})",
     "UNIXTIME({})",
 ]
+# The calls with no TIME overload.
+CALLS_WITHOUT_TIME = [
+    "DATEDIFF('minutes', {}, {})",
+    "TIME_BUCKET(15, 'minute', {})",
+    "UNIXTIME({})",
+]
 
 
 def _run(expression: str) -> list:
@@ -52,8 +62,10 @@ def _fill(call: str, operand: str) -> str:
     return call.replace("{}", operand)
 
 
-@pytest.mark.parametrize("call", CALLS)
-@pytest.mark.parametrize("operand, type_name", [(TIME, "TIME"), (INTERVAL, "INTERVAL")])
+@pytest.mark.parametrize(
+    "call, operand, type_name",
+    [(c, TIME, "TIME") for c in CALLS_WITHOUT_TIME] + [(c, INTERVAL, "INTERVAL") for c in CALLS],
+)
 def test_time_and_interval_are_refused_with_a_type_error(call, operand, type_name):
     with pytest.raises(IncompatibleTypesError) as raised:
         _run(_fill(call, operand))
@@ -78,10 +90,12 @@ def test_varchar_still_gets_its_cast_suggestion():
 
 
 if __name__ == "__main__":  # pragma: no cover
+    for _call, _operand, _type_name in (
+        [(c, TIME, "TIME") for c in CALLS_WITHOUT_TIME] + [(c, INTERVAL, "INTERVAL") for c in CALLS]
+    ):
+        test_time_and_interval_are_refused_with_a_type_error(_call, _operand, _type_name)
+        print(f"✅ refused {_fill(_call, _operand)}")
     for _call in CALLS:
-        for _operand, _type_name in [(TIME, "TIME"), (INTERVAL, "INTERVAL")]:
-            test_time_and_interval_are_refused_with_a_type_error(_call, _operand, _type_name)
-            print(f"✅ refused {_fill(_call, _operand)}")
         for _operand in (DATE, TS):
             test_date_and_timestamp_still_bind(_call, _operand)
             print(f"✅ bound {_fill(_call, _operand)}")

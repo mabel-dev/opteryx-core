@@ -64,7 +64,7 @@ _INT64 = _expect(DrakenType.INT64)
 _UINT32 = _expect(DrakenType.UINT32)
 _BOOL = _expect(DrakenType.BOOL)
 _DATE = _expect(DrakenType.DATE32)
-_TIME = _expect(DrakenType.INT64, LogicalKind.TIME, "us")
+_TIME = _expect(DrakenType.TIME64, LogicalKind.TIME, "us")
 _IPV4 = _expect(DrakenType.UINT32, LogicalKind.IPV4, _ANY)
 
 
@@ -195,11 +195,6 @@ def _utc(v):
     """pyarrow writes a naive datetime as UTC wall time; the engine returns it
     tz-aware UTC. Oracle normalization only."""
     return v.replace(tzinfo=_UTC)
-
-
-def _time_us(v):
-    """TIME as the engine represents it: microseconds since midnight."""
-    return ((v.hour * 60 + v.minute) * 60 + v.second) * 1_000_000 + v.microsecond
 
 
 # ── IPV4 ─────────────────────────────────────────────────────────────────────
@@ -674,20 +669,20 @@ def _times(n=200):
 
 def test_time32_ms_projection(tmp_path):
     cols = {"tm": (pa.time32("ms"), _times())}
-    _check(tmp_path, cols, "tm", {"tm": _TIME}, normalize={"tm": _time_us})
+    _check(tmp_path, cols, "tm", {"tm": _TIME})
 
 
 @pytest.mark.parametrize("unit", ["us", "ns"])
 def test_time64_projection_units(tmp_path, unit):
     cols = {"tm": (pa.time64(unit), _times())}
-    _check(tmp_path, cols, "tm", {"tm": _TIME}, normalize={"tm": _time_us})
+    _check(tmp_path, cols, "tm", {"tm": _TIME})
 
 
 def test_time_with_nulls(tmp_path):
     tms = _times(200)
     tms[2] = tms[99] = None
     cols = {"tm": (pa.time64("us"), tms)}
-    _check(tmp_path, cols, "tm", {"tm": _TIME}, normalize={"tm": _time_us})
+    _check(tmp_path, cols, "tm", {"tm": _TIME})
 
 
 # ── DECIMAL (varied precision/scale, negatives, zero, max precision) ──────────

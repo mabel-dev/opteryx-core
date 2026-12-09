@@ -246,7 +246,11 @@ bytes and the store holds about 1.66x that: measured 2026-11-12 on TPC-H SF100 Q
 3.6 GiB -> 12.79 GB, unspilled 13.19 GB). 0 = never spill. Only fixed-width aggregates spill (COUNT, SUM, AVG, numeric
 MIN/MAX, STDDEV/VAR, CORR); a GROUP BY with any other aggregate stays in memory. A
 spillable GROUP BY that reaches the budget with spill unconfigured (KVSTORE_LOCATION)
-fails loud."""
+fails loud.
+The same budget bounds an ungrouped COUNT(DISTINCT)'s value-hash sets (all its
+COUNT(DISTINCT)s together, ~42 B per distinct value): past it the workers write their
+sets to spill and finalize unions them one hash partition at a time; unconfigured, it
+fails loud. SUM/AVG/... (DISTINCT) carry values and stay in memory."""
 
 COMPACTION_DISK_BYTES: int = int(get("COMPACTION_DISK_BYTES", 25 * 1024 * 1024 * 1024))
 """How much an `OPTIMIZE TABLE x FINAL` pass may sort, in the manifest's uncompressed

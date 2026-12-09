@@ -393,6 +393,8 @@ class FunctionCatalog:
                 return 0.0 if node_type == LogicalCategory.TIMESTAMP else _INF
             if type_family == "interval":
                 return 0.0 if node_type == LogicalCategory.INTERVAL else _INF
+            if type_family == "time":
+                return 0.0 if node_type == LogicalCategory.TIME else _INF
             # A stored embedding (an embedding index column). VECTOR is not a type SQL can
             # spell, so this is reached by the binder's rewrite of a text column to its
             # index, or by naming the index column.
@@ -443,6 +445,7 @@ class FunctionCatalog:
                 "date": "DATE",
                 "timestamp": "TIMESTAMP",
                 "interval": "INTERVAL",
+                "time": "TIME",
                 "array": "ARRAY<VARCHAR>",
             }
             # Families whose name is not a type a reader could write.

@@ -36,7 +36,8 @@ def get_builtin_temporal_extra_functions() -> List[FunctionDefinition]:
             documentation=(
                 "Extracts a named part from a date or timestamp. The supported parts are "
                 "year, quarter, month, day, hour, minute, second and epoch - the list is "
-                "closed, and a part outside it is refused."
+                "closed, and a part outside it is refused. From a TIME: hour, minute, "
+                "second, millisecond and microsecond."
             ),
             overloads=(
                 FunctionOverload(
@@ -78,6 +79,32 @@ def get_builtin_temporal_extra_functions() -> List[FunctionDefinition]:
                     kernel=KernelSpec(
                         engine="draken",
                         id="default",
+                        cost_us_per_million=4761.27,
+                    ),
+                ),
+                FunctionOverload(
+                    id="EXTRACT_time",
+                    parameters=(
+                        ParameterSpec(
+                            name="part",
+                            type_family="string",
+                            constant_only=True,
+                            # A TIME has no date, so only its time-of-day fields.
+                            # millisecond/microsecond are the fraction of the second
+                            # as a field (BigQuery), as second is the whole seconds.
+                            domain=("hour", "minute", "second", "millisecond", "microsecond"),
+                            documentation=(
+                                "The part to extract from a TIME: hour (0-23), minute (0-59), "
+                                "second (0-59), millisecond (0-999) or microsecond (0-999999), "
+                                "the last two being the fraction of the second."
+                            ),
+                        ),
+                        ParameterSpec(name="time", type_family="time"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="time",
                         cost_us_per_million=4761.27,
                     ),
                 ),

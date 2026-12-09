@@ -77,8 +77,7 @@ EXPECTED = [
     (lt.TIMESTAMP(TimestampUnit.MILLISECONDS), "TIMESTAMP[ms]"),
     (lt.TIMESTAMP(TimestampUnit.MICROSECONDS), "TIMESTAMP[us]"),
     (lt.TIMESTAMP(TimestampUnit.NANOSECONDS), "TIMESTAMP[ns]"),
-    (lt.TIME(TimestampUnit.SECONDS), "TIME[s]"),
-    (lt.TIME(TimestampUnit.MICROSECONDS), "TIME[us]"),
+    (lt.TIME(), "TIME[us]"),
     # ARRAY composes its element type, which draken has no concept of — draken
     # names the tag, opteryx composes the rest.
     (lt.ARRAY(lt.VARCHAR), "ARRAY<VARCHAR>"),

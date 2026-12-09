@@ -962,6 +962,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -980,6 +981,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -1013,6 +1015,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -1026,6 +1029,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -1035,7 +1039,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 25,
+        "signature_count": 26,
         "signatures": [
             {
                 "left_type": "boolean",
@@ -1150,6 +1154,13 @@
                 "cost_estimate": 100.0
             },
             {
+                "left_type": "time",
+                "right_type": "time",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
                 "left_type": "timestamp",
                 "right_type": "date",
                 "result_type": "boolean",
@@ -1247,6 +1258,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -1264,6 +1276,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -1294,6 +1307,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -1306,6 +1320,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -1315,7 +1330,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 24,
+        "signature_count": 25,
         "signatures": [
             {
                 "left_type": "date",
@@ -1418,6 +1433,13 @@
             {
                 "left_type": "nvarchar",
                 "right_type": "varchar",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "time",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -1520,6 +1542,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -1537,6 +1560,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -1567,6 +1591,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -1579,6 +1604,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -1588,7 +1614,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 24,
+        "signature_count": 25,
         "signatures": [
             {
                 "left_type": "date",
@@ -1691,6 +1717,13 @@
             {
                 "left_type": "nvarchar",
                 "right_type": "varchar",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "time",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -2081,6 +2114,7 @@
                     "float",
                     "integer",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -2128,6 +2162,7 @@
             "float",
             "integer",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -2140,7 +2175,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 10,
+        "signature_count": 11,
         "signatures": [
             {
                 "left_type": "boolean",
@@ -2179,6 +2214,13 @@
             },
             {
                 "left_type": "nvarchar",
+                "right_type": "array",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
                 "right_type": "array",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
@@ -2544,6 +2586,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -2561,6 +2604,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -2590,6 +2634,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -2602,6 +2647,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -2611,7 +2657,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 24,
+        "signature_count": 25,
         "signatures": [
             {
                 "left_type": "date",
@@ -2714,6 +2760,13 @@
             {
                 "left_type": "nvarchar",
                 "right_type": "varchar",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "time",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -2816,6 +2869,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -2833,6 +2887,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -2862,6 +2917,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -2874,6 +2930,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -2883,7 +2940,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 24,
+        "signature_count": 25,
         "signatures": [
             {
                 "left_type": "date",
@@ -2986,6 +3043,13 @@
             {
                 "left_type": "nvarchar",
                 "right_type": "varchar",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "time",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -3532,7 +3596,7 @@
                 ]
             },
             {
-                "sql": "SELECT id, CAST('2026-01-31' AS TIMESTAMP) + INTERVAL '1' MONTH * id FROM $planets LIMIT 3;",
+                "sql": "SELECT id, CAST('2026-01-31' AS TIMESTAMP) + INTERVAL '1' MONTH * id\nFROM $planets\nLIMIT 3;",
                 "result": [
                     "1 | 2026-02-28 00:00:00+00:00",
                     "2 | 2026-03-31 00:00:00+00:00",
@@ -3768,6 +3832,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -3786,6 +3851,7 @@
                     "integer",
                     "interval",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -3821,6 +3887,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -3834,6 +3901,7 @@
             "integer",
             "interval",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -3843,7 +3911,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 25,
+        "signature_count": 26,
         "signatures": [
             {
                 "left_type": "boolean",
@@ -3953,6 +4021,13 @@
             {
                 "left_type": "nvarchar",
                 "right_type": "varchar",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "time",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -4196,6 +4271,7 @@
                     "float",
                     "integer",
                     "nvarchar",
+                    "time",
                     "timestamp",
                     "uuid",
                     "varbinary",
@@ -4238,6 +4314,7 @@
             "float",
             "integer",
             "nvarchar",
+            "time",
             "timestamp",
             "uuid",
             "varbinary",
@@ -4250,7 +4327,7 @@
             "boolean"
         ],
         "has_dynamic_result": false,
-        "signature_count": 10,
+        "signature_count": 11,
         "signatures": [
             {
                 "left_type": "boolean",
@@ -4289,6 +4366,13 @@
             },
             {
                 "left_type": "nvarchar",
+                "right_type": "array",
+                "result_type": "boolean",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
                 "right_type": "array",
                 "result_type": "boolean",
                 "result_type_is_dynamic": false,
@@ -5304,7 +5388,7 @@
         ],
         "examples": [
             {
-                "sql": "SELECT name FROM $planets WHERE (gravity > 5) XOR (number_of_moons > 10);",
+                "sql": "SELECT name\nFROM $planets\nWHERE (gravity > 5) XOR (number_of_moons > 10);",
                 "result": [
                     "Venus",
                     "Earth"

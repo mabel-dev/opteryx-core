@@ -327,12 +327,12 @@ def test_date_time_timestamp_every_unit():
     assert morsel.column(b"d").type_name == "DATE"
 
 
-def test_sql_time_on_int64_storage():
-    """CAST(... AS TIME) in the engine yields INT64 storage with the TIME descriptor."""
+def test_sql_time_is_time64():
+    """CAST(... AS TIME) in the engine yields a TIME64 microsecond vector."""
     import datetime as dt
 
     m = _sql_morsel("SELECT CAST('03:04:05.123456' AS TIME) AS tm")
-    assert m.column(b"tm").type_name == "INT64"
+    assert m.column(b"tm").type_name == "TIME[us]"
     data = avro.write_avro(m, codec="null")
     assert _field_types(data)["tm"] == {"type": "long", "logicalType": "time-micros"}
     assert _columns_of(_fastavro_rows(data), ["tm"]) == {"tm": [dt.time(3, 4, 5, 123456)]}

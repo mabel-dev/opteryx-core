@@ -476,6 +476,9 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_cast_interval_to_blob", (kernel_fn_t)&draken_cast_interval_to_blob},
     // TIMESTAMP64 -> DATE32 (truncates the time component). Real, nogil.
     {"draken_cast_timestamp_to_date32", (kernel_fn_t)&draken_cast_timestamp_to_date32},
+    // TIMESTAMP64 -> TIME64 (time of day, us) and TIME64 -> INT64 (us since midnight).
+    {"draken_cast_timestamp_to_time64", (kernel_fn_t)&draken_cast_timestamp_to_time64},
+    {"draken_cast_time64_to_int64", (kernel_fn_t)&draken_cast_time64_to_int64},
 
     // Dispatch helpers (any → target type)
     {"draken_cast_to_float64", (kernel_fn_t)&draken_cast_to_float64},

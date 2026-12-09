@@ -67,6 +67,26 @@ host.group_count                           # 1
 - A `Regex` is not thread-safe; use one per thread. The program blob is plain
   `bytes` and can be shared.
 
+## Pattern sets
+
+`compile_set` compiles up to 31 patterns into one program. A single pass over a
+subject answers which of them match the whole subject, as a bitmask.
+
+```python
+ids = tyran.RegexSet(tyran.compile_set([rb"CVE-\d{4}-\d{4,7}", rb"CWE-\d+", rb"https?://\S+"]))
+ids.match_mask(b"CWE-79")        # 2  (bit 1)
+ids.match_mask(b"CVE-2024-1234") # 1  (bit 0)
+ids.match_mask(b"hello")         # 0
+```
+
+- Every pattern matches the whole subject, written with `^` and `$` or not.
+- A set takes no other assertions (`\b`, an inner `^`) and no case-insensitive
+  matching, and its patterns must be ASCII. A refused set raises `ValueError`
+  naming the pattern.
+- A set is one byte-level state machine of at most 1024 states. A set that
+  needs more is refused; splitting it into two sets always works.
+- A `RegexSet` is read-only after it is built and can be shared across threads.
+
 ## Licence
 
 Apache 2.0. The wheel includes RE2's parser, which is BSD 3-Clause licensed by

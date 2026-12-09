@@ -30,6 +30,8 @@ def get_builtin_temporal_functions() -> list:
     # kernel TypeError.
     _not_calendar = ("TIME", "INTERVAL")
     _date = ParameterSpec(name="date", type_family="datetime", excludes=_not_calendar)
+    # A TIME is read as the instant on 1970-01-01, so only time-of-day work applies.
+    _time = ParameterSpec(name="time", type_family="time")
 
     # Implementations are provided by the temporal implementation module.
 
@@ -77,37 +79,77 @@ def get_builtin_temporal_functions() -> list:
             cost=2280.32,
             summary="Difference between two dates in the specified unit.",
         ),
-        _make(
-            "TIMEDIFF",
-            _CT_INT64,
-            (
-                ParameterSpec(
-                    name="time1", type_family="datetime", excludes=_not_calendar,
-                    documentation="The start: a DATE or TIMESTAMP.",
-                ),
-                ParameterSpec(
-                    name="time2", type_family="datetime", excludes=_not_calendar,
-                    documentation="The end: a DATE or TIMESTAMP.",
-                ),
-            ),
+        FunctionDefinition(
+            name="TIMEDIFF",
             aliases=("TIME_DIFF",),
-            cost=2331.70,
+            category="misc",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
             summary="Whole hours from time1 to time2.",
             documentation=(
                 "Gives the whole hours from time1 to time2 (time2 minus time1) as an "
                 "INTEGER: positive when time2 is later, negative when it is earlier. A "
                 "part hour is dropped toward zero, so swapping the arguments only flips "
-                "the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes "
-                "DATE or TIMESTAMP values, not TIME. For other units use DATEDIFF."
+                "the sign - 8 hours 15 minutes is 8 one way and -8 the other. Takes two "
+                "DATE or TIMESTAMP values, or two TIME values; a TIME has no day, so "
+                "23:00 to 01:00 is -22. For other units use DATEDIFF."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="TIMEDIFF_default",
+                    parameters=(
+                        ParameterSpec(
+                            name="time1", type_family="datetime", excludes=_not_calendar,
+                            documentation="The start: a DATE or TIMESTAMP.",
+                        ),
+                        ParameterSpec(
+                            name="time2", type_family="datetime", excludes=_not_calendar,
+                            documentation="The end: a DATE or TIMESTAMP.",
+                        ),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=2331.70),
+                ),
+                FunctionOverload(
+                    id="TIMEDIFF_time",
+                    parameters=(
+                        ParameterSpec(name="time1", type_family="time", documentation="The start: a TIME."),
+                        ParameterSpec(name="time2", type_family="time", documentation="The end: a TIME."),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(engine="draken", id="time", cost_us_per_million=2331.70),
+                ),
             ),
         ),
-        _make(
-            "FORMAT_TIMESTAMP",
-            _CT_VARCHAR,
-            (ParameterSpec(name="pattern", type_family="string", constant_only=True), _date),
+        FunctionDefinition(
+            name="FORMAT_TIMESTAMP",
             aliases=("FORMAT_DATE",),
-            cost=33455.82,
+            category="misc",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
             summary="Format date/timestamp as string (BigQuery FORMAT_TIMESTAMP/FORMAT_DATE convention: pattern first).",
+            documentation=(
+                "Formats a DATE, TIMESTAMP or TIME with a strftime pattern, pattern first. "
+                "`%f` is the microseconds, six digits. A TIME takes only time-of-day "
+                "specifiers (%H %k %I %l %M %S %f %p %P %T %R %r %X); a date specifier is "
+                "refused."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="FORMAT_TIMESTAMP_default",
+                    parameters=(ParameterSpec(name="pattern", type_family="string", constant_only=True), _date),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=33455.82),
+                ),
+                FunctionOverload(
+                    id="FORMAT_TIMESTAMP_time",
+                    parameters=(ParameterSpec(name="pattern", type_family="string", constant_only=True), _time),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    kernel=KernelSpec(engine="draken", id="time", cost_us_per_million=33455.82),
+                ),
+            ),
         ),
         _make(
             "FROM_UNIXTIME",

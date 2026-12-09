@@ -41,7 +41,7 @@ from draken.vectors.bool_vector cimport BoolVector
 from draken.core.buffers cimport DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINARY, DRAKEN_INTERVAL, DRAKEN_DATE32, DRAKEN_TIMESTAMP64, DRAKEN_ARRAY
 from draken.core.buffers cimport DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32, DRAKEN_INT64, DRAKEN_FLOAT32, DRAKEN_FLOAT64
 from draken.core.buffers cimport DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32, DRAKEN_UINT64
-from draken.core.buffers cimport DRAKEN_DECIMAL128, DRAKEN_DECIMAL, DRAKEN_TIME32, DRAKEN_TIME64
+from draken.core.buffers cimport DRAKEN_DECIMAL128, DRAKEN_DECIMAL, DRAKEN_TIME64
 from draken.core.buffers cimport DRAKEN_BOOL, DRAKEN_UUID
 
 # Epoch anchor for DATE literal → days-since-1970 conversion (bind time only).
@@ -180,18 +180,10 @@ cdef Vector _materialise_constant_literal(object value, int physical_type,
             if logical is not None:
                 _draken_native.vector_attach_logical_type(null_ts, logical)
             return Vector(null_ts)
-        if physical_type == <int>DRAKEN_TIME32:
-            null_t = _draken_native.vector_reinterpret_as_time32(
-                _draken_native.vector_from_constant(None, 1))
-            if logical is not None:
-                _draken_native.vector_attach_logical_type(null_t, logical)
-            return Vector(null_t)
         if physical_type == <int>DRAKEN_TIME64:
-            null_t = _draken_native.vector_reinterpret_as_time64(
-                _draken_native.vector_from_constant(None, 1))
-            if logical is not None:
-                _draken_native.vector_attach_logical_type(null_t, logical)
-            return Vector(null_t)
+            # TIME is always microseconds: the reinterpret attaches that descriptor.
+            return Vector(_draken_native.vector_reinterpret_as_time64(
+                _draken_native.vector_from_constant(None, 1)))
         if physical_type == <int>DRAKEN_BOOL:
             # A BOOL null constant is NOT interchangeable with an untyped
             # DRAKEN_NULL, because a BOOL vector is where a CONDITION comes from
@@ -275,6 +267,9 @@ cdef Vector _materialise_constant_literal(object value, int physical_type,
             return Vector(_draken_native.vector_reinterpret_as_date32(int_vec))
         if physical_type == <int>DRAKEN_TIMESTAMP64:
             return Vector(_draken_native.vector_reinterpret_as_timestamp64(int_vec))
+        if physical_type == <int>DRAKEN_TIME64:
+            # A folded TIME (CAST('17:30' AS TIME), CURRENT_TIME) is microseconds since midnight.
+            return Vector(_draken_native.vector_reinterpret_as_time64(int_vec))
         return Vector(int_vec)
     if isinstance(value, float):
         if physical_type == <int>DRAKEN_FLOAT32:
@@ -528,7 +523,8 @@ cdef tuple _STRING_FAMILY = ()
 
 # draken_date_part bind-time part ids (kernel contract — function_kernels.cpp).
 cdef dict _EXTRACT_PARTS = {"YEAR": 1, "MONTH": 2, "DAY": 3, "QUARTER": 4,
-                            "HOUR": 5, "MINUTE": 6, "SECOND": 7}
+                            "HOUR": 5, "MINUTE": 6, "SECOND": 7,
+                            "MILLISECOND": 8, "MICROSECOND": 9}
 
 # draken_like bind-time modes (bit0 = negate, bit1 = case-insensitive).
 cdef dict _LIKE_MODES = {"Like": 0, "NotLike": 1, "ILike": 2, "NotILike": 3}
@@ -720,7 +716,7 @@ def _build_in_list_blob(values, left_type, int negate):
     #
     # The other temporal types need one extra step for the same reason DATE32
     # needs none: their dispatch aliases an int kernel too (TIMESTAMP64/TIME64 →
-    # INT64, TIME32 → INT32; ops/hash.h "D.8"/"D.9") but they carry a UNIT in
+    # INT64; ops/hash.h "D.8"/"D.9") but they carry a UNIT in
     # their logical descriptor, and a literal is carried as raw MICROSECONDS
     # regardless of the column's storage unit. So each literal is converted to
     # the column's unit before packing (_micros_to_storage_unit — the same
@@ -733,20 +729,9 @@ def _build_in_list_blob(values, left_type, int negate):
     # with count=0 is "matches nothing" (negate=True → "matches everything").
     # No descriptor / no unit → the stored unit is unknowable → decline (the
     # caller falls through to plan-time refusal, never a guessed unit).
-    #
-    # TIMESTAMP64 is the only one of the three that can actually REACH here
-    # today; TIME32/TIME64 are listed because the unit arithmetic is identical
-    # and a divergence would be the bug, NOT because TIME IN-lists work. TIME
-    # is not a column type in this engine: a scan decodes parquet TIME as plain
-    # INT32/INT64 (pool_reader's "WP-11" note — "the binder models no TIME
-    # logical type from a scan"), `CAST(col AS TIME)` yields raw ticks rather
-    # than TIME values, and OPERATOR_MAP carries ZERO LC.TIME rows, so every
-    # TIME comparison is refused in the binder before lowering. A TIME literal
-    # is also carried as a `datetime.time`, not the raw microseconds this arm's
-    # int gate requires. Making TIME reachable is a type-system change (scan
-    # typing + CAST + operator map + unit-aware compare routing, which
-    # `_TEMPORAL_PHYS` does not cover for TIME either), not an edit here.
-    if phys in ("TIMESTAMP64", "TIME32", "TIME64") and all(
+    # TIME is always TIME64 microseconds (2026-12-09), so its conversion is the
+    # identity; draken_in_list reads it as int64.
+    if phys in ("TIMESTAMP64", "TIME64") and all(
             isinstance(v, int) and not isinstance(v, bool) for v in vals):
         if left_type.logical is None or left_type.logical.unit is None:
             return None
@@ -2723,8 +2708,8 @@ cdef Py_ssize_t _linearize(
                 _tr_uv = -1
                 if _tr_phys == "TIMESTAMP64" and _tr_ct.logical is not None:
                     _tr_uv = int(_tr_ct.logical.unit.value)
-                elif _tr_phys == "DATE32":
-                    _tr_uv = 2   # MICROSECONDS
+                elif _tr_phys in ("DATE32", "TIME64"):
+                    _tr_uv = 2   # MICROSECONDS (a TIME stays a TIME, in us)
                 if _tr_uv >= 0:
                     from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _tr_alloc
                     _tr_fn, _tr_ctx = _resolve_kernel_and_context(
@@ -2829,10 +2814,12 @@ cdef Py_ssize_t _linearize(
                     "EXTRACT sub-day parts (hour, minute, second) require a TIMESTAMP "
                     "operand; a DATE has no time-of-day."
                 )
-            if _dp_phys in ("DATE32", "TIMESTAMP64"):
+            if _dp_phys in ("DATE32", "TIMESTAMP64", "TIME64"):
                 _dp_unit = 0
                 if _dp_phys == "TIMESTAMP64" and _dp_ct.logical is not None:
                     _dp_unit = int(_dp_ct.logical.unit.value)
+                elif _dp_phys == "TIME64":
+                    _dp_unit = 2   # TIME is microseconds since midnight
                 from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _dp_alloc
                 _dp_fn, _dp_ctx = _resolve_kernel_and_context(
                     "draken_date_part", _dp_alloc,
@@ -2945,7 +2932,9 @@ cdef Py_ssize_t _linearize(
             _td_2_ct = (_td_2_sc.column_type if _td_2_sc is not None else None)
             _td_1_phys = (_td_1_ct.physical.name if _td_1_ct is not None else "")
             _td_2_phys = (_td_2_ct.physical.name if _td_2_ct is not None else "")
-            if _td_1_phys in ("DATE32", "TIMESTAMP64") and _td_2_phys in ("DATE32", "TIMESTAMP64"):
+            # Two calendar operands, or two TIMEs (us since midnight); never one of each.
+            if (_td_1_phys in ("DATE32", "TIMESTAMP64") and _td_2_phys in ("DATE32", "TIMESTAMP64")) \
+                    or (_td_1_phys == "TIME64" and _td_2_phys == "TIME64"):
                 _td_lu = _binop_ts_unit(_td_1_ct)
                 _td_ru = _binop_ts_unit(_td_2_ct)
                 from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _td_alloc
@@ -3068,7 +3057,7 @@ cdef Py_ssize_t _linearize(
                 _fmt_sc = <object>node.parameters[1].schema_column
                 _fmt_ct = (_fmt_sc.column_type if _fmt_sc is not None else None)
                 _fmt_phys = (_fmt_ct.physical.name if _fmt_ct is not None else "")
-                if _fmt_phys in ("DATE32", "TIMESTAMP64"):
+                if _fmt_phys in ("DATE32", "TIMESTAMP64", "TIME64"):
                     _fmt_unit = _binop_ts_unit(_fmt_ct)
                     from draken.ops.kernels._kernel_registry import alloc_format_ctx as _fmt_alloc
                     _fmt_fn, _fmt_ctx = _resolve_kernel_and_context(
@@ -3516,6 +3505,21 @@ cdef Py_ssize_t _linearize(
                     _cn_dst_unit = int(_cn_res_ct.logical.unit.value)
                 from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _cn_alloc
                 _cn_arg = (0, 0, 0, 0, 0, _cn_src_unit, _cn_dst_unit)
+            elif _cn[0] == "draken_cast_timestamp_to_time64":
+                # TIMESTAMP64 -> TIME64: the time of day in UTC. Source unit as for
+                # the DATE32 branch below. Whether an offset-carrying TIMESTAMP gives
+                # its local wall-clock time or UTC is undecided (docs/TIME_TYPE_PLAN.md
+                # decision E), so one is refused rather than guessed.
+                if (source_sql is not None and source_sql.logical is not None
+                        and source_sql.logical.offset_minutes):
+                    raise NotSupportedError(
+                        "CAST of a TIMESTAMP with a UTC offset to TIME is not supported")
+                _cn_sfx_map = {"s": 0, "ms": 1, "us": 2, "ns": 3}
+                _cn_src_unit = _cn_sfx_map.get(cast_unit, 2)
+                if source_sql is not None and source_sql.logical is not None:
+                    _cn_src_unit = int(source_sql.logical.unit.value)
+                from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _cn_alloc
+                _cn_arg = (0, 0, 0, 0, 0, _cn_src_unit, 0)
             elif _cn[0] == "draken_cast_timestamp_to_date32":
                 # TIMESTAMP64 -> DATE32: truncates the time component. Only the
                 # SOURCE unit matters (DATE32 carries no descriptor) — same

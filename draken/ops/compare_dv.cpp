@@ -81,6 +81,7 @@ static bool compare_typed(const DrakenVector& l, const DrakenVector& r, int op_c
     switch (l.type) {
         case DRAKEN_INT64:
         case DRAKEN_TIMESTAMP64:
+        case DRAKEN_TIME64:
         case DRAKEN_DECIMAL:
             // DECIMAL (int64 unscaled) ordering == int64 ordering PROVIDED both
             // operands share one scale — which the binder guarantees for every
@@ -88,7 +89,8 @@ static bool compare_typed(const DrakenVector& l, const DrakenVector& r, int op_c
             // column's own scale; cross-scale columns are cast upstream).
             // TIMESTAMP64 is int64 storage; ordering on the unscaled
             // microseconds-since-epoch value is identical to int64
-            // ordering. Same kernel.
+            // ordering. Same kernel. TIME64 likewise: every engine TIME is
+            // microseconds since midnight, so two TIMEs always share a unit.
             *out = draken::ops::i64_compare_vector(l, r, op_code);
             break;
         case DRAKEN_DECIMAL128:

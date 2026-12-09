@@ -41,8 +41,8 @@
 //     descriptor, byte-identically to the trampoline scan's `_coerce_vectors`.
 //     DECIMAL128 (DK_DECIMAL128) is self-describing via ColumnOut.dec_* and needs
 //     no `logical_coerce` entry. BOOL is DK_BOOL dense. Parquet TIME is retagged
-//     INT64 + LogicalKind::TIME (unit us) via LC_TIMEOFDAY: the binder declares every
-//     TIME column TIME[us], so the stored integers are scaled from the FILE's unit
+//     TIME64 + LogicalKind::TIME (unit us) via LC_TIMEOFDAY: TIME is always
+//     microseconds, so the stored integers are scaled from the FILE's unit
 //     (ColumnOut::time_unit) to microseconds since midnight.
 //   - Exception: DK_POOL columns explicitly flagged via `decimal_columns` (plan-
 //     time known to be int64-backed DECIMAL — see native_decimal_pool_decode.hpp
@@ -165,12 +165,10 @@ enum : int {
     // UINT32: integer rendering instead of dotted-decimal, and a hard refusal from
     // CIDR_AGG, which requires the descriptor.
     LC_IPV4 = 6,
-    // Parquet TIME. The binder declares a parquet TIME column TIME[us], the engine's
-    // canonical TIME (INT64 + LogicalKind::TIME, microseconds since midnight, as
-    // CAST produces it); a catalog may declare another unit. A file stores ms
-    // (INT32), us or ns (INT64), per FILE, so the scan rescales from the file's
-    // unit (ColumnOut::time_unit) to the DECLARED unit packed in bits [4:8] and
-    // attaches the descriptor.
+    // Parquet TIME. The engine's TIME is TIME64 + LogicalKind::TIME, microseconds
+    // since midnight, whatever the source. A file stores ms (INT32), us or ns
+    // (INT64), per FILE, so the scan rescales from the file's unit
+    // (ColumnOut::time_unit) to microseconds and attaches the descriptor.
     LC_TIMEOFDAY = 7,
     // A FINITE_VECTOR(n) of FLOAT16 lands DK_POOL (it has repetition levels) as
     // TAG_VECTOR_FP16, already in VECTOR_FP16 layout; the declared n is checked
@@ -364,8 +362,8 @@ struct NativeScanColumnBuilder {
     }
 
     // WP-11: build a projected DATE / TIMESTAMP / TIME column from a direct/dict column.
-    // TIME is the one that moves values: INT64 + LogicalKind::TIME, rescaled from
-    // the file's unit (ColumnOut::time_unit) to the declared unit.
+    // TIME is the one that moves values: TIME64 + LogicalKind::TIME, rescaled from
+    // the file's unit (ColumnOut::time_unit) to microseconds.
     // Mirrors the trampoline scan's reinterpret_as_date32 /
     // retag_int64_as_timestamp64 exactly:
     //   - DATE32 emits an int32 payload (per data_length, so dict-shaped columns
@@ -397,17 +395,17 @@ struct NativeScanColumnBuilder {
         const bool is_date = (kind == LC_DATE);
         const bool is_time = (kind == LC_TIMEOFDAY);
         const DrakenType dtype = is_date ? DRAKEN_DATE32
-                                         : (is_time ? DRAKEN_INT64 : DRAKEN_TIMESTAMP64);
+                                         : (is_time ? DRAKEN_TIME64 : DRAKEN_TIMESTAMP64);
 
         void* payload = data;
         OwnedBuffer<void> data_buf;
         if (is_time) {
-            // Rescale to the DECLARED unit, from THIS file's unit. An INT32 carrier is
+            // Rescale to microseconds, from THIS file's unit. An INT32 carrier is
             // parquet TIME(MILLIS) -- the only unit INT32 can hold -- so an
             // unrecorded unit on it means ms. Converted over the physical values
             // (data_length) so dict-shaped columns keep their codes. A value already
-            // in the declared unit on an int64 carrier is kept as is: no copy.
-            const int to_unit = lc_unit(packed);
+            // in microseconds on an int64 carrier is kept as is: no copy.
+            const int to_unit = static_cast<int>(TimestampUnit::MICROSECONDS);
             int from_unit = to_unit;
             switch (result.columns[i].time_unit) {
                 case 1: from_unit = 1; break;
@@ -473,7 +471,7 @@ struct NativeScanColumnBuilder {
         } else if (is_time) {
             LogicalType lt;
             lt.kind = LogicalKind::TIME;
-            lt.unit = static_cast<TimestampUnit>(lc_unit(packed));
+            lt.unit = TimestampUnit::MICROSECONDS;
             lt.offset_minutes = 0;
             out.own->logical_type = logical_type_intern(lt);
         }

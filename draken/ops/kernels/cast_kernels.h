@@ -258,6 +258,8 @@ VecResult draken_cast_date_to_string(void* ctx, const DrakenVector* vector);
 
 VecResult draken_cast_timestamp_to_int64(void* ctx, const DrakenVector* vector);
 VecResult draken_cast_timestamp_to_date32(void* ctx, const DrakenVector* vector);
+VecResult draken_cast_timestamp_to_time64(void* ctx, const DrakenVector* vector);
+VecResult draken_cast_time64_to_int64(void* ctx, const DrakenVector* vector);
 VecResult draken_cast_timestamp_to_string(void* ctx, const DrakenVector* vector);
 
 // VARCHAR/NVARCHAR/VARBINARY -> TIMESTAMP64. ctx (format_ctx*) null/fmt_len==0 ->
