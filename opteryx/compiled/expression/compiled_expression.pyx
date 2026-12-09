@@ -1119,6 +1119,17 @@ def _c_native_binop(int op_code, left_phys, right_phys, result_phys=None):
             return True
         if op_code == BOP_MINUS and l_tmp and r_tmp:
             return True
+        # TIME (draken_binop's TIME arm): TIME − TIME → INTERVAL; TIME ± INTERVAL
+        # (and INTERVAL + TIME) → TIME; DATE + TIME (either order) → TIMESTAMP.
+        if op_code == BOP_MINUS and left_phys == "TIME64" and right_phys == "TIME64":
+            return True
+        if left_phys == "TIME64" and right_phys in _BINOP_NATIVE_INTERVAL:
+            return True
+        if op_code == BOP_PLUS and (
+                (left_phys in _BINOP_NATIVE_INTERVAL and right_phys == "TIME64")
+                or (left_phys == "DATE32" and right_phys == "TIME64")
+                or (left_phys == "TIME64" and right_phys == "DATE32")):
+            return True
     if BOP_PLUS <= op_code <= BOP_INT_DIVIDE:
         return l_num and r_num
     # Bitwise OR/AND/XOR/SHIFT over SAME-type integers (int_bitwise requires it;

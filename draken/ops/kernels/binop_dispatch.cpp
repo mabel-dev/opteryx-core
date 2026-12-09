@@ -728,6 +728,23 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
             }
         }
 
+        // TIME arithmetic (µs since midnight). TIME − TIME → INTERVAL, not wrapped
+        // (01:00 − 23:00 is −22h); TIME ± INTERVAL → TIME, wrapped round midnight;
+        // DATE + TIME (either order) → TIMESTAMP64(µs).
+        {
+            constexpr int US = static_cast<int>(TimestampUnit::MICROSECONDS);
+            if (lt == DRAKEN_TIME64 && rt == DRAKEN_TIME64 && op == BOP_MINUS)
+                return draken::ops::temporal_minus_temporal(*left, *right, false, US, false, US);
+            if (lt == DRAKEN_TIME64 && rt == DRAKEN_INTERVAL && (op == BOP_PLUS || op == BOP_MINUS))
+                return draken::ops::time_plus_interval(*left, *right, op == BOP_PLUS ? 1 : -1);
+            if (lt == DRAKEN_INTERVAL && rt == DRAKEN_TIME64 && op == BOP_PLUS)
+                return draken::ops::time_plus_interval(*right, *left, 1);
+            if (lt == DRAKEN_DATE32 && rt == DRAKEN_TIME64 && op == BOP_PLUS)
+                return draken::ops::date_plus_time(*left, *right);
+            if (lt == DRAKEN_TIME64 && rt == DRAKEN_DATE32 && op == BOP_PLUS)
+                return draken::ops::date_plus_time(*right, *left);
+        }
+
         // DECIMAL/DECIMAL128 × FLOAT → FLOAT64 (operator_map: {DECIMAL,FLOAT}→FLOAT64;
         // the closure promotes the decimal side via to_float64). Covers + - * % / .
         {

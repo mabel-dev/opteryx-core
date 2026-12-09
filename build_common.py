@@ -1224,7 +1224,12 @@ def tyran_extensions():
                 "tyran/include/tyran/set_walk.h",
             ],
             language="c++",
-            extra_compile_args=CPP_FLAGS,
+            # Hidden: tyran compiles in its own copy of RE2's parser. Exported (Linux's
+            # -fvisibility=default), its re2:: calls bound to whatever RE2 loaded first:
+            # with pyarrow imported, an invalid pattern's error text ran pyarrow's
+            # RegexpStatus::Text on tyran's data and aborted (CI run #971). Only
+            # PyInit_tyran_native is exported (PyMODINIT_FUNC); nothing else loads from it.
+            extra_compile_args=CPP_FLAGS + ([] if is_win() else ["-fvisibility=hidden", "-fvisibility-inlines-hidden"]),
             extra_link_args=LD_EXTRA,
         ),
     ]

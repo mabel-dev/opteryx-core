@@ -1,7 +1,7 @@
 # TIME type: plan to make it a working type (2026-12-09)
 
-Status: decision B RULED 2026-12-09 (TIME64 everywhere); P0, P1, P2 and P3 BUILT 2026-12-09 (uncommitted).
-P4 and decisions A, C-F still open (E: an offset-carrying TIMESTAMP -> TIME is refused until it is decided).
+Status: decisions A and B RULED 2026-12-09 (wrap; TIME64 everywhere); P0-P4 BUILT 2026-12-09 (uncommitted).
+Decisions C-F still open (E: an offset-carrying TIMESTAMP -> TIME is refused until it is decided).
 
 Note: the 2026-10-26 ruling ("parquet is canon") had made TIME an INT64 vector + TIME descriptor in every
 scan. The architect overrode that part on 2026-12-09: the values stay parquet's (microseconds since
@@ -127,14 +127,25 @@ rewrite (predicate_rewriter.py) read a TIME literal's microseconds as epoch seco
 comparisons as written. Tests: tests/unit/connectors/test_time_functions.py; test_calendar_functions_refuse_time.py
 keeps TIME refusals only for the three functions without a TIME overload.
 
-**P4 — arithmetic (decision A decides the shape).**
+**P4 — arithmetic. BUILT 2026-12-09 (decision A: wrap).**
 - `TIME - TIME` → INTERVAL.
 - `TIME ± INTERVAL` → TIME, wrapping round midnight (Postgres) — or refused for a day/month part.
 - `DATE + TIME` → TIMESTAMP.
 
+As built: six rows in `operator_map.py` (TIME−TIME → INTERVAL; TIME±INTERVAL, INTERVAL+TIME → TIME;
+DATE+TIME and TIME+DATE → TIMESTAMP — the reverse order added for symmetry with INTERVAL+TIMESTAMP), a TIME
+arm in `draken_binop` (binop_dispatch.cpp) and `_c_native_binop`. Kernels in `interval_ops.h`: TIME−TIME
+reuses `temporal_minus_temporal` (no wrap: 01:00−23:00 = −22h); `time_plus_interval` reuses
+`interval_apply_to_temporal` on 1970-01-01 then reduces modulo 24h, so a day or month part (whole days)
+leaves the time unchanged; `date_plus_time` is new. Fixed on the way: `reorder_interval_calc`
+(predicate_rewriter.py) rewrites `end - start > iv` to `end > start + iv`, which is wrong once `+` wraps
+(`t - u > INTERVAL '1' HOUR` kept a −22h row); for TIME it now anchors both sides on 1970-01-01
+(`DATE '1970-01-01' + t`), which is the TIMESTAMP rewrite exactly. Tests:
+tests/unit/connectors/test_time_arithmetic.py.
+
 ## 4. Decisions for the architect
 
-A. **Midnight.** TIME ± INTERVAL wraps modulo 24 h (Postgres, SQL standard) — 23:00 + 2 h = 01:00. A
+A. **Midnight. RULED 2026-12-09: as recommended.** TIME ± INTERVAL wraps modulo 24 h (Postgres, SQL standard) — 23:00 + 2 h = 01:00. A
    *difference* (TIME - TIME, TIMEDIFF) does not wrap: 23:00 → 01:00 is −22 h. Recommend both as stated.
 B. **One physical form (P0).** TIME64 microseconds everywhere (recommended; matches DATE32/TIMESTAMP64
    having their own tags), or INT64 + TIME descriptor everywhere (what parquet does today) and retire the

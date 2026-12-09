@@ -3274,6 +3274,7 @@
                     "float",
                     "integer",
                     "interval",
+                    "time",
                     "timestamp"
                 ]
             },
@@ -3287,6 +3288,7 @@
                     "float",
                     "integer",
                     "interval",
+                    "time",
                     "timestamp"
                 ]
             }
@@ -3324,6 +3326,7 @@
             "float",
             "integer",
             "interval",
+            "time",
             "timestamp"
         ],
         "right_types": [
@@ -3332,6 +3335,7 @@
             "float",
             "integer",
             "interval",
+            "time",
             "timestamp"
         ],
         "result_types": [
@@ -3339,10 +3343,11 @@
             "float",
             "integer",
             "interval",
+            "time",
             "timestamp"
         ],
         "has_dynamic_result": false,
-        "signature_count": 16,
+        "signature_count": 18,
         "signatures": [
             {
                 "left_type": "date",
@@ -3431,6 +3436,20 @@
             {
                 "left_type": "interval",
                 "right_type": "interval",
+                "result_type": "interval",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "interval",
+                "result_type": "time",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "time",
                 "result_type": "interval",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -4796,6 +4815,7 @@
                     "float",
                     "integer",
                     "interval",
+                    "time",
                     "timestamp"
                 ]
             },
@@ -4809,6 +4829,7 @@
                     "float",
                     "integer",
                     "interval",
+                    "time",
                     "timestamp"
                 ]
             }
@@ -4840,6 +4861,7 @@
             "float",
             "integer",
             "interval",
+            "time",
             "timestamp"
         ],
         "right_types": [
@@ -4848,6 +4870,7 @@
             "float",
             "integer",
             "interval",
+            "time",
             "timestamp"
         ],
         "result_types": [
@@ -4855,14 +4878,22 @@
             "float",
             "integer",
             "interval",
+            "time",
             "timestamp"
         ],
         "has_dynamic_result": false,
-        "signature_count": 14,
+        "signature_count": 18,
         "signatures": [
             {
                 "left_type": "date",
                 "right_type": "interval",
+                "result_type": "timestamp",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "date",
+                "right_type": "time",
                 "result_type": "timestamp",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
@@ -4946,8 +4977,29 @@
             },
             {
                 "left_type": "interval",
+                "right_type": "time",
+                "result_type": "time",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "interval",
                 "right_type": "timestamp",
                 "result_type": "timestamp",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "date",
+                "result_type": "timestamp",
+                "result_type_is_dynamic": false,
+                "cost_estimate": 100.0
+            },
+            {
+                "left_type": "time",
+                "right_type": "interval",
+                "result_type": "time",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
             },

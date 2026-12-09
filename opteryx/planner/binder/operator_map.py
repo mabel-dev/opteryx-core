@@ -17,7 +17,7 @@ from opteryx.types.logical_type import (
     BOOLEAN as _B, INT64 as _I, FLOAT64 as _F,
     VARCHAR as _S, NVARCHAR as _N, VARBINARY as _V,
     INTERVAL as _G, VARIANT as _A,
-    TIMESTAMP, DECIMAL,
+    TIMESTAMP, DECIMAL, TIME,
 )
 from opteryx.utils.sql import convert_camel_to_sql_case
 
@@ -32,7 +32,7 @@ def _category_name(category) -> str:
 
 # Phase 3: OPERATOR_MAP is now authored directly on LogicalCategory (LC) keys.
 # Integer widths collapse to LC.INTEGER, floats to LC.FLOAT, JSONB/STRUCT to
-# LC.NVARCHAR — the map carries 337 entries. The count is asserted by
+# LC.NVARCHAR — the map carries 343 entries. The count is asserted by
 # test_operator_map_entry_count_is_accurate (tests/planner/test_operator_map.py)
 # rather than maintained by hand: it had drifted through at least three changes
 # (330 was stale before the ILIKE VARBINARY rows were added, and stale again by 13
@@ -57,6 +57,7 @@ OMT = OperatorMapType
 # Parameterized placeholders for the map table; determine_type() refines as needed.
 _D = DECIMAL(38, 18)
 _T = TIMESTAMP()
+_TM = TIME()
 
 # fmt: off
 OPERATOR_MAP: Dict[Tuple[LC, LC, str], OperatorMapType] = {
@@ -85,6 +86,7 @@ OPERATOR_MAP: Dict[Tuple[LC, LC, str], OperatorMapType] = {
     (LC.DATE        , LC.TIMESTAMP   , 'GtEq'                    ): OMT(_B, None, 100.0),
     (LC.DATE        , LC.TIMESTAMP   , 'Lt'                      ): OMT(_B, None, 100.0),
     (LC.DATE        , LC.TIMESTAMP   , 'LtEq'                    ): OMT(_B, None, 100.0),
+    (LC.DATE        , LC.TIME        , 'Plus'                    ): OMT(_T, None, 100.0),
     (LC.DATE        , LC.TIMESTAMP   , 'Minus'                   ): OMT(_G, None, 100.0),
     (LC.DATE        , LC.TIMESTAMP   , 'NotEq'                   ): OMT(_B, None, 100.0),
     (LC.DECIMAL     , LC.ARRAY       , 'InList'                  ): OMT(_B, None, 100.0),
@@ -226,6 +228,7 @@ OPERATOR_MAP: Dict[Tuple[LC, LC, str], OperatorMapType] = {
     (LC.FLOAT       , LC.INTERVAL    , 'Multiply'                ): OMT(_G, None, 100.0),
     (LC.INTERVAL    , LC.INTEGER     , 'Divide'                  ): OMT(_G, None, 100.0),
     (LC.INTERVAL    , LC.FLOAT       , 'Divide'                  ): OMT(_G, None, 100.0),
+    (LC.INTERVAL    , LC.TIME        , 'Plus'                    ): OMT(_TM, None, 100.0),
     (LC.INTERVAL    , LC.TIMESTAMP   , 'Plus'                    ): OMT(_T, None, 100.0),
     (LC.NVARCHAR    , LC.ARRAY       , 'InList'                  ): OMT(_B, None, 100.0),
     (LC.NVARCHAR    , LC.ARRAY       , 'NotInList'               ): OMT(_B, None, 100.0),
@@ -278,6 +281,10 @@ OPERATOR_MAP: Dict[Tuple[LC, LC, str], OperatorMapType] = {
     (LC.NVARCHAR    , LC.VARCHAR     , 'RLike'                   ): OMT(_B, None, 100.0),
     (LC.TIME        , LC.ARRAY       , 'InList'                  ): OMT(_B, None, 100.0),
     (LC.TIME        , LC.ARRAY       , 'NotInList'               ): OMT(_B, None, 100.0),
+    (LC.TIME        , LC.DATE        , 'Plus'                    ): OMT(_T, None, 100.0),
+    (LC.TIME        , LC.INTERVAL    , 'Minus'                   ): OMT(_TM, None, 100.0),
+    (LC.TIME        , LC.INTERVAL    , 'Plus'                    ): OMT(_TM, None, 100.0),
+    (LC.TIME        , LC.TIME        , 'Minus'                   ): OMT(_G, None, 100.0),
     (LC.TIME        , LC.TIME        , 'Eq'                      ): OMT(_B, None, 100.0),
     (LC.TIME        , LC.TIME        , 'Gt'                      ): OMT(_B, None, 100.0),
     (LC.TIME        , LC.TIME        , 'GtEq'                    ): OMT(_B, None, 100.0),

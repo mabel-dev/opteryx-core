@@ -156,6 +156,28 @@ def reorder_interval_calc(predicate, *, plan_context):
     date_end = predicate.left.left
     interval = predicate.right
 
+    # TIME + INTERVAL wraps round midnight but TIME - TIME does not, so for two
+    # TIMEs `start + interval` is not the same bound: both are anchored on
+    # 1970-01-01 first, which makes this the TIMESTAMP rewrite exactly.
+    _start_ct = determine_type(date_start)
+    if _start_ct is not None and _start_ct.category == LogicalCategory.TIME:
+
+        def _on_epoch_day(time_node):
+            epoch_day = Literal(value=0, type=_lt.DATE, arena=plan_context.expressions)
+            epoch_day.schema_column = plan_context.columns.constant(
+                "DATE '1970-01-01'", column_type=_lt.DATE, value=0
+            )
+            anchored = BinaryOperator(
+                value="Plus", left=epoch_day, right=time_node, arena=plan_context.expressions
+            )
+            anchored.schema_column = plan_context.columns.computed(
+                ExpressionColumn, format_expression(anchored, True), column_type=_lt.TIMESTAMP()
+            )
+            return anchored
+
+        date_start = _on_epoch_day(date_start)
+        date_end = _on_epoch_day(date_end)
+
     # Create a new binary operator node for date + interval
     new_binary_op = BinaryOperator(
         value="Plus",

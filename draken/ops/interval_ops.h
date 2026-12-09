@@ -1029,6 +1029,57 @@ static inline VecResult interval_apply_to_temporal(
     return r;
 }
 
+// TIME ± INTERVAL → TIME, wrapping round midnight (Postgres, SQL standard):
+// 23:00 + 2h = 01:00. The TIME (µs since midnight) is applied as the TIMESTAMP on
+// 1970-01-01, then reduced to its time of day — so a day or month part, being
+// whole days, leaves the time unchanged.
+static inline VecResult time_plus_interval(
+    const DrakenVector& time, const DrakenVector& interval, int signum)
+{
+    const int64_t US_PER_DAY = 86400000000LL;
+    VecResult r = interval_apply_to_temporal(time, interval, false,
+                                             static_cast<int>(TimestampUnit::MICROSECONDS), signum);
+    int64_t* d = static_cast<int64_t*>(r.data);
+    for (uint32_t i = 0; i < r.length; ++i) d[i] -= ta_floor_div(d[i], US_PER_DAY) * US_PER_DAY;
+    r.type = DRAKEN_TIME64;
+    return r;
+}
+
+// DATE + TIME → TIMESTAMP64(µs): the instant at that time of day on that date.
+static inline VecResult date_plus_time(const DrakenVector& date, const DrakenVector& time)
+{
+    const uint32_t n = date.length;
+    const int64_t US_PER_DAY = 86400000000LL;
+    const int32_t* days = static_cast<const int32_t*>(date.data);
+    const int64_t* tod  = static_cast<const int64_t*>(time.data);
+
+    int64_t* dst = static_cast<int64_t*>(draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t)));
+    if (!dst) throw std::bad_alloc();
+    uint8_t* out_null = nullptr;
+    if ((date.validity != nullptr || time.validity != nullptr) && n > 0) {
+        const uint32_t nb = (n + 7u) >> 3;
+        out_null = static_cast<uint8_t*>(draken_malloc(nb));
+        if (!out_null) { draken_free(dst); throw std::bad_alloc(); }
+        memset(out_null, 0, nb);
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!iv_row_valid(date.validity, i) || !iv_row_valid(time.validity, i)) { dst[i] = 0; continue; }
+        dst[i] = static_cast<int64_t>(days[date.selection[i]]) * US_PER_DAY + tod[time.selection[i]];
+        if (out_null) iv_set_valid(out_null, i);
+    }
+    VecResult r;
+    r.data           = dst;
+    r.validity       = out_null;
+    r.selection      = draken_identity_sel(n);
+    r.owns_selection = false;
+    r.data_length    = n;
+    r.length         = n;
+    r.type           = DRAKEN_TIMESTAMP64;
+    r.flags          = static_cast<uint8_t>(DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION);
+    r.ts_unit        = static_cast<uint8_t>(TimestampUnit::MICROSECONDS);
+    return r;
+}
+
 // ---------------------------------------------------------------------------
 // TEMPORAL − TEMPORAL → INTERVAL.
 //
