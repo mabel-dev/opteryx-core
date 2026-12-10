@@ -1685,7 +1685,7 @@
                 "id": "DATEDIFF_default",
                 "label": "DATEDIFF(part, date, end)",
                 "category": "Date & Time Functions",
-                "documentation": "Difference between two dates in the specified unit.",
+                "documentation": "The difference from start to end (end minus start) in the given part, as an INTEGER, over two DATE or TIMESTAMP values, or two TIME values in parts up to hour. A TIME has no day, so 23:00 to 01:30 is a negative difference, never the next day.",
                 "related_functions": [
                     "EXTRACT",
                     "TRUNC",
@@ -1781,6 +1781,93 @@
                             "TIME",
                             "INTERVAL"
                         ]
+                    }
+                ]
+            },
+            {
+                "id": "DATEDIFF_time",
+                "label": "DATEDIFF(part, start, end)",
+                "category": "Date & Time Functions",
+                "documentation": "The difference from start to end (end minus start) in the given part, as an INTEGER, over two DATE or TIMESTAMP values, or two TIME values in parts up to hour. A TIME has no day, so 23:00 to 01:30 is a negative difference, never the next day.",
+                "related_functions": [
+                    "EXTRACT",
+                    "TRUNC",
+                    "TIME_BUCKET",
+                    "CURRENT_DATE",
+                    "CURRENT_TIME"
+                ],
+                "return_type": "INTEGER",
+                "returns": {
+                    "type": "INTEGER",
+                    "documentation": "Returns the computed result as `INTEGER`."
+                },
+                "arity": {
+                    "minimum": 3,
+                    "maximum": 3,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "time",
+                    "engine": "draken",
+                    "cost_us_per_million": 2280.32
+                },
+                "parameters": [
+                    {
+                        "label": "part",
+                        "type": "varchar",
+                        "documentation": "Unit to measure the difference in, such as `day`, `month`, or `year`. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [
+                            "hour",
+                            "hours",
+                            "minute",
+                            "minutes",
+                            "second",
+                            "seconds",
+                            "millisecond",
+                            "milliseconds",
+                            "microsecond",
+                            "microseconds"
+                        ],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "start",
+                        "type": "time",
+                        "documentation": "Starting position for the operation.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "end",
+                        "type": "time",
+                        "documentation": "Ending date or timestamp value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
                     }
                 ]
             }
@@ -7428,7 +7515,7 @@
                 "id": "TIME_BUCKET_default",
                 "label": "TIME_BUCKET(magnitude, units, date)",
                 "category": "Date & Time Functions",
-                "documentation": "Bucket date into fixed-width intervals.",
+                "documentation": "Floors a DATE or TIMESTAMP to the start of its fixed-width bucket, giving a TIMESTAMP. A TIME is bucketed by second, minute or hour from midnight and stays a TIME.",
                 "related_functions": [
                     "TRUNC",
                     "EXTRACT",
@@ -7519,6 +7606,91 @@
                             "TIME",
                             "INTERVAL"
                         ]
+                    }
+                ]
+            },
+            {
+                "id": "TIME_BUCKET_time",
+                "label": "TIME_BUCKET(magnitude, units, time)",
+                "category": "Date & Time Functions",
+                "documentation": "Floors a DATE or TIMESTAMP to the start of its fixed-width bucket, giving a TIMESTAMP. A TIME is bucketed by second, minute or hour from midnight and stays a TIME.",
+                "related_functions": [
+                    "TRUNC",
+                    "EXTRACT",
+                    "DATEDIFF",
+                    "CURRENT_DATE",
+                    "CURRENT_TIME"
+                ],
+                "return_type": "TIME[US]",
+                "returns": {
+                    "type": "TIME[US]",
+                    "documentation": "Returns the computed result as `TIME[US]`."
+                },
+                "arity": {
+                    "minimum": 3,
+                    "maximum": 3,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "time",
+                    "engine": "draken",
+                    "cost_us_per_million": 1.08
+                },
+                "parameters": [
+                    {
+                        "label": "magnitude",
+                        "type": "number",
+                        "documentation": "Bucket width for each interval.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": 1,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": [
+                            "DECIMAL"
+                        ]
+                    },
+                    {
+                        "label": "units",
+                        "type": "varchar",
+                        "documentation": "Unit for the bucket width, such as `minute`, `hour`, or `day`. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [
+                            "hour",
+                            "hours",
+                            "minute",
+                            "minutes",
+                            "second",
+                            "seconds"
+                        ],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "time",
+                        "type": "time",
+                        "documentation": "Input value of type `time`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
                     }
                 ]
             }

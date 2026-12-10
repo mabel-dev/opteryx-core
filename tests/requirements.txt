@@ -49,6 +49,9 @@ fastavro
 cramjam  # fastavro's snappy codec (tests/rugo/test_avro_corpus.py reads snappy Kafka Connect files)
 avro
 python-snappy
+# Vortex oracle (docs/VORTEX_FORMAT_PROPOSAL.md D3): writes the fixture files and reads back what
+# rugo writes. Pinned: the fixtures' encoding trees are only reproducible against one writer version.
+vortex-data==0.97.0
 # Parquet footer/page-header decoder for the rugo encoding tests
 # (tests/rugo/test_parquet_value_encodings.py, test_parquet_footer_sections.py,
 # test_parquet_testing_reference_encodings.py import it at module level).

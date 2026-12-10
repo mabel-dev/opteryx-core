@@ -960,6 +960,9 @@ def draken_rugo_extensions(parquet_created_by):
                     # orc reader C++ core (docs/ORC_READER_DESIGN.md). The Python edge reuses
                     # wrap_avro_column (the carrier is AvroColumn).
                     "rugo/src/orc/orc_reader.cpp",
+                    # vortex metadata parser (docs/VORTEX_FORMAT_PROPOSAL.md §2).
+                    "rugo/src/vortex/envelope.cpp",
+                    "rugo/src/vortex/decode.cpp",
                     # libdeflate (third_party/libdeflate, upstream v1.26): raw DEFLATE
                     # inflate for Avro's `deflate` codec and gzip member inflate (with
                     # CRC32/ISIZE verification) for the parquet GZIP codec — ~2x faster
@@ -1056,6 +1059,12 @@ def draken_rugo_extensions(parquet_created_by):
                 "rugo/src/orc/orc_rle.hpp",
                 "rugo/src/orc/orc_reader.hpp",
                 "rugo/src/orc/_orc_reader.pxi",
+                "rugo/src/vortex/flatbuf.hpp",
+                "rugo/src/vortex/envelope.hpp",
+                "rugo/src/vortex/proto.hpp",
+                "rugo/src/vortex/fastlanes.hpp",
+                "rugo/src/vortex/decode.hpp",
+                "rugo/src/vortex/vortex_reader.pxi",
                 # Generated from the same string as -DRUGO_PARQUET_CREATED_BY;
                 # rewritten only on change (write_rugo_build_identity).
                 "rugo/_build_identity.py",

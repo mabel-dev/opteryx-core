@@ -14,7 +14,7 @@ checked against llvm-cov for every object. A template counts every branch and re
 instantiations holds, hit if any reached it; llvm-cov counts it from one instantiation.
 
 Three outputs, the Parquet files written through rugo's writer:
-  --out        one row per component (draken, rugo, skene, src, opteryx) plus a TOTAL
+  --out        one row per component (draken, rugo, skene, tyran, src, opteryx) plus a TOTAL
                row, from the merged profile (`opteryx.coverage.native`); printed as a table.
   --files-out  one row per source file per suite: suite ALL from the merged profile, then
                one suite per <suite>.profdata in --suite-profdata (`opteryx.coverage.native_files`).
@@ -49,7 +49,7 @@ from draken.interop.vector_sequence import vector_from_sequence  # noqa: E402
 from draken.morsels.morsel import Morsel  # noqa: E402
 from rugo.parquet import write_parquet  # noqa: E402
 
-COMPONENTS = ("draken", "rugo", "skene", "src", "opteryx")
+COMPONENTS = ("draken", "rugo", "skene", "tyran", "src", "opteryx")
 METRICS = ("lines", "branches", "functions", "regions")
 MISMATCH = re.compile(r"warning: (\d+) functions have mismatched data")
 

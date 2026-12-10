@@ -141,7 +141,7 @@ struct NativeSortedMergeSource : Source {
                     err.msg = "Sorted merge: pipeline drained with result(s) missing";
                     return -1;
                 }
-                std::pair<std::string, int> key(res.path, res.rg_idx);
+                std::pair<std::string, int> key(res.path, res.unit_idx);
                 g.stash.emplace(std::move(key), std::move(res));
                 it = g.stash.find(want);
             }

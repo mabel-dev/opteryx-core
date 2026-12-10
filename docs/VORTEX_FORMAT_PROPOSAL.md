@@ -1,10 +1,30 @@
 # Reading and writing Vortex files
 
-Status: PARKED — ruled 2026-12-06: no Vortex support. Nothing is built. Revisit only if
-(1) Iceberg accepts Vortex into the table spec, (2) a DuckDB, ClickHouse or DataFusion Vortex
-reader beats Opteryx's Parquet reader on the same data and box, or (3) there is real user
-demand. D0–D7 below stay unruled until then.
-Date: 2026-10-23
+Status: ACTIVE — the metadata parser (§9.2), integer / float / string decoders (§9.3, §9.5), the unpack kernel (§9.4) and the first engine scan (§9.9) are built. Un-parked 2026-12-10: trigger (2) of the
+2026-12-06 ruling is met (user: ClickHouse's Vortex reader is faster than our Parquet reader on
+ClickBench). §4, §5 and §9 were rewritten that day from the Avro-shaped wiring this document
+first proposed to the Parquet pattern.
+
+Ruled 2026-12-10 (detail in §11):
+- D0 native C++ in rugo, read and write, following the Parquet pattern.
+- D1 NVARCHAR / INTERVAL / VARIANT are written as `opteryx.*` extension types.
+- D2 the writer emits FoR + bit-packing for integers from the start, and targets edition
+  `core2025.10.0` (`vortex.stats`).
+- D3 `vortex-data==0.97.0`, test-only (`tests/requirements.txt`).
+- D4 our own minimal FastLanes / ALP / FSST / onpair codecs; nothing vendored.
+- D6 the full write path: engine sink and catalog.
+- D7 lists → ARRAY, nested structs → VARIANT, on read.
+- D8a the Parquet pipeline's local-IO and output-contract block moves to a shared rugo header.
+- D11 `vortex.onpair` is read.
+
+- `MorselRef::rg_idx` is renamed to a format-neutral name, after the D8a move.
+
+Open: D8b (remote fetch sharing), D9 (chunk cache contents), D10 (acceptance numbers). D5 is moot while Nimble is unratified.
+First census findings are in §9.1; two of them contradict §1 and §2.3 as first written.
+Date: 2026-10-23, revised 2026-12-10
+Not re-verified on 2026-12-10: the format facts in §2 are as read on 2026-10-23. Vortex was
+0.96.0 on 2026-12-06 with `core2026.08.3` still the latest frozen edition; P0 re-reads the
+source at the pinned version before any decoder is written.
 Sources: vortex-data/vortex `develop` (pushed 2026-10-23), Apache-2.0 —
 `vortex-file/flatbuffers/vortex-file/footer.fbs`, `vortex-layout/flatbuffers/vortex-layout/layout.fbs`,
 `vortex-array/flatbuffers/vortex-array/{array,dtype}.fbs`, `vortex-file/src/{lib,strategy}.rs`,
@@ -53,6 +73,11 @@ measuring which encodings real files actually contain.
 If the goal is only "opteryx can open a `.vortex` file someone hands us", that is (b), and
 §10 sketches it.
 
+**Ruled 2026-12-10: (a).** One thing to hold in view: the reader that fired the trigger is
+ClickHouse's, which is route (b) — the Rust crate behind FFI. So the fastest Vortex reader we
+have been beaten by is the reference implementation, and (a) means matching its decoders
+ourselves. That is what §8 risk 5 and the acceptance measure in §9 are for.
+
 ## 1. Scope
 
 **In:**
@@ -71,13 +96,15 @@ If the goal is only "opteryx can open a `.vortex` file someone hands us", that i
 **Out (refused by name, never silently degraded):**
 - `vortex.pco`. Pcodec has no C/C++ implementation; it is Rust-only. The default writer
   excludes it, but the "compact" preset uses it.
-- `vortex.onpair`, `vortex.variant`, `vortex.parquet.variant`, `vortex.map`: the 2026-08
-  editions, revisited on first sighting.
+- `vortex.variant`, `vortex.parquet.variant`, `vortex.map`: the 2026-08 editions, revisited
+  on first sighting. (`vortex.onpair` was on this list until 2026-12-10; the default writer
+  emits it, so it is read — D11.)
 - Every draft edition: `tensor*`, `spatial*`, `json*`, `zstd2026.02.0` (`vortex.zstd_buffers`),
   `preview*`.
 - Encryption (`EncryptionSpec` is an empty table today), the proposed WASM-embedded decoders,
   the IPC stream format, and CUDA.
-- Union and Variant dtypes, and Map until D7.
+- Union, Variant and Map dtypes. (D7 ruled lists and nested structs in; Map was not part of
+  that ruling and stays refused.)
 
 ## 2. The format, as we would implement it
 
@@ -176,7 +203,7 @@ and Pco. The census in P0 replaces this reasoning with counts.
 | core2025.06.0 (0.40) | `vortex.pco`, `vortex.sequence`, `vortex.zstd` | `sequence`, `zstd`. **Refuse `pco`** |
 | core2025.10.0 (0.54) | `fastlanes.rle`, `vortex.fixed_size_list`, `vortex.listview`, `vortex.masked` | all |
 | core2026.08.0 (0.84) | layout `vortex.zoned`. Aggregates `min`, `max`, `null_count`, `nan_count`, `bounded_min/max` | all (current default files need it) |
-| core2026.08.1 / .2 / .3 (0.84–0.85) | `vortex.onpair`, `vortex.map`, `vortex.variant`, `vortex.parquet.variant`, dtype `vortex.uuid` | `uuid` (→ DRAKEN UUID). Refuse the rest |
+| core2026.08.1 / .2 / .3 (0.84–0.85) | `vortex.onpair`, `vortex.map`, `vortex.variant`, `vortex.parquet.variant`, dtype `vortex.uuid` | `uuid` (→ DRAKEN UUID), `onpair` (D11). Refuse the rest |
 
 **Open in the source:** `fastlanes` exports `bitpacked_v2_id`, `for_v2_id`, and
 `decimal_byte_parts_v2_id`. The v2 variants carry per-block bit widths and per-chunk
@@ -226,16 +253,34 @@ strings and editions. If current default files use them, they are v1.
 | Ext `vortex.time` | TIME32 / TIME64 by unit | |
 | Ext `vortex.timestamp` (unit, tz) | TIMESTAMP64 | tz semantics follow our existing Parquet `isAdjustedToUTC` handling |
 | Ext `vortex.uuid` | UUID | |
-| List / FixedSizeList / ListView | ARRAY | D7 |
-| Struct (nested, non-root) | — | D7: refuse vs VARIANT (JSON) |
+| List / FixedSizeList / ListView | ARRAY | D7 (ruled) |
+| Struct (nested, non-root) | VARIANT | D7 (ruled): one JSON document per row, by the rendering rules at the top of `rugo/src/parquet/nested_json.hpp` |
+| Ext `opteryx.nvarchar` / `opteryx.interval` / `opteryx.variant` | NVARCHAR / INTERVAL / VARIANT | D1 (ruled); written by rugo only |
 | other Extension ids | — | **refuse by name**. Never read as their storage type |
 | Map, Union, Variant | — | refuse |
 
 **D1:** NVARCHAR, INTERVAL and VARIANT have no Vortex dtype. There are two options. Option 1
 tags them as `Extension{id:"opteryx.<type>", storage}`. Vortex readers would then refuse the
 column, because unknown extensions need a registered plugin. Option 2 refuses them on write.
-Recommendation: **refuse on write**. A file only opteryx can read is a skene job, not a Vortex
-job.
+
+**Ruled 2026-12-10: option 1, tag as extensions.** With the catalog write path (D6), refusing
+would mean a table holding one of these types could not be Vortex at all.
+- Ids `opteryx.nvarchar`, `opteryx.interval`, `opteryx.variant`. The id carries the type; any
+  parameters go in the extension's metadata bytes.
+- Storage dtype for each is **not chosen yet**. It follows how the Parquet writer stores the
+  same type today (INTERVAL there is the 16-byte `[int64 months][int64 µs]` slot as FLBA),
+  mapped onto a plain Vortex dtype so the zone tables and encodings still apply to it. I have
+  not read the Parquet writer's handling of NVARCHAR and VARIANT; that is read first.
+- Reader: `opteryx.*` ids are the one exception to "other extension ids are refused" in the
+  table above, and an `opteryx.*` id we do not know is still refused by name.
+- Stated cost: another Vortex reader refuses these columns (an unknown extension needs a
+  registered plugin). It reads the file's other columns only if it projects around them;
+  whether the reference reader can open such a file at all is checked with `vortex-data` in
+  P4, not assumed. So the writer's hard requirement is narrower than Parquet's "PyArrow must
+  read it": **a file with no `opteryx.*` column must read in `vortex-data`; a file with one
+  is Opteryx-readable by design.**
+- A nested struct read as VARIANT (D7) is written back as `opteryx.variant`, not as a Vortex
+  struct.
 
 ## 4. Placement, dependencies, build
 
@@ -250,15 +295,22 @@ job.
     `dtype.{hpp,cpp}`, `layout.{hpp,cpp}` (tree, row-range planning across unaligned column
     chunks, zone pruning), `array_decode.{hpp,cpp}` plus one TU per encoding family
     (`fastlanes_*.hpp`, `alp.hpp`, `fsst.hpp`, …), `array_encode.{hpp,cpp}`,
-    `vortex_reader.{hpp,cpp}`, `vortex_writer.{hpp,cpp}`, `_vortex_column_wrap.cpp` (GIL edge
-    only), and `_vortex_reader.pxi` / `_vortex_writer.pxi` included from
-    `rugo/src/rugo_native.pyx`, as Avro's are.
-  - `rugo/vortex/__init__.py` mirrors `rugo/avro/__init__.py`. The CLI learns `.vortex`.
-- Dependencies, all already in `third_party/`: zstd, lz4, miniz/libdeflate. **D4:** CWI's C++
-  references for FastLanes, ALP and FSST are MIT-licensed, and vendoring them needs
-  agreement. Recommendation: **write our own**. The decoders are small, they must produce
-  draken buffers directly, and FastLanes needs our own NEON/AVX2 verification anyway. The
-  references serve as test oracles only.
+    `io_pipeline.hpp` (§5.2: the engine's scan pipeline, the counterpart of
+    `rugo/src/parquet/io_pipeline.hpp`), `_vortex_writer.hpp` (the pure-C++ encoder over
+    plain buffers, as `_parquet_writer.hpp`), `_vortex_column_wrap.cpp` (GIL edge only), and
+    `vortex_reader.pxi` / `vortex_writer.pxi` included from `rugo/src/rugo_native.pyx`, as
+    Parquet's are.
+  - `rugo/vortex.py` mirrors `rugo/parquet.py`: `read_vortex` (streaming, projected, zone
+    pruning then row-level filtering), `read_metadata`, `write_vortex`. The CLI learns
+    `.vortex`.
+- Dependencies, all already in `third_party/`: zstd, lz4, miniz/libdeflate. **D4, ruled 2026-12-10: we write our own
+  minimal FastLanes, ALP, FSST (and onpair) codecs; CWI's C++ references are not vendored.**
+  The architect's reason: the general-purpose versions carry paths we do not need, and those
+  cost speed. "Minimal" is the brief: each decoder covers exactly the forms Vortex files
+  contain (the widths, types and patch layouts the census finds), decodes straight into
+  draken buffers, and has no option, dispatch layer or format variant that no file uses.
+  NEON and AVX2 paths are ours and verified by disassembly. No CWI code enters the tree,
+  including for tests: the oracle is `vortex-data` (D3), which reads and writes real files.
 - Build: the sources are added to the shared rugo extension definition in
   `build_common.py`, so both wheels get them identically. Header-only edits need
   `make compile` (the `make c` trap).
@@ -270,34 +322,104 @@ Reading:
   `SCAN_READERS[VORTEX] = "Vortex Reader"`. Datasets stay single-format.
 - Planning node `VortexReadNode` reads the dtype segment of the first file for the relation
   schema, and translates the projection to struct-layout field paths.
-- Execution: `src/cpp/engine/native_vortex_scan_source.hpp`, a sibling of
-  `native_avro_scan_source.hpp`, compiled by `_compile_vortex_scan` next to
-  `_compile_avro_scan` (`opteryx/managers/execution/compiler.py`). The file is opened once,
-  and its footer, layout tree and dtype are parsed and shared.
-  - **Unit of work = (file, row range aligned to 8192)**, sized to the morsel cap. Workers
-    claim ranges. For each projected column a worker decodes the overlapping chunks and
-    slices them (§2.4). Dict values are decoded once per column per file and shared
-    read-only.
-  - **Zone pruning in-scan:** pushed predicates are evaluated against each column's `zones`
-    table before any data segment is fetched. Ranges no zone survives are never read. Float
-    zones follow IEEE semantics using `nan_count`. We never trust total-order min/max for
-    `NaN` or `-0.0`, which is the bug ClickHouse's review found.
-  - The predicate then runs as an in-scan prefilter (Avro §26). COUNT(*) comes from the root
-    `row_count` with no data read.
 - Manifest: file-level `FileStatistics.field_stats` (per-field min/max/null_count) feed the
   catalog manifest at registration. Unlike Nimble, **foreign Vortex files carry real
   pruning stats**.
 - Nothing Python on the per-morsel path. No pure-Python fallback.
 
-Writing: as for Nimble. `data_file_stream` is Parquet-only today. A Vortex sink would write
-one file per stream session, and `close()` would return the manifest row. **D6:** catalog
-write in v1, or rugo API + CLI `convert` only. Recommendation: API + CLI first.
+### 5.1 What "the Parquet pattern" is (as it stands in the tree, 2026-12-10)
+
+Avro and ORC are the *basic* pattern: local files only, a decode pool owned by the scan
+Source, pushdown/limit/top-N declined at bind. Parquet is the *first-class* pattern, and it is
+the one Vortex follows:
+
+| Piece | Parquet today | Vortex |
+|---|---|---|
+| IO + decode pipeline, pure C++, in rugo | `rugo::ParquetIOPipeline` (`rugo/src/parquet/io_pipeline.hpp`): workers read + decode with no GIL; local `pread`/whole-file mmap (`LocalFileTable`), HTTP/GCS range GETs under `RUGO_ENABLE_HTTP`, coalesced into fetch blocks | `rugo::VortexIOPipeline` (`rugo/src/vortex/io_pipeline.hpp`), same shape |
+| Output contract | `MorselRef` of `ColumnOut`s: draken-allocated direct buffers (`DK_*` dense and dict kinds), `survivor_mask`, `key_mask` | the **same** `MorselRef` / `ColumnOut`, from the shared header (D8a, ruled) |
+| Engine Source | `NativeParquetScanSource` (`src/cpp/engine/native_parquet_scan_source.hpp`) builds `CxxColumn`s from `ColumnOut` | `NativeVortexScanSource`, reusing the column builder (D8) |
+| Unit of work | one row group | one row range on the 8192 zone grid (§5.2) |
+| Pruning before fetch | row-group stats, bloom, PageIndex → `PagePrune` (row mask + the byte runs still needed) | zone tables → the same two outputs: a row mask and the segments still needed |
+| Predicate on the worker | `Pass1Pred` callback over decoded `DrakenVector`s → `survivor_mask` | same callback, unchanged |
+| Join key admission | `KeyAdmission` → `key_mask` | same callback, unchanged |
+| Merge-on-read deletes | `DeleteAdmission` in the single-pass Source | same (needed for the catalog write path, P5) |
+| Decoded-chunk cache | C7 (`draken/core/chunk_cache.h`), keyed (path, chunk offset) | keyed (path, segment offset); what an entry holds is D9 |
+| Footer caches | `parquet_io/footer_disk_cache.py`, `footer_remote_cache.py` | the tail read (postscript + footer + layout + dtype, §2.1) cached the same way |
+| Late materialisation | `native_latmat_scan_source.hpp` (WHERE … ORDER BY … LIMIT) | a later phase; row-range addressing makes pass 2 a direct seek |
+| Writer | `_parquet_writer.hpp` + `parquet_writer.pxi`; engine sink `parquet_io/parquet_writer.py`; catalog via `data_file_stream` | `_vortex_writer.hpp` + `vortex_writer.pxi`; engine sink and catalog in P5 (D6 ruled) |
+| Standalone reader | `parallel_read.cpp` behind `rugo.parquet.read_parquet` | the same split: `rugo.vortex.read_vortex` is a separate, simpler driver over the same decoders |
+
+How separable `io_pipeline.hpp` is, read 2026-12-10 (its file-scope layout, who includes it,
+and the remote-fetch members; **not** the body of `ParquetIOPipeline`, lines 2010–4846):
+
+| Lines | What | Parquet-specific? |
+|---|---|---|
+| 94–370 | `MappingReaper`, the spin-then-block helpers, `LocalFileTable` | No. File scope, no Parquet type in the code (only in comments). |
+| 371–842 | `PoolSink`, `DirectKind`, `ColumnOut`, `MorselRef`, `Pass1Pred`, `KeyAdmission`, `pass1_run_predicate`, `morsel_take_*` | Nearly not. File scope. Three Parquet-isms ride in the structs: `MorselRef::rg_idx`, `ColumnOut`'s row-group sort hint and `time_unit`, and `DK_POOL` (the IPC-blob handoff). |
+| 843–2008 | `direct_kind_for`, the `build_direct_*` family | Yes: `DecodedColumn` → `ColumnOut`. Vortex has its own equivalent. |
+| 2010–5759 | `ParquetIOPipeline` | Yes. The remote machinery — `coalesce_into`, `read_range`, `fetch_ranges_async`, `RemotePlan`, `FetchBlock` — is **members of this class**, using its pools, HTTP clients, tuning knobs, ticket accounting and telemetry. |
+
+The contract types are used by 14 files across three extensions (`pool_reader.so`,
+`_operators.so`, the rugo extension), and `LocalFileTable` is deliberately one table per
+extension, reached through a pointer bound at construction. A move has to keep that binding.
+
+### 5.2 The scan
+
+- `VortexReadNode` (planning) → `_compile_vortex_scan` → `NativeVortexScanSource` over
+  `rugo::VortexIOPipeline`. The file tail is read once per file and shared: postscript,
+  footer registries (every encoding and layout id resolved, unknown ids fail the open, §2.3),
+  dtype, layout tree.
+- **Unit of work = (file, row range aligned to 8192)**, sized to the morsel cap. Workers
+  claim ranges. For each projected column a worker decodes the chunks that overlap the range
+  and slices them (§2.4). Dict values are decoded once per column per file and shared
+  read-only.
+- **Zone pruning before fetch:** pushed predicates are evaluated against each column's
+  `zones` table before any data segment is fetched. Ranges no zone survives are never read,
+  and a range that partly survives carries a row mask, as `PagePrune` does. Float zones
+  follow IEEE semantics using `nan_count`. We never trust total-order min/max for `NaN` or
+  `-0.0`, which is the bug ClickHouse's review found.
+- **Remote:** the segments a claimed range needs, over every projected column, go through
+  the range coalescer together. Vortex's ~1 MiB segments (§2.6) are already sized for object
+  stores, so this is the same fetch-block planning with segments in place of column chunks.
+- The pushed predicate runs on the worker (`Pass1Pred`), then key admission, then deletes.
+  COUNT(*) comes from the root `row_count` with no data read.
+- Encodings reach the engine as draken shapes, not materialised: `vortex.dict` → `DK_*_DICT`
+  with codes unpacked straight into the selection; `vortex.constant` → constant shape;
+  `is_sorted` on a dict's values → `dict_sorted`. Run-end and RLE expand in the pipeline
+  (§11 of CLAUDE.md).
+
+### 5.3 Writing
+
+`_vortex_writer.hpp` is the pure-C++ encoder over plain typed buffers plus validity, as
+`_parquet_writer.hpp` is; `vortex_writer.pxi` extracts those buffers from vectors. Column
+chunks encode in parallel on the shared writer pool (`rugo/src/_writer_pool.hpp`). §6 has the
+file design. The Parquet pattern also has an engine sink and the catalog path
+(`data_file_stream`, Parquet-only today). **D6, ruled 2026-12-10: Vortex gets both** — an
+engine sink beside `parquet_io/parquet_writer.py` and the catalog path, so a table can be
+created as Vortex. The single-format dataset rule (`opteryx/models/dataset_format.py`) holds:
+a catalog table is all Vortex or all Parquet.
+
+What that ruling pulls in, each still to be designed (P5) and none of it read in the tree yet:
+how a table declares its format at CREATE; `data_file_stream` and the manifest row for a
+Vortex file (file statistics, §5); merge-on-read deletes in the Vortex Source; compaction,
+which reads the Parquet footer's layout keys today; and the sibling repos that stamp or read
+the manifest's format (`opteryx-iceberg`, `opteryx-catalog`).
+
+With the catalog path, the files Opteryx scans most are the ones Opteryx wrote, which is why
+D2's encoding half was ruled the same day: the writer emits FoR + bit-packing from the start
+(§6), so a catalog Vortex table carries the encodings this work exists for.
 
 ## 6. Writer design (rugo)
 
 The rule is that we write only frozen `core` components ≤ `core2025.10.0`, so **any Vortex ≥
-0.54 reads our files**. We do not emit `vortex.zoned` (0.84) unless D2 accepts that floor. We
-write `vortex.stats`, which every reader since 0.36 understands.
+0.54 reads our files**. **Ruled 2026-12-10 (D2 floor): this is the floor.** We write `vortex.stats`, which every
+reader since 0.36 understands, and never `vortex.zoned` (0.84). The conformance check is the
+reference writer's own: a rugo-written file must contain nothing a
+`vx.io.write(..., edition="core2025.10.0")` file could not (§9.1 item 3).
+To read before the writer is built, not yet done: whether `vortex.stats` can carry what
+`vortex.zoned`'s `bounded_min` / `bounded_max` aggregates carry. If truncated string bounds
+exist only in the newer layout, string zone pruning over rugo-written files is weaker than
+over reference-written ones, and that comes back to the architect with the measurement.
 
 - Tree: `struct` → per column `stats` (8192-row zones: min, max, null_count, nan_count) →
   `chunked` → `flat`. Chunks are one per `write()` batch, split at a byte ceiling when the
@@ -308,8 +430,17 @@ write `vortex.stats`, which every reader since 0.36 understands.
   - constant shape → `vortex.constant`;
   - dict shape (`draken_is_dict`) → `vortex.dict(codes = primitive at the narrowest
     u8/u16/u32, values = the dense encoding of the value type)`;
-  - dense integers and dates → `vortex.primitive`; FoR + bit-packing is added only if a
-    measurement says it pays (D2);
+  - dense integers, dates, timestamps and int64-backed decimals →
+    `fastlanes.for(fastlanes.bitpacked)` (**D2, ruled 2026-12-10: from the start**). The
+    reference and bit width come from the chunk's min/max, which the writer already computes
+    for the zone table, so the choice stays static: no sampling, no patches (the width covers
+    the whole range; P0 confirms a patch-free bit-packed array is legal to every reader). A chunk whose range needs the full type width is written
+    `vortex.primitive` — that is the encoding's own degenerate case, not a fallback. Dict
+    codes are bit-packed the same way. Both ids are `core2025.05.0`, so the reader floor does
+    not move; if P0 finds current readers expect the v2 ids (§2.7), which variant we emit
+    comes back as a decision.
+    Not ruled, and not assumed: ALP for floats, FSST for strings, run-end. They stay out
+    until asked for;
   - dense floats → `vortex.primitive`;
   - strings → `vortex.varbinview` (slots map one-to-one, §2.8);
   - bool → `vortex.bool`; nulls → validity child;
@@ -361,8 +492,9 @@ it as a **dev/test-only** dependency, pinned to one version. It never appears in
 5. **FastLanes decode speed is the crux.** A scalar decoder would make Vortex slower than our
    Parquet path. A Vortex scan slower than the rugo Parquet mirror of the same data is a
    finding, not something to tune blind.
-6. **The writer is deliberately simple.** It produces files that are legal but larger than the
-   reference writer's. If the ask is "write files as small as Vortex's own", the static writer
+6. **The writer is deliberately simple.** Integers get FoR + bit-packing (D2); floats and
+   strings are stored plain. It produces files that are legal but larger than the reference
+   writer's. If the ask is "write files as small as Vortex's own", the static writer
    is undersized and BtrBlocks becomes a separate proposal.
 
 ## 9. Phasing
@@ -371,16 +503,381 @@ it as a **dev/test-only** dependency, pinned to one version. It never appears in
   histogram of `hits.vortex` and the synthetic set. Confirm the flat-segment framing, the v2
   ids, and the prost schemas of every encoding in the histogram. Output: the final v1
   encoding list for ratification.
+  It also reads the body of `ParquetIOPipeline` (§5.1 covers only its file-scope layout).
 - **P1 rugo reader:** envelope, dtype, layouts, the §2.7 v1 set, and refusals. Ships
   `read_vortex`, `read_metadata`, and CLI `info` / `schema` / `count`.
-- **P2 opteryx scan:** format registry, read node, native Source, zone pruning, manifest
-  stats, and the `make slt` group.
-- **P3 rugo writer** (§6), with read-back through `vortex-data`. Ships `write_vortex` and
+- **P2 opteryx scan, local:** format registry, read node, `VortexIOPipeline`, native Source,
+  zone pruning, worker predicate, key admission, manifest stats, and the `make slt` group.
+  **The acceptance measure is taken here** (below).
+- **P3 remote + caches:** range fetch planning over segments, tail-read caches, C7 (D9).
+- **P4 rugo writer** (§6), with read-back through `vortex-data`. Ships `write_vortex` and
   `convert`.
-- **P4 (only after D6):** the catalog write path.
+- **P5:** engine sink and the catalog write path, with deletes.
+- **P6:** late materialisation.
 
-Every phase ends on `make q`, and P1–P3 also on `make slt`. Perf is measured per arch after P2
-on ClickBench `hits.vortex`, against the rugo Parquet mirror and the `duckdb-vortex` entry.
+Every phase ends on `make q`, and P1–P5 also on `make slt` and `make ci`.
+
+### 9.1 P0 first findings (2026-12-10, `vortex-data` 0.97.0)
+
+One synthetic table, 200 000 rows, 17 columns (sequential, small-range, full-range, offset,
+outlier, negative, constant, run, nullable ints; two float shapes; low- and high-cardinality
+strings; bool, timestamp, date, decimal), written twice: default options and
+`edition="core2025.10.0"`. Read back through `vortex.open(...).scan()` and the encoding trees
+counted. Small and synthetic: it shows what the writer *can* choose, not the mix in a real
+file. `hits.vortex` is still to do.
+
+Observed:
+1. **The footer registry is the writer's whole registry, not the encodings the file uses.**
+   The default file's tail names 44 ids including `vortex.pco`, `vortex.variant`,
+   `vortex.map` and `vortex.parquet.variant`, none of which any column used. **§2.3's "any
+   unknown id fails the open" would therefore refuse every default-written file.** It has to
+   become: an id we do not implement is refused when a layout or array node *references* it.
+   Layout ids can still be checked at open (the tree is in the tail); array encodings are
+   only known per segment, so that refusal moves to the first decode of the segment.
+2. **The default writer emits `vortex.onpair`** for the high-cardinality string column (9 of
+   9 chunks). With `edition="core2025.10.0"` the same column is `vortex.fsst`. §1 lists
+   onpair as refused; ClickBench `hits` has URL columns, so a current `hits.vortex` will very
+   likely contain it → D11.
+3. **The writer takes an `edition` argument**, and it changes the file: `core2025.10.0`
+   wrote `vortex.stats` and no aggregate ids; default wrote `vortex.zoned` plus
+   `vortex.min` / `max` / `null_count` / `nan_count` / `bounded_min` / `bounded_max`. The
+   fixture set can cover both stats layouts from one pinned package version.
+4. **Bit-packed arrays with patches occur** (the outlier column: `patch_indices` /
+   `patch_values` children), so the reader needs patches from the start. Whether a
+   patch-free array is legal on write (§6) was not answered by this run.
+5. Per shape, the default choices were: small range → bitpacked; offset range → for(bitpacked);
+   full range → primitive; negatives → zigzag(bitpacked); constant → constant; sequence →
+   sequence; runs → dict(runend codes); nullable low-cardinality → dict(bitpacked codes +
+   bool validity); decimal-like floats → alp(bitpacked); random floats → alprd; low-card
+   strings → dict(bitpacked, fsst values); timestamp → datetimeparts; date → ext(for(bitpacked));
+   decimal(12,2) → decimal_byte_parts. All but onpair are in the §2.7 v1 set.
+
+### 9.2 On-disk census (2026-12-10, rugo's own parser)
+
+`rugo/src/vortex/{flatbuf.hpp,envelope.hpp,envelope.cpp}` now parses the EOF marker,
+postscript, footer, dtype, layout tree and each flat segment's array tree, from the 0.97.0
+`.fbs` schemas, with the Python edge `read_vortex_metadata` / `rugo.vortex.read_metadata`.
+Run over the two §9.1 files (standalone build, ASan + UBSan):
+
+- **The on-disk ids are the v1 ids.** `fastlanes.bitpacked`, `fastlanes.for` and
+  `vortex.decimal_byte_parts` appear with no `.v2`; `vortex.slice`, `vortex.shared` and
+  `vortex.widen` do not appear at all. Those are in-memory names in the Python package. This
+  answers the §2.7 open question for 0.97.0 default files: the file-level ids are the frozen
+  ones. Whether the *metadata bytes* under those ids changed between crate versions is not
+  answered by a census; each decoder's metadata is read from source when it is written.
+- **Flat segment framing, confirmed** (§2.5's unverified item; `vortex-array/src/serde.rs`):
+  buffers first, each preceded by its own padding, then the `Array` flatbuffer, then its
+  length as a trailing little-endian u32. Buffer offsets are the running sum of padding and
+  length from the start of the segment.
+- **Registry vs use:** 34 array specs registered in the default file, 18 referenced; 30 and
+  17 under `core2025.10.0`. (§9.1 said 44: that count included the aggregate and layout ids.)
+- **Encodings referenced, default file:** primitive 62, fastlanes.bitpacked 47, constant 39,
+  struct 18, fastlanes.for 12, sequence 8, dict 8, onpair 8, sparse 5, runend 4, fsst 4,
+  decimal_byte_parts 4, bool 3, datetimeparts 3, alp 2, alprd 2, ext 2, zigzag 1.
+  Under `core2025.10.0`: the same minus onpair, with fsst 12.
+  Never referenced by either file: `fastlanes.rle`, `vortex.varbin`, `vortex.varbinview`,
+  `vortex.decimal`, `vortex.masked`, `vortex.bytebool`, `vortex.zstd`, `vortex.pco`, the list
+  encodings (no list column in that table).
+- **No buffer was LZ4-compressed** (176 and 206 buffers, all `None`).
+- **Layout shape:** `struct` → per column `zoned` (or `stats`) with two children, the data
+  and a flat zone table (25 rows = ⌈200 000 / 8192⌉) → `chunked` / `dict` / `flat`. One
+  column (the constant) was a bare `flat` with no zone table: the reader cannot assume every
+  column has one.
+- **One 64 KiB tail read covered footer, dtype and layout** for both 8 MiB files.
+- Robustness: 600 random corruptions of the last 9 KiB of a file under the sanitizers — 394
+  refused by name, 206 still parsed, none crashed. Nesting is capped at 64 levels and each
+  tree is given a node budget from its message size, because FlatBuffers lets two offsets
+  share one table.
+
+Changed from §7: there are no checked-in fixture files and no `dev/vortex_fixtures.py`. The
+tests write their files at test time with the pinned `vortex-data`, as the ORC tests do with
+pyarrow (`tests/rugo/test_vortex_metadata.py`).
+
+Build status (2026-12-10): built with `make c`; `tests/rugo/test_vortex_metadata.py` passes
+(30 tests, both editions); `make q` passes; `make slt` passes (exit 0). `make ci` does **not** pass. Rerun
+16:10–16:13 after a rebuild, on a tree no source file changed in during the run: 22 090
+passed, 1 failed, and the opteryx-iceberg half still never started (make stops at the first
+failing step). The failure is
+`tests/storage/test_permissions_capability.py::test_each_statement_asks_for_its_own_action[DROP STATISTICS ws.t]`
+— the parser now requires `DROP STATISTICS ON <table>` and the test sends the old form. That
+test file was modified before this work began and is not part of it. So this step is **not
+signed off** until that test is settled and the iceberg half has run.
+
+### 9.3 First decoders (2026-12-10)
+
+`rugo/src/vortex/decode.{hpp,cpp}` and `proto.hpp` decode a row range of one top-level column
+straight into Draken buffers, carried by the ORC/Avro `AvroColumn`; `rugo.vortex.read_vortex`
+returns batches of `rows_per_batch` rows (default 65 536, eight zones) in which every column
+covers the same rows. Each array node decodes rows `[b, e)` of itself into the caller's buffer
+at a row position; FoR and zigzag decode their child in place, then transform it. Formats were
+read from the 0.97.0 source (files named at the top of `decode.cpp`) and the FastLanes 0.8.3
+crate.
+
+Implemented: layouts `struct`, `zoned` / `stats` (data child only; no pruning yet), `chunked`,
+`flat`; arrays `primitive`, `constant`, `bool`, `ext`, `masked`, `sequence`, `zigzag`,
+`fastlanes.for`, `fastlanes.bitpacked` (v1 id, with patches). Column types: integers of every
+width, f32 / f64, bool, `vortex.date` in i32 days → DATE32, `vortex.timestamp` in µs with no
+zone or `UTC` → TIMESTAMP64. Everything else is refused by name, at decode.
+
+Facts established here, beyond §2:
+- An array node stores neither its dtype nor its length: the parent supplies both. So a
+  decoder is always entered from its parent, never standalone.
+- The FastLanes block is 1024 values in `1024 / T_BITS` interleaved lanes; for a fixed row the
+  lanes are contiguous in both the packed input and the output, so the inner loop is a
+  straight load / shift / mask / store per lane. `unpack_block<T, W>` is instantiated for
+  every width 0..T_BITS of u8 / u16 / u32 / u64 and chosen once per array.
+- Patch indices are positions in the unsliced array (`index - patches.offset`), strictly
+  increasing; the chunk-offset child is an index the reader may ignore.
+- `vortex.masked` (non-nullable child plus a validity child) appears on small nullable arrays;
+  it was not in the §9.1 census but the writer emits it.
+- Extension metadata (observed, pinned by tests): byte 0 is the time unit, 0 ns, 1 µs, 2 ms,
+  3 s, 4 days; a timestamp follows it with a u16 zone-name length and the name.
+
+Tests: `tests/rugo/test_vortex_reader.py` writes a 50 000-row, 19-column table under both
+editions and compares every implemented column with what `vortex-data` reads back, at batch
+sizes 65 536, 8 192, 1 000, 1 023 and 7 (the last for patch and validity edges); columns the
+reader does not implement must be refused with "is not implemented yet". Refused in that
+table today: `vortex.alp`, `vortex.alprd` (floats), `vortex.datetimeparts` (regular
+timestamps), and utf8. `make q` passes.
+
+Not done, and not claimed: no zone pruning; patches are re-decoded and walked in full for every range
+that touches their array (shortcut, noted in the code); `make slt` / `make ci` not run for
+this step.
+
+### 9.4 The bit-unpack kernel, measured (2026-12-10, Apple M5 Pro, one core, on AC)
+
+`dev/bench_vortex_unpack.cpp` times `rugo/src/vortex/fastlanes.hpp` per lane type and bit
+width: in cache (8 blocks reused), streaming (64 MiB of output), against a per-value scalar
+decoder of the same layout and against `memcpy` of the output bytes. Each width is first
+checked against the scalar decoder. Medians of 9 (in cache) and 5 (streaming) runs; one
+process, not interleaved; a Spotify helper held about one core throughout.
+
+The first kernel (scalar loops, left to the compiler) vectorised for u8 / u16 only. Clang
+fully unrolled the 32- and 16-lane rows of u32 / u64 before its vectoriser ran and emitted
+scalar loads, shifts and stores; full-width (`W = T_BITS`) copies were scalar for every type.
+The kernel now writes the vectorisation out: rows are compile-time (every shift and mask an
+immediate), lanes are 16-byte GCC/Clang vector-extension registers (NEON here, SSE on x86;
+no intrinsics). Disassembly of u32 W=7, u64 W=13 and u16 W=16: straight-line `ldr q` /
+`ushr` / `and` / `str q`, no scalar loads, no branches.
+
+| ns per value | before (in cache) | after (in cache) | after (streaming) | memcpy |
+|---|---|---|---|---|
+| u8, W 1–8 | 0.008–0.010 | 0.008–0.010 | 0.016–0.019 | 0.015 |
+| u16, W 1–15 | 0.023–0.038 | 0.017–0.028 | 0.034–0.043 | 0.031–0.034 |
+| u16, W 16 | 0.122 | 0.016 | 0.041 | 0.032 |
+| u32, W 1–31 | 0.081–0.132 | 0.033–0.043 | 0.066–0.084 | 0.061–0.067 |
+| u32, W 32 | 0.127 | 0.033 | 0.082 | 0.061 |
+| u64, W 1–63 | 0.132–0.219 | 0.067–0.088 | 0.131–0.175 | 0.121–0.128 |
+| u64, W 64 | 0.127 | 0.069 | 0.171 | 0.123 |
+
+So in cache every type now unpacks at 90–120 GB/s of output, and streaming is within
+1.0–1.4x of copying the output bytes: the kernel is memory-bound, not compute-bound. The
+scalar per-value decoder is 10–77x slower. Cost: the fully unrolled instantiations add
+739 KB to `rugo_native.so` (4.75 → 5.48 MB).
+
+What this does not show: x86 (AVX2 would want 32-byte registers; the build's flags decide
+what SSE/AVX the vector extension lowers to, not checked), a comparison with the Rust
+FastLanes crate or with rugo's Parquet bit-unpack, and any end-to-end scan time. Those are
+the measures that answer §8 risk 5; this one only rules out the kernel as the bottleneck.
+
+### 9.5 Floats and strings (2026-12-10)
+
+Added to `rugo/src/vortex/decode.cpp`: arrays `vortex.alp`, `vortex.alprd`, `vortex.dict`,
+`vortex.sparse`, `vortex.runend`, `vortex.varbinview`, `vortex.varbin`, `vortex.fsst`,
+`vortex.onpair`; the `vortex.dict` layout; utf8 → VARCHAR and binary → VARBINARY columns.
+Formats read from the 0.97.0 source and the crates it calls: alp 0.0.6 (spiraldb/alp),
+fsst-rs (spiraldb/fsst, escape code 255), onpair 0.4.1 (spiraldb/onpair).
+
+- **ALP** is `(float)encoded × F10[f] × IF10[e]`, multiplied in that order with the crate's
+  literal tables; **ALP-RD** is `(dict[left_code] << right_bit_width) | right`, patches
+  replacing the left bits. Both are bit-exact against `vortex-data`, including NaN, ±infinity
+  and `-0.0`.
+- **Strings** are materialised into Draken slots and an arena. FSST and OnPair decode a
+  range's codes as one contiguous run (fixed 8- / 16-byte copies from a padded table), then
+  cut it into rows by the stored uncompressed lengths; bytes written must equal the stored
+  total. A short row's bytes stay in the arena unused (its slot is inline).
+- **Dict and run-end** expand through one gather: each dictionary value is placed in the
+  arena once and rows copy its slot. No dict or run shape reaches Draken yet (§5.2 wants the
+  dict shape; that comes with the scan Source and once-per-file value decoding).
+- **Bug found and fixed:** proto3 omits a field at its default, and a ptype field's default is
+  0 = `u8`. The first draft defaulted several to `u32`/`u16` or required them present, which
+  misread or refused arrays whose offsets, codes or patch indices are `u8`. Every ptype field
+  now defaults to `u8`.
+
+Tests: `tests/rugo/test_vortex_strings_floats.py` (16 columns: floats with nulls and special
+values, low- and high-cardinality strings, nullable, mostly-null, all-null, constant, empty,
+non-ASCII, binary; floats compared bit for bit; guards that the table still lands on every
+encoding above). `test_vortex_reader.py` now requires floats and strings too; its refusal
+canary is regular timestamps (`vortex.datetimeparts`, not implemented). All Vortex tests:
+304 passed.
+
+**Against the reference decoders** (`dev/bench_vortex_read.py`, 1M rows, one thread each,
+arms alternated, median of 7; rugo's arm includes wrapping into Draken vectors, the
+reference's ends at a zero-copy Arrow table):
+
+| column | encoding | rugo ms | vortex-data ms | ratio |
+|---|---|---|---|---|
+| int_small | bitpacked | 0.2 | 0.8 | 0.27 |
+| int_offset | FoR + bitpacked | 0.3 | 0.7 | 0.46 |
+| int_nulls | bitpacked + validity | 0.2 | 0.8 | 0.25 |
+| price_alp | ALP | 0.3 | 0.8 | 0.42 |
+| rand_alprd | ALP-RD | 0.8 | 1.0 | 0.79 |
+| date | ext(FoR) | 0.2 | 0.4 | 0.47 |
+| word_dict | dict layout, short strings | 1.0 | 0.6 | 1.58 |
+| url | OnPair | 6.5 | 5.7 | 1.14 |
+
+The string rows were 4.6x and 6.5x before profiling-led fixes: decode into the arena as one
+run, codes at their stored width, a 32-bit token table, the range check folded into the
+gather, unzeroed slots. What remains in rugo's string arm includes the Python edge
+(`draken_vector_own_string` zeroes a new block and copies every slot into it), which the
+engine scan Source will not use; that share was not measured separately after the last fix.
+
+### 9.6 Sign-off (2026-12-10, after §9.5)
+
+`make q` exit 0; `make slt` exit 0; `make ci` exit 0 (22 091 passed, then opteryx-iceberg 348
+passed); no source file changed during the runs. **`make ci` does not run any Vortex test:**
+`pyproject.toml` lists `rugo` in `norecursedirs`, so `pytest tests` skips `tests/rugo/`. The
+Vortex tests run under `make rt`: 3 882 passed, 52 skipped (the Vortex files' 356 collected
+tests among them). Whether `tests/rugo/` belongs in `make ci` is the architect's call, not
+changed here.
+
+### 9.7 D8a done: the shared scan header (2026-12-10)
+
+`rugo/src/parquet/io_pipeline.hpp` lines 95–836 (MappingReaper, the spin-then-block helpers,
+LocalFileTable, PoolSink, DirectKind, ColumnOut, MorselRef, Pass1Pred, KeyAdmission, the
+pass-1 view and predicate helpers, morsel_take_direct / morsel_take_string) moved verbatim to
+`rugo/src/_scan_common.hpp`, which `io_pipeline.hpp` includes where the block was. Checked:
+the moved text is byte-identical, and preprocessing a file that includes `io_pipeline.hpp`
+before and after gives token streams that differ only by `}` `namespace rugo {` around the
+include (the namespace closed and reopened), so no generated code changes.
+`MorselRef::rg_idx` is renamed `unit_idx` (the shared header, its Cython declaration in
+`pool_reader.pxd`, and every reader: `io_pipeline.hpp`, the Parquet, latmat and sorted-merge
+Sources, `pool_reader.pyx`); Parquet-internal `rg_idx` names, including the `'rg_idx'` keys of
+dicts returned to Python, are unchanged. Rebuilt with no compile errors; `make q` passes. Not
+done: the A/B benchmark D8a asked for (the token diff shows no code changed).
+
+### 9.8 Scan mechanism ruled (2026-12-10)
+
+The engine has two scan-predicate mechanisms: Parquet's (the optimizer pushes predicates into
+the scan, plan-time statistics pruning, worker-side `Pass1Pred`, `MorselRef`/`ColumnOut`
+through `NativeScanColumnBuilder`, LIMIT / top-N / key admission) and ORC/Avro's (the
+compiler fuses the Filter above the scan into a two-pass prefilter, C++ prune terms, own decode
+pool, `AvroColumn` through the ORC/Avro column builder). **Ruled: Vortex takes Parquet's.**
+The architect's reason: "vortex is a performance format, orc is a compliance format." The
+first landing includes predicates (§9.7 question, ruled "include predicates"): optimizer
+pushdown with a Vortex `can_push`, zone pruning, and the worker-side predicate.
+
+Build sequence for that first landing (local files; remote, caches, LIMIT / top-N, key
+admission and late materialisation come after):
+
+1. **rugo scan core** (`rugo/src/vortex/scan.hpp`): files mapped through the shared
+   `LocalFileTable`, tails parsed once, units of work = (file, row range) on the 8 192-row
+   grid, and a thread-safe `decode_unit` that fills a `MorselRef` with one `ColumnOut` per
+   projected column. The decoder's buffers move into `ColumnOut` with no copy: integers at
+   their exact width (`DK_INT8`…`DK_UINT64`), floats, bool (positional LSB-first bits, as
+   `DK_BOOL`), strings (`DK_VARCHAR` slots + arena); DATE / TIMESTAMP as `DK_INT32` /
+   `DK_INT64` with the plan's `logical_coerce`, as Parquet does.
+2. **`NativeVortexScanSource`**, inheriting `NativeScanColumnBuilder`: engine workers claim
+   units and decode inline (Parquet's measured behaviour: decode parallelism tracks the engine
+   pool), build columns, apply the pushed predicate as the Source's prefilter, emit.
+3. **Planner**: `SCAN_READERS[VORTEX]`, schema from the first file's dtype, a read node,
+   `FileSystemTable.can_push` accepting Vortex, and the compile step. Every pushed predicate
+   is armed as the Source's prefilter, or the compile fails: a pushed predicate is never dropped.
+4. **Zone pruning**: the zone table decoded per column (`vortex.stats` and `vortex.zoned`),
+   pushed comparisons tested against it at plan time, units no zone can satisfy dropped before
+   any data is read. Float zones follow IEEE semantics with `nan_count`.
+5. Tests against the Parquet results of the same rows; `make q`, `make slt`, `make ci`.
+
+### 9.9 The engine scan, first landing (2026-12-10): steps 1-3 of §9.8 built
+
+- `rugo/src/vortex/scan.{hpp,cpp}`: `VortexScan` maps each file through the shared
+  `LocalFileTable`, parses its tail once, checks every projected column is present with the
+  first file's type (refusing by name otherwise), and cuts the scan into 65 536-row units;
+  `decode_unit` fills a `MorselRef` with one `ColumnOut` per column by moving the decoder's
+  buffers (exact-width integer kinds, floats, `DK_BOOL`, `DK_VARCHAR`; DATE / TIMESTAMP as
+  `DK_INT32` / `DK_INT64` retagged by the plan's `logical_coerce`).
+- `src/cpp/engine/native_vortex_scan_source.hpp`: `NativeVortexScanSource : Source,
+  NativeScanColumnBuilder`; workers claim units off an atomic counter and decode inline;
+  COUNT(*) without a predicate emits row counts and decodes nothing. Compiled into
+  `_operators` (setup.py) along with the Vortex decoders.
+- Planning: `SCAN_READERS[VORTEX]`, `VortexReadNode` (planning only, local files only),
+  schema from the first file's tail through `rugo.rugo_native.read_vortex_columns` (the
+  decoder's own type decision, `rugo::vortex::column_draken_type`, so bind and execution
+  cannot disagree), `FileSystemTable.can_push` accepting Vortex (the generic gate, as Parquet).
+- Compile (`_compile_vortex_scan`): the read set is the projection plus predicate-only
+  columns; the pushed predicate runs as Parquet's relocated native `ExprFilter` directly after
+  the Source, then a `Select` narrows to the projection; an unlowerable predicate refuses the
+  scan (as Parquet). A first draft ran the predicate inside the Source; it was removed rather
+  than kept beside the relocated filter.
+- Also: `vortex.datetimeparts` (how the default writer stores ordinary timestamps), and the
+  `.vortex` schema guard in `FileSystemTable` now has a real branch.
+
+Tests: `tests/unit/connectors/test_vortex_folder_dataset.py` runs 14 queries (projection,
+COUNT(*), equality / range / IN / LIKE / IS NULL / OR / BETWEEN on int, float, string, bool,
+date and timestamp columns, GROUP BY) over a folder of three reference-written `.vortex`
+files and over a Parquet folder of the same rows, and requires identical answers through
+`NativeVortexScanSource`; plus pushdown telemetry, mixed-format refusal, non-data files, a
+type change across files, an undecodable column named at bind, a corrupt first file. All
+Vortex tests: 330 passed.
+
+Not yet: zone pruning (§9.8 step 4 - no data is skipped), the worker-side predicate (decode
+the predicate's columns first), LIMIT / top-N, key admission, remote files, dict shapes
+reaching Draken, decimals (`vortex.decimal_byte_parts`).
+
+### 9.10 First ClickBench run (2026-12-10, run by the architect)
+
+`make clickbench-vortex` over `scratch/hits_vortex` (the 8 rugo-split files converted by
+`vortex-data` 0.97.0's default writer: 14 GiB, against 9.3 GiB for the rugo Parquet it came
+from). Results `tests/performance/clickbench/opteryx/results/FULL_SPLIT_VORTEX/0e7e2b1d-20261210T202353.csv`,
+compared with the newest rugo Parquet run (`FULL_SPLIT_RUGO_262K/b98d2524-20261209T232813.csv`,
+the day before; not interleaved, so per-query ratios carry machine drift).
+
+- **All 43 queries completed, 215 of 215 runs.** The scan is functionally complete for ClickBench.
+- Best-of-runs sum 30.4 s against 4.0 s; geomean ratio 5.7x (range 1.0x-551x). The
+  architect's reading: about 10x slower, accepted as the starting point.
+- Q23 alone is 19.1 s of the 30.4 (551x): `SELECT * ... WHERE URL LIKE '%google%' ORDER BY
+  EventTime LIMIT 10`.
+- Next worst: Q17 69x (GROUP BY UserID, SearchPhrase LIMIT 10), Q06 51x (MIN/MAX EventDate),
+  Q38 47x and Q37 42x (CounterID = 62 plus a date range).
+
+Each worst query lines up with a Parquet capability this first landing does not have. That
+is an observation from the query shapes, not a profile; none of these has been profiled:
+- Q23: late materialisation / top-N (Parquet decodes the sort and predicate columns first,
+  then 10 rows of the rest; Vortex decodes all 105 columns of every row).
+- Q06: answering MIN/MAX from statistics (Parquet's footer; Vortex has zone tables).
+- Q37 / Q38: zone pruning (§9.8 step 4), very selective predicates.
+- Q17: not obvious from the shape.
+
+### 9.11 Zone pruning (§9.8 step 4)
+
+The default writer wraps each column in `vortex.zoned`: child 0 the data, child 1 a zone table
+with one row per `zone_len` (8192) rows. The layout metadata is a version byte (1) and
+`ZonedMetadataProto {1: zone_len, 2: repeated AggregateFn {1: id, 2: options}}`; the zone
+table is one `vortex.flat` holding a non-nullable `vortex.struct` array with one field per
+aggregate, in that order. The writer records `vortex.min`, `vortex.max` and
+`vortex.null_count` (plus `vortex.nan_count` on floats); strings get `vortex.bounded_min` /
+`vortex.bounded_max` (a struct of a 64-byte bound and an `unknown` flag) instead. Min and max
+are the column's dtype, nullable: null for a zone with no non-null value.
+
+- `rugo::vortex::column_zone_bounds` reads min and max as stored int64 for integer (not u64),
+  DATE32 and TIMESTAMP64 columns. Other kinds, and other layouts, have no bounds: no term.
+- The compiler builds `(column, op, [stored int64])` terms from the pushed predicate with the
+  Parquet extractor (`extract_predicate_stats`), the ORC term shape: Eq, NotEq, Gt, GtEq, Lt,
+  LtEq, InList, and BETWEEN as two terms.
+- `VortexScan` tests every term per zone at plan time, intersects the surviving row ranges per
+  file and cuts units from them. A zone with no non-null value passes no comparison. The
+  relocated filter still runs the whole predicate, so pruning only ever drops rows the filter
+  would drop.
+- `parquet_rows_before_filter` reports the rows left to read.
+- Not done: string bounds, floats (NaN), the older edition's `vortex.stats` zone table (read
+  it with the writer, P4), answering MIN/MAX from zone bounds (Q06), a zone table stored as
+  other than one flat segment (refused by name).
+- Checked: an equality on each of the 77 integer, date and timestamp columns of the converted
+  tiny ClickBench file answers as Parquet does; tests in `tests/unit/connectors/test_vortex_folder_dataset.py`.
+- ClickBench after pruning (architect's run, `FULL_SPLIT_VORTEX/0e7e2b1d-20261210T205859.csv`, 43/43
+  OK): geomean vs rugo Parquet 5.7x -> 3.3x, sum 30.4 s -> 25.7 s (Parquet 4.0 s); no query
+  slower. Q36-Q42 fell 10-35x (Q38 348 -> 10 ms, Q37 276 -> 10, Q39 637 -> 26). Still worst:
+  Q23 483x, Q17 62x, Q06 45x, Q02 25x, Q24 22x, Q26 21x.
 
 ## 10. If D0 = (b) FFI instead
 
@@ -399,16 +896,74 @@ everything after that outside our control.
 
 ## 11. Decisions requested
 
-- **D0** route: native rugo implementation / FFI to the Rust crate. (Recommended: native.)
+- **D0** route: native rugo implementation / FFI to the Rust crate. **RULED 2026-12-10:
+  native, in rugo, following the Parquet pattern.**
 - **D1** opteryx types with no Vortex dtype (NVARCHAR, INTERVAL, VARIANT): refuse on write
-  or tag as an extension. (Recommended: refuse.)
-- **D2** writer floor and encodings: ≤ core2025.10.0 with `vortex.stats`, static
-  shape-driven encodings, FoR/bit-packing only if measured. (Recommended: yes.)
+  or tag as an extension. **RULED 2026-12-10: tag as `opteryx.*` extensions** (§3).
+- **D2** writer floor and encodings. **RULED 2026-12-10 (encodings): FoR + bit-packing for
+  integers from the start**, chosen statically from chunk min/max (§6). **RULED 2026-12-10
+  (floor): ≤ `core2025.10.0` with `vortex.stats`**, so any Vortex ≥ 0.54 reads our files.
 - **D3** `vortex-data` as a pinned dev/test-only dependency for fixtures and read-back.
-  (Recommended: yes.)
-- **D4** vendor CWI's FastLanes/ALP/FSST C++ or write our own. (Recommended: write our own,
-  and use the references as oracles.)
+  **RULED 2026-12-10: yes** — `vortex-data==0.97.0` in `tests/requirements.txt`.
+- **D4** vendor CWI's FastLanes/ALP/FSST C++ or write our own. **RULED 2026-12-10: our own
+  minimal implementation, nothing vendored** (§4).
 - **D5** share the hand-written FlatBuffers codec with the Nimble work if both proceed.
-- **D6** catalog write path in v1, or rugo API + CLI only. (Recommended: API + CLI.)
-- **D7** nested data (List/FixedSizeList/ListView → ARRAY on read; nested Struct refused or
-  read as VARIANT). (Recommended: lists in P1, nested struct refused.)
+  Not a live decision: the Nimble proposal is unratified, so the codec is written in
+  `rugo/src/vortex/` and moves only if Nimble is ever approved.
+- **D6** engine sink + catalog write path, or rugo API + CLI only. **RULED 2026-12-10: the
+  full path** (§5.3, P5).
+- **D7** nested data. **RULED 2026-12-10: List / FixedSizeList / ListView → ARRAY, nested
+  Struct → VARIANT** (as the Parquet reader folds STRUCT today), both on read.
+  Consequences, not yet designed:
+  - The rendering rules are Parquet's, already ruled (member order = file order, NULL field
+    = `null`, NaN/Inf = `null`, quoted ISO temporals, base64 binary). The *assembly* is not
+    reusable: `nested_json.cpp` does Dremel record assembly over leaf chunks with
+    repetition/definition levels, and Vortex has no levels — a struct is child arrays plus a
+    validity. The Vortex fold is a new, simpler walk that must emit byte-identical JSON; the
+    value renderers are shared.
+  - The exact draken type the folded column carries is whatever the Parquet path produces
+    for a struct today; that file's header calls it NVARCHAR while the reader folds VARIANT.
+    Confirmed from the code before the fold is written, not assumed here.
+  - Read-only. A struct read as VARIANT cannot be written back as a Vortex struct; what the
+    writer does with a VARIANT column is D1.
+  - Zone pruning and predicates do not reach inside a folded struct.
+- **D8** what is shared with the Parquet pipeline. The output contract (`MorselRef`,
+  `ColumnOut`, `DirectKind`, `Pass1Pred`, `KeyAdmission`) and the IO layer (`LocalFileTable`,
+  `MappingReaper`, range coalescing) are defined inside `rugo/src/parquet/io_pipeline.hpp`.
+  (i) Hoist them to a shared rugo header that both pipelines include — one definition, but an
+  edit to the hot Parquet scan path, so it is benchmarked as a no-op before Vortex builds on
+  it. (ii) Vortex includes the Parquet header as it is. (iii) Vortex gets its own copies.
+  After the read in §5.1 this splits in two:
+  - **D8a, local IO + output contract (lines 94–842). RULED 2026-12-10: (i), a shared rugo
+    header.** A verbatim move that `io_pipeline.hpp` then includes — no code changes, still
+    A/B'd as a no-op on the Parquet scan, landing before P2. Not started; it is the first
+    code change of this work and waits for the word to begin building. Header name and
+    location are not chosen (`rugo/src/` beside `_writer_pool.hpp` is where the other
+    cross-format headers live). (ii) is cheaper today but compiles
+    5 700 lines of Parquet into the Vortex pipeline and makes Vortex depend on Parquet's
+    decoder headers.
+  - **D8b, remote fetch.** Not hoistable by a move: it is woven into the class. Either a
+    range-fetcher is extracted from `ParquetIOPipeline` (a real refactor of the remote hot
+    path, with its own A/B), or Vortex gets its own. Not decidable until the class body is
+    read; it is needed at P3, not P2, so it can wait for that read.
+  - Rejected without asking: one pipeline class with a per-format decode hook. That is
+    dynamic dispatch on the scan hot path (§2 of CLAUDE.md), and the class is row-group and
+    page shaped throughout.
+  - A naming consequence of sharing `MorselRef`: `rg_idx` would carry a Vortex row-range
+    index. **RULED 2026-12-10: rename it** to a format-neutral name, across every user.
+    Order: the verbatim move first, benchmarked alone; the rename second, as its own
+    mechanical change. The new name is not chosen (`unit_idx` is the proposal: the index of
+    the scan's unit of work, a row group for Parquet and a row range for Vortex). The same
+    rename reaches `WorkItem::rg_idx` and the `.pxd` only if they are the same concept —
+    checked when the rename is made, not assumed.
+- **D9** what a C7 cache entry holds for Vortex. Parquet caches the decompressed chunk image
+  because decompression is the cost. Default-written Vortex has no general-purpose
+  compression to undo (§2.6), so the options are the raw segment bytes (saves the GET only),
+  or no entry at all for local files. (Recommended: raw segments for remote, nothing for
+  local; measured in P3.)
+- **D10** the acceptance measure in §9, and the ClickHouse numbers it is judged against.
+- **D11** (from §9.1) `vortex.onpair` in the v1 reader set. §1 refuses it; the 0.97 default
+  writer emits it for high-cardinality strings, so refusing it refuses ordinary current
+  files. **RULED 2026-12-10: read it in v1.** Its decoder is not yet read from the Vortex
+  source, so §2.8 has no note for it and its cost is unknown; P0 reads it. Reader only — the
+  writer does not emit it.

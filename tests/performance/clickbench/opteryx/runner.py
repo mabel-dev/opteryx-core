@@ -32,6 +32,9 @@ class Dataset(enum.Enum):
     # (dev/clickbench/parquet_to_orc.py). Read through READ_ORC, as Avro is through
     # READ_AVRO (see `relation_sql`).
     FULL_SPLIT_ORC = "scratch.hits_orc"
+    # FULL_SPLIT_RUGO_262K converted file by file to Vortex by the reference writer
+    # (dev/clickbench/parquet_to_vortex.py). A stored dataset, as parquet is: read by name.
+    FULL_SPLIT_VORTEX = "scratch.hits_vortex"
     # Remote Iceberg tables on AIStor (tests/performance/_common.py). Canon split is
     # the same files as FULL_SPLIT; canon single is upstream's hits.parquet. The rugo
     # split is FULL_SPLIT rewritten file by file (hits_N kept), 64k-row row groups in
@@ -83,6 +86,7 @@ VARIANT_DATASETS = {
     "json": Dataset.FULL_SPLIT_JSON,
     "avro": Dataset.FULL_SPLIT_AVRO,
     "orc": Dataset.FULL_SPLIT_ORC,
+    "vortex": Dataset.FULL_SPLIT_VORTEX,
     "iceberg": Dataset.LOCAL_ICEBERG,
     "aistor-canon-split": Dataset.AISTOR_CANON_SPLIT,
     "aistor-canon-single": Dataset.AISTOR_CANON_SINGLE,
@@ -131,9 +135,13 @@ def relation_sql(dataset: Dataset, dataset_path: str) -> str:
 
 # Variants whose ratio column is OUR OWN run of another dataset (its newest
 # results CSV), not DuckDB: (dataset, label). `json` against canon - both are
-# upstream's untuned data.
+# upstream's untuned data. `vortex` against the rugo parquet split it was converted
+# from - the same rows - which is the acceptance measure of the Vortex reader
+# (docs/VORTEX_FORMAT_PROPOSAL.md §9, D10): is Opteryx on Vortex faster than Opteryx on
+# its own parquet? Needs a `make clickbench-rugo` results CSV to compare against.
 OWN_BASELINES = {
     "json": (Dataset.FULL_SPLIT, "canon"),
+    "vortex": (Dataset.FULL_SPLIT_RUGO_262K, "rugo parquet"),
 }
 
 # Variants whose ratio column is another engine reading the SAME files, not
@@ -344,6 +352,7 @@ if __name__ == "__main__":  # pragma: no cover
         "`json` runs against upstream's hits.json.gz split into zstd shards (scratch/hits_json); "
         "`avro` runs READ_AVRO over the rugo split converted to deflate Avro shards (scratch/hits_avro); "
         "`orc` runs READ_ORC over the rugo split converted to zstd ORC shards written by pyarrow (scratch/hits_orc); "
+        "`vortex` runs over the rugo split converted to Vortex by the reference writer (scratch/hits_vortex); "
         "`iceberg` against a local Iceberg table Opteryx wrote from scratch/hits (scratch/hits_iceberg); "
         "`aistor-*` against the remote Iceberg tables on AIStor "
         "(default: the rugo 262k-row-group split, scratch/hits_rugo_262k)",

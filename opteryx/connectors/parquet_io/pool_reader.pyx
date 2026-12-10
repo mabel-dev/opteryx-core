@@ -1121,7 +1121,7 @@ cdef class CppIOPipeline:
                 'success': False,
                 'error': result.error.decode('utf-8'),
                 'path': result.path.decode('utf-8'),
-                'rg_idx': result.rg_idx,
+                'rg_idx': result.unit_idx,
             }
 
         # Pool columns → ref_ids (deserialized later); direct columns (WP-6b) →
@@ -1133,7 +1133,7 @@ cdef class CppIOPipeline:
         return {
             'success': True,
             'path': result.path.decode('utf-8'),
-            'rg_idx': result.rg_idx,
+            'rg_idx': result.unit_idx,
             'ref_ids': ref_ids,
             'direct': direct,
             'bytes_fetched': result.bytes_fetched,
@@ -1157,7 +1157,7 @@ cdef class CppIOPipeline:
                 'success': False,
                 'error': result.error.decode('utf-8'),
                 'path': result.path.decode('utf-8'),
-                'rg_idx': result.rg_idx,
+                'rg_idx': result.unit_idx,
             }
 
         # Pool columns → ref_ids (deserialized later); direct columns (WP-6b) →
@@ -1169,7 +1169,7 @@ cdef class CppIOPipeline:
         return {
             'success': True,
             'path': result.path.decode('utf-8'),
-            'rg_idx': result.rg_idx,
+            'rg_idx': result.unit_idx,
             'ref_ids': ref_ids,
             'direct': direct,
             'bytes_fetched': result.bytes_fetched,
@@ -2461,7 +2461,7 @@ cdef class IpcRowGroupSource:
         # consumer records telemetry and moves on (vectors=None sentinel).
         if result.empty_filtered:
             return (None, result.bytes_fetched, result.read_ns,
-                    result.decode_ns, path_str, result.rg_idx, result.empty_rows)
+                    result.decode_ns, path_str, result.unit_idx, result.empty_rows)
 
         ncols = result.columns.size()
         vectors = [None] * ncols
@@ -2498,7 +2498,7 @@ cdef class IpcRowGroupSource:
                 if len(vectors[i]) == 0:
                     raise RuntimeError(
                         f"C++ decoder produced zero-length column in non-empty row "
-                        f"group for path={path_str!r} rg={result.rg_idx}"
+                        f"group for path={path_str!r} rg={result.unit_idx}"
                     )
 
         # ── Schema-evolution realignment ────────────────────────────────────
@@ -2515,7 +2515,7 @@ cdef class IpcRowGroupSource:
                 present[result.column_names[i]] = vectors[i]
             fill_rows = max_len
             if fill_rows == 0:
-                fill_rows = self._rg_num_rows(path_str, result.rg_idx)
+                fill_rows = self._rg_num_rows(path_str, result.unit_idx)
             aligned = [None] * nreq
             for k in range(nreq):
                 req_name = self.column_names_bytes[k]
@@ -2541,7 +2541,7 @@ cdef class IpcRowGroupSource:
             survivor_mask = <bytes>(<char*>result.survivor_mask.data())[:result.survivor_mask.size()]
 
         return (vectors, result.bytes_fetched, result.read_ns,
-                result.decode_ns, path_str, result.rg_idx, survivor_mask)
+                result.decode_ns, path_str, result.unit_idx, survivor_mask)
 
     cdef int64_t _rg_num_rows(self, str path_str, int rg_idx):
         """Row-group logical row count, for NULL-filling a row group whose every

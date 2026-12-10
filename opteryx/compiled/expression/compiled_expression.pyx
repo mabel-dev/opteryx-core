@@ -2870,8 +2870,10 @@ cdef Py_ssize_t _linearize(
             _dd_e_ct = (_dd_e_sc.column_type if _dd_e_sc is not None else None)
             _dd_s_phys = (_dd_s_ct.physical.name if _dd_s_ct is not None else "")
             _dd_e_phys = (_dd_e_ct.physical.name if _dd_e_ct is not None else "")
-            if _dd_kind >= 0 and _dd_s_phys in ("DATE32", "TIMESTAMP64") \
-                    and _dd_e_phys in ("DATE32", "TIMESTAMP64"):
+            # Two calendar operands, or two TIMEs (us since midnight); never one of each.
+            if _dd_kind >= 0 and ((_dd_s_phys in ("DATE32", "TIMESTAMP64")
+                                   and _dd_e_phys in ("DATE32", "TIMESTAMP64"))
+                                  or (_dd_s_phys == "TIME64" and _dd_e_phys == "TIME64")):
                 _dd_lu = _binop_ts_unit(_dd_s_ct)
                 _dd_ru = _binop_ts_unit(_dd_e_ct)
                 from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _dd_alloc
@@ -3030,8 +3032,8 @@ cdef Py_ssize_t _linearize(
                 _tb_unit = -1
                 if _tb_phys == "TIMESTAMP64" and _tb_ct.logical is not None:
                     _tb_unit = int(_tb_ct.logical.unit.value)
-                elif _tb_phys == "DATE32":
-                    _tb_unit = 2
+                elif _tb_phys in ("DATE32", "TIME64"):
+                    _tb_unit = 2   # a TIME is us since midnight
                 if _tb_unit >= 0:
                     from draken.ops.kernels._kernel_registry import alloc_time_bucket_ctx as _tb_alloc
                     _tb_fn, _tb_ctx = _resolve_kernel_and_context(
@@ -3517,14 +3519,9 @@ cdef Py_ssize_t _linearize(
                 from draken.ops.kernels._kernel_registry import alloc_binary_op_ctx as _cn_alloc
                 _cn_arg = (0, 0, 0, 0, 0, _cn_src_unit, _cn_dst_unit)
             elif _cn[0] == "draken_cast_timestamp_to_time64":
-                # TIMESTAMP64 -> TIME64: the time of day in UTC. Source unit as for
-                # the DATE32 branch below. Whether an offset-carrying TIMESTAMP gives
-                # its local wall-clock time or UTC is undecided (docs/TIME_TYPE_PLAN.md
-                # decision E), so one is refused rather than guessed.
-                if (source_sql is not None and source_sql.logical is not None
-                        and source_sql.logical.offset_minutes):
-                    raise NotSupportedError(
-                        "CAST of a TIMESTAMP with a UTC offset to TIME is not supported")
+                # TIMESTAMP64 -> TIME64: the time of day in UTC, also for a TIMESTAMP
+                # carrying an offset, as EXTRACT(HOUR) reads it (decision E, RULED
+                # 2026-12-10). Source unit as for the DATE32 branch below.
                 _cn_sfx_map = {"s": 0, "ms": 1, "us": 2, "ns": 3}
                 _cn_src_unit = _cn_sfx_map.get(cast_unit, 2)
                 if source_sql is not None and source_sql.logical is not None:

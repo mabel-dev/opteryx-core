@@ -285,6 +285,7 @@ _OPERATOR_LABELS = {
     "JsonlReadNode": "JSONL SCAN",
     "AvroReadNode": "AVRO SCAN",
     "OrcReadNode": "ORC SCAN",
+    "VortexReadNode": "VORTEX SCAN",
     "SkeneReadNode": "SKENE SCAN",
     "PostgresReadNode": "POSTGRES SCAN",
     "FunctionDatasetNode": "FUNCTION SCAN",

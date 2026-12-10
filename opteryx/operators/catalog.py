@@ -164,6 +164,7 @@ def _build_registry() -> OperatorRegistry:
     from opteryx.operators.compaction_commit import CompactionCommitNode
     from opteryx.operators.avro_read import AvroReadNode
     from opteryx.operators.orc_read import OrcReadNode
+    from opteryx.operators.vortex_read import VortexReadNode
     from opteryx.operators.csv_read import CsvReadNode
     from opteryx.operators.explain import ExplainNode
     from opteryx.operators.function_dataset import FunctionDatasetNode
@@ -242,6 +243,12 @@ def _build_registry() -> OperatorRegistry:
     r.register(
         OrcReadNode,
         name="ORC Reader",
+        category=OperatorCategory.SCAN,
+        is_scan=True,
+    )
+    r.register(
+        VortexReadNode,
+        name="Vortex Reader",
         category=OperatorCategory.SCAN,
         is_scan=True,
     )

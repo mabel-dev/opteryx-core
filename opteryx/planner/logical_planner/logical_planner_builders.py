@@ -1436,8 +1436,6 @@ def _cast_literal_value(literal_node, target_type: str, kind: str, alias, params
         if _node_cat == LogicalCategory.TIMESTAMP:
             # The time of day in UTC, as draken_cast_timestamp_to_time64 computes it.
             _logical = literal_node.type.logical
-            if _logical.offset_minutes:
-                raise NotSupportedError("CAST of a TIMESTAMP with a UTC offset to TIME is not supported")
             _tps = {
                 TimestampUnit.SECONDS: 1,
                 TimestampUnit.MILLISECONDS: 1_000,

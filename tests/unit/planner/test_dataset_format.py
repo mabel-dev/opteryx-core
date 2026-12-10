@@ -59,3 +59,11 @@ if __name__ == "__main__":
     test_empty_listing_has_no_format()
     test_mixed_dataset_raises_never_drops()
     print("✅ okay")
+
+
+def test_a_vortex_file_is_a_vortex_dataset_file():
+    from opteryx.models.dataset_format import SCAN_READERS
+    from opteryx.models.dataset_format import VORTEX
+
+    assert format_for_path("data/part-0.vortex") == VORTEX
+    assert SCAN_READERS[VORTEX] == "Vortex Reader"

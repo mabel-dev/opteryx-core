@@ -364,6 +364,33 @@ cdef extern from "engine/native_avro_scan_source.hpp" namespace "opteryx::engine
         int64_t two_pass_batches
         int64_t single_pass_batches
 
+cdef extern from "vortex/scan.hpp" namespace "rugo::vortex" nogil:
+    cdef cppclass VortexPruneTerm "rugo::vortex::PruneTerm":
+        pass
+    VortexPruneTerm vortex_prune_term "rugo::vortex::prune_term"(uint32_t column, uint8_t op, cppvector[int64_t] values)
+    cdef cppclass VortexScan:
+        size_t unit_count()
+        uint64_t total_rows()
+        uint64_t rows_pruned()
+        size_t column_count()
+
+cdef extern from "<memory>" namespace "std" nogil:
+    shared_ptr[VortexScan] make_vortex_scan "std::make_shared<rugo::vortex::VortexScan>"(
+        cppvector[string] paths, cppvector[string] columns, uint64_t unit_rows,
+        const cppvector[VortexPruneTerm]& terms) except +
+
+cdef extern from "engine/native_vortex_scan_source.hpp" namespace "opteryx::engine" nogil:
+    cdef cppclass VortexScanSpec:
+        shared_ptr[VortexScan] scan
+        cppvector[uint32_t] emit_index
+        cppvector[string] out_identities
+        bint zero_columns
+        cppvector[int] string_types
+        cppvector[int] logical_coerce
+        int64_t rows_read
+        int64_t units_read
+        int64_t rows_emitted
+
 cdef extern from "engine/native_orc_scan_source.hpp" namespace "opteryx::engine" nogil:
     cdef cppclass OrcScanSpec:
         cppvector[string] files
@@ -657,6 +684,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_native_jsonl_scan_source(size_t p, const JsonlScanSpec* spec)
         void set_native_avro_scan_source(size_t p, const AvroScanSpec* spec)
         void set_native_orc_scan_source(size_t p, const OrcScanSpec* spec)
+        void set_native_vortex_scan_source(size_t p, const VortexScanSpec* spec) except +
         void set_skene_latmat_scan_source(size_t p,
                                           const cppvector[string]* files,
                                           const cppvector[string]* p1_column_names,
@@ -2209,6 +2237,96 @@ cdef class OrcScanPlan:
         return self.spec.row_groups_pruned
 
 
+cdef class VortexScanPlan:
+    """Owns the C++ VortexScanSpec NativeVortexScanSource borrows for one Vortex scan
+    (docs/VORTEX_FORMAT_PROPOSAL.md §9.8).
+
+    A plain holder, not a planner: the compiler resolved the files, the columns to decode
+    (each once, by name), the identities to emit with the decoded column each one reads, and
+    the column builder's per-column string type and logical coercion. Building the plan maps
+    every file and parses its tail, so a file that cannot be read fails the compile, naming it.
+    """
+
+    cdef VortexScanSpec spec
+    cdef public object scan_identity
+
+    def __init__(self, list files, list decode_names, list out_identities, list emit_index,
+                 list string_types, list logical_coerce, bint zero_columns, uint64_t unit_rows,
+                 list prune_terms):
+        """`prune_terms`: (decode_names index, op code, [stored int64 values]) — the WHERE's
+        conjuncts tested against each column's zone bounds; the op code a rugo::vortex::PruneOp."""
+        if len(out_identities) != len(emit_index):
+            raise ValueError("VortexScanPlan: out_identities and emit_index must be parallel")
+        if len(set(decode_names)) != len(decode_names):
+            raise ValueError("VortexScanPlan: decode_names must be unique")
+        for index in emit_index:
+            if not 0 <= index < len(decode_names):
+                raise ValueError("VortexScanPlan: emit_index out of range")
+        if zero_columns and (decode_names or out_identities):
+            raise ValueError("VortexScanPlan: a zero-column scan decodes no columns")
+        if not zero_columns and not out_identities:
+            raise ValueError("VortexScanPlan: a projected scan needs at least one column")
+        if len(string_types) != len(decode_names) or len(logical_coerce) != len(decode_names):
+            raise ValueError("VortexScanPlan: the column plan must be parallel to decode_names")
+        if not files:
+            raise ValueError("VortexScanPlan: no files to read")
+        cdef cppvector[string] paths
+        cdef cppvector[string] columns
+        for path in files:
+            paths.push_back((<str>path).encode("utf-8"))
+        for name in decode_names:
+            columns.push_back((<str>name).encode("utf-8"))
+        cdef cppvector[VortexPruneTerm] terms
+        cdef cppvector[int64_t] values
+        for column_obj, op_obj, values_obj in prune_terms:
+            values.clear()
+            for value in values_obj:
+                values.push_back(<int64_t>value)
+            terms.push_back(vortex_prune_term(<uint32_t>column_obj, <uint8_t>op_obj, values))
+        try:
+            self.spec.scan = make_vortex_scan(paths, columns, unit_rows, terms)
+        except RuntimeError as err:
+            from opteryx.exceptions import DataError
+
+            raise DataError(f"Unable to read Vortex data: {err}") from err
+        for identity in out_identities:
+            self.spec.out_identities.push_back(<bytes>identity if type(identity) is bytes else (<str>identity).encode("utf-8"))
+        for index in emit_index:
+            self.spec.emit_index.push_back(<uint32_t>index)
+        for value in string_types:
+            self.spec.string_types.push_back(<int>value)
+        for value in logical_coerce:
+            self.spec.logical_coerce.push_back(<int>value)
+        self.spec.zero_columns = zero_columns
+        self.spec.rows_read = -1
+        self.spec.units_read = -1
+        self.spec.rows_emitted = -1
+
+    @property
+    def unit_count(self):
+        return self.spec.scan.get().unit_count()
+
+    @property
+    def total_rows(self):
+        return self.spec.scan.get().total_rows()
+
+    @property
+    def rows_pruned(self):
+        return self.spec.scan.get().rows_pruned()
+
+    @property
+    def rows_read(self):
+        return self.spec.rows_read
+
+    @property
+    def units_read(self):
+        return self.spec.units_read
+
+    @property
+    def rows_emitted(self):
+        return self.spec.rows_emitted
+
+
 cdef class AvroScanPlan:
     """Owns the C++ AvroScanSpec NativeAvroScanSource borrows for one READ_AVRO scan.
 
@@ -2319,6 +2437,7 @@ cdef class NativePlan:
     cdef public list jsonl_scan_plans  # JsonlScanPlan objects the JSONL Source borrows
     cdef public list avro_scan_plans  # AvroScanPlan objects the Avro Source borrows
     cdef public list orc_scan_plans  # OrcScanPlan objects the ORC Source borrows
+    cdef public list vortex_scan_plans  # VortexScanPlan objects the Vortex Source borrows
     # Top-N runtime boundaries armed on this plan: (scan identity, boundary slot).
     # Read after the run to report each scan's `row_groups_pruned_topn`; empty for
     # every plan that armed none.
@@ -2333,6 +2452,7 @@ cdef class NativePlan:
         self.jsonl_scan_plans = []
         self.avro_scan_plans = []
         self.orc_scan_plans = []
+        self.vortex_scan_plans = []
         self.topn_boundary_scans = []
         # Spill root for this plan's MorselBuffers (docs/MORSEL_SPILL_DESIGN.md).
         # KVSTORE_LOCATION is the per-query spill store the config has always
@@ -2580,6 +2700,13 @@ cdef class NativePlan:
         lifetime."""
         self.orc_scan_plans.append(plan)
         self._e.set_native_orc_scan_source(p, &plan.spec)
+
+    def set_native_vortex_scan_source(self, size_t p, VortexScanPlan plan):
+        """Source = the native Vortex scan (NativeVortexScanSource): execution's workers
+        claim row-range units and decode them inline through the shared scan contract. The
+        Source borrows ``plan``'s spec; this plan holds it alive for the driver's lifetime."""
+        self.vortex_scan_plans.append(plan)
+        self._e.set_native_vortex_scan_source(p, &plan.spec)
 
     def set_native_skene_scan_source(self, size_t p, SkeneScanPlan splan,
                                      CompiledBytecode filter_bc=None,
@@ -4308,6 +4435,7 @@ include "data_file_stream/data_file_stream.pyx"
 include "compaction_commit/compaction_commit.pyx"
 include "avro_read/avro_read.pyx"
 include "orc_read/orc_read.pyx"
+include "vortex_read/vortex_read.pyx"
 include "csv_read/csv_read.pyx"
 include "explain/explain.pyx"
 include "function_dataset/function_dataset.pyx"

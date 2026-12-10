@@ -394,7 +394,7 @@ struct LatmatScanSource : Source {
 
             LatmatRowGroup rg;
             rg.path = result.path;
-            rg.rg_idx = result.rg_idx;
+            rg.rg_idx = result.unit_idx;
             rg.num_rows = nrows;
             MorselPtr p1m = build_morsel(p1_build, result, *p1_column_names, err);
             if (err.code != 0) return;
@@ -631,7 +631,7 @@ struct LatmatScanSource : Source {
             // Find this result's pass-1 partner. Results come back in completion
             // order, so (path, rg_idx) is the key — the same pairing the trampoline's
             // `_combine_pass1_pass2_row_group` does with its p1 cache.
-            auto wit = g.work_index.find(work_key(result.path, result.rg_idx));
+            auto wit = g.work_index.find(work_key(result.path, result.unit_idx));
             if (wit == g.work_index.end()) {
                 err.code = 1;
                 err.msg = "LatmatScanSource: pass-2 result has no matching pass-1 row group";

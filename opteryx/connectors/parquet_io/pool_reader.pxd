@@ -77,7 +77,7 @@ cdef extern from "io_pipeline.hpp" namespace "rugo":
 
     cdef cppclass MorselRef:
         string path
-        int rg_idx
+        int unit_idx
         vector[string] column_names
         vector[ColumnOut] columns
         int64_t bytes_fetched

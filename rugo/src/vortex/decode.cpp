@@ -1,0 +1,1436 @@
+// rugo/src/vortex/decode.cpp — see decode.hpp.
+//
+// Formats read from vortex-data/vortex tag 0.97.0: vortex-array/src/arrays/{primitive,constant,
+// bool,extension,masked,dict,varbin,varbinview}/vtable/plugin.rs,
+// encodings/fastlanes/src/{bitpacking,for_}/plugin/v1.rs, encodings/{sequence,zigzag}/src/array/
+// plugin.rs, encodings/alp/src/{alp,alp_rd}/array/plugin.rs, encodings/fsst/src/array/plugin.rs,
+// encodings/onpair/src/{array/plugin.rs,canonical.rs}, encodings/sparse/src/plugin.rs,
+// vortex-layout/src/layouts/dict/plugin.rs, vortex-array/src/patches.rs; and from the crates
+// they call: FastLanes 0.8.3 (spiraldb/fastlanes), alp 0.0.6 (spiraldb/alp src/alp/mod.rs,
+// src/alp_rd/mod.rs), fsst-rs (spiraldb/fsst src/lib.rs, ESCAPE_CODE), onpair 0.4.1
+// (spiraldb/onpair src/core/dictionary/compact.rs, src/decoding/mod.rs).
+//
+// Every array node is decoded for a row range [b, e) of its own rows, straight into the
+// caller's output at a row position: a parent (FoR, zigzag, ALP) decodes its child in place and
+// then transforms those rows. The parent supplies each child's dtype and length, as the
+// format does: an array node stores neither. Strings go to Draken string slots and an arena.
+
+#include "decode.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "core/alloc.h"
+#include "core/append_buffer.h"
+#include "core/string_slot.h"
+#include "fastlanes.hpp"
+#include "flatbuf.hpp"
+#include "proto.hpp"
+
+namespace rugo::vortex {
+
+namespace {
+
+enum class Enc : uint8_t {
+    Unknown, Primitive, Constant, Bool, Ext, Masked, Sequence, ZigZag, For, BitPacked,
+    Alp, AlpRd, Dict, Sparse, RunEnd, DateTimeParts, VarBinView, VarBin, Fsst, OnPair,
+};
+
+Enc enc_of(const std::string& id) {
+    if (id == "vortex.primitive") return Enc::Primitive;
+    if (id == "vortex.constant") return Enc::Constant;
+    if (id == "vortex.bool") return Enc::Bool;
+    if (id == "vortex.ext") return Enc::Ext;
+    if (id == "vortex.masked") return Enc::Masked;
+    if (id == "vortex.sequence") return Enc::Sequence;
+    if (id == "vortex.zigzag") return Enc::ZigZag;
+    if (id == "fastlanes.for") return Enc::For;
+    if (id == "fastlanes.bitpacked") return Enc::BitPacked;
+    if (id == "vortex.alp") return Enc::Alp;
+    if (id == "vortex.alprd") return Enc::AlpRd;
+    if (id == "vortex.dict") return Enc::Dict;
+    if (id == "vortex.sparse") return Enc::Sparse;
+    if (id == "vortex.runend") return Enc::RunEnd;
+    if (id == "vortex.datetimeparts") return Enc::DateTimeParts;
+    if (id == "vortex.varbinview") return Enc::VarBinView;
+    if (id == "vortex.varbin") return Enc::VarBin;
+    if (id == "vortex.fsst") return Enc::Fsst;
+    if (id == "vortex.onpair") return Enc::OnPair;
+    return Enc::Unknown;
+}
+
+size_t ptype_width(PType p) {
+    switch (p) {
+        case PType::U8: case PType::I8: return 1;
+        case PType::U16: case PType::I16: case PType::F16: return 2;
+        case PType::U32: case PType::I32: case PType::F32: return 4;
+        case PType::U64: case PType::I64: case PType::F64: return 8;
+    }
+    fail("unknown ptype");
+}
+bool ptype_is_int(PType p) { return p <= PType::I64; }
+bool ptype_is_signed(PType p) { return p >= PType::I8 && p <= PType::I64; }
+
+const char* ptype_name(PType p) {
+    static const char* names[] = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64"};
+    return names[static_cast<uint8_t>(p)];
+}
+
+PType proto_ptype(uint64_t v, const char* what) {
+    if (v > static_cast<uint64_t>(PType::F64)) fail(std::string("unknown ptype ") + std::to_string(v) + " in " + what);
+    return static_cast<PType>(v);
+}
+
+DType primitive(PType p, bool nullable) {
+    DType d;
+    d.kind = DTypeKind::Primitive;
+    d.ptype = p;
+    d.nullable = nullable;
+    return d;
+}
+
+bool is_string(const DType& d) { return d.kind == DTypeKind::Utf8 || d.kind == DTypeKind::Binary; }
+
+// ── bits ────────────────────────────────────────────────────────────────────
+
+inline bool get_bit(const uint8_t* b, uint64_t i) { return (b[i >> 3] >> (i & 7)) & 1; }
+inline void put_bit(uint8_t* b, uint64_t i, bool v) {
+    const uint8_t m = static_cast<uint8_t>(1u << (i & 7));
+    b[i >> 3] = v ? static_cast<uint8_t>(b[i >> 3] | m) : static_cast<uint8_t>(b[i >> 3] & ~m);
+}
+
+void copy_bits(const uint8_t* src, uint64_t s, uint8_t* dst, uint64_t d, uint64_t n) {
+    if ((s & 7) == (d & 7)) {
+        for (; n && (d & 7); --n) put_bit(dst, d++, get_bit(src, s++));
+        std::memcpy(dst + (d >> 3), src + (s >> 3), n >> 3);
+        d += n & ~uint64_t(7);
+        s += n & ~uint64_t(7);
+        n &= 7;
+    }
+    // shortcut: runs whose bit phases differ copy one bit at a time; the reference writer's
+    // chunks and our ranges start on 8-row multiples, so this is the head and tail of a
+    // bool array's offset. Vectorise if a profile shows it.
+    for (; n; --n) put_bit(dst, d++, get_bit(src, s++));
+}
+
+void fill_bits(uint8_t* dst, uint64_t d, uint64_t n, bool v) {
+    for (; n && (d & 7); --n) put_bit(dst, d++, v);
+    std::memset(dst + (d >> 3), v ? 0xFF : 0x00, n >> 3);
+    d += n & ~uint64_t(7);
+    for (n &= 7; n; --n) put_bit(dst, d++, v);
+}
+
+// ── outputs ─────────────────────────────────────────────────────────────────
+
+// Rows of a string column: one Draken slot per row, long payloads appended to the arena.
+struct StrSink {
+    DrakenStringSlot* slots;
+    draken::AppendBuffer<uint8_t>* arena;
+
+    void put(uint64_t row, const uint8_t* p, uint64_t len) {
+        if (len == 0) {
+            slots[row] = DrakenStringSlot{};
+            return;
+        }
+        if (len > UINT32_MAX) fail("a string longer than 4 GiB");
+        if (len <= STR_INLINE_MAX) {
+            str_init_inline(&slots[row], p, static_cast<uint32_t>(len));
+            return;
+        }
+        const size_t off = arena->size();
+        if (off + len > UINT32_MAX) fail("a batch's string bytes exceed 4 GiB");
+        arena->append(p, static_cast<size_t>(len));
+        draken_build_string_slot(&slots[row], p, static_cast<uint32_t>(len), static_cast<uint32_t>(off));
+    }
+
+    // Slots for rows already written back to back in the arena from byte `start`: row i has
+    // lengths[i] bytes. A short row's bytes stay in the arena unused; its slot holds them inline.
+    void slots_for_run(uint64_t pos, size_t start, const std::vector<uint64_t>& lengths) {
+        const uint8_t* base = arena->data();
+        size_t off = start;
+        for (uint64_t i = 0; i < lengths.size(); ++i) {
+            const uint64_t n = lengths[i];
+            if (n == 0) slots[pos + i] = DrakenStringSlot{};
+            else if (n <= STR_INLINE_MAX) str_init_inline(&slots[pos + i], base + off, static_cast<uint32_t>(n));
+            else draken_build_string_slot(&slots[pos + i], base + off, static_cast<uint32_t>(n), static_cast<uint32_t>(off));
+            off += n;
+        }
+    }
+};
+
+// Where decoded rows go. A fixed-width column writes `values` (bits when the dtype is Bool); a
+// string column writes `str`. `valid` holds validity bits (1 = valid), preset to all-ones, or
+// is NULL to discard validity.
+struct Out {
+    uint8_t* values;
+    uint8_t* valid;
+    StrSink* str;
+};
+
+// A whole array decoded into memory this reader owns: dictionary values, patch values, and
+// the integer children (codes, offsets) other encodings index by.
+class Temp {
+public:
+    Temp(const DType& dtype, uint64_t n, bool track_valid) : n_(n) {
+        if (is_string(dtype)) {
+            slots_.assign(n, DrakenStringSlot{});
+            sink_ = StrSink{slots_.data(), &arena_};
+        } else {
+            const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+            values_.assign(phys.kind == DTypeKind::Bool ? (n + 7) / 8 : n * ptype_width(phys.ptype), 0);
+        }
+        if (track_valid) valid_.assign((n + 7) / 8, 0xFF);
+    }
+    Temp(const Temp&) = delete;
+    Temp& operator=(const Temp&) = delete;
+
+    Out out() { return Out{values_.data(), valid_.empty() ? nullptr : valid_.data(), slots_.empty() ? nullptr : &sink_}; }
+    const uint8_t* values() const { return values_.data(); }
+    const uint8_t* valid_bits() const { return valid_.empty() ? nullptr : valid_.data(); }
+    bool valid(uint64_t i) const { return valid_.empty() || get_bit(valid_.data(), i); }
+    std::string_view string(uint64_t i) const {
+        const DrakenStringSlot& s = slots_[i];
+        return std::string_view(reinterpret_cast<const char*>(str_data(&s, arena_.data())), str_length(&s));
+    }
+    uint64_t size() const { return n_; }
+
+private:
+    uint64_t n_;
+    std::vector<uint8_t> values_;
+    std::vector<uint8_t> valid_;
+    std::vector<DrakenStringSlot> slots_;
+    draken::AppendBuffer<uint8_t> arena_;
+    StrSink sink_{nullptr, nullptr};
+};
+
+// The first n integers of a decoded integer array, widened; refused when one is negative.
+template <typename T>
+void widen_into(const uint8_t* src, uint64_t n, uint64_t* dst, const char* what) {
+    const T* s = reinterpret_cast<const T*>(src);
+    if constexpr (std::is_signed_v<T>) {
+        T low = 0;
+        for (uint64_t i = 0; i < n; ++i) { dst[i] = static_cast<uint64_t>(s[i]); low = std::min(low, s[i]); }
+        if (low < 0) fail(std::string(what) + " hold a negative value");
+    } else {
+        for (uint64_t i = 0; i < n; ++i) dst[i] = s[i];
+    }
+}
+
+std::vector<uint64_t> widen(const Temp& t, PType p, uint64_t n, const char* what) {
+    std::vector<uint64_t> v(n);
+    switch (p) {
+        case PType::U8: widen_into<uint8_t>(t.values(), n, v.data(), what); break;
+        case PType::U16: widen_into<uint16_t>(t.values(), n, v.data(), what); break;
+        case PType::U32: widen_into<uint32_t>(t.values(), n, v.data(), what); break;
+        case PType::U64: widen_into<uint64_t>(t.values(), n, v.data(), what); break;
+        case PType::I8: widen_into<int8_t>(t.values(), n, v.data(), what); break;
+        case PType::I16: widen_into<int16_t>(t.values(), n, v.data(), what); break;
+        case PType::I32: widen_into<int32_t>(t.values(), n, v.data(), what); break;
+        case PType::I64: widen_into<int64_t>(t.values(), n, v.data(), what); break;
+        default: fail(std::string(what) + " are not integers");
+    }
+    return v;
+}
+
+// Integer i of a decoded integer array, widened; refused when negative.
+uint64_t uint_at(const Temp& t, PType p, uint64_t i, const char* what) {
+    const uint8_t* v = t.values();
+    switch (p) {
+        case PType::U8: return v[i];
+        case PType::U16: { uint16_t x; std::memcpy(&x, v + 2 * i, 2); return x; }
+        case PType::U32: { uint32_t x; std::memcpy(&x, v + 4 * i, 4); return x; }
+        case PType::U64: { uint64_t x; std::memcpy(&x, v + 8 * i, 8); return x; }
+        case PType::I8: { int8_t x; std::memcpy(&x, v + i, 1); if (x < 0) break; return static_cast<uint64_t>(x); }
+        case PType::I16: { int16_t x; std::memcpy(&x, v + 2 * i, 2); if (x < 0) break; return static_cast<uint64_t>(x); }
+        case PType::I32: { int32_t x; std::memcpy(&x, v + 4 * i, 4); if (x < 0) break; return static_cast<uint64_t>(x); }
+        case PType::I64: { int64_t x; std::memcpy(&x, v + 8 * i, 8); if (x < 0) break; return static_cast<uint64_t>(x); }
+        default: fail(std::string(what) + " are not integers");
+    }
+    fail(std::string(what) + " hold a negative value");
+}
+
+// ── nodes ───────────────────────────────────────────────────────────────────
+
+struct Ctx {
+    const FileTail& tail;
+    const std::vector<Enc>& encs;
+    const uint8_t* segment;
+    const FlatArray& flat;
+};
+
+const DType& bool_dtype() {
+    static const DType d = [] { DType t; t.kind = DTypeKind::Bool; return t; }();
+    return d;
+}
+
+std::string_view node_buffer(const Ctx& c, const ArrayNode& node, size_t i) {
+    if (i >= node.buffers.size()) fail("an array has too few buffers");
+    const BufferSpec& b = c.flat.buffers[node.buffers[i]];
+    if (b.compression != 0) fail("LZ4-compressed array buffers are not implemented yet");
+    return std::string_view(reinterpret_cast<const char*>(c.segment + b.offset), b.length);
+}
+
+const std::string& enc_name(const Ctx& c, const ArrayNode& node) { return c.tail.array_specs[node.encoding]; }
+
+void expect_counts(const Ctx& c, const ArrayNode& node, size_t buffers, size_t min_children, size_t max_children) {
+    if (node.buffers.size() != buffers)
+        fail(enc_name(c, node) + " expects " + std::to_string(buffers) + " buffers, has " + std::to_string(node.buffers.size()));
+    if (node.children.size() < min_children || node.children.size() > max_children)
+        fail(enc_name(c, node) + " has " + std::to_string(node.children.size()) + " children");
+}
+
+PType int_ptype(const Ctx& c, const ArrayNode& node, const DType& dtype) {
+    if (dtype.kind != DTypeKind::Primitive || !ptype_is_int(dtype.ptype))
+        fail(enc_name(c, node) + " over a non-integer dtype");
+    return dtype.ptype;
+}
+
+// A non-null integer scalar as the low bytes of a `p`, refused when it does not fit.
+uint64_t int_bits(const Scalar& s, PType p, const char* what) {
+    const unsigned bits = static_cast<unsigned>(ptype_width(p) * 8);
+    if (s.kind == Scalar::Kind::Int64) {
+        const int64_t v = static_cast<int64_t>(s.bits);
+        const bool fits = ptype_is_signed(p) ? (bits == 64 || (v >= -(int64_t(1) << (bits - 1)) && v < (int64_t(1) << (bits - 1))))
+                                              : (v >= 0 && (bits == 64 || static_cast<uint64_t>(v) < (uint64_t(1) << bits)));
+        if (!fits) fail(std::string(what) + " " + std::to_string(v) + " does not fit " + ptype_name(p));
+        return s.bits;
+    }
+    if (s.kind == Scalar::Kind::Uint64) {
+        const uint64_t limit = ptype_is_signed(p) ? (uint64_t(1) << (bits - 1)) : (bits == 64 ? 0 : uint64_t(1) << bits);
+        if (limit != 0 && s.bits >= limit) fail(std::string(what) + " " + std::to_string(s.bits) + " does not fit " + ptype_name(p));
+        return s.bits;
+    }
+    fail(std::string(what) + " is not an integer");
+}
+
+template <typename F>
+void each_width(size_t width, F&& f) {
+    switch (width) {
+        case 1: f(uint8_t{}); return;
+        case 2: f(uint16_t{}); return;
+        case 4: f(uint32_t{}); return;
+        case 8: f(uint64_t{}); return;
+        default: fail("unsupported value width " + std::to_string(width));
+    }
+}
+
+void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos);
+
+// A child decoded whole into a Temp.
+std::unique_ptr<Temp> decode_whole(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, bool track_valid) {
+    auto t = std::make_unique<Temp>(dtype, len, track_valid);
+    decode(c, node, dtype, len, 0, len, t->out(), 0);
+    return t;
+}
+
+// Rows [b, e) of an integer child, widened.
+std::vector<uint64_t> decode_uints(const Ctx& c, const ArrayNode& node, PType p, uint64_t len, uint64_t b, uint64_t e, const char* what) {
+    if (!ptype_is_int(p)) fail(std::string(what) + " are not integers");
+    Temp t(primitive(p, false), e - b, false);
+    decode(c, node, primitive(p, false), len, b, e, t.out(), 0);
+    return widen(t, p, e - b, what);
+}
+
+void decode_validity(const Ctx& c, const ArrayNode* child, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (child == nullptr) return;   // every row valid: the bits are preset
+    if (!dtype.nullable) fail("a non-nullable array carries a validity child");
+    if (out.valid == nullptr) return;
+    decode(c, *child, bool_dtype(), len, b, e, Out{out.valid, nullptr, nullptr}, pos);
+}
+
+// ── patches (vortex-array/src/patches.rs) ───────────────────────────────────
+
+struct PatchesMeta {
+    bool present = false;
+    uint64_t len = 0;
+    uint64_t offset = 0;
+    PType indices_ptype = PType::U8;   // proto3 omits a field at its default: ptype 0 is u8
+    bool has_chunk_offsets = false;
+
+    size_t children() const { return present ? (has_chunk_offsets ? 3 : 2) : 0; }
+};
+
+PatchesMeta parse_patches(std::string_view msg) {
+    PatchesMeta m;
+    m.present = true;
+    ProtoReader r(msg);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (wire != 0) { r.skip(wire); continue; }
+        const uint64_t v = r.varint();
+        switch (field) {
+            case 1: m.len = v; break;
+            case 2: m.offset = v; break;
+            case 3: m.indices_ptype = proto_ptype(v, "patch metadata"); break;
+            case 5: m.has_chunk_offsets = true; break;   // chunk_offsets_ptype: the chunk index exists
+            default: break;                              // chunk_offsets_len, offset_within_chunk: an index we do not use
+        }
+    }
+    if (!ptype_is_int(m.indices_ptype) || ptype_is_signed(m.indices_ptype)) fail("patch indices are not unsigned integers");
+    return m;
+}
+
+// The patched rows (positions in the array, strictly increasing) from the indices child.
+// shortcut: every range that touches the array decodes all of its patches; patches are the
+// few exceptions, so this is small. Binary-search the range if a profile shows it.
+std::vector<uint64_t> patch_rows(const Ctx& c, const ArrayNode& indices, const PatchesMeta& m, uint64_t len) {
+    std::vector<uint64_t> rows = decode_uints(c, indices, m.indices_ptype, m.len, 0, m.len, "patch indices");
+    for (uint64_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] < m.offset || rows[i] - m.offset >= len) fail("a patch lies outside its array");
+        rows[i] -= m.offset;
+        if (i > 0 && rows[i] <= rows[i - 1]) fail("patch indices are not strictly increasing");
+    }
+    return rows;
+}
+
+// Overwrite the patched rows that fall in [b, e) with fixed-width patch values.
+void apply_patches(const Ctx& c, const ArrayNode& node, size_t first_child, const PatchesMeta& m, const DType& dtype,
+                   uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (!m.present || m.len == 0) return;
+    const std::vector<uint64_t> rows = patch_rows(c, node.children[first_child], m, len);
+    const auto values = decode_whole(c, node.children[first_child + 1], dtype, m.len, false);
+    const size_t w = ptype_width(dtype.ptype);
+    for (uint64_t i = 0; i < rows.size(); ++i)
+        if (rows[i] >= b && rows[i] < e) std::memcpy(out.values + (pos + rows[i] - b) * w, values->values() + i * w, w);
+}
+
+// ── fixed-width encodings ───────────────────────────────────────────────────
+
+void decode_primitive(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (!node.metadata.empty()) fail("vortex.primitive has metadata");
+    expect_counts(c, node, 1, 0, 1);
+    if (dtype.kind != DTypeKind::Primitive) fail("vortex.primitive over a non-primitive dtype");
+    const size_t w = ptype_width(dtype.ptype);
+    const std::string_view buf = node_buffer(c, node, 0);
+    if (buf.size() != len * w) fail("vortex.primitive has " + std::to_string(buf.size()) + " bytes for " + std::to_string(len) + " values");
+    std::memcpy(out.values + pos * w, buf.data() + b * w, (e - b) * w);
+    decode_validity(c, node.children.empty() ? nullptr : &node.children[0], dtype, len, b, e, out, pos);
+}
+
+// Rows [pos, pos + n) of `out` all hold scalar `s` (a constant, or a sparse array's fill).
+void fill_scalar(const DType& logical, const Scalar& s, uint64_t n, Out out, uint64_t pos, const char* what) {
+    // A scalar holds its value in the storage type when its dtype is an extension.
+    const DType& dtype = logical.kind == DTypeKind::Extension ? logical.children[0] : logical;
+    if (s.kind == Scalar::Kind::Null) {
+        if (!dtype.nullable) fail(std::string("a non-nullable ") + what + " is null");
+        if (out.str) for (uint64_t i = 0; i < n; ++i) out.str->slots[pos + i] = DrakenStringSlot{};
+        else if (dtype.kind == DTypeKind::Bool) fill_bits(out.values, pos, n, false);
+        else std::memset(out.values + pos * ptype_width(dtype.ptype), 0, n * ptype_width(dtype.ptype));
+        if (out.valid) fill_bits(out.valid, pos, n, false);
+        return;
+    }
+    if (out.str) {
+        if (s.kind != Scalar::Kind::Bytes) fail(std::string("a string ") + what + " holds a non-string value");
+        if (n == 0) return;
+        const auto* p = reinterpret_cast<const uint8_t*>(s.bytes.data());
+        out.str->put(pos, p, s.bytes.size());   // a long value goes to the arena once,
+        for (uint64_t i = 1; i < n; ++i) out.str->slots[pos + i] = out.str->slots[pos];   // and every row shares it
+        return;
+    }
+    if (dtype.kind == DTypeKind::Bool) {
+        if (s.kind != Scalar::Kind::Bool) fail(std::string("a bool ") + what + " holds a non-bool value");
+        fill_bits(out.values, pos, n, s.bits != 0);
+        return;
+    }
+    if (dtype.kind != DTypeKind::Primitive) fail(std::string(what) + " over a dtype this reader does not decode");
+    uint64_t v;
+    if (dtype.ptype == PType::F32) {
+        if (s.kind != Scalar::Kind::F32) fail(std::string("an f32 ") + what + " holds a non-f32 value");
+        v = s.bits;
+    } else if (dtype.ptype == PType::F64) {
+        if (s.kind != Scalar::Kind::F64) fail(std::string("an f64 ") + what + " holds a non-f64 value");
+        v = s.bits;
+    } else if (ptype_is_int(dtype.ptype)) {
+        v = int_bits(s, dtype.ptype, what);
+    } else {
+        fail(std::string(what) + " of " + ptype_name(dtype.ptype) + " is not implemented yet");
+    }
+    each_width(ptype_width(dtype.ptype), [&](auto t) {
+        using T = decltype(t);
+        T* o = reinterpret_cast<T*>(out.values) + pos;
+        std::fill(o, o + n, static_cast<T>(v));
+    });
+}
+
+void decode_bool(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 1, 0, 1);
+    if (dtype.kind != DTypeKind::Bool) fail("vortex.bool over a non-bool dtype");
+    uint64_t offset = 0;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) offset = r.varint();
+        else r.skip(wire);
+    }
+    if (offset >= 8) fail("vortex.bool has bit offset " + std::to_string(offset));
+    const std::string_view buf = node_buffer(c, node, 0);
+    if ((offset + len + 7) / 8 > buf.size()) fail("vortex.bool has too few bytes for its length");
+    copy_bits(reinterpret_cast<const uint8_t*>(buf.data()), offset + b, out.values, pos, e - b);
+    decode_validity(c, node.children.empty() ? nullptr : &node.children[0], dtype, len, b, e, out, pos);
+}
+
+void decode_sequence(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 0, 0, 0);
+    const PType p = int_ptype(c, node, dtype);
+    Scalar base, step;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 2) base = parse_scalar(r.bytes());
+        else if (field == 2 && wire == 2) step = parse_scalar(r.bytes());
+        else r.skip(wire);
+    }
+    const uint64_t first = int_bits(base, p, "a vortex.sequence base");
+    if (step.kind != Scalar::Kind::Int64 && step.kind != Scalar::Kind::Uint64) fail("a vortex.sequence multiplier is not an integer");
+    const uint64_t mult = step.bits;
+    each_width(ptype_width(p), [&](auto t) {
+        using T = decltype(t);
+        T* o = reinterpret_cast<T*>(out.values) + pos;
+        for (uint64_t i = b; i < e; ++i) *o++ = static_cast<T>(first + i * mult);   // wraps, as the format does
+    });
+}
+
+void decode_zigzag(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (!node.metadata.empty()) fail("vortex.zigzag has metadata");
+    expect_counts(c, node, 0, 1, 1);
+    const PType p = int_ptype(c, node, dtype);
+    if (!ptype_is_signed(p)) fail("vortex.zigzag over an unsigned dtype");
+    DType encoded = dtype;
+    encoded.ptype = static_cast<PType>(static_cast<uint8_t>(p) - 4);   // I8..I64 -> U8..U64
+    decode(c, node.children[0], encoded, len, b, e, out, pos);
+    each_width(ptype_width(p), [&](auto t) {
+        using T = decltype(t);
+        T* o = reinterpret_cast<T*>(out.values) + pos;
+        for (uint64_t i = 0; i < e - b; ++i) o[i] = static_cast<T>((o[i] >> 1) ^ static_cast<T>(T(0) - (o[i] & 1)));
+    });
+}
+
+void decode_for(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 0, 1, 1);
+    const PType p = int_ptype(c, node, dtype);
+    const Scalar ref = parse_scalar(node.metadata);
+    const uint64_t reference = int_bits(ref, p, "a fastlanes.for reference");
+    decode(c, node.children[0], dtype, len, b, e, out, pos);
+    each_width(ptype_width(p), [&](auto t) {
+        using T = decltype(t);
+        const T add = static_cast<T>(reference);
+        T* o = reinterpret_cast<T*>(out.values) + pos;
+        for (uint64_t i = 0; i < e - b; ++i) o[i] = static_cast<T>(o[i] + add);   // wraps, as the format does
+    });
+}
+
+void decode_bitpacked(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    const PType p = int_ptype(c, node, dtype);
+    uint64_t width = 0, offset = 0;
+    PatchesMeta patches;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) width = r.varint();
+        else if (field == 2 && wire == 0) offset = r.varint();
+        else if (field == 3 && wire == 2) patches = parse_patches(r.bytes());
+        else r.skip(wire);
+    }
+    const size_t w = ptype_width(p);
+    if (width > w * 8) fail("fastlanes.bitpacked bit width " + std::to_string(width) + " is wider than " + ptype_name(p));
+    if (offset >= 1024) fail("fastlanes.bitpacked offset " + std::to_string(offset) + " is not below 1024");
+    const size_t pc = patches.children();
+    expect_counts(c, node, 1, pc, pc + 1);
+    const std::string_view packed = node_buffer(c, node, 0);
+    const uint64_t blocks = (offset + len + 1023) / 1024;
+    if (packed.size() < blocks * 128 * width) fail("fastlanes.bitpacked has too few bytes for its length");
+
+    const auto* src = reinterpret_cast<const uint8_t*>(packed.data());
+    each_width(w, [&](auto t) {
+        using T = decltype(t);
+        fastlanes::unpack_range<T>(src, static_cast<unsigned>(width), offset, b, e, reinterpret_cast<T*>(out.values) + pos);
+    });
+    apply_patches(c, node, 0, patches, dtype, len, b, e, out, pos);
+    decode_validity(c, node.children.size() > pc ? &node.children[pc] : nullptr, dtype, len, b, e, out, pos);
+}
+
+// ALP (alp 0.0.6, src/alp/mod.rs): a float is (float)encoded * F10[f] * IF10[e], multiplied in
+// that order. The literals are the crate's; C++ parses them to the same nearest values.
+constexpr float kF10f[] = {1.0f, 10.0f, 100.0f, 1000.0f, 10000.0f, 100000.0f, 1000000.0f, 10000000.0f,
+                           100000000.0f, 1000000000.0f, 10000000000.0f};
+constexpr float kIF10f[] = {1.0f, 0.1f, 0.01f, 0.001f, 0.0001f, 0.00001f, 0.000001f, 0.0000001f,
+                            0.00000001f, 0.000000001f, 0.0000000001f};
+constexpr double kF10d[] = {1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+                            100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0,
+                            10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+                            100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0,
+                            100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
+                            100000000000000000000000.0};
+constexpr double kIF10d[] = {1.0, 0.1, 0.01, 0.001, 0.0001, 0.00001, 0.000001, 0.0000001, 0.00000001,
+                             0.000000001, 0.0000000001, 0.00000000001, 0.000000000001, 0.0000000000001,
+                             0.00000000000001, 0.000000000000001, 0.0000000000000001, 0.00000000000000001,
+                             0.000000000000000001, 0.0000000000000000001, 0.00000000000000000001,
+                             0.000000000000000000001, 0.0000000000000000000001, 0.00000000000000000000001};
+
+void decode_alp(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::Primitive || (dtype.ptype != PType::F32 && dtype.ptype != PType::F64))
+        fail("vortex.alp over a non-float dtype");
+    const bool f64 = dtype.ptype == PType::F64;
+    uint64_t exp_e = 0, exp_f = 0;
+    PatchesMeta patches;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) exp_e = r.varint();
+        else if (field == 2 && wire == 0) exp_f = r.varint();
+        else if (field == 3 && wire == 2) patches = parse_patches(r.bytes());
+        else r.skip(wire);
+    }
+    const uint64_t table = f64 ? std::size(kF10d) : std::size(kF10f);
+    if (exp_e >= table || exp_f >= table) fail("vortex.alp exponents are out of range");
+    const size_t pc = patches.children();
+    expect_counts(c, node, 0, 1 + pc, 1 + pc);
+    decode(c, node.children[0], primitive(f64 ? PType::I64 : PType::I32, dtype.nullable), len, b, e, out, pos);
+    const uint64_t n = e - b;
+    if (f64) {
+        const double mf = kF10d[exp_f], me = kIF10d[exp_e];
+        auto* o = reinterpret_cast<int64_t*>(out.values) + pos;
+        for (uint64_t i = 0; i < n; ++i) {
+            const double d = static_cast<double>(o[i]) * mf * me;
+            std::memcpy(o + i, &d, 8);
+        }
+    } else {
+        const float mf = kF10f[exp_f], me = kIF10f[exp_e];
+        auto* o = reinterpret_cast<int32_t*>(out.values) + pos;
+        for (uint64_t i = 0; i < n; ++i) {
+            const float d = static_cast<float>(o[i]) * mf * me;
+            std::memcpy(o + i, &d, 4);
+        }
+    }
+    apply_patches(c, node, 1, patches, dtype, len, b, e, out, pos);
+}
+
+// ALP-RD (alp 0.0.6, src/alp_rd/mod.rs): a float's bits are (left << right_bit_width) | right,
+// where `left` comes through a small dictionary unless the row is patched.
+void decode_alprd(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::Primitive || (dtype.ptype != PType::F32 && dtype.ptype != PType::F64))
+        fail("vortex.alprd over a non-float dtype");
+    const bool f64 = dtype.ptype == PType::F64;
+    uint64_t right_bits = 0, dict_len = 0;
+    std::vector<uint64_t> dict;
+    PType left_ptype = PType::U8;   // proto3 default
+    PatchesMeta patches;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) right_bits = r.varint();
+        else if (field == 2 && wire == 0) dict_len = r.varint();
+        else if (field == 3 && wire == 2) {   // repeated uint32, packed: bare varints
+            ProtoReader packed(r.bytes());
+            while (!packed.at_end()) dict.push_back(packed.varint());
+        } else if (field == 3 && wire == 0) dict.push_back(r.varint());   // the unpacked form
+        else if (field == 4 && wire == 0) left_ptype = proto_ptype(r.varint(), "vortex.alprd metadata");
+        else if (field == 5 && wire == 2) patches = parse_patches(r.bytes());
+        else r.skip(wire);
+    }
+    const unsigned width = f64 ? 64 : 32;
+    if (right_bits == 0 || right_bits >= width) fail("vortex.alprd right bit width " + std::to_string(right_bits) + " is out of range");
+    if (dict_len > dict.size()) fail("vortex.alprd dictionary length exceeds its stored entries");
+    if (left_ptype != PType::U8 && left_ptype != PType::U16) fail("vortex.alprd left parts are not u8 or u16");
+    for (uint64_t i = 0; i < dict_len; ++i)
+        if (dict[i] > 0xFFFF) fail("a vortex.alprd dictionary entry does not fit u16");
+    const size_t pc = patches.children();
+    expect_counts(c, node, 0, 2 + pc, 2 + pc);
+    const uint64_t n = e - b;
+
+    // right parts straight into the output; left codes (and the column's validity) aside
+    decode(c, node.children[1], primitive(f64 ? PType::U64 : PType::U32, false), len, b, e, out, pos);
+    Temp left(primitive(left_ptype, dtype.nullable), n, dtype.nullable);
+    decode(c, node.children[0], primitive(left_ptype, dtype.nullable), len, b, e, left.out(), 0);
+    if (out.valid && left.valid_bits()) copy_bits(left.valid_bits(), 0, out.valid, pos, n);
+    const std::vector<uint64_t> left_codes = widen(left, left_ptype, n, "vortex.alprd left parts");
+    std::vector<uint16_t> lefts(n);
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t code = left_codes[i];
+        const bool row_valid = out.valid == nullptr || get_bit(out.valid, pos + i);
+        if (code >= dict_len) {
+            if (row_valid) fail("a vortex.alprd left code is outside its dictionary");
+            lefts[i] = 0;
+        } else {
+            lefts[i] = static_cast<uint16_t>(dict[code]);
+        }
+    }
+    if (patches.present && patches.len > 0) {
+        const std::vector<uint64_t> rows = patch_rows(c, node.children[2], patches, len);
+        const auto values = decode_whole(c, node.children[3], primitive(left_ptype, false), patches.len, false);
+        for (uint64_t i = 0; i < rows.size(); ++i)
+            if (rows[i] >= b && rows[i] < e) lefts[rows[i] - b] = static_cast<uint16_t>(uint_at(*values, left_ptype, i, "vortex.alprd patches"));
+    }
+    if (f64) {
+        auto* o = reinterpret_cast<uint64_t*>(out.values) + pos;
+        for (uint64_t i = 0; i < n; ++i) o[i] |= static_cast<uint64_t>(lefts[i]) << right_bits;
+    } else {
+        auto* o = reinterpret_cast<uint32_t*>(out.values) + pos;
+        for (uint64_t i = 0; i < n; ++i) o[i] |= static_cast<uint32_t>(lefts[i]) << right_bits;
+    }
+}
+
+// The first n integers of a decoded integer array as int64, sign kept; refused when a u64
+// does not fit.
+std::vector<int64_t> as_int64(const Temp& t, PType p, uint64_t n, const char* what) {
+    std::vector<int64_t> v(n);
+    each_width(ptype_width(p), [&](auto u) {
+        using U = decltype(u);
+        const U* src = reinterpret_cast<const U*>(t.values());
+        for (uint64_t i = 0; i < n; ++i) {
+            if (ptype_is_signed(p)) {
+                std::make_signed_t<U> x;
+                std::memcpy(&x, src + i, sizeof(U));
+                v[i] = x;
+            } else {
+                if constexpr (sizeof(U) == 8)
+                    if (src[i] > static_cast<uint64_t>(INT64_MAX)) fail(std::string(what) + " hold a value beyond int64");
+                v[i] = static_cast<int64_t>(src[i]);
+            }
+        }
+    });
+    return v;
+}
+
+// DateTimeParts (encodings/datetime-parts): a timestamp split into days, seconds within the
+// day, and the sub-second count in the column's unit, recombined as
+// days * 86400 * per_second + seconds * per_second + subseconds. Validity is the days'.
+void decode_datetimeparts(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::Extension || dtype.ext_id != "vortex.timestamp" || dtype.ext_metadata.empty())
+        fail("vortex.datetimeparts over a non-timestamp dtype");
+    expect_counts(c, node, 0, 3, 3);
+    static const int64_t per_second[] = {1000000000, 1000000, 1000, 1};   // ns, us, ms, s
+    const auto unit = static_cast<uint8_t>(dtype.ext_metadata[0]);
+    if (unit > 3) fail("vortex.datetimeparts over a timestamp in days");
+    PType days_p = PType::U8, seconds_p = PType::U8, sub_p = PType::U8;   // proto3 defaults
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (wire != 0) { r.skip(wire); continue; }
+        const uint64_t v = r.varint();
+        if (field == 1) days_p = proto_ptype(v, "vortex.datetimeparts metadata");
+        else if (field == 2) seconds_p = proto_ptype(v, "vortex.datetimeparts metadata");
+        else if (field == 3) sub_p = proto_ptype(v, "vortex.datetimeparts metadata");
+    }
+    if (!ptype_is_int(days_p) || !ptype_is_int(seconds_p) || !ptype_is_int(sub_p))
+        fail("vortex.datetimeparts parts are not integers");
+    const uint64_t n = e - b;
+    Temp days(primitive(days_p, dtype.nullable), n, dtype.nullable);
+    decode(c, node.children[0], primitive(days_p, dtype.nullable), len, b, e, days.out(), 0);
+    Temp seconds(primitive(seconds_p, false), n, false);
+    decode(c, node.children[1], primitive(seconds_p, false), len, b, e, seconds.out(), 0);
+    Temp subs(primitive(sub_p, false), n, false);
+    decode(c, node.children[2], primitive(sub_p, false), len, b, e, subs.out(), 0);
+    if (out.valid && days.valid_bits()) copy_bits(days.valid_bits(), 0, out.valid, pos, n);
+    const std::vector<int64_t> d = as_int64(days, days_p, n, "vortex.datetimeparts days");
+    const std::vector<int64_t> s = as_int64(seconds, seconds_p, n, "vortex.datetimeparts seconds");
+    const std::vector<int64_t> u = as_int64(subs, sub_p, n, "vortex.datetimeparts subseconds");
+    const int64_t scale = per_second[unit];
+    auto* o = reinterpret_cast<int64_t*>(out.values) + pos;
+    for (uint64_t i = 0; i < n; ++i) {
+        int64_t day_part, second_part, total;
+        if (__builtin_mul_overflow(d[i], 86400 * scale, &day_part) ||
+            __builtin_mul_overflow(s[i], scale, &second_part) ||
+            __builtin_add_overflow(day_part, second_part, &total) ||
+            __builtin_add_overflow(total, u[i], &total)) {
+            if (days.valid(i)) fail("a vortex.datetimeparts timestamp overflows int64");
+            total = 0;
+        }
+        o[i] = total;
+    }
+}
+
+// ── generic encodings: fixed-width and strings ──────────────────────────────
+
+// out[pos + i] = values[codes[i]] for i in [0, n): the dict array and the dict layout.
+// `codes_valid` marks rows whose code is valid (NULL = all); a null code is a null row.
+void gather(const std::vector<uint64_t>& codes, const std::vector<uint8_t>& codes_valid, const Temp& values,
+            const DType& dtype, Out out, uint64_t pos, const char* what) {
+    const uint64_t n = codes.size();
+    const uint64_t nvalues = values.size();
+    auto row_valid = [&](uint64_t i) { return codes_valid.empty() || get_bit(codes_valid.data(), i); };
+    if (!codes_valid.empty()) {
+        if (!dtype.nullable) fail(std::string(what) + " has nullable codes over a non-nullable dtype");
+        if (out.valid) copy_bits(codes_valid.data(), 0, out.valid, pos, n);
+    }
+    auto out_of_range = [&](uint64_t i) {
+        fail(std::string(what) + " code " + std::to_string(codes[i]) + " is outside its " + std::to_string(nvalues) + " values");
+    };
+    bool values_all_valid = true;
+    for (uint64_t v = 0; v < nvalues && values_all_valid; ++v) values_all_valid = values.valid(v);
+    if (out.str) {
+        // every value placed in the output arena once, then each row copies its value's slot
+        // shortcut: a value no row in the range uses still costs its bytes in the arena; the
+        // values are few. Place on first use if a profile shows arena growth.
+        std::vector<DrakenStringSlot> placed(nvalues);
+        for (uint64_t v = 0; v < nvalues; ++v) {
+            const std::string_view s = values.string(v);
+            out.str->put(pos, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            placed[v] = out.str->slots[pos];
+        }
+        DrakenStringSlot* o = out.str->slots + pos;
+        if (codes_valid.empty()) {
+            for (uint64_t i = 0; i < n; ++i) {
+                if (codes[i] >= nvalues) out_of_range(i);
+                o[i] = placed[codes[i]];
+            }
+        } else {
+            for (uint64_t i = 0; i < n; ++i) {
+                if (!row_valid(i)) { o[i] = DrakenStringSlot{}; continue; }
+                if (codes[i] >= nvalues) out_of_range(i);
+                o[i] = placed[codes[i]];
+            }
+        }
+        if (!values_all_valid && out.valid)
+            for (uint64_t i = 0; i < n; ++i)
+                if (row_valid(i) && !values.valid(codes[i])) put_bit(out.valid, pos + i, false);
+        return;
+    }
+    const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+    if (phys.kind == DTypeKind::Bool) {
+        for (uint64_t i = 0; i < n; ++i) {
+            if (row_valid(i) && codes[i] >= nvalues) out_of_range(i);
+            const bool v = row_valid(i) && get_bit(values.values(), codes[i]);
+            put_bit(out.values, pos + i, v);
+            if (row_valid(i) && !values.valid(codes[i]) && out.valid) put_bit(out.valid, pos + i, false);
+        }
+        return;
+    }
+    each_width(ptype_width(phys.ptype), [&](auto t) {
+        using T = decltype(t);
+        const T* src = reinterpret_cast<const T*>(values.values());
+        T* o = reinterpret_cast<T*>(out.values) + pos;
+        for (uint64_t i = 0; i < n; ++i) {
+            if (!row_valid(i)) { o[i] = 0; continue; }
+            if (codes[i] >= nvalues) out_of_range(i);
+            o[i] = src[codes[i]];
+            if (!values.valid(codes[i]) && out.valid) put_bit(out.valid, pos + i, false);
+        }
+    });
+}
+
+void decode_dict(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 0, 2, 2);
+    uint64_t values_len = 0;
+    PType codes_ptype = PType::U8;   // proto3 default
+    bool codes_nullable = dtype.nullable;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) values_len = r.varint();
+        else if (field == 2 && wire == 0) codes_ptype = proto_ptype(r.varint(), "vortex.dict metadata");
+        else if (field == 3 && wire == 0) codes_nullable = r.varint() != 0;
+        else r.skip(wire);
+    }
+    if (!ptype_is_int(codes_ptype)) fail("vortex.dict codes are not integers");
+    const uint64_t n = e - b;
+    Temp codes(primitive(codes_ptype, codes_nullable), n, codes_nullable);
+    decode(c, node.children[0], primitive(codes_ptype, codes_nullable), len, b, e, codes.out(), 0);
+    std::vector<uint64_t> code = widen(codes, codes_ptype, n, "vortex.dict codes");
+    std::vector<uint8_t> code_valid;
+    if (codes_nullable) code_valid.assign(codes.valid_bits(), codes.valid_bits() + (n + 7) / 8);
+    const auto values = decode_whole(c, node.children[1], dtype, values_len, dtype.nullable);
+    gather(code, code_valid, *values, dtype, out, pos, "vortex.dict");
+}
+
+void decode_sparse(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 1, 2, 2);
+    PatchesMeta patches;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 2) patches = parse_patches(r.bytes());
+        else r.skip(wire);
+    }
+    if (!patches.present) fail("vortex.sparse metadata has no patches");
+    fill_scalar(dtype, parse_scalar(node_buffer(c, node, 0)), e - b, out, pos, "vortex.sparse fill value");
+    if (patches.len == 0) return;
+    const std::vector<uint64_t> rows = patch_rows(c, node.children[0], patches, len);
+    const auto values = decode_whole(c, node.children[1], dtype, patches.len, dtype.nullable);
+    const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+    for (uint64_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] < b || rows[i] >= e) continue;
+        const uint64_t at = pos + rows[i] - b;
+        if (out.str) {
+            const std::string_view s = values->string(i);
+            out.str->put(at, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+        } else if (phys.kind == DTypeKind::Bool) {
+            put_bit(out.values, at, get_bit(values->values(), i));
+        } else {
+            const size_t w = ptype_width(phys.ptype);
+            std::memcpy(out.values + at * w, values->values() + i * w, w);
+        }
+        if (out.valid) put_bit(out.valid, at, values->valid(i));
+    }
+}
+
+// Run-end (vortex-array/src/arrays/runend): run r covers physical rows [ends[r - 1], ends[r]),
+// and logical row i is physical row i + offset. Expanded here: no run-length shape leaves the scan.
+void decode_runend(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 0, 2, 2);
+    PType ends_ptype = PType::U8;   // proto3 default
+    uint64_t runs = 0, offset = 0;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) ends_ptype = proto_ptype(r.varint(), "vortex.runend metadata");
+        else if (field == 2 && wire == 0) runs = r.varint();
+        else if (field == 3 && wire == 0) offset = r.varint();
+        else r.skip(wire);
+    }
+    const std::vector<uint64_t> ends = decode_uints(c, node.children[0], ends_ptype, runs, 0, runs, "vortex.runend ends");
+    for (uint64_t i = 1; i < runs; ++i)
+        if (ends[i] <= ends[i - 1]) fail("vortex.runend ends are not strictly increasing");
+    if (runs == 0 || ends.back() < offset + len) fail("vortex.runend runs do not cover its rows");
+    const auto values = decode_whole(c, node.children[1], dtype, runs, dtype.nullable);
+    std::vector<uint64_t> run(e - b);
+    uint64_t at = static_cast<uint64_t>(std::upper_bound(ends.begin(), ends.end(), b + offset) - ends.begin());
+    for (uint64_t i = b; i < e; ++i) {
+        while (ends[at] <= i + offset) ++at;
+        run[i - b] = at;
+    }
+    gather(run, {}, *values, dtype, out, pos, "vortex.runend");
+}
+
+// ── string encodings ────────────────────────────────────────────────────────
+
+// VarBinView: 16-byte views (the last buffer), long strings in the data buffers before it.
+// A view is [u32 len][12 inline bytes] when len <= 12, else [u32 len][4-byte prefix][u32
+// buffer index][u32 offset].
+void decode_varbinview(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (!node.metadata.empty()) fail("vortex.varbinview has metadata");
+    if (node.buffers.empty()) fail("vortex.varbinview has no buffers");
+    if (node.children.size() > 1) fail("vortex.varbinview has " + std::to_string(node.children.size()) + " children");
+    const size_t ndata = node.buffers.size() - 1;
+    std::vector<std::string_view> data(ndata);
+    for (size_t i = 0; i < ndata; ++i) data[i] = node_buffer(c, node, i);
+    const std::string_view views = node_buffer(c, node, ndata);
+    if (views.size() != len * 16) fail("vortex.varbinview has " + std::to_string(views.size()) + " view bytes for " + std::to_string(len) + " rows");
+    const auto* v = reinterpret_cast<const uint8_t*>(views.data());
+    for (uint64_t i = b; i < e; ++i) {
+        const uint8_t* view = v + 16 * i;
+        uint32_t n;
+        std::memcpy(&n, view, 4);
+        if (n <= 12) {
+            out.str->put(pos + i - b, view + 4, n);
+            continue;
+        }
+        uint32_t index, offset;
+        std::memcpy(&index, view + 8, 4);
+        std::memcpy(&offset, view + 12, 4);
+        if (index >= ndata || offset > data[index].size() || data[index].size() - offset < n)
+            fail("a vortex.varbinview view points outside its data buffers");
+        out.str->put(pos + i - b, reinterpret_cast<const uint8_t*>(data[index].data()) + offset, n);
+    }
+    decode_validity(c, node.children.empty() ? nullptr : &node.children[0], dtype, len, b, e, out, pos);
+}
+
+// Rows [b, e) of a string array stored as offsets into one byte buffer: row i is
+// bytes[offsets[i], offsets[i + 1]). `offsets` holds the e - b + 1 boundaries.
+void put_offset_strings(const std::vector<uint64_t>& offsets, std::string_view bytes, Out out, uint64_t pos, const char* what) {
+    for (uint64_t i = 0; i + 1 < offsets.size(); ++i) {
+        if (offsets[i + 1] < offsets[i] || offsets[i + 1] > bytes.size()) fail(std::string(what) + " offsets are out of order or outside their bytes");
+        out.str->put(pos + i, reinterpret_cast<const uint8_t*>(bytes.data()) + offsets[i], offsets[i + 1] - offsets[i]);
+    }
+}
+
+void decode_varbin(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 1, 1, 2);
+    PType offsets_ptype = PType::U8;   // proto3 default
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) offsets_ptype = proto_ptype(r.varint(), "vortex.varbin metadata");
+        else r.skip(wire);
+    }
+    const std::vector<uint64_t> offsets = decode_uints(c, node.children[0], offsets_ptype, len + 1, b, e + 1, "vortex.varbin offsets");
+    put_offset_strings(offsets, node_buffer(c, node, 0), out, pos, "vortex.varbin");
+    decode_validity(c, node.children.size() == 2 ? &node.children[1] : nullptr, dtype, len, b, e, out, pos);
+}
+
+// FSST (fsst-rs): up to 255 symbols of 1..8 bytes (each stored as a little-endian u64), and
+// per-row code bytes where 255 escapes the next byte as a literal.
+void decode_fsst(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (node.buffers.size() == 2) fail("the legacy two-buffer vortex.fsst layout is not implemented yet");
+    expect_counts(c, node, 3, 2, 3);
+    PType lengths_ptype = PType::U8, offsets_ptype = PType::U8;   // proto3 defaults
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) lengths_ptype = proto_ptype(r.varint(), "vortex.fsst metadata");
+        else if (field == 2 && wire == 0) offsets_ptype = proto_ptype(r.varint(), "vortex.fsst metadata");
+        else r.skip(wire);
+    }
+    const std::string_view symbols = node_buffer(c, node, 0);
+    const std::string_view lengths_buf = node_buffer(c, node, 1);
+    const std::string_view codes = node_buffer(c, node, 2);
+    const size_t nsym = lengths_buf.size();
+    if (symbols.size() != nsym * 8 || nsym > 255) fail("vortex.fsst has a malformed symbol table");
+    for (size_t i = 0; i < nsym; ++i)
+        if (lengths_buf[i] < 1 || lengths_buf[i] > 8) fail("a vortex.fsst symbol has length " + std::to_string(static_cast<int>(lengths_buf[i])));
+    const std::vector<uint64_t> offsets = decode_uints(c, node.children[1], offsets_ptype, len + 1, b, e + 1, "vortex.fsst code offsets");
+    const std::vector<uint64_t> lengths = decode_uints(c, node.children[0], lengths_ptype, len, b, e, "vortex.fsst lengths");
+    uint64_t total = 0;
+    for (uint64_t l : lengths) total += l;
+    const auto* sym = reinterpret_cast<const uint8_t*>(symbols.data());
+    const auto* sym_len = reinterpret_cast<const uint8_t*>(lengths_buf.data());
+    const auto* code = reinterpret_cast<const uint8_t*>(codes.data());
+    for (uint64_t i = 0; i + 1 < offsets.size(); ++i)
+        if (offsets[i + 1] < offsets[i]) fail("vortex.fsst code offsets are out of order");
+    if (offsets.back() > codes.size()) fail("vortex.fsst code offsets lie outside its codes");
+    // As the reference decodes: the range's codes are one contiguous run, decoded back to back
+    // (every symbol is stored in 8 bytes, so each code is one fixed 8-byte copy), then cut into
+    // rows by their stored lengths. The bytes written must equal the stored total. An escape at
+    // a row's end would run into the next row's codes, which the stored lengths then catch.
+    draken::AppendBuffer<uint8_t>& arena = *out.str->arena;
+    const size_t start = arena.size();
+    if (start + total > UINT32_MAX) fail("a batch's string bytes exceed 4 GiB");
+    uint8_t* dst = arena.extend(total + 8);   // + 8: the last symbol's fixed copy
+    size_t w = 0;
+    for (uint64_t k = offsets.front(); k < offsets.back(); ++k) {
+        const uint8_t cd = code[k];
+        if (cd == 255) {
+            if (++k >= offsets.back() || w + 1 > total) fail("a vortex.fsst escape runs past its codes or stored lengths");
+            dst[w++] = code[k];
+        } else {
+            if (cd >= nsym) fail("a vortex.fsst code is outside its symbol table");
+            if (w + sym_len[cd] > total) fail("vortex.fsst codes decode to more bytes than its stored lengths");
+            std::memcpy(dst + w, sym + 8 * cd, 8);
+            w += sym_len[cd];
+        }
+    }
+    if (w != total) fail("vortex.fsst codes decode to fewer bytes than its stored lengths");
+    arena.resize_uninit(start + total);
+    out.str->slots_for_run(pos, start, lengths);
+    decode_validity(c, node.children.size() == 3 ? &node.children[2] : nullptr, dtype, len, b, e, out, pos);
+}
+
+// Every token of one OnPair range, back to back from `dst`: one fixed 16-byte copy per token,
+// as the onpair crate decodes. Returns the bytes written.
+template <typename C>
+size_t onpair_tokens(const C* codes, uint64_t ncodes, const uint32_t* tok, uint64_t dict_size, const uint8_t* dict,
+                     uint8_t* dst, size_t room) {
+    size_t w = 0;
+    for (uint64_t k = 0; k < ncodes; ++k) {
+        const uint64_t t = codes[k];
+        if (t >= dict_size) fail("a vortex.onpair code is outside its token dictionary");
+        const uint32_t n = tok[t + 1] - tok[t];
+        if (w + n > room) fail("vortex.onpair codes decode to more bytes than its stored lengths");
+        std::memcpy(dst + w, dict + tok[t], 16);
+        w += n;
+    }
+    return w;
+}
+
+// OnPair (onpair 0.4.1): token t is dict_bytes[dict_offsets[t], dict_offsets[t + 1]), 1..16
+// bytes; row i is the concatenation of the tokens codes[codes_offsets[i], codes_offsets[i + 1]).
+void decode_onpair(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (node.buffers.size() != 1) fail("vortex.onpair expects 1 buffer");
+    if (node.children.size() != 4 && node.children.size() != 5) fail("vortex.onpair has " + std::to_string(node.children.size()) + " children");
+    uint64_t dict_size = 0, codes_len = 0;
+    PType lengths_ptype = PType::U8, dict_offsets_ptype = PType::U8, codes_ptype = PType::U8, codes_offsets_ptype = PType::U8;   // proto3 defaults
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (wire != 0) { r.skip(wire); continue; }
+        const uint64_t v = r.varint();
+        switch (field) {
+            case 1: lengths_ptype = proto_ptype(v, "vortex.onpair metadata"); break;
+            case 3: dict_size = v; break;
+            case 4: codes_len = v; break;
+            case 5: dict_offsets_ptype = proto_ptype(v, "vortex.onpair metadata"); break;
+            case 6: codes_ptype = proto_ptype(v, "vortex.onpair metadata"); break;
+            case 7: codes_offsets_ptype = proto_ptype(v, "vortex.onpair metadata"); break;
+            default: break;
+        }
+    }
+    const std::string_view dict_bytes = node_buffer(c, node, 0);
+    if (dict_bytes.size() > UINT32_MAX) fail("vortex.onpair token bytes exceed 4 GiB");
+    // shortcut: the token offsets are decoded again for every range; they are one entry per
+    // token (a few thousand). Decode once per array if a profile shows it.
+    const std::vector<uint64_t> tok64 = decode_uints(c, node.children[0], dict_offsets_ptype, dict_size + 1, 0, dict_size + 1, "vortex.onpair token offsets");
+    std::vector<uint32_t> tok(dict_size + 1);
+    for (uint64_t t = 0; t <= dict_size; ++t) {
+        if (t < dict_size && (tok64[t + 1] <= tok64[t] || tok64[t + 1] - tok64[t] > 16)) fail("vortex.onpair has a malformed token dictionary");
+        if (tok64[t] > dict_bytes.size()) fail("vortex.onpair has a malformed token dictionary");
+        tok[t] = static_cast<uint32_t>(tok64[t]);
+    }
+    const std::vector<uint64_t> row_codes = decode_uints(c, node.children[2], codes_offsets_ptype, len + 1, b, e + 1, "vortex.onpair code offsets");
+    const uint64_t first = row_codes.front(), last = row_codes.back();
+    if (last < first || last > codes_len) fail("vortex.onpair code offsets are out of order or outside its codes");
+    // Decoded as the reference does: the range's codes are one contiguous run of tokens, so
+    // they decode back to back with no per-row work, and the rows' stored lengths then cut
+    // that run into rows. The bytes written must equal the stored total.
+    const std::vector<uint64_t> lengths = decode_uints(c, node.children[3], lengths_ptype, len, b, e, "vortex.onpair lengths");
+    uint64_t total = 0;
+    for (uint64_t l : lengths) total += l;
+    // tokens are at most 16 bytes: with 16 bytes of padding each one is a single fixed copy
+    std::vector<uint8_t> d(dict_bytes.size() + 16, 0);
+    std::memcpy(d.data(), dict_bytes.data(), dict_bytes.size());
+    if (!ptype_is_int(codes_ptype) || ptype_is_signed(codes_ptype)) fail("vortex.onpair codes are not unsigned integers");
+    Temp codes(primitive(codes_ptype, false), last - first, false);
+    decode(c, node.children[1], primitive(codes_ptype, false), codes_len, first, last, codes.out(), 0);
+    draken::AppendBuffer<uint8_t>& arena = *out.str->arena;
+    const size_t start = arena.size();
+    if (start + total > UINT32_MAX) fail("a batch's string bytes exceed 4 GiB");
+    uint8_t* dst = arena.extend(total + 16);   // + 16: the last token's fixed copy
+    const uint64_t ncodes = last - first;
+    size_t written;
+    switch (codes_ptype) {
+        case PType::U8: written = onpair_tokens(codes.values(), ncodes, tok.data(), dict_size, d.data(), dst, total); break;
+        case PType::U16: written = onpair_tokens(reinterpret_cast<const uint16_t*>(codes.values()), ncodes, tok.data(), dict_size, d.data(), dst, total); break;
+        case PType::U32: written = onpair_tokens(reinterpret_cast<const uint32_t*>(codes.values()), ncodes, tok.data(), dict_size, d.data(), dst, total); break;
+        default: written = onpair_tokens(reinterpret_cast<const uint64_t*>(codes.values()), ncodes, tok.data(), dict_size, d.data(), dst, total); break;
+    }
+    if (written != total) fail("vortex.onpair codes decode to fewer bytes than its stored lengths");
+    arena.resize_uninit(start + total);
+    out.str->slots_for_run(pos, start, lengths);
+    decode_validity(c, node.children.size() == 5 ? &node.children[4] : nullptr, dtype, len, b, e, out, pos);
+}
+
+void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (b > e || e > len) fail("a row range lies outside its array");
+    if (b == e) return;
+    const Enc enc = c.encs[node.encoding];
+    // encodings whose output is the same for fixed-width and string columns
+    switch (enc) {
+        case Enc::Constant: expect_counts(c, node, 1, 0, 0); fill_scalar(dtype, parse_scalar(node_buffer(c, node, 0)), e - b, out, pos, "vortex.constant"); return;
+        case Enc::Dict: decode_dict(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Sparse: decode_sparse(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::RunEnd: decode_runend(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Masked: {
+            // a non-nullable child, then an optional validity child
+            if (!node.metadata.empty()) fail("vortex.masked has metadata");
+            expect_counts(c, node, 0, 1, 2);
+            DType child = dtype;
+            child.nullable = false;
+            if (child.kind == DTypeKind::Extension) child.children[0].nullable = false;
+            decode(c, node.children[0], child, len, b, e, out, pos);
+            decode_validity(c, node.children.size() == 2 ? &node.children[1] : nullptr, dtype, len, b, e, out, pos);
+            return;
+        }
+        default: break;
+    }
+    if (out.str) {
+        if (!is_string(dtype)) fail(enc_name(c, node) + " decoded as strings over a non-string dtype");
+        switch (enc) {
+            case Enc::VarBinView: decode_varbinview(c, node, dtype, len, b, e, out, pos); return;
+            case Enc::VarBin: decode_varbin(c, node, dtype, len, b, e, out, pos); return;
+            case Enc::Fsst: decode_fsst(c, node, dtype, len, b, e, out, pos); return;
+            case Enc::OnPair: decode_onpair(c, node, dtype, len, b, e, out, pos); return;
+            default: break;
+        }
+        fail("array encoding '" + enc_name(c, node) + "' over a string column is not implemented yet");
+    }
+    switch (enc) {
+        case Enc::Primitive: decode_primitive(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Bool: decode_bool(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Sequence: decode_sequence(c, node, dtype, b, e, out, pos); return;
+        case Enc::ZigZag: decode_zigzag(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::For: decode_for(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::BitPacked: decode_bitpacked(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Alp: decode_alp(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::AlpRd: decode_alprd(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::DateTimeParts: decode_datetimeparts(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Ext:
+            if (!node.metadata.empty()) fail("vortex.ext has metadata");
+            expect_counts(c, node, 0, 1, 1);
+            if (dtype.kind != DTypeKind::Extension) fail("vortex.ext over a non-extension dtype");
+            decode(c, node.children[0], dtype.children[0], len, b, e, out, pos);
+            return;
+        default: break;
+    }
+    fail("array encoding '" + enc_name(c, node) + "' is not implemented yet");
+}
+
+// ── layouts ─────────────────────────────────────────────────────────────────
+
+struct File {
+    const FileTail& tail;
+    const std::vector<Enc>& encs;
+    const uint8_t* data;
+    size_t size;
+};
+
+void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (b > e || e > l.row_count) fail("a row range lies outside its layout");
+    if (b == e) return;
+    const std::string& name = f.tail.layout_specs[l.encoding];
+    if (name == "vortex.zoned" || name == "vortex.stats") {
+        // child 0 is the data, child 1 the zone table (read for pruning, not for rows)
+        if (l.children.size() != 2) fail(name + " has " + std::to_string(l.children.size()) + " children, not 2");
+        if (l.children[0].row_count != l.row_count) fail(name + "'s data child has the wrong row count");
+        decode_layout(f, l.children[0], dtype, b, e, out, pos);
+        return;
+    }
+    if (name == "vortex.chunked") {
+        if (!l.metadata.empty()) fail("vortex.chunked has metadata");
+        uint64_t start = 0;
+        for (const Layout& chunk : l.children) {
+            const uint64_t stop = start + chunk.row_count;
+            if (stop > b && start < e) {
+                const uint64_t lo = std::max(b, start), hi = std::min(e, stop);
+                decode_layout(f, chunk, dtype, lo - start, hi - start, out, pos + (lo - b));
+            }
+            start = stop;
+        }
+        if (start != l.row_count) fail("vortex.chunked's chunks do not add up to its row count");
+        return;
+    }
+    if (name == "vortex.dict") {
+        // child 0 holds the values, child 1 one code per row
+        if (l.children.size() != 2) fail("vortex.dict layout has " + std::to_string(l.children.size()) + " children, not 2");
+        PType codes_ptype = PType::U8;   // proto3 default
+        bool codes_nullable = dtype.nullable;
+        ProtoReader r(l.metadata);
+        uint32_t field, wire;
+        while (r.next(field, wire)) {
+            if (field == 1 && wire == 0) codes_ptype = proto_ptype(r.varint(), "vortex.dict layout metadata");
+            else if (field == 2 && wire == 0) codes_nullable = r.varint() != 0;
+            else r.skip(wire);
+        }
+        if (!ptype_is_int(codes_ptype)) fail("vortex.dict layout codes are not integers");
+        if (l.children[1].row_count != l.row_count) fail("vortex.dict layout's codes have the wrong row count");
+        const uint64_t n = e - b;
+        Temp codes(primitive(codes_ptype, codes_nullable), n, codes_nullable);
+        decode_layout(f, l.children[1], primitive(codes_ptype, codes_nullable), b, e, codes.out(), 0);
+        std::vector<uint64_t> code = widen(codes, codes_ptype, n, "vortex.dict layout codes");
+        std::vector<uint8_t> code_valid;
+        if (codes_nullable) code_valid.assign(codes.valid_bits(), codes.valid_bits() + (n + 7) / 8);
+        // shortcut: the values are decoded again for every range; the design (§5.2) decodes
+        // them once per column per file and keeps the dict shape. Do that with the scan Source.
+        const uint64_t nvalues = l.children[0].row_count;
+        Temp values(dtype, nvalues, dtype.nullable);
+        decode_layout(f, l.children[0], dtype, 0, nvalues, values.out(), 0);
+        gather(code, code_valid, values, dtype, out, pos, "vortex.dict layout");
+        return;
+    }
+    if (name == "vortex.flat") {
+        if (l.segments.size() != 1) fail("vortex.flat has " + std::to_string(l.segments.size()) + " segments, not 1");
+        const SegmentSpec& s = f.tail.segments[l.segments[0]];
+        if (s.offset > f.size || f.size - s.offset < s.length) fail("a segment lies outside the file");
+        const uint8_t* segment = f.data + s.offset;
+        const FlatArray flat = parse_flat_segment(segment, s.length, f.tail.array_specs.size());
+        const Ctx c{f.tail, f.encs, segment, flat};
+        decode(c, flat.root, dtype, l.row_count, b, e, out, pos);
+        return;
+    }
+    fail("layout '" + name + "' is not implemented yet");
+}
+
+// The Draken form of a top-level column's dtype into `col`; an empty string, or the refusal.
+std::string column_kind(const DType& d, avro::AvroColumn& col) {
+    using avro::OutKind;
+    if (d.kind == DTypeKind::Bool) { col.kind = OutKind::Raw; col.type = DRAKEN_BOOL; return {}; }
+    if (d.kind == DTypeKind::Utf8) { col.kind = OutKind::String; col.type = DRAKEN_VARCHAR; return {}; }
+    if (d.kind == DTypeKind::Binary) { col.kind = OutKind::String; col.type = DRAKEN_VARBINARY; return {}; }
+    if (d.kind == DTypeKind::Primitive) {
+        static const DrakenType map[] = {DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32, DRAKEN_UINT64,
+                                         DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32, DRAKEN_INT64,
+                                         DRAKEN_INT64 /* f16: refused below */, DRAKEN_FLOAT32, DRAKEN_FLOAT64};
+        if (d.ptype == PType::F16) return "an f16 column has no Draken type";
+        col.kind = OutKind::Raw;
+        col.type = map[static_cast<uint8_t>(d.ptype)];
+        return {};
+    }
+    if (d.kind == DTypeKind::Extension) {
+        const DType& storage = d.children[0];
+        // Extension metadata (observed from vortex-data 0.97.0): byte 0 is the TimeUnit,
+        // 0 ns, 1 us, 2 ms, 3 s, 4 days; a timestamp follows it with a u16 time-zone length
+        // and the zone name.
+        const std::string& m = d.ext_metadata;
+        if (d.ext_id == "vortex.date") {
+            if (m.size() == 1 && m[0] == 4 && storage.kind == DTypeKind::Primitive && storage.ptype == PType::I32) {
+                col.kind = OutKind::Raw;
+                col.type = DRAKEN_DATE32;
+                return {};
+            }
+            return "a vortex.date column stored in other than i32 days is not implemented yet";
+        }
+        if (d.ext_id == "vortex.timestamp") {
+            if (m.size() < 3 || storage.kind != DTypeKind::Primitive || storage.ptype != PType::I64)
+                return "a vortex.timestamp column has malformed metadata";
+            uint16_t tz_len;
+            std::memcpy(&tz_len, m.data() + 1, 2);
+            if (m.size() != 3u + tz_len) return "a vortex.timestamp column has malformed metadata";
+            const std::string tz = m.substr(3);
+            if (m[0] != 1) return "a vortex.timestamp column in other than microseconds is not implemented yet";
+            if (!tz.empty() && tz != "UTC") return "a vortex.timestamp column in time zone '" + tz + "' is not implemented yet";
+            col.kind = OutKind::Timestamp;
+            col.type = DRAKEN_TIMESTAMP64;
+            return {};
+        }
+        return "extension type '" + d.ext_id + "' is not implemented yet";
+    }
+    static const char* kinds[] = {"", "null", "bool", "primitive", "decimal", "utf8", "binary", "struct",
+                                  "list", "extension", "fixed_size_list", "variant", "union", "map", "fixed_size_binary"};
+    return std::string("a ") + kinds[static_cast<uint8_t>(d.kind)] + " column is not implemented yet";
+}
+
+}  // namespace
+
+int column_draken_type(const DType& dtype, std::string& refusal) {
+    avro::AvroColumn col;
+    refusal = column_kind(dtype, col);
+    return refusal.empty() ? static_cast<int>(col.type) : -1;
+}
+
+namespace {
+
+// The layout of top-level field `field` of the file's root struct.
+const Layout& field_layout(const FileTail& tail, size_t field) {
+    const DType& root = tail.dtype;
+    if (root.kind != DTypeKind::Struct) fail("the file's dtype is not a struct");
+    if (field >= root.children.size()) fail("field " + std::to_string(field) + " of " + std::to_string(root.children.size()));
+    const Layout& top = tail.layout;
+    if (tail.layout_specs[top.encoding] != "vortex.struct") fail("the root layout is not vortex.struct");
+    const size_t skip = root.nullable ? 1 : 0;   // a nullable struct's child 0 is its validity
+    if (top.children.size() != root.children.size() + skip) fail("the root layout does not have one child per field");
+    return top.children[field + skip];
+}
+
+std::vector<Enc> encodings_of(const FileTail& tail) {
+    std::vector<Enc> encs;
+    encs.reserve(tail.array_specs.size());
+    for (const std::string& id : tail.array_specs) encs.push_back(enc_of(id));
+    return encs;
+}
+
+}  // namespace
+
+avro::AvroColumn decode_column(const FileTail& tail, const uint8_t* file, size_t file_size,
+                               size_t field, uint64_t begin, uint64_t end) {
+    const Layout& layout = field_layout(tail, field);
+    if (begin > end || end > tail.row_count()) fail("rows [" + std::to_string(begin) + ", " + std::to_string(end) + ") lie outside the file");
+    const std::vector<Enc> encs = encodings_of(tail);
+    const DType& dtype = tail.dtype.children[field];
+    avro::AvroColumn col;
+    const std::string refusal = column_kind(dtype, col);
+    if (!refusal.empty()) fail(refusal);
+    const uint64_t n = end - begin;
+    const size_t bitmap_bytes = (n + 7) / 8;
+    col.length = static_cast<uint32_t>(n);
+    if (n != col.length) fail("a row range of more than 2^32 rows");
+    draken::AppendBuffer<uint8_t> arena;
+    StrSink sink{nullptr, &arena};
+    Out out{nullptr, nullptr, nullptr};
+    if (is_string(dtype)) {
+        // not zeroed: every string decoder writes the slot of every row in its range
+        col.slots = static_cast<DrakenStringSlot*>(draken_malloc((n ? n : 1) * sizeof(DrakenStringSlot)));
+        if (col.slots == nullptr) fail("out of memory");
+        sink.slots = col.slots;
+        out.str = &sink;
+    } else if (dtype.kind == DTypeKind::Bool) {
+        col.data = draken_calloc(bitmap_bytes ? bitmap_bytes : 1, 1);
+        if (col.data == nullptr) fail("out of memory");
+        out.values = static_cast<uint8_t*>(col.data);
+    } else {
+        const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+        col.data = draken_malloc(n ? n * ptype_width(phys.ptype) : 1);
+        if (col.data == nullptr) fail("out of memory");
+        out.values = static_cast<uint8_t*>(col.data);
+    }
+    if (dtype.nullable) {
+        col.validity = static_cast<uint8_t*>(draken_malloc(bitmap_bytes ? bitmap_bytes : 1));
+        if (col.validity == nullptr) fail("out of memory");
+        std::memset(col.validity, 0xFF, bitmap_bytes);
+        out.valid = col.validity;
+    }
+
+    const File f{tail, encs, file, file_size};
+    decode_layout(f, layout, dtype, begin, end, out, 0);
+
+    if (out.str) {
+        col.arena_len = arena.size();
+        col.arena = arena.release();
+    }
+    if (col.validity != nullptr) {
+        if (n & 7) col.validity[bitmap_bytes - 1] &= static_cast<uint8_t>((1u << (n & 7)) - 1);   // no bits past the last row
+        bool all_valid = true;
+        for (size_t i = 0; i + 1 < bitmap_bytes && all_valid; ++i) all_valid = col.validity[i] == 0xFF;
+        if (all_valid && bitmap_bytes > 0) {
+            const uint8_t last = (n & 7) ? static_cast<uint8_t>((1u << (n & 7)) - 1) : 0xFF;
+            all_valid = col.validity[bitmap_bytes - 1] == last;
+        }
+        if (all_valid) {
+            draken_free(col.validity);
+            col.validity = nullptr;
+        }
+    }
+    return col;
+}
+
+bool column_zone_bounds(const FileTail& tail, const uint8_t* file, size_t file_size, size_t field, ZoneBounds& out) {
+    const Layout& l = field_layout(tail, field);
+    const DType& dtype = tail.dtype.children[field];
+    avro::AvroColumn probe;
+    if (!column_kind(dtype, probe).empty()) return false;
+    const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+    if (phys.kind != DTypeKind::Primitive || !ptype_is_int(phys.ptype) || phys.ptype == PType::U64) return false;
+    if (tail.layout_specs[l.encoding] != "vortex.zoned") return false;
+    if (l.children.size() != 2) fail("vortex.zoned has " + std::to_string(l.children.size()) + " children, not 2");
+
+    // A version byte (1), then ZonedMetadataProto {1: zone_len, 2: repeated AggregateFn {1: id,
+    // 2: options}}; the zone table has one field per aggregate, in this order.
+    if (l.metadata.empty() || l.metadata[0] != 1) fail("vortex.zoned metadata has an unknown version");
+    ProtoReader r(std::string_view(l.metadata).substr(1));
+    uint32_t f, w;
+    uint64_t zone_len = 0;
+    size_t naggs = 0, imin = SIZE_MAX, imax = SIZE_MAX;
+    while (r.next(f, w)) {
+        if (f == 1 && w == 0) {
+            zone_len = r.varint();
+        } else if (f == 2 && w == 2) {
+            ProtoReader agg(r.bytes());
+            std::string_view id;
+            uint32_t af, aw;
+            while (agg.next(af, aw)) {
+                if (af == 1 && aw == 2) id = agg.bytes();
+                else agg.skip(aw);
+            }
+            if (id == "vortex.min") imin = naggs;
+            else if (id == "vortex.max") imax = naggs;
+            ++naggs;
+        } else {
+            r.skip(w);
+        }
+    }
+    if (zone_len == 0) fail("vortex.zoned has a zone length of 0");
+    if (imin == SIZE_MAX || imax == SIZE_MAX) return false;
+    const uint64_t nzones = (l.row_count + zone_len - 1) / zone_len;
+    const Layout& zt = l.children[1];
+    if (zt.row_count != nzones) fail("vortex.zoned's zone table has " + std::to_string(zt.row_count) + " zones, not " + std::to_string(nzones));
+    if (tail.layout_specs[zt.encoding] != "vortex.flat" || zt.segments.size() != 1)
+        fail("a zone table stored as other than one vortex.flat is not implemented yet");
+    const SegmentSpec& s = tail.segments[zt.segments[0]];
+    if (s.offset > file_size || file_size - s.offset < s.length) fail("a segment lies outside the file");
+    const uint8_t* segment = file + s.offset;
+    const FlatArray flat = parse_flat_segment(segment, s.length, tail.array_specs.size());
+    const std::vector<Enc> encs = encodings_of(tail);
+    const Ctx c{tail, encs, segment, flat};
+    // a non-nullable struct: one child per field, no validity child
+    if (tail.array_specs[flat.root.encoding] != "vortex.struct") fail("a zone table that is not a vortex.struct array");
+    if (flat.root.children.size() != naggs) fail("a zone table has " + std::to_string(flat.root.children.size()) + " fields for " + std::to_string(naggs) + " aggregates");
+
+    DType zd = dtype;   // min and max are the column's dtype, nullable: null for a zone of nulls
+    zd.nullable = true;
+    if (zd.kind == DTypeKind::Extension) zd.children[0].nullable = true;
+    Temp tmin(zd, nzones, true), tmax(zd, nzones, true);
+    decode(c, flat.root.children[imin], zd, nzones, 0, nzones, tmin.out(), 0);
+    decode(c, flat.root.children[imax], zd, nzones, 0, nzones, tmax.out(), 0);
+    out.zone_len = zone_len;
+    out.min = as_int64(tmin, phys.ptype, nzones, "zone minima");
+    out.max = as_int64(tmax, phys.ptype, nzones, "zone maxima");
+    out.has_value.resize(nzones);
+    for (uint64_t z = 0; z < nzones; ++z) out.has_value[z] = tmin.valid(z) && tmax.valid(z);
+    return true;
+}
+
+}  // namespace rugo::vortex

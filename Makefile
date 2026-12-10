@@ -370,8 +370,10 @@ ct: ## Run the connector unit tests offline (live-service settings blanked)
 	@$(OFFLINE_ENV) $(PYTEST) tests/unit/connectors -q
 
 # `make ci` = CI's regression_matrix job (regression_suite.yaml) run offline: `pytest
-# tests/` minus tests/fuzzing and the `live`-marked tests (GCS, PostgreSQL), then the
-# opteryx-iceberg suite (sibling checkout; its Lakekeeper tests skip without the stack).
+# tests/` minus tests/fuzzing and the `live`-marked tests (GCS, PostgreSQL), then tests/rugo
+# (pyproject's norecursedirs keeps `pytest tests` out of every `rugo` directory, so it runs as
+# its own step), then the opteryx-iceberg suite (sibling checkout; its Lakekeeper tests skip
+# without the stack).
 # Offline three ways: live settings blanked (.env never overrides a set variable), proxies
 # for curl/grpc/requests pointed at a closed port, and dev/pytest_offline_guard.py
 # refusing any Python socket off this machine - an unmarked live test FAILS, never runs.
@@ -382,9 +384,10 @@ CI_OFFLINE_ENV := $(OFFLINE_ENV) MANUAL_TEST= GCP_PROJECT_ID= POSTGRES_TEST_CONN
 	OPTERYX_DEBUG=1 VALIDATE_OPTIMIZER_PLANS=1 MAX_LOCAL_BUFFER_CAPACITY=100
 ICEBERG_DIR := $(CURDIR)/../opteryx-iceberg
 
-ci: ## CI's regression_matrix set offline: pytest tests/ (no fuzzing, no `live`) + opteryx-iceberg (required for sign-off)
+ci: ## CI's regression_matrix set offline: pytest tests/ (no fuzzing, no `live`) + tests/rugo + opteryx-iceberg (required for sign-off)
 	@test -d $(ICEBERG_DIR) || { echo "make ci: $(ICEBERG_DIR) missing - clone mabel-dev/opteryx-iceberg beside this repo"; exit 1; }
 	@$(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR)/dev $(PYTEST) -p pytest_offline_guard -m "not live" --ignore=tests/fuzzing -q
+	@$(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR)/dev $(PYTEST) -p pytest_offline_guard -m "not live" tests/rugo -q
 	@cd $(ICEBERG_DIR) && $(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR):$(ICEBERG_DIR):$(CURDIR)/dev OPTERYX_CORE_ROOT=$(CURDIR) \
 		$(PYTEST) -p pytest_offline_guard -p no:cacheprovider tests/ -q
 
@@ -1135,6 +1138,28 @@ clickbench-orc: ## Run ClickBench through READ_ORC over the rugo split converted
 	@$(PYTHON) -c "import sys; print(f'Running ClickBench (orc) on Python {sys.version.split()[0]}  (GIL enabled: {sys._is_gil_enabled()})')"
 	@env $(BENCH_ENV) $(PYTHON) tests/performance/clickbench/opteryx/runner.py --variant orc
 
+clickbench-vortex: ## Run ClickBench on the rugo split converted to Vortex by the reference writer (converts scratch/hits_rugo_262k to scratch/hits_vortex on first run)
+	@# Vortex is a stored dataset here, as parquet is (docs/VORTEX_FORMAT_PROPOSAL.md: the
+	@# Parquet pattern), so the runner reads scratch.hits_vortex by name. The files are
+	@# written by vortex-data - the reference Rust writer, pinned in tests/requirements.txt -
+	@# at its default settings, one file per source file, as ClickBench's partitioned Vortex
+	@# entries do: what DataFusion / DuckDB / ClickHouse read, not our own writer's output.
+	@# vortex-data and pyarrow are dev tools here (dev/clickbench/parquet_to_vortex.py); the
+	@# engine imports neither. The ratio column is Opteryx's own newest run of the rugo
+	@# parquet split the files came from (`make clickbench-rugo`), the same rows: the
+	@# Vortex reader's acceptance measure (D10).
+	@#
+	@# Until the engine has a Vortex scan, every query fails with "... is VORTEX, which
+	@# has no scan reader" - by design, never a fallback to the parquet split.
+	@#
+	@# Gated on a stamp naming the writer version, not on the directory: the converter
+	@# writes <dir>.partial and renames it only when every source row is in a written,
+	@# read-back file. A new vortex-data pin means a new stamp (its default writer changes).
+	@test -f scratch/hits_vortex.vortex-data-0.97.0-default-v1 || { rm -rf scratch/hits_vortex scratch/hits_vortex.partial && $(PYTHON) dev/clickbench/parquet_to_vortex.py scratch/hits_rugo_262k scratch/hits_vortex && touch scratch/hits_vortex.vortex-data-0.97.0-default-v1; }
+	@clear || true
+	@$(PYTHON) -c "import sys; print(f'Running ClickBench (vortex) on Python {sys.version.split()[0]}  (GIL enabled: {sys._is_gil_enabled()})')"
+	@env $(BENCH_ENV) $(PYTHON) tests/performance/clickbench/opteryx/runner.py --variant vortex
+
 clickbench-iceberg: ## Run ClickBench on a local Iceberg table written by Opteryx from the upstream split (builds scratch/hits_iceberg from scratch/hits on first run)
 	@# The ClickBench `opteryx-iceberg` entry's own create.sql + insert.sql
 	@# (dev/clickbench/build_iceberg_local.py), so the data files, manifests and
@@ -1666,7 +1691,7 @@ NATIVE_COV_DIR := .native-coverage
 NATIVE_COV_SUITES := q slt dt rt st nt ct
 # Extensions that must come out of the instrumented compile instrumented; a build racing it
 # can swap them before the checksum is taken.
-NATIVE_COV_REQUIRED := draken/draken_native rugo/rugo_native skene/skene_native \
+NATIVE_COV_REQUIRED := draken/draken_native rugo/rugo_native skene/skene_native tyran/tyran_native \
 	opteryx/operators/_operators opteryx/connectors/parquet_io/pool_reader
 ifeq ($(shell uname),Darwin)
 LLVM_PROFDATA ?= xcrun llvm-profdata
@@ -1683,7 +1708,7 @@ native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (ins
 	fail() { status=1; failed="$$failed $$1"; echo "native-coverage: $$1 FAILED" >&2; }; \
 	OPTERYX_ENABLE_COVERAGE=1 $(MAKE) --no-print-directory compile || { fail instrumented-compile; built=0; }; \
 	if [ $$built = 1 ]; then \
-	  find draken rugo skene opteryx -name '*.so' -type f | xargs grep -l --binary-files=text __llvm_covmap | sort \
+	  find draken rugo skene tyran opteryx -name '*.so' -type f | xargs grep -l --binary-files=text __llvm_covmap | sort \
 	    | xargs cksum > $(NATIVE_COV_DIR)/instrumented.cksum; \
 	  [ -s $(NATIVE_COV_DIR)/instrumented.cksum ] || { fail no-instrumented-extensions; built=0; }; \
 	  for ext in $(NATIVE_COV_REQUIRED); do \
@@ -1719,7 +1744,7 @@ native-coverage: check-python ## Native C/C++ coverage of NATIVE_COV_SUITES (ins
 	    find $(NATIVE_COV_DIR)/bin -type f -perm -u+x | xargs grep -l --binary-files=text __llvm_covmap; } \
 	    > $(NATIVE_COV_DIR)/objects.list; \
 	  objs=$$(sed '2,$$ s/^/-object=/' $(NATIVE_COV_DIR)/objects.list); \
-	  find draken rugo skene src opteryx -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
+	  find draken rugo skene tyran src opteryx -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
 	    -not -path '*/third_party/*' -not -path '*/build/*' \
 	    -not -name '*_test.cpp' -not -name 'test_*.cpp' -not -name '*_bench.cpp' -not -name 'bench_*.cpp' \
 	    -not -path 'skene/tests/*' -not -path 'skene/bench/*' -not -path 'draken/tests/*' \

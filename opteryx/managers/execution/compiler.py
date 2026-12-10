@@ -5170,6 +5170,8 @@ class _Compiler:
             return self._compile_avro_scan(scan)
         if kind == "OrcReadNode":
             return self._compile_orc_scan(scan)
+        if kind == "VortexReadNode":
+            return self._compile_vortex_scan(scan)
         if (
             kind == "FunctionDatasetNode"
             and scan.function == "GENERATE_SERIES"
@@ -7186,6 +7188,144 @@ class _Compiler:
         self._orc_scan_plans[p] = (plan, scan)
         self._remember_types(scan.columns)
         return p, identities
+
+    def _compile_vortex_scan(self, scan):
+        """A Vortex scan: a VortexScanPlan and a NativeVortexScanSource
+        (docs/VORTEX_FORMAT_PROPOSAL.md §9.8, the Parquet pattern).
+
+        Building the plan maps every file and parses its tail, checking each projected column
+        is present with the first file's type. Execution's workers claim row-range units and
+        decode them inline. The optimizer's pushed predicate is applied as Parquet's is: the
+        Source emits the read set (projected columns, then the predicate's other columns), a
+        relocated native ExprFilter runs the predicate over it, and a Select narrows back to
+        the projection. A predicate that does not lower to a c-native program refuses the
+        scan, as it does for Parquet - it is never dropped. A zero-column scan (COUNT(*) with
+        no predicate) emits each unit's row count and decodes nothing."""
+        from opteryx.expression import get_all_nodes_of_type
+        from opteryx.operators._operators import VortexScanPlan
+        from opteryx.operators._operators import bytecode_is_all_c_native
+
+        if scan.limit is not None:
+            raise InvalidInternalStateError("A LIMIT reached a Vortex scan, which does not accept one.")
+        predicates = list(scan.predicates or [])
+        filter_bc = None
+        if predicates:
+            filter_bc = self._lower_scan_predicate(predicates)
+            if not bytecode_is_all_c_native(filter_bc):
+                raise NativeScanRefusedError(str(scan.relation), "unlowerable_predicate")
+
+        # Read set: the projection, then any column only the predicate reads, by identity.
+        read_scs = [col.schema_column for col in scan.columns]
+        seen = {sc.identity for sc in read_scs}
+        for pred in predicates:
+            for ident in get_all_nodes_of_type(pred, select_nodes=(NodeType.IDENTIFIER,)):
+                sc = ident.schema_column
+                if sc is not None and sc.identity not in seen:
+                    seen.add(sc.identity)
+                    read_scs.append(sc)
+        _kinds, string_types, _decimals, logical_coerce, _widen, bad_type = self._classify_scan_columns(read_scs)
+        if bad_type is not None:
+            raise NativeScanRefusedError(str(scan.relation), f"non_admissible_kind:{bad_type}")
+
+        # Each file column decodes once, though several identities may read it.
+        decode_names = list(dict.fromkeys(sc.name for sc in read_scs))
+        decode_index = {name: i for i, name in enumerate(decode_names)}
+        first = {}
+        for i, sc in enumerate(read_scs):
+            first.setdefault(sc.name, i)
+        read_layout = [sc.identity for sc in read_scs]
+        plan = VortexScanPlan(
+            list(scan.vortex_files),
+            decode_names,
+            read_layout,
+            [decode_index[sc.name] for sc in read_scs],
+            [string_types[first[name]] for name in decode_names],
+            [logical_coerce[first[name]] for name in decode_names],
+            not read_scs,
+            65536,
+            self._vortex_prune_terms(predicates, read_scs, decode_index),
+        )
+        plan.scan_identity = scan.identity
+        self.scan_sources[scan.identity] = "NativeVortexScanSource"
+        self.scan_facts[scan.identity] = {
+            "files_read": len(scan.vortex_files),
+            "row_groups_read": plan.unit_count,
+            "row_groups_pruned": 0,
+            # the rows the zone bounds left to read
+            "parquet_rows_before_filter": plan.total_rows - plan.rows_pruned,
+            "columns_read": len(decode_names),
+        }
+        p = self.nplan.new_pipeline()
+        self.nplan.set_native_vortex_scan_source(p, plan)
+        self._remember_types(scan.columns)
+        for sc in read_scs:
+            if sc.column_type is not None:
+                self._types[sc.identity] = sc.column_type.physical
+                self._cts[sc.identity] = sc.column_type
+        emit_ids = [col.schema_column.identity for col in scan.columns]
+        if filter_bc is not None:
+            self.nplan.add_expr_filter(p, filter_bc, read_layout)
+        if read_layout != emit_ids:
+            self.nplan.add_select(p, [read_layout.index(identity) for identity in emit_ids], emit_ids)
+        return p, emit_ids
+
+    def _vortex_prune_terms(self, predicates, read_scs, decode_index) -> list:
+        """The pushed conjuncts a Vortex scan tests against its columns' zone bounds
+        (docs/VORTEX_FORMAT_PROPOSAL.md §9.11): `column op literal`, BETWEEN and IN over an
+        integer, DATE or TIMESTAMP column, found by the parquet pruning's own extractor, as
+        (decode index, rugo::vortex::PruneOp code, [stored int64]). Anything else is not pruned
+        by; the relocated filter still runs the whole predicate, so a term only drops zones
+        whose rows it would have dropped."""
+        import datetime
+
+        from opteryx.connectors.parquet_io.predicates import extract_predicate_stats
+
+        physical = {sc.name: sc.column_type.physical.value for sc in read_scs if sc.column_type is not None}
+        ints = {
+            t.value
+            for t in (DrakenType.INT8, DrakenType.INT16, DrakenType.INT32, DrakenType.INT64,
+                      DrakenType.UINT8, DrakenType.UINT16, DrakenType.UINT32)
+        }
+        date, timestamp = DrakenType.DATE32.value, DrakenType.TIMESTAMP64.value
+        epoch = datetime.datetime(1970, 1, 1)
+        ops = {"Eq": 0, "NotEq": 1, "Gt": 2, "GtEq": 3, "Lt": 4, "LtEq": 5, "InList": 6}
+
+        def stored(value, dtype):
+            # The column's stored integer for a literal (a Vortex timestamp is microseconds),
+            # or None when it has none. A temporal literal the extractor gives as an integer is
+            # already in the column's raw domain (its _temporal_domain_mismatch declines others).
+            if dtype not in ints and dtype not in (date, timestamp):
+                return None
+            if type(value) is int:
+                return value if -(2**63) <= value < 2**63 else None
+            if dtype in ints:
+                return None
+            if type(value) is datetime.date:
+                value = datetime.datetime.combine(value, datetime.time.min)
+            if type(value) is not datetime.datetime or value.tzinfo is not None:
+                return None
+            if dtype == date:
+                return (value - epoch).days if value.time() == datetime.time.min else None
+            return (value - epoch) // datetime.timedelta(microseconds=1)
+
+        conjuncts, stack = [], list(predicates)
+        while stack:
+            node = stack.pop()
+            if node.node_type == NodeType.AND:
+                stack.extend((node.left, node.right))
+            elif node.node_type == NodeType.DNF:   # despite the name, the engine's n-ary AND
+                stack.extend(node.parameters)
+            elif node.node_type in (NodeType.COMPARISON_OPERATOR, NodeType.BETWEEN):
+                conjuncts.append(node)
+        terms = []
+        for name, op, value in extract_predicate_stats(conjuncts):
+            if op not in ops or name not in decode_index:
+                continue
+            values = list(value) if op == "InList" else [value]
+            converted = [stored(v, physical.get(name)) for v in values]
+            if converted and all(v is not None for v in converted):
+                terms.append((decode_index[name], ops[op], converted))
+        return terms
 
     def _compile_integer_series(self, node):
         """GENERATE_SERIES over integers: a plan constant held as (start, step, count) and

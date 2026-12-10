@@ -11,9 +11,9 @@ They are now declared over the `datetime` family (DATE or TIMESTAMP), so the
 binder refuses the call with IncompatibleTypesError - and does not suggest a
 `::TIMESTAMP` cast, because TIME and INTERVAL have none.
 
-TIMEDIFF, EXTRACT and FORMAT_TIMESTAMP have since gained a TIME overload of their
-own (tests/unit/connectors/test_time_functions.py), so only the other three still
-refuse a TIME; every one of them still refuses an INTERVAL.
+Every one but UNIXTIME has since gained a TIME overload of its own
+(tests/unit/connectors/test_time_functions.py), so only UNIXTIME still refuses a
+TIME; every one of them still refuses an INTERVAL.
 
 Run as a script (CLAUDE.md §10) or under pytest.
 """
@@ -44,8 +44,6 @@ CALLS = [
 ]
 # The calls with no TIME overload.
 CALLS_WITHOUT_TIME = [
-    "DATEDIFF('minutes', {}, {})",
-    "TIME_BUCKET(15, 'minute', {})",
     "UNIXTIME({})",
 ]
 

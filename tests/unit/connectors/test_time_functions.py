@@ -9,7 +9,9 @@ A TIME is microseconds since midnight and has no date, so each function takes on
 EXTRACT hour/minute/second/millisecond/microsecond (the last two the fraction of the second, as a field);
 TIMEDIFF between two TIMEs (whole hours, time2 - time1, toward zero, no wrap round midnight);
 DATE_TRUNC to hour/minute/second, giving a TIME; FORMAT_TIMESTAMP with time-of-day specifiers only.
-DATEDIFF, TIME_BUCKET and UNIXTIME still refuse a TIME (tests/sql/test_calendar_functions_refuse_time.py)."""
+DATEDIFF between two TIMEs in parts up to hour (DATEDIFF's floor, so 23:00 -> 01:30 is -22 hours where TIMEDIFF
+says -21); TIME_BUCKET by second/minute/hour, giving a TIME (decision C, RULED 2026-12-10). UNIXTIME still refuses
+a TIME (tests/sql/test_calendar_functions_refuse_time.py)."""
 
 import datetime
 import os
@@ -143,3 +145,44 @@ def test_format_a_time_with_a_date_specifier_is_refused(source, pattern):
         _column(f"SELECT FORMAT_TIMESTAMP('{pattern}', {LIT}) AS r")
     with pytest.raises(Exception, match="a TIME has no date"):
         _column(f"SELECT FORMAT_TIMESTAMP('{pattern}', t) AS r FROM {source}")
+
+
+@pytest.mark.parametrize(
+    "part, literal, column",
+    [
+        # row 1 is -59405.250123 s, row 2 is -49470 s; DATEDIFF floors toward -infinity
+        ("hour", -22, [-17, -14, None]),
+        ("minutes", -1290, [-991, -825, None]),
+        ("second", -77400, [-59406, -49470, None]),
+        ("millisecond", -77400000, [-59405251, -49470000, None]),
+        ("microsecond", -77400000000, [-59405250123, -49470000000, None]),
+    ],
+)
+def test_datediff_between_times(source, part, literal, column):
+    assert _column(f"SELECT DATEDIFF('{part}', CAST('23:00' AS TIME), CAST('01:30' AS TIME)) AS r") == [literal]
+    assert _column(f"SELECT DATEDIFF('{part}', t, u) AS r FROM {source} ORDER BY id") == column
+
+
+def test_datediff_over_a_time_refuses_a_calendar_part_and_a_mixed_pair(source):
+    with pytest.raises(InvalidFunctionParameterError, match="hour, hours, minute"):
+        _column(f"SELECT DATEDIFF('day', t, u) AS r FROM {source}")
+    with pytest.raises(IncompatibleTypesError):
+        _column(f"SELECT DATEDIFF('hour', t, ts) AS r FROM {source}")
+
+
+@pytest.mark.parametrize(
+    "width, unit, literal, column",
+    [
+        (15, "minute", datetime.time(17, 30), [datetime.time(17, 30), datetime.time(23), None]),
+        (5, "hours", datetime.time(15), [datetime.time(15), datetime.time(20), None]),
+        (7, "second", datetime.time(17, 30), [datetime.time(17, 30), datetime.time(22, 59, 56), None]),  # 63005 s floors to 63000
+    ],
+)
+def test_time_bucket_a_time_gives_a_time(source, width, unit, literal, column):
+    assert _column(f"SELECT TIME_BUCKET({width}, '{unit}', {LIT}) AS r") == [literal]
+    assert _column(f"SELECT TIME_BUCKET({width}, '{unit}', t) AS r FROM {source} ORDER BY id") == column
+
+
+def test_time_bucket_a_time_by_a_calendar_unit_is_refused(source):
+    with pytest.raises(InvalidFunctionParameterError, match="hour, hours, minute"):
+        _column(f"SELECT TIME_BUCKET(1, 'day', t) AS r FROM {source}")

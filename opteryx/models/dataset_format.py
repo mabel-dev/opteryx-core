@@ -27,6 +27,8 @@ JSONL = "JSONL"
 SKENE = "SKENE"
 AVRO = "AVRO"
 ORC = "ORC"
+# A folder of .vortex files (docs/VORTEX_FORMAT_PROPOSAL.md).
+VORTEX = "VORTEX"
 
 # Recognised DATA file suffixes. Anything not listed here is not a data file
 # (manifests, sidecars, readmes) and takes no part in format discovery.
@@ -47,6 +49,7 @@ SUFFIX_TO_FORMAT = {
     ".skene": SKENE,
     ".avro": AVRO,
     ".orc": ORC,
+    ".vortex": VORTEX,
 }
 
 # Format → operator-registry reader name for catalog/filesystem Scans.
@@ -57,6 +60,7 @@ SCAN_READERS = {
     SKENE: "Skene Reader",
     AVRO: "Avro Reader",
     ORC: "ORC Reader",
+    VORTEX: "Vortex Reader",
 }
 
 

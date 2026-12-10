@@ -735,6 +735,15 @@ def _build_scan_node(logical_node, query_properties, registry):
                 orc_credentialed_filesystem=None,
                 orc_function_scan=False,
             )
+        if reader_name == "Vortex Reader":
+            columns = [column.schema_column for column in (logical_node.columns or [])]
+            return registry.create(
+                reader_name,
+                query_properties,
+                logical_node,
+                vortex_physical_columns=[column.name for column in columns],
+                vortex_files=logical_node.manifest.get_file_paths(),
+            )
         if reader_name == "Skene Reader":
             files, read_schema_columns = _skene_scan_inputs(logical_node)
             return registry.create(

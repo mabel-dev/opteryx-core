@@ -902,7 +902,7 @@ VecResult draken_cast_timestamp_to_date32(void* ctx, const DrakenVector* v) {
 // TIMESTAMP64 → TIME64: the time of day, microseconds since midnight (the
 // engine's only TIME form). ctx = binary_op_ctx: left_unit = source
 // TimestampUnit, as for draken_cast_timestamp_to_date32. The instant is read in
-// UTC: the binder refuses a source carrying a non-zero offset.
+// UTC, offset or not, as draken_date_part reads it for EXTRACT.
 VecResult draken_cast_timestamp_to_time64(void* ctx, const DrakenVector* v) {
     DRAKEN_KERNEL_TRY({
         if (!v) return draken_error_sentinel("Input vector is null");

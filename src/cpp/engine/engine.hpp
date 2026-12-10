@@ -43,6 +43,7 @@
 #include "native_jsonl_scan_source.hpp"       // NativeJsonlScanSource (zero-Python READ_JSONL)
 #include "native_avro_scan_source.hpp"        // NativeAvroScanSource (zero-Python READ_AVRO)
 #include "native_orc_scan_source.hpp"         // NativeOrcScanSource (zero-Python ORC scan)
+#include "native_vortex_scan_source.hpp"      // NativeVortexScanSource (zero-Python Vortex scan)
 #include "native_sort.hpp"          // SortSink, TopNSink, SortKeySpec, gather_rows
 #include "native_unnest.hpp"        // UnnestOperator — CROSS JOIN UNNEST
 #include "native_window_frame.hpp"  // FramedWindowSink — SUM/COUNT/AVG/MIN/MAX OVER (... ROWS/RANGE ...)
@@ -1282,6 +1283,10 @@ public:
     // stripes. The spec is BORROWED: the Cython OrcScanPlan owns it.
     void set_native_orc_scan_source(size_t p, const OrcScanSpec* spec) {
         set_source_(p, std::make_unique<NativeOrcScanSource>(spec));
+    }
+
+    void set_native_vortex_scan_source(size_t p, const VortexScanSpec* spec) {
+        set_source_(p, std::make_unique<NativeVortexScanSource>(spec));
     }
 
     void set_skene_latmat_scan_source(size_t p,

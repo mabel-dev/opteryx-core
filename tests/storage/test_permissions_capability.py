@@ -371,6 +371,8 @@ def test_internal_relations_are_asked_about_too(tmp_path, install):
         ("ALTER TRIGGER trg ON ws.t SET MINIMUM INTERVAL TO 120 SECONDS", ("ws.t", "AUTOMATE")),
         ("SHOW SNAPSHOTS FOR ws.t", ("ws.t", "READ")),
         ("COMMENT ON TABLE ws.t IS 'hello'", ("ws.t", "WRITE")),
+        ("ANALYZE TABLE ws.t", ("ws.t", "WRITE")),
+        ("DROP STATISTICS ON ws.t", ("ws.t", "ALTER")),
     ],
 )
 def test_each_statement_asks_for_its_own_action(tmp_path, install, statement, expected):

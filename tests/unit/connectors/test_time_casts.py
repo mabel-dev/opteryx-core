@@ -137,3 +137,27 @@ def test_text_a_time_cannot_hold_is_refused_not_truncated(source, text):
 def test_a_column_with_nanosecond_text_is_refused(source):
     with pytest.raises(Exception, match="Cannot cast string to TIME"):
         _column(f"SELECT CAST(s9 AS TIME) AS r FROM {source}")
+
+
+def test_a_timestamp_with_an_offset_casts_to_its_utc_time_of_day(tmp_path):
+    """Decision E (RULED 2026-12-10): a TIMESTAMP carrying a UTC offset gives the time of day EXTRACT reads -
+    UTC, the stored instant - not the wall-clock time the offset displays."""
+    import skene
+    from draken.draken_native import DrakenType, vector_timestamp_from_sequence
+    from draken.interop.vector_sequence import vector_from_sequence
+    from draken.morsels.morsel import Morsel
+
+    instant = datetime.datetime(2026, 1, 1, 17, 30, tzinfo=datetime.timezone.utc)
+    morsel = Morsel.from_vectors(
+        ["id", "ts"],
+        [
+            vector_from_sequence([1], DrakenType.INT64),
+            vector_timestamp_from_sequence([instant], unit="us", offset_minutes=300),
+        ],
+    )
+    (tmp_path / "x.skene").write_bytes(skene.write_morsel(morsel))
+    src = f"'{tmp_path}'"
+
+    assert _column(f"SELECT ts AS r FROM {src}")[0].hour == 22   # displayed at +05:00
+    assert _column(f"SELECT EXTRACT(HOUR FROM ts) AS r FROM {src}") == [17]
+    assert _column(f"SELECT CAST(ts AS TIME) AS r FROM {src}") == [datetime.time(17, 30)]

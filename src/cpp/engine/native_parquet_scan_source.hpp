@@ -1672,7 +1672,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 for (int rg : rg_idxs) {
                     rugo::MorselRef r;
                     r.path = path;
-                    r.rg_idx = rg;
+                    r.unit_idx = rg;
                     r.success = true;
                     pipeline->post_result(std::move(r));
                 }
@@ -2023,15 +2023,15 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
         int64_t unread_rows = -1;
         if (n_present == 0) {
             auto fit = footer_map->find(result.path);
-            if (fit == footer_map->end() || result.rg_idx < 0 ||
-                static_cast<size_t>(result.rg_idx) >= fit->second->row_groups.size()) {
+            if (fit == footer_map->end() || result.unit_idx < 0 ||
+                static_cast<size_t>(result.unit_idx) >= fit->second->row_groups.size()) {
                 err.code = 1;
                 err.msg = "NativeParquetScanSource: an unread row group is missing from its footer";
                 return ResultBuild::FAILED;
             }
-            unread_rows = fit->second->row_groups[static_cast<size_t>(result.rg_idx)].num_rows;
+            unread_rows = fit->second->row_groups[static_cast<size_t>(result.unit_idx)].num_rows;
             const std::vector<uint8_t>* am =
-                admission_ != nullptr ? admission_->mask(result.path, result.rg_idx) : nullptr;
+                admission_ != nullptr ? admission_->mask(result.path, result.unit_idx) : nullptr;
             if (am != nullptr) {
                 unread_rows = static_cast<int64_t>(std::count(am->begin(), am->end(), uint8_t{1}));
                 kept_ptr = am->data();
@@ -2094,7 +2094,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 m->columns.push_back(std::move(col));
             }
             if (!identity_kinds_.empty() &&
-                !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
+                !append_row_identity(*m, result.path, result.unit_idx, kept_ptr, kept_len, -1, err))
                 return ResultBuild::FAILED;
         } else if (prefilter_ && !result.survivor_mask.empty()) {
             // The worker ran the predicate: the predicate columns are full
@@ -2156,7 +2156,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 m->columns.push_back(std::move(col));
             }
             if (!identity_kinds_.empty() &&
-                !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
+                !append_row_identity(*m, result.path, result.unit_idx, kept_ptr, kept_len, -1, err))
                 return ResultBuild::FAILED;
             if (!apply_key_mask(result, m, err)) return ResultBuild::FAILED;
             if (m->num_rows() == 0) return ResultBuild::SKIP;
@@ -2176,7 +2176,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
             }
             // Before the Source's own prefilter, which filters them with the rest.
             if (!identity_kinds_.empty() &&
-                !append_row_identity(*m, result.path, result.rg_idx, kept_ptr, kept_len, -1, err))
+                !append_row_identity(*m, result.path, result.unit_idx, kept_ptr, kept_len, -1, err))
                 return ResultBuild::FAILED;
             // The key mask is over the rows as assembled here, BEFORE the serial
             // prefilter below narrows them.

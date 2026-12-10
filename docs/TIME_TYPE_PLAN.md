@@ -1,7 +1,7 @@
 # TIME type: plan to make it a working type (2026-12-09)
 
-Status: decisions A and B RULED 2026-12-09 (wrap; TIME64 everywhere); P0-P4 BUILT 2026-12-09 (uncommitted).
-Decisions C-F still open (E: an offset-carrying TIMESTAMP -> TIME is refused until it is decided).
+Status: every decision RULED (A, B 2026-12-09; C, D, E 2026-12-10); P0-P4 and the C/E follow-ups BUILT
+(uncommitted). Nothing open.
 
 Note: the 2026-10-26 ruling ("parquet is canon") had made TIME an INT64 vector + TIME descriptor in every
 scan. The architect overrode that part on 2026-12-09: the values stay parquet's (microseconds since
@@ -150,11 +150,16 @@ A. **Midnight. RULED 2026-12-09: as recommended.** TIME ± INTERVAL wraps modulo
 B. **One physical form (P0).** TIME64 microseconds everywhere (recommended; matches DATE32/TIMESTAMP64
    having their own tags), or INT64 + TIME descriptor everywhere (what parquet does today) and retire the
    TIME64 tag. Nanosecond TIME (parquet time64[ns]) is already cut to microseconds on read; this keeps it so.
-C. **DATEDIFF over TIME.** Allow `DATEDIFF('minute', t1, t2)` for parts up to HOUR, or keep TIME to
+C. **DATEDIFF over TIME. RULED 2026-12-10: accept TIME.** Built: `DATEDIFF_time` (two TIMEs, parts hour down to
+   microsecond, DATEDIFF's floor — 23:00→01:30 is −22 hours where TIMEDIFF says −21) and `TIME_BUCKET_time`
+   (second/minute/hour from midnight, returns TIME; `draken_time_bucket` takes TIME64). UNIXTIME still refuses a
+   TIME: a TIME has no epoch seconds. Was: Allow `DATEDIFF('minute', t1, t2)` for parts up to HOUR, or keep TIME to
    TIMEDIFF alone. DATEDIFF still floors for sub-day parts (asymmetric, like TIMEDIFF was); whether that
    changes is its own decision.
-D. **`24:00:00`.** Refused today; Postgres accepts it as end of day. Recommend keep refusing.
-E. **TIMESTAMP → TIME with an offset.** Take the wall-clock time in the stored offset, or UTC.
+D. **`24:00:00`. RULED 2026-12-10: refused** (as it already was; tests/unit/connectors/test_time_casts.py). Was: Refused today; Postgres accepts it as end of day. Recommend keep refusing.
+E. **TIMESTAMP → TIME with an offset. RULED 2026-12-10: agree with EXTRACT.** EXTRACT(HOUR) reads the
+   stored UTC instant (draken_date_part has no offset input), so the cast gives the UTC time of day; the refusal
+   is gone on both paths. Checked on a skene column at +05:00: displayed 22:30, EXTRACT 17, CAST 17:30. Was: Take the wall-clock time in the stored offset, or UTC.
 F. **Order.** P0 → P1 → P2 → P3 → P4, each its own change. P1 alone makes TIME usable in WHERE and joins.
 
 ## 5. Size

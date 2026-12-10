@@ -26,7 +26,9 @@ from opteryx.models.dataset_format import AVRO
 from opteryx.models.dataset_format import JSONL
 from opteryx.models.dataset_format import ORC
 from opteryx.models.dataset_format import PARQUET
+from opteryx.models.dataset_format import SCAN_READERS
 from opteryx.models.dataset_format import SKENE
+from opteryx.models.dataset_format import VORTEX
 from opteryx.models.dataset_format import dataset_format
 from opteryx.models.dataset_format import format_for_path
 from opteryx.models.dataset_format import single_format
@@ -350,6 +352,10 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         not rest on a re-measurement either way — pushing selection and projection
         toward the scan is a rule applied without cost information to justify it.
 
+        VORTEX takes the same generic gate as PARQUET (docs/VORTEX_FORMAT_PROPOSAL.md §9.8,
+        the Parquet pattern): NativeVortexScanSource runs the pushed predicate over every
+        morsel it emits, and the compiler arms every pushed predicate there or fails.
+
         JSONL delegates to JsonlPredicatePushable — the same (deliberately
         narrower) gate READ_JSONL uses, so a dataset scan and READ_JSONL over the
         same files push identically.
@@ -360,7 +366,7 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         prunes from `node.predicates` AND from parent Filter nodes, which it reads
         without consuming.
         """
-        if self.dataset_file_format in (PARQUET, SKENE):
+        if self.dataset_file_format in (PARQUET, SKENE, VORTEX):
             return PredicatePushable.can_push(self, operator, types, text_paths)
         if self.dataset_file_format == JSONL:
             from opteryx.connectors.jsonl_io import JsonlPredicatePushable
@@ -573,6 +579,22 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             columns=[ColumnDescriptor(name=name, column_type=column_type) for name, column_type in columns],
         )
 
+    def _read_vortex_schema(self, blob_name: str) -> RelationDescriptor:
+        """Schema for a folder of Vortex files, read from the first file's tail alone."""
+        from opteryx.connectors.vortex_io import header_schema
+
+        file_obj = self.filesystem.open_input_file(blob_name)
+        try:
+            columns = header_schema(file_obj.memoryview, md_code(blob_name))
+        except RuntimeError as err:
+            raise DataError(f"The Vortex file {md_code(blob_name)} could not be read. {md_cause(err)}") from err
+        finally:
+            file_obj.close()
+        return RelationDescriptor(
+            name=self.dataset,
+            columns=[ColumnDescriptor(name=name, column_type=column_type) for name, column_type in columns],
+        )
+
     def _infer_jsonl_schema(self, blob_names: list) -> RelationDescriptor:
         """Schema for a JSONL dataset, inferred by decoding its first file that
         actually contains a record.
@@ -711,6 +733,13 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         blob_names = [info.path for info in blob_infos]
         if not blob_names:
             return None, 0
+        if dataset_fmt not in SCAN_READERS:
+            # Refused here, by name: reaching the Parquet schema read below would report an
+            # unreadable file instead of an unsupported format (as the physical planner says).
+            raise UnsupportedSyntaxError(
+                f"Dataset {self.dataset} is {dataset_fmt}, which has no scan reader. "
+                f"Supported formats: {', '.join(sorted(SCAN_READERS))}."
+            )
 
         if dataset_fmt == SKENE:
             # Skene's footer IS the schema — exact DrakenType + LogicalType per
@@ -732,6 +761,12 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             # relation is the FIRST file's (the listing is sorted); every file is read
             # as it, by name.
             return self._read_orc_schema(blob_names[0]), 0
+
+        if dataset_fmt == VORTEX:
+            # A Vortex file states its schema in its tail, even with no rows. The relation is
+            # the FIRST file's (the listing is sorted); every file is checked against it, by
+            # name and type, when the scan is compiled.
+            return self._read_vortex_schema(blob_names[0]), 0
 
         if dataset_fmt == JSONL:
             # JSONL carries no footer: the schema is inferred from the FIRST

@@ -747,19 +747,22 @@ def visit_analyze(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
     Both statements share the Analyze node, dispatching on `action`, so they
     share this binder and its permission tier.
 
-    Gated at ALTER (owner), the same tier as ALTER TABLE ... CLUSTER BY: neither
-    changes the relation's rows, both rewrite the metadata the optimizer plans
-    from, and DROP STATISTICS destroys it outright. Until this existed neither
-    statement was authorized at all - the Analyze node had no visitor, and a
-    node type with no visitor is silently passed through by
-    BinderVisitor.visit_node.
+    ANALYZE is gated at WRITE, the same tier as OPTIMIZE: it recomputes metadata
+    the optimizer plans from, losslessly, and declares no new structure - so the
+    platform's maintenance identities (writer) can keep statistics fresh.
+    DROP STATISTICS stays at ALTER (owner): it destroys that metadata outright.
+    Until this existed neither statement was authorized at all - the Analyze
+    node had no visitor, and a node type with no visitor is silently passed
+    through by BinderVisitor.visit_node.
     """
     from opteryx.connectors import connector_factory
     from opteryx.managers.permissions import can_perform_action
 
-    verb = "analyze" if node.action == "analyze_table" else "drop statistics on"
+    analyzing = node.action == "analyze_table"
+    verb = "analyze" if analyzing else "drop statistics on"
+    required = "WRITE" if analyzing else "ALTER"
 
-    if not can_perform_action(context.execution_context, node.table_name, action="ALTER"):
+    if not can_perform_action(context.execution_context, node.table_name, action=required):
         raise PermissionError(f"User does not have permission to {verb} table {node.table_name}")
 
     node.connector = connector_factory(node.table_name, telemetry=context.telemetry)

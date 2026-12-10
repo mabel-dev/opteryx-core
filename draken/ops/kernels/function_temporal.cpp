@@ -550,10 +550,15 @@ VecResult draken_time_bucket(void* ctx, const DrakenVector* const* args, uint32_
         const auto* c = static_cast<const time_bucket_ctx*>(ctx);
         const DrakenVector* v = args[0];
         const bool is_date32 = (v->type == DRAKEN_DATE32);
-        if (v->type != DRAKEN_TIMESTAMP64 && !is_date32)
+        // A TIME (us since midnight) buckets as the TIMESTAMP on 1970-01-01 and stays
+        // a TIME: a bucket's floor never passes the value, so it stays in the day.
+        const bool is_time = (v->type == DRAKEN_TIME64);
+        if (v->type != DRAKEN_TIMESTAMP64 && !is_date32 && !is_time)
             return draken_error_sentinel_fmt(
-                "draken_time_bucket: expected TIMESTAMP64 or DATE32, got DrakenType %d",
+                "draken_time_bucket: expected TIMESTAMP64, DATE32 or TIME64, got DrakenType %d",
                 static_cast<int>(v->type));
+        if (is_time && c->unit_kind > 3u)
+            return draken_error_sentinel("draken_time_bucket: a TIME buckets by second, minute or hour only");
         if (c->magnitude <= 0)
             return draken_error_sentinel_fmt(
                 "draken_time_bucket: magnitude must be positive, got %lld",
@@ -677,8 +682,9 @@ VecResult draken_time_bucket(void* ctx, const DrakenVector* const* args, uint32_
             }
         });
 
-        if (phys) return ft_shaped_result(v, out, DRAKEN_TIMESTAMP64, static_cast<uint8_t>(out_unit));
-        VecResult r = ft_dense_result(v, out, n, DRAKEN_TIMESTAMP64);
+        const DrakenType out_type = is_time ? DRAKEN_TIME64 : DRAKEN_TIMESTAMP64;
+        if (phys) return ft_shaped_result(v, out, out_type, static_cast<uint8_t>(out_unit));
+        VecResult r = ft_dense_result(v, out, n, out_type);
         if (r.data != nullptr) r.ts_unit = static_cast<uint8_t>(out_unit);
         return r;
     } catch (const std::exception& e) {

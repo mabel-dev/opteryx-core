@@ -35,49 +35,118 @@ def get_builtin_temporal_functions() -> list:
 
     # Implementations are provided by the temporal implementation module.
 
+    # TIME_BUCKET's width, shared by its two overloads.
+    _magnitude = ParameterSpec(
+        name="magnitude",
+        type_family="numeric",
+        # A bucket WIDTH: a whole number of `units`, at least one.
+        # `numeric` alone made -125533.0000 a legal argument, and the
+        # engine then answered with a raw
+        # `TypeError: Failed to extract integer scalar from constant
+        # vector` for the DECIMAL and a bare "outside the c-native
+        # kernel set" refusal for the negative. A FLOAT magnitude IS
+        # accepted (2.0 buckets by 2), so the exclusion is DECIMAL
+        # specifically, not "non-integer".
+        minimum=1,
+        excludes=("DECIMAL",),
+    )
+    # Units inside one day, the only ones a TIME takes (it has no date).
+    _time_units = ("hour", "hours", "minute", "minutes", "second", "seconds")
+
     return [
-        _make(
-            "TIME_BUCKET",
-            _CT_TIMESTAMP(),
-            (
-                ParameterSpec(
-                    name="magnitude",
-                    type_family="numeric",
-                    # A bucket WIDTH: a whole number of `units`, at least one.
-                    # `numeric` alone made -125533.0000 a legal argument, and the
-                    # engine then answered with a raw
-                    # `TypeError: Failed to extract integer scalar from constant
-                    # vector` for the DECIMAL and a bare "outside the c-native
-                    # kernel set" refusal for the negative. A FLOAT magnitude IS
-                    # accepted (2.0 buckets by 2), so the exclusion is DECIMAL
-                    # specifically, not "non-integer".
-                    minimum=1,
-                    excludes=("DECIMAL",),
-                ),
-                ParameterSpec(
-                    name="units",
-                    type_family="string",
-                    constant_only=True,
-                    # Singular and plural, as _BUCKET_UNITS in
-                    # compiled_expression.pyx reads them.
-                    domain=(
-                        "year", "years", "quarter", "quarters", "month", "months",
-                        "week", "weeks", "day", "days", "hour", "hours",
-                        "minute", "minutes", "second", "seconds",
-                    ),
-                ),
-                _date,
-            ),
+        FunctionDefinition(
+            name="TIME_BUCKET",
+            aliases=(),
+            category="misc",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
             summary="Bucket date into fixed-width intervals.",
-            cost=1.08,
+            documentation=(
+                "Floors a DATE or TIMESTAMP to the start of its fixed-width bucket, giving a "
+                "TIMESTAMP. A TIME is bucketed by second, minute or hour from midnight and "
+                "stays a TIME."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="TIME_BUCKET_default",
+                    parameters=(
+                        _magnitude,
+                        ParameterSpec(
+                            name="units",
+                            type_family="string",
+                            constant_only=True,
+                            # Singular and plural, as _BUCKET_UNITS in
+                            # compiled_expression.pyx reads them.
+                            domain=(
+                                "year", "years", "quarter", "quarters", "month", "months",
+                                "week", "weeks", "day", "days", "hour", "hours",
+                                "minute", "minutes", "second", "seconds",
+                            ),
+                        ),
+                        _date,
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_TIMESTAMP()),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=1.08),
+                ),
+                FunctionOverload(
+                    id="TIME_BUCKET_time",
+                    parameters=(
+                        _magnitude,
+                        ParameterSpec(
+                            name="units", type_family="string", constant_only=True, domain=_time_units
+                        ),
+                        _time,
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_TIME()),
+                    kernel=KernelSpec(engine="draken", id="time", cost_us_per_million=1.08),
+                ),
+            ),
         ),
-        _make(
-            "DATEDIFF",
-            _CT_INT64,
-            (_part, _date, ParameterSpec(name="end", type_family="datetime", excludes=_not_calendar)),
+        FunctionDefinition(
+            name="DATEDIFF",
             aliases=("DATE_DIFF",),
-            cost=2280.32,
+            category="misc",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
             summary="Difference between two dates in the specified unit.",
+            documentation=(
+                "The difference from start to end (end minus start) in the given part, as an "
+                "INTEGER, over two DATE or TIMESTAMP values, or two TIME values in parts up to "
+                "hour. A TIME has no day, so 23:00 to 01:30 is a negative difference, never "
+                "the next day."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="DATEDIFF_default",
+                    parameters=(
+                        _part, _date,
+                        ParameterSpec(name="end", type_family="datetime", excludes=_not_calendar),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=2280.32),
+                ),
+                FunctionOverload(
+                    id="DATEDIFF_time",
+                    parameters=(
+                        ParameterSpec(
+                            name="part",
+                            type_family="string",
+                            constant_only=True,
+                            # Parts up to hour: a TIME has no day to count.
+                            domain=(
+                                "hour", "hours", "minute", "minutes", "second", "seconds",
+                                "millisecond", "milliseconds", "microsecond", "microseconds",
+                            ),
+                        ),
+                        ParameterSpec(name="start", type_family="time"),
+                        ParameterSpec(name="end", type_family="time"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_INT64),
+                    kernel=KernelSpec(engine="draken", id="time", cost_us_per_million=2280.32),
+                ),
+            ),
         ),
         FunctionDefinition(
             name="TIMEDIFF",

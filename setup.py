@@ -1203,6 +1203,12 @@ extensions = [
         # NativeOrcScanSource (src/cpp/engine/native_orc_scan_source.hpp): the same
         # arrangement for ORC (docs/ORC_READER_DESIGN.md).
         "rugo/src/orc/orc_reader.cpp",
+        # NativeVortexScanSource (src/cpp/engine/native_vortex_scan_source.hpp): the Vortex
+        # metadata parser, decoders and scan core (docs/VORTEX_FORMAT_PROPOSAL.md §9.8), the
+        # same arrangement again. The decoders use the Avro column carrier compiled above.
+        "rugo/src/vortex/envelope.cpp",
+        "rugo/src/vortex/decode.cpp",
+        "rugo/src/vortex/scan.cpp",
         # Avro's snappy block codec. Compiled in rather than left for the loader to
         # find in pool_reader.so (the only other carrier): stateless, no cross-TU
         # state, and an undefined symbol would surface only when a scan first met a
@@ -1292,6 +1298,14 @@ extensions = [
             "third_party/mabel/carchar/carchar_simd.hpp",
             "rugo/src/compression/stream_decompress.hpp",
             "rugo/src/orc/orc_rle.hpp",
+            "rugo/src/_scan_common.hpp",
+            "rugo/src/vortex/flatbuf.hpp",
+            "rugo/src/vortex/envelope.hpp",
+            "rugo/src/vortex/proto.hpp",
+            "rugo/src/vortex/fastlanes.hpp",
+            "rugo/src/vortex/decode.hpp",
+            "rugo/src/vortex/scan.hpp",
+            "src/cpp/engine/native_vortex_scan_source.hpp",
         ],
     ),
     Extension(
