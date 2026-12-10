@@ -686,6 +686,40 @@ class ResultTooLargeError(SqlError):
         )
 
 
+class QueryTooLargeError(SqlError):
+    """Raised, before anything runs, when a plan would read more than a caller allows.
+
+    `read_bytes` is the plan-time figure the engine already computes for every
+    statement (opteryx/planner/data_processed.py): the logical uncompressed bytes of
+    the columns the plan references, after manifest pruning and projection pushdown.
+    It is a property of the PLAN, so a refusal costs no IO and no memory.
+
+    It is a service's guard against a query that would take its instance down, not
+    a billing rule - `read_bytes` is the same for a workspace that is free to read.
+    A caller opts in with `max_read_bytes` on `execute_logical_plan`; nothing is
+    refused by default.
+
+    An ERROR and never a truncation, for the same reason as ResultTooLargeError. The
+    remedy is in the message because it is nearly always the same one: a query that
+    reads every column of a wide table to return a few rows needs a column list.
+    """
+
+    def __init__(self, read_bytes: int, limit: int):
+        self.read_bytes = read_bytes
+        self.limit = limit
+        super().__init__(
+            compose(
+                f"The query is estimated to read {_gigabytes(read_bytes)} from storage, which is "
+                f"over the {_gigabytes(limit)} a single query may read here",
+                "Name only the columns you need, or add a filter that narrows the rows",
+            )
+        )
+
+
+def _gigabytes(n: int) -> str:
+    return f"{n / 1e9:,.1f} GB"
+
+
 class MergeTooLargeError(SqlError):
     """Raised when a MERGE's set of acted-on row addresses exceeds the set budget.
 

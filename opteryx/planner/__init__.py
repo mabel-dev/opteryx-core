@@ -748,12 +748,20 @@ def execute_logical_plan(
     telemetry=None,
     visibility_filters: Optional[Dict[str, Any]] = None,
     output_format: str = "physical",
+    max_read_bytes: Optional[int] = None,
 ):
     """
     Execute an already-constructed logical plan through bind, optimizer and
     physical planning so it can be executed by the executor or returned as
     a Substrait plan. Intended for use by external services that generate
     logical plans (eg. OData service).
+
+    `max_read_bytes`, when given, refuses a plan that would read more than that many
+    bytes from storage - `QueryTooLargeError`, raised after planning and before any
+    physical plan is built or any IO is done. The figure is the plan-time
+    `read_bytes` meter (see planner/data_processed.py), counted for THIS plan only,
+    so a telemetry object a caller reuses does not carry earlier plans' bytes into
+    the comparison. None (the default) refuses nothing.
     """
     from opteryx.constants import ResultType
     from opteryx.exceptions import SqlError
@@ -849,9 +857,16 @@ def execute_logical_plan(
     # shared CTEs (a CTE only exists in SQL text).
     from opteryx.planner.data_processed import record_data_processed
 
+    read_before = int(telemetry._reading.get("read_bytes") or 0)
     record_data_processed(
         telemetry, optimized_plan, unbilled_workspaces=conn_context.unbilled_workspaces
     )
+    if max_read_bytes is not None:
+        planned_read = int(telemetry._reading.get("read_bytes") or 0) - read_before
+        if planned_read > max_read_bytes:
+            from opteryx.exceptions import QueryTooLargeError
+
+            raise QueryTooLargeError(planned_read, max_read_bytes)
 
     # Default: build physical plan
     start = time.monotonic_ns()
