@@ -149,6 +149,7 @@ def session(
     workspace: Optional[str] = None,
     query_id: Optional[str] = None,
     origin: Optional[str] = None,
+    unbilled_workspaces: Optional[Iterable[str]] = None,
 ) -> "Session":
     """
     Create and return a new `Session` object (the canonical execution object).
@@ -171,6 +172,11 @@ def session(
     stamped on the billing events so usage can be split into work people ran
     and work the platform ran for them; it changes nothing about execution.
 
+    `unbilled_workspaces` names workspaces whose catalog datasets are free to
+    read: a scan of one bills zero, and a statement that reads only those bills
+    zero. Which workspaces is the calling service's decision; leave it unset
+    to bill every scan.
+
     Example:
         session = opteryx.session(user="alice", memberships=["finance"])
         for morsel in session.execute_to_morsels("SELECT 1"):
@@ -188,6 +194,7 @@ def session(
         workspace=workspace,
         query_id=query_id,
         origin=origin,
+        unbilled_workspaces=unbilled_workspaces,
     )
 
 

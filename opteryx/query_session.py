@@ -93,6 +93,7 @@ class Session(DataFrame):
         workspace: Optional[str] = None,
         query_id: Optional[str] = None,
         origin: Optional[str] = None,
+        unbilled_workspaces: Optional[Iterable[str]] = None,
         **kwargs,
     ):
         # reject removed parameters explicitly
@@ -116,6 +117,17 @@ class Session(DataFrame):
             raise ProgrammingError("A Session workspace must be a string.")
         if origin and not isinstance(origin, str):
             raise ProgrammingError("A Session origin must be a string.")
+        if isinstance(unbilled_workspaces, str):
+            # A bare string would iterate as its characters, each one a
+            # "workspace" - refuse it rather than bill something unintended.
+            raise ProgrammingError("Session unbilled_workspaces must be a collection of strings.")
+        # Materialised once: a generator would be spent by the check below.
+        unbilled_workspaces = tuple(unbilled_workspaces or ())
+        if unbilled_workspaces and not all(
+            isinstance(v, str) and v for v in unbilled_workspaces
+        ):
+            raise ProgrammingError("Session unbilled_workspaces must all be non-empty strings.")
+        from opteryx.planner.data_processed import normalise_workspaces
         if memberships is None:
             # `public` — the group every caller is in by virtue of being a caller.
             # NOT a product/tenant name: a caller who supplied no memberships holds
@@ -151,6 +163,7 @@ class Session(DataFrame):
             workspace=workspace,
             # NOT defaulted, for the same reason: absent means caller SQL.
             origin=origin or None,
+            unbilled_workspaces=normalise_workspaces(unbilled_workspaces),
         )
 
         # Initialize cursor-like state (merged from previous Cursor implementation)

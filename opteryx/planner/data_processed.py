@@ -103,8 +103,29 @@ The billed figure, per statement:
 
 The per-node billed figures sum to the node part of the statement's bill, so
 EXPLAIN's per-scan `billed_bytes` still adds up to the query's.
+
+UNBILLED WORKSPACES
+-------------------
+A session may name workspaces whose data is free to read
+(`opteryx.session(unbilled_workspaces=...)`). Which ones is a commercial
+decision made by the service that opens the session; the engine only applies
+it:
+
+  * A Scan of a catalog dataset in one of those workspaces bills ZERO, with no
+    per-dataset minimum. It still READS what it reads: `read_bytes` is a
+    measurement, not a charge, and is unchanged.
+  * The statement minimum still applies when anything else in the statement is
+    billed, so a join of a free dataset with a private one bills the private
+    side, and at least the minimum.
+  * A statement whose every metered node is free bills ZERO.
+
+Only a scan whose connector carries a resolved workspace can be free.
+`$one_row`, virtual datasets and generated rows name no workspace and are
+billed as above, so a statistics-only answer (`$one_row` standing in for the
+scan) bills the minimum even over a free dataset.
 """
 
+from typing import Iterable
 from typing import Optional
 
 from opteryx.planner.logical_planner import LogicalPlan
@@ -165,8 +186,39 @@ def _scan_bytes(node, plan_context) -> int:
     return plan_context.statistics.scan_read_bytes(node)
 
 
-def _billed_bytes(node, read: int) -> int:
-    """What one metered node bills: the larger of its read bytes and the minimum."""
+def normalise_workspaces(workspaces: Optional[Iterable[str]]) -> frozenset:
+    """The unbilled-workspace set as the meter compares it: lower-cased names.
+
+    Workspace names are case-insensitive identifiers and a connector reports
+    the RESOLVED name, so both sides are compared lower-cased.
+    """
+    if not workspaces:
+        return frozenset()
+    return frozenset(w.lower() for w in workspaces if w)
+
+
+def _scan_workspace(node) -> Optional[str]:
+    """The workspace a Scan read, lower-cased, or None when it read none.
+
+    Only a catalog-backed connector carries a resolved workspace. Every other
+    source - a file, a virtual dataset, `$one_row`, a FunctionDataset - has no
+    workspace and so can never be unbilled.
+    """
+    if getattr(node, "relation", None) == _ONE_ROW:
+        return None
+    workspace = getattr(getattr(node, "connector", None), "workspace", None)
+    return workspace.lower() if isinstance(workspace, str) and workspace else None
+
+
+def _is_unbilled_node(node, unbilled_workspaces: frozenset) -> bool:
+    return bool(unbilled_workspaces) and _scan_workspace(node) in unbilled_workspaces
+
+
+def _billed_bytes(node, read: int, unbilled_workspaces: frozenset = frozenset()) -> int:
+    """What one metered node bills: zero for a scan of an unbilled workspace,
+    otherwise the larger of its read bytes and the minimum."""
+    if _is_unbilled_node(node, unbilled_workspaces):
+        return 0
     return max(MINIMUM_BILLED_BYTES, read)
 
 
@@ -293,16 +345,25 @@ def plan_relations(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> lis
     )
 
 
-def _meter_nodes(plan: LogicalPlan, shared_ctes: Optional[dict]):
-    """(node, read, billed) for every metered node: each Scan and FunctionDataset."""
+def _meter_nodes(
+    plan: LogicalPlan, shared_ctes: Optional[dict], unbilled_workspaces: frozenset = frozenset()
+):
+    """(node, read, billed, free) for every metered node: each Scan and
+    FunctionDataset. `free` is True for a scan of an unbilled workspace."""
     for node in _iter_nodes(plan, shared_ctes, _METERED_NODE_TYPES):
         read = _scan_bytes(node, plan.plan_context)
-        yield node, read, _billed_bytes(node, read)
+        free = _is_unbilled_node(node, unbilled_workspaces)
+        yield node, read, _billed_bytes(node, read, unbilled_workspaces), free
     for node in _folded_scans(plan):
-        yield node, 0, _billed_bytes(node, 0)
+        free = _is_unbilled_node(node, unbilled_workspaces)
+        yield node, 0, _billed_bytes(node, 0, unbilled_workspaces), free
 
 
-def data_processed_by_scan(plan: LogicalPlan, shared_ctes: Optional[dict] = None) -> dict:
+def data_processed_by_scan(
+    plan: LogicalPlan,
+    shared_ctes: Optional[dict] = None,
+    unbilled_workspaces: Optional[Iterable[str]] = None,
+) -> dict:
     """`{node.uuid: (read_bytes, billed_bytes)}` for every metered node.
 
     Same walk and same per-node figures `measure_data_processed` sums — keyed
@@ -320,13 +381,18 @@ def data_processed_by_scan(plan: LogicalPlan, shared_ctes: Optional[dict] = None
     self-UNION) keep their own entries — each is a separate node, and each is
     what EXPLAIN draws.
     """
-    return {node.uuid: (read, billed) for node, read, billed in _meter_nodes(plan, shared_ctes)}
+    unbilled = normalise_workspaces(unbilled_workspaces)
+    return {
+        node.uuid: (read, billed)
+        for node, read, billed, _ in _meter_nodes(plan, shared_ctes, unbilled)
+    }
 
 
 def measure_data_processed(
     plan: LogicalPlan,
     shared_ctes: Optional[dict] = None,
     statement_type: Optional[str] = None,
+    unbilled_workspaces: Optional[Iterable[str]] = None,
 ) -> tuple:
     """`(read_bytes, billed_bytes)` for one planned statement.
 
@@ -341,13 +407,23 @@ def measure_data_processed(
     Summed over every node the walk yields, NOT over a dict keyed by node — two
     Scan nodes can legitimately read the same relation (each leg of a
     self-UNION) and must be billed twice.
+
+    `unbilled_workspaces` makes scans of those workspaces free; a statement
+    whose every metered node is free bills zero (see the module docstring).
     """
+    unbilled = normalise_workspaces(unbilled_workspaces)
     read = 0
     billed = 0
-    for _, node_read, node_billed in _meter_nodes(plan, shared_ctes):
+    metered = 0
+    free = 0
+    for _, node_read, node_billed, node_free in _meter_nodes(plan, shared_ctes, unbilled):
         read += node_read
         billed += node_billed
+        metered += 1
+        free += node_free
     if is_unbilled_statement(statement_type) or _is_explain(plan):
+        return int(read), 0
+    if metered and free == metered:
         return int(read), 0
     return int(read), int(max(MINIMUM_BILLED_BYTES, billed))
 
@@ -357,6 +433,7 @@ def record_data_processed(
     plan: LogicalPlan,
     shared_ctes: Optional[dict] = None,
     statement_type: Optional[str] = None,
+    unbilled_workspaces: Optional[Iterable[str]] = None,
 ) -> None:
     """Record one planned statement's meter readings on `telemetry`.
 
@@ -370,11 +447,11 @@ def record_data_processed(
     the relation list describe the plan, and follow the existing conventions
     (per-node maps are the last statement's; relations are unioned).
     """
-    read, billed = measure_data_processed(plan, shared_ctes, statement_type)
+    read, billed = measure_data_processed(plan, shared_ctes, statement_type, unbilled_workspaces)
     telemetry.increase("read_bytes", read)
     telemetry.increase("billing_bytes", billed)
 
-    by_node = data_processed_by_scan(plan, shared_ctes)
+    by_node = data_processed_by_scan(plan, shared_ctes, unbilled_workspaces)
     unbilled = is_unbilled_statement(statement_type) or _is_explain(plan)
     telemetry._reading["read_bytes_by_scan"] = {uuid: r for uuid, (r, _) in by_node.items()}
     telemetry._reading["billing_bytes_by_scan"] = {

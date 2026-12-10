@@ -56,6 +56,11 @@ class ExecutionContext:
             behalf - `trigger`, `task`, `index-refresh` - as the submitting
             service recorded it. None for caller-submitted SQL. Reported on the
             billing events only; it grants and changes nothing.
+        unbilled_workspaces: frozenset[str]
+            Workspaces whose catalog datasets are free to read in this
+            execution: a scan of one bills zero (planner/data_processed.py).
+            Supplied by the service that opens the session; empty means every
+            scan is billed. Not a variable, so SQL cannot change it.
     """
 
     query_id: str = None
@@ -71,6 +76,7 @@ class ExecutionContext:
     billing_account: str = None
     workspace: str = None
     origin: str = None
+    unbilled_workspaces: frozenset = frozenset()
 
     def __post_init__(self):
         """

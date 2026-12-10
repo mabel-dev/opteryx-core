@@ -216,9 +216,9 @@ def test_statement_type_decides_whether_a_statement_bills(statement_type, billed
 
     original = data_processed.record_data_processed
 
-    def capture(telemetry, plan, shared_ctes=None, statement_type=None):
+    def capture(telemetry, plan, shared_ctes=None, statement_type=None, **kwargs):
         captured["plan"] = plan
-        return original(telemetry, plan, shared_ctes, statement_type)
+        return original(telemetry, plan, shared_ctes, statement_type, **kwargs)
 
     data_processed.record_data_processed = capture
     try:

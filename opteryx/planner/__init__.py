@@ -728,6 +728,7 @@ def query_planner(
             optimized_plan,
             plan_context.shared_ctes,
             statement_type=next(iter(_ast), None) if isinstance(_ast, dict) else None,
+            unbilled_workspaces=execution_context.unbilled_workspaces,
         )
 
         # Default: build traditional physical plan
@@ -848,7 +849,9 @@ def execute_logical_plan(
     # shared CTEs (a CTE only exists in SQL text).
     from opteryx.planner.data_processed import record_data_processed
 
-    record_data_processed(telemetry, optimized_plan)
+    record_data_processed(
+        telemetry, optimized_plan, unbilled_workspaces=conn_context.unbilled_workspaces
+    )
 
     # Default: build physical plan
     start = time.monotonic_ns()
