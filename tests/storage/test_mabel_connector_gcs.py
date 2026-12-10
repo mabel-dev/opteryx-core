@@ -27,6 +27,9 @@ from opteryx.connectors import register_workspace
 from opteryx.connectors.mabel_connector import create_gcs_mabel_connector
 from opteryx.exceptions import DatasetReadError
 
+# Reaches a live service: deselected by `make ci` (offline), run in CI.
+pytestmark = pytest.mark.live
+
 _CASE_MAP = {
     "mabel_data.raw.nvd.cve_list": "mabel_data/RAW/NVD/CVE_LIST",
 }

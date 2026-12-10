@@ -47,6 +47,7 @@ def test_http_client_refuses_non_public_peer(url):
         client.head(url)
 
 
+@pytest.mark.live  # HEADs a real public object on storage.googleapis.com
 def test_http_client_allows_public_peer_when_denying_private():
     # Regression: with a poll() libcurl (select fd limit 0) the guard refused EVERY
     # socket as "fd N >= 0" whenever deny_private_addresses was on.

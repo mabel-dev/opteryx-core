@@ -71,7 +71,7 @@ define print_red
 	@echo -e "\033[0;31m$(1)\033[0m"
 endef
 
-.PHONY: help lint format check test test-battery coverage mypy compile compile-quick draken clean distclean update dev-install all check-python dt rt st nt ct et q ft wide rugo-floor reference function-costs publish-reference page-index-test err-latch-test worker-exception-test pipeline-latch-test bench-is-null carchar-contest-check carchar-contest-build carchar-set-test
+.PHONY: help lint format check test test-battery coverage mypy compile compile-quick draken clean distclean update dev-install all check-python dt rt st nt ct ci et q ft wide rugo-floor reference function-costs publish-reference page-index-test err-latch-test worker-exception-test pipeline-latch-test bench-is-null carchar-contest-check carchar-contest-build carchar-set-test
 
 # Default target
 .DEFAULT_GOAL := help
@@ -368,6 +368,25 @@ OFFLINE_ENV := GOOGLE_APPLICATION_CREDENTIALS= CLOUDSDK_CONFIG=/nonexistent-gclo
 
 ct: ## Run the connector unit tests offline (live-service settings blanked)
 	@$(OFFLINE_ENV) $(PYTEST) tests/unit/connectors -q
+
+# `make ci` = CI's regression_matrix job (regression_suite.yaml) run offline: `pytest
+# tests/` minus tests/fuzzing and the `live`-marked tests (GCS, PostgreSQL), then the
+# opteryx-iceberg suite (sibling checkout; its Lakekeeper tests skip without the stack).
+# Offline three ways: live settings blanked (.env never overrides a set variable), proxies
+# for curl/grpc/requests pointed at a closed port, and dev/pytest_offline_guard.py
+# refusing any Python socket off this machine - an unmarked live test FAILS, never runs.
+CI_OFFLINE_ENV := $(OFFLINE_ENV) MANUAL_TEST= GCP_PROJECT_ID= POSTGRES_TEST_CONNECTION= \
+	HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \
+	https_proxy=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \
+	NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \
+	OPTERYX_DEBUG=1 VALIDATE_OPTIMIZER_PLANS=1 MAX_LOCAL_BUFFER_CAPACITY=100
+ICEBERG_DIR := $(CURDIR)/../opteryx-iceberg
+
+ci: ## CI's regression_matrix set offline: pytest tests/ (no fuzzing, no `live`) + opteryx-iceberg (required for sign-off)
+	@test -d $(ICEBERG_DIR) || { echo "make ci: $(ICEBERG_DIR) missing - clone mabel-dev/opteryx-iceberg beside this repo"; exit 1; }
+	@$(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR)/dev $(PYTEST) -p pytest_offline_guard -m "not live" --ignore=tests/fuzzing -q
+	@cd $(ICEBERG_DIR) && $(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR):$(ICEBERG_DIR):$(CURDIR)/dev OPTERYX_CORE_ROOT=$(CURDIR) \
+		$(PYTEST) -p pytest_offline_guard -p no:cacheprovider tests/ -q
 
 et: compile ## Run expression engine tests (value-checked gates)
 	$(call print_blue,"Running expression engine tests...")

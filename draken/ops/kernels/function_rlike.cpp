@@ -31,8 +31,7 @@
 #include "tyran/table_walk.h"           // tyran::table::match_all — shared byte-DFA walk
 #include "ops/kernels/compressed_helpers.h"   // kernel_pred_compressed, kernel_live_slots
 
-#include "tyran/matcher.h"
-#include "tyran/program.h"
+#include "ops/kernels/tyran_thread_cache.h"
 
 namespace {
 
@@ -112,34 +111,22 @@ VecResult draken_rlike(void* ctx, const DrakenVector* const* args, uint32_t narg
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(str_data(pslot, psa->arena));
     const size_t blob_len = str_length(pslot);
 
-    // The program is plan-time-produced; decode it ONCE —
-    // a failure means compiler/kernel format drift, not bad user input, so fail
-    // loud rather than guess — then walk the decoded program per value.
-    tyran::table::DfaProgram dfa{};
-    tyran::literal_program::LikeProgram literal_prog{};
-    const tyran::literal_program::LikeProgram* literal = nullptr;
-    tyran::Program program;
-    std::vector<tyran::Matcher> matchers;   // empty, or the one tyran matcher
+    // The program is plan-time-produced, and this thread keeps it decoded across
+    // calls (tyran_thread_cache.h) so the matcher's lazy DFAs survive the morsel.
+    // A blob that does not decode means compiler/kernel format drift, not bad
+    // user input, so fail loud rather than guess.
+    draken_tyran::Compiled* compiled;
     try {
-        std::string error;
-        if (!tyran::decode(blob, blob_len, program, error))
-            return draken_error_sentinel("draken_rlike: malformed compiled tyran program");
-        // The match-only tiers run their walker directly, as LIKE does.
-        const auto* walk = reinterpret_cast<const uint8_t*>(program.walk.data());
-        if (program.tier == tyran::Tier::kTable) {
-            if (!tyran::table::decode(walk, program.walk.size(), &dfa))
-                return draken_error_sentinel("draken_rlike: malformed compiled tyran program");
-        } else if (program.tier == tyran::Tier::kLiteralProgram) {
-            if (!tyran::literal_program::decode(walk, program.walk.size(), &literal_prog))
-                return draken_error_sentinel("draken_rlike: malformed compiled tyran program");
-            literal = &literal_prog;
-        } else {
-            matchers.emplace_back(program);
-        }
+        compiled = draken_tyran::thread_program(blob, blob_len);
     } catch (...) {
         return draken_error_sentinel("allocation failed");
     }
-    tyran::Matcher* general = matchers.empty() ? nullptr : matchers.data();
+    if (compiled == nullptr)
+        return draken_error_sentinel("draken_rlike: malformed compiled tyran program");
+    const tyran::table::DfaProgram* dfa = &compiled->dfa;
+    const tyran::literal_program::LikeProgram* literal =
+        compiled->program.tier == tyran::Tier::kLiteralProgram ? &compiled->literal : nullptr;
+    tyran::Matcher* general = compiled->matcher.get();
 
     // Compressed subject: match each live value once (one batch walk over the
     // live slots — match_all may interleave them), scatter the verdicts.
@@ -149,7 +136,7 @@ VecResult draken_rlike(void* ctx, const DrakenVector* const* args, uint32_t narg
             std::vector<uint8_t> live;
             const uint8_t* lv = kernel_live_slots(v, live);
             std::vector<uint8_t> hit(k > 0u ? k : 1u, 0);
-            rk_match_all(&dfa, literal, general, k,
+            rk_match_all(dfa, literal, general, k,
                 [&](uint32_t j, const uint8_t** s, uint32_t* len) -> bool {
                     if (lv != nullptr && !lv[j]) return false;
                     const DrakenStringSlot* vs = &vsa->slots[j];
@@ -160,6 +147,7 @@ VecResult draken_rlike(void* ctx, const DrakenVector* const* args, uint32_t narg
                 [&](uint32_t j, int m) { hit[j] = static_cast<uint8_t>(m); });
             return kernel_pred_compressed(v, [&](uint32_t j) -> bool { return (hit[j] != 0) != negate; });
         } catch (...) {
+            draken_tyran::forget(compiled);
             return draken_error_sentinel("allocation failed");
         }
     }
@@ -175,7 +163,7 @@ VecResult draken_rlike(void* ctx, const DrakenVector* const* args, uint32_t narg
     }
 
     try {
-    rk_match_all(&dfa, literal, general, n,
+    rk_match_all(dfa, literal, general, n,
         [&](uint32_t i, const uint8_t** s, uint32_t* len) -> bool {
             if (!rk_row_valid(v, i)) {
                 validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7)));
@@ -190,6 +178,7 @@ VecResult draken_rlike(void* ctx, const DrakenVector* const* args, uint32_t narg
             if ((m != 0) != negate) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
         });
     } catch (...) {   // tyran's matcher grows its scratch memory as it runs
+        draken_tyran::forget(compiled);
         draken_free(out);
         if (validity != nullptr) draken_free(validity);
         return draken_error_sentinel("allocation failed");

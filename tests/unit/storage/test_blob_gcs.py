@@ -45,6 +45,9 @@ import opteryx
 from opteryx.connectors import GcpCloudStorageConnector
 from opteryx.utils.formatter import format_sql
 
+# Reaches a live service: deselected by `make ci` (offline), run in CI.
+pytestmark = pytest.mark.live
+
 # Define the test case structure
 Case = namedtuple("Case", "query expected_rowcount expected_columncount stats")
 

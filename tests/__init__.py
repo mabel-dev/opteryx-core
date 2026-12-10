@@ -103,11 +103,12 @@ def manual():  # pragma: no cover
     Check if manual testing is enabled via the MANUAL_TEST environment variable.
 
     Returns:
-        bool: True if MANUAL_TEST environment variable is set, False otherwise.
+        bool: True if MANUAL_TEST is set to a non-empty value, False otherwise.
     """
     import os
 
-    return os.environ.get("MANUAL_TEST") is not None
+    # empty = off: `make ci` blanks it, since unsetting it lets `.env` set it again
+    return bool(os.environ.get("MANUAL_TEST"))
 
 
 def is_version(version: str) -> bool:  # pragma: no cover

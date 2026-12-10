@@ -24,6 +24,7 @@ def test_create_kv_store_detects_file_scheme(tmp_path):
     assert isinstance(_inner_store(store2), FileKeyValueStore)
 
 
+@pytest.mark.live  # GCSKeyValueStore needs Google default credentials
 def test_create_kv_store_detects_gs_scheme():
     try:
         store = create_kv_store("gs://mybucket/prefix")

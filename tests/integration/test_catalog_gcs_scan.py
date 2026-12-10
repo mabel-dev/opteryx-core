@@ -65,7 +65,8 @@ _UNAVAILABLE = _why_unavailable()
 
 # Skips only when the catalog/credentials genuinely aren't reachable (e.g. a contributor
 # without GCP access). The reason is explicit so a silent skip can't be mistaken for a pass.
-pytestmark = pytest.mark.skipif(_UNAVAILABLE is not None, reason=str(_UNAVAILABLE))
+# live: reaches GCS and Firestore; deselected by `make ci` (offline), run in CI.
+pytestmark = [pytest.mark.live, pytest.mark.skipif(_UNAVAILABLE is not None, reason=str(_UNAVAILABLE))]
 
 
 @pytest.fixture(scope="module")

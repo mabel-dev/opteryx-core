@@ -99,6 +99,9 @@ def _real_parquet_bytes():
         return f.read()
 
 
+# live: anonymous_http stubs the Python HttpClient, but the native footer fetch
+# (pool_reader._fetch_footers_many) uses the engine's own curl and reads the real object.
+@pytest.mark.live
 def test_read_parquet_public_gcs_object_is_read_anonymously(anonymous_http):
     url = "https://storage.googleapis.com/opteryx/rugo_examples%2Fspace_missions.parquet"
     anonymous_http.objects[url] = _real_parquet_bytes()

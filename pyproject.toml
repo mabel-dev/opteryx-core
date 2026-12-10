@@ -105,6 +105,7 @@ norecursedirs = ["scratch", ".*", "build", "dist", "tmp", "third_party", "rugo",
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "measured_costs: a vector search test that keeps the measured cost-model constants",
+    "live: reaches a live service (GCS, PostgreSQL); deselected by `make ci`, run in CI",
 ]
 
 [project.optional-dependencies]

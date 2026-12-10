@@ -37,6 +37,9 @@ import pytest
 import opteryx
 from opteryx.connectors import PostgresConnector
 
+# Reaches a live service: deselected by `make ci` (offline), run in CI.
+pytestmark = pytest.mark.live
+
 WORKSPACE = "pgstale"
 RELATION = f"{WORKSPACE}.information_schema.schemata"
 

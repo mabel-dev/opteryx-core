@@ -29,6 +29,9 @@ import pytest
 import opteryx
 from opteryx.connectors import PostgresConnector
 from opteryx.connectors import postgres_connector
+
+# Reaches a live service: deselected by `make ci` (offline), run in CI.
+pytestmark = pytest.mark.live
 from opteryx.exceptions import DatasetNotFoundError
 from opteryx.exceptions import NotSupportedError
 from opteryx.exceptions import ReadOnlyConnectorError

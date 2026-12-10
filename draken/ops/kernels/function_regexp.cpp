@@ -22,8 +22,7 @@
 #include "ops/kernels/result_helpers.h"
 #include "ops/kernels/error_handling.h"
 
-#include "tyran/matcher.h"
-#include "tyran/program.h"
+#include "ops/kernels/tyran_thread_cache.h"
 
 namespace {
 
@@ -66,14 +65,16 @@ VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uin
     return r;
 }
 
-// The compiled program operand, decoded. False when it is missing or malformed
-// (plan/kernel drift: the optimizer produced it).
-bool decode_program(const DrakenVector* pv, tyran::Program& program) {
-    if (pv->length == 0) return false;
+// The compiled program operand, as this thread keeps it decoded across calls
+// (tyran_thread_cache.h). nullptr when it is missing or malformed (plan/kernel
+// drift: the optimizer produced it), or compiled for matching only.
+draken_tyran::Compiled* thread_program(const DrakenVector* pv) {
+    if (pv->length == 0) return nullptr;
     const auto* pa = static_cast<const DrakenStringArena*>(pv->data);
     const DrakenStringSlot* pslot = &pa->slots[pv->selection[0]];
-    std::string error;
-    return tyran::decode(str_data(pslot, pa->arena), str_length(pslot), program, error);
+    draken_tyran::Compiled* c = draken_tyran::thread_program(
+        reinterpret_cast<const uint8_t*>(str_data(pslot, pa->arena)), str_length(pslot));
+    return c != nullptr && c->matcher != nullptr ? c : nullptr;
 }
 
 } // namespace
@@ -84,11 +85,13 @@ VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, 
     if (nargs != 2) return draken_error_sentinel("draken__tyran_replace: expected 2 arguments");
     const DrakenVector* v = args[0];
     uint8_t* block = nullptr;
+    draken_tyran::Compiled* compiled = nullptr;
     try {
-        tyran::Program program;
-        if (!decode_program(args[1], program) || !program.has_template)
+        compiled = thread_program(args[1]);
+        if (compiled == nullptr || !compiled->program.has_template)
             return draken_error_sentinel("draken__tyran_replace: compiled program is invalid");
-        tyran::Matcher matcher(program);
+        const tyran::Program& program = compiled->program;
+        tyran::Matcher& matcher = *compiled->matcher;
         if (program.tier == tyran::Tier::kSteps && program.segments.size() == 1 &&
             program.segments[0].group != tyran::kLiteralSegment)
             return replace_by_slicing(v, matcher, program.segments[0].group);
@@ -169,6 +172,7 @@ VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, 
         }
         return r;
     } catch (...) {
+        if (compiled != nullptr) draken_tyran::forget(compiled);
         if (block != nullptr) draken_free(block);
         return draken_error_sentinel("draken__tyran_replace: allocation failed");
     }
@@ -183,14 +187,16 @@ VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, 
     if (gv->type != DRAKEN_INT64 || gv->length == 0 || !draken_is_constant(gv))
         return draken_error_sentinel("draken__tyran_extract: group must be a constant INT64");
     uint8_t* block = nullptr;
+    draken_tyran::Compiled* compiled = nullptr;
     try {
-        tyran::Program program;
-        if (!decode_program(args[1], program) || tyran::match_only(program.tier))
+        compiled = thread_program(args[1]);
+        if (compiled == nullptr)
             return draken_error_sentinel("draken__tyran_extract: compiled program is invalid");
+        const tyran::Program& program = compiled->program;
         const int64_t group = static_cast<const int64_t*>(gv->data)[gv->selection[0]];
         if (group < 0 || group > static_cast<int64_t>(program.group_count))
             return draken_error_sentinel("draken__tyran_extract: group out of range");
-        tyran::Matcher matcher(program);
+        tyran::Matcher& matcher = *compiled->matcher;
         const uint32_t g = static_cast<uint32_t>(group);
         const auto* sa = static_cast<const DrakenStringArena*>(v->data);
         const uint32_t k = v->data_length;
@@ -237,6 +243,7 @@ VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, 
         }
         return r;
     } catch (...) {
+        if (compiled != nullptr) draken_tyran::forget(compiled);
         if (block != nullptr) draken_free(block);
         return draken_error_sentinel("draken__tyran_extract: allocation failed");
     }
@@ -247,11 +254,12 @@ VecResult draken__tyran_count(void* /*ctx*/, const DrakenVector* const* args, ui
     if (nargs != 2) return draken_error_sentinel("draken__tyran_count: expected 2 arguments");
     const DrakenVector* v = args[0];
     int64_t* out = nullptr;
+    draken_tyran::Compiled* compiled = nullptr;
     try {
-        tyran::Program program;
-        if (!decode_program(args[1], program) || tyran::match_only(program.tier))
+        compiled = thread_program(args[1]);
+        if (compiled == nullptr)
             return draken_error_sentinel("draken__tyran_count: compiled program is invalid");
-        tyran::Matcher matcher(program);
+        tyran::Matcher& matcher = *compiled->matcher;
         const auto* sa = static_cast<const DrakenStringArena*>(v->data);
         const uint32_t k = v->data_length;
         std::vector<uint8_t> live_buf;
@@ -272,6 +280,7 @@ VecResult draken__tyran_count(void* /*ctx*/, const DrakenVector* const* args, ui
         kernel_preserve_shape(r, v); // carries the input's selection and per-row nulls
         return r;
     } catch (...) {
+        if (compiled != nullptr) draken_tyran::forget(compiled);
         if (out != nullptr) draken_free(out);
         return draken_error_sentinel("draken__tyran_count: allocation failed");
     }
