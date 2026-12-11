@@ -881,8 +881,9 @@ are the column's dtype, nullable: null for a zone with no non-null value.
 
 ### 9.12 Writing for read speed (proposal)
 
-Status: item 1 of §9.12.9 is built (§9.12.10); its purpose metric is not yet measured. The
-rest is a proposal.
+Status: item 1 of §9.12.9 is built and measured (§9.12.10). With dict, the files are 1.6×
+the reference's (23 GB against 14 GB), and the string-grouping queries Q36, Q38 and Q39 are
+23–30% slower until dict shapes reach Draken. The rest is a proposal.
 Date: 2026-12-10. This section revises the writer design in §6 where the two differ, and it
 says so at each point. Query numbers are the 0-based ClickBench numbers used in §9.10 and §9.11.
 
@@ -1362,7 +1363,8 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
   - bool: `constant` or `bool`;
   - strings: `constant` or `varbinview`;
   - a validity child only when a chunk has a null.
-  - shortcut: no dict, ALP or FSST yet (D13 rules them); chunks encode serially.
+  - strings and integers: `vortex.dict` when it is smaller (see the dict entry below);
+  - shortcut: no ALP or FSST yet (D13 rules them); chunks encode serially.
 - Reader: `column_zone_bounds` and `zone_segments` (`decode.cpp`) now read `vortex.stats` zone
   tables. This was the "read it with the writer (P4)" shortcut in §9.11. It covers our files
   and the reference's `core2025.10.0` files.
@@ -1374,8 +1376,68 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
   - the layout, segment order, field_stats and string bounds are as above;
   - rugo reads zone bounds from our files and from the reference's `vortex.stats`;
   - re-writing a file rugo read back gives identical bytes: the writer is deterministic.
-- Not yet measured: the purpose metric (Q06 and Q36–Q42 local, against the same rows written
-  by `vortex-data` at `core2025.10.0` and against the `vortex.zoned` files of §9.11).
+- Purpose metric (2026-12-11, Mac, AC power, idle, spill off). The same 8 ClickBench files
+  were written three ways and queried by opteryx:
+  - `rugo`: rugo's writer;
+  - `ref1025`: `vortex-data` 0.97.0 at `core2025.10.0` (`vortex.stats` zones);
+  - `zoned`: the §9.11 `vortex.zoned` files.
+
+  Each query ran 5 interleaved rounds, with the arm order alternating each round. Times are
+  medians in ms (script: scratchpad `vxtools/purpose.py`).
+
+  | Q  | rugo | ref1025 | zoned |
+  |----|------|---------|-------|
+  | 06 | 1.3  | 1.1     | 1.4   |
+  | 36 | 9.7  | 11.3    | 10.8  |
+  | 37 | 8.7  | 8.9     | 9.0   |
+  | 38 | 8.2  | 9.3     | 9.6   |
+  | 39 | 21.1 | 22.7    | 23.5  |
+  | 40 | 7.6  | 6.9     | 7.0   |
+  | 41 | 5.7  | 5.9     | 5.8   |
+  | 42 | 6.2  | 5.4     | 5.8   |
+
+  - Query time is at parity. rugo is faster on Q36, Q38 and Q39 and slower on Q06, Q40 and Q42.
+    Every difference is within about 1.6 ms.
+  - Answers: Q38–Q41 pick different rows inside `LIMIT/OFFSET` on every arm, `zoned` too,
+    because every row in the slice ties on `PageViews`. With `ORDER BY` and `LIMIT` removed,
+    the full grouped results are identical on all three arms (13 299, 426 328, 41 194 and
+    10 948 rows).
+  - Size: rugo's files are 66 GB against 14 GB for `ref1025` (4.7×), because there is no dict,
+    FSST or ALP. Writing took 5–35 s a file. These queries prune to a few zones, so the size
+    barely shows in them. It will show in full scans and on remote storage. Size, not query
+    time, is the gap that remains.
+- Dict (2026-12-11, ruled the same day; it had been left out as a shortcut). The writer now
+  makes one `vortex.dict` per chunk, for strings and integers (dates and timestamps included):
+  - values sorted, with strict sortedness claimed on the values array;
+  - codes u8 or u16, bit-packed; the codes carry the nulls;
+  - `all_values_referenced` is true.
+
+  Every non-constant string or integer chunk is encoded both ways and the smaller is kept.
+  There is no 1.05 tolerance as in Parquet, because a dict string still reaches Draken as a
+  gather (§9.12), so a dict that saves no bytes only costs reads. Tested in
+  `test_dict_is_written_when_smaller` (both readers, the gate both ways, values strictly
+  sorted).
+
+  Re-measured the same way (5 rounds, interleaved; only the rugo arm was rewritten):
+
+  | Q  | rugo + dict | ref1025 | zoned |
+  |----|-------------|---------|-------|
+  | 06 | 1.2         | 0.9     | 1.2   |
+  | 36 | 13.8        | 10.6    | 10.5  |
+  | 37 | 7.9         | 8.8     | 8.4   |
+  | 38 | 11.3        | 9.2     | 8.7   |
+  | 39 | 27.4        | 22.0    | 22.2  |
+  | 40 | 7.2         | 6.9     | 6.6   |
+  | 41 | 5.6         | 5.3     | 5.4   |
+  | 42 | 5.4         | 5.0     | 5.1   |
+
+  - Size: 66 GB → 23 GB, against 14 GB for `ref1025` (1.6×). Writing takes 24–31 s per file.
+  - Q36, Q38 and Q39, which group on URL, Title or Referer, are 23–30% slower than `ref1025`.
+    This is the gather cost §9.12 predicted. It goes away when dict shapes reach Draken
+    (§9.12.9 item 5). The other queries are within 0.6 ms.
+  - Answers: the full grouped results of Q38–Q41 are still identical on all three arms.
+  - The remaining 9 GB has not been broken down by column. ALP and FSST (D13) are the
+    encodings still missing.
 
 ### 9.13 Vortex file statistics for the planner
 

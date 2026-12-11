@@ -15,6 +15,7 @@
 
 #include "fastlanes.hpp"         // kFlOrder: the transposed FastLanes row order the packer inverts
 #include "../_column_names.hpp"  // shared duplicate-name refusal
+#include "../_alp_encode.hpp"     // shared ALP parameter search and per-value test (with the Parquet writer)
 
 #include <algorithm>
 #include <array>
@@ -24,7 +25,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -650,7 +653,6 @@ inline Node float_chunk(const F *v, const uint8_t *validity, uint64_t row0, uint
     for (uint64_t i = 1; i < n && same; ++i) same = std::memcmp(&v[row0 + i], &v[row0], sizeof(F)) == 0;
     if (same) return constant_node(scalar_of(v[row0]), st);
   }
-  // shortcut: floats are written as primitive; ALP (gated, D13) lands with the encodings step.
   Node prim{"vortex.primitive", {}, {Buf{raw_bytes(v + row0, n), align_exp_of<F>()}}, {}, st};
   if (s.nulls) prim.kids.push_back(validity_node(validity, row0, n));
   return prim;
@@ -715,6 +717,158 @@ inline Node string_chunk(const Str *v, const uint8_t *validity, uint64_t row0, u
   return vbv;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Dictionary (vortex.dict): one per chunk, values sorted, codes bit-packed. Kept only when its
+// bytes are fewer than the plain chunk's: no tolerance, because a dict string still reaches
+// Draken as a gather (§9.12), so a dict that does not save bytes only costs reads.
+// ---------------------------------------------------------------------------------------------
+inline uint64_t node_bytes(const Node &n) {
+  uint64_t b = n.meta.size();
+  for (const Buf &x : n.bufs) b += x.bytes.size();
+  for (const Node &k : n.kids) b += node_bytes(k);
+  return b;
+}
+
+// The sorted distinct values of the chunk's valid rows; codes[i] is row i's rank (0 for a null row).
+template <typename K, typename KeyAt>
+inline std::vector<K> sorted_dict(KeyAt key_at, const uint8_t *validity, uint64_t row0, uint64_t n,
+                                  std::vector<uint32_t> &codes) {
+  std::unordered_map<K, uint32_t> first;
+  first.reserve(n);
+  std::vector<K> seen;
+  codes.assign(n, 0);
+  for (uint64_t i = 0; i < n; ++i) {
+    if (!row_valid(validity, row0 + i)) continue;
+    const auto [it, fresh] = first.try_emplace(key_at(i), static_cast<uint32_t>(seen.size()));
+    if (fresh) seen.push_back(it->first);
+    codes[i] = it->second;
+  }
+  std::vector<uint32_t> order(seen.size());
+  for (uint32_t r = 0; r < order.size(); ++r) order[r] = r;
+  std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return seen[a] < seen[b]; });
+  std::vector<uint32_t> rank(seen.size());
+  std::vector<K> sorted(seen.size());
+  for (uint32_t r = 0; r < order.size(); ++r) {
+    rank[order[r]] = r;
+    sorted[r] = seen[order[r]];
+  }
+  for (uint64_t i = 0; i < n; ++i)
+    if (row_valid(validity, row0 + i)) codes[i] = rank[codes[i]];
+  return sorted;
+}
+
+template <typename C>
+inline Node codes_node(const std::vector<uint32_t> &codes, const Bytes *valid_bits) {
+  std::vector<C> narrow(codes.begin(), codes.end());
+  return int_chunk<C>(narrow.data(), valid_bits ? valid_bits->data() : nullptr, 0, narrow.size());
+}
+
+// DictMetadata{values_len 1, codes_ptype 2, is_nullable_codes 3, all_values_referenced 4}.
+inline Node dict_node(const std::vector<uint32_t> &codes, uint64_t nvalues, Node values, const uint8_t *validity,
+                      uint64_t row0, uint64_t nulls, const std::optional<Stats> &st) {
+  std::optional<Bytes> valid_bits;
+  if (nulls) valid_bits = bits_of(validity, row0, codes.size());
+  const bool narrow = nvalues <= 256;  // a chunk holds at most 65 536 rows, so u16 always fits
+  Bytes meta;
+  pb_uint_field(meta, 1, nvalues);
+  pb_uint_field(meta, 2, narrow ? P_U8 : P_U16);
+  meta.push_back(0x18);  // field 3 and 4 are `optional`: written even when false
+  meta.push_back(nulls != 0);
+  meta.push_back(0x20);
+  meta.push_back(1);  // every value came from a row
+  const Bytes *vb = valid_bits ? &*valid_bits : nullptr;
+  Node c = narrow ? codes_node<uint8_t>(codes, vb) : codes_node<uint16_t>(codes, vb);
+  return Node{"vortex.dict", std::move(meta), {}, {std::move(c), std::move(values)}, st};
+}
+
+template <typename T>
+inline Node int_dict_or_plain(const T *v, const uint8_t *validity, uint64_t row0, uint64_t n) {
+  Node plain = int_chunk<T>(v, validity, row0, n);
+  if (plain.enc == "vortex.constant") return plain;
+  std::vector<uint32_t> codes;
+  const std::vector<T> values =
+      sorted_dict<T>([&](uint64_t i) { return v[row0 + i]; }, validity, row0, n, codes);
+  Node d = dict_node(codes, values.size(), int_chunk<T>(values.data(), nullptr, 0, values.size()), validity, row0,
+                     *plain.stats->null_count, plain.stats);
+  return node_bytes(d) < node_bytes(plain) ? std::move(d) : std::move(plain);
+}
+
+inline Node string_dict_or_plain(const Str *v, const uint8_t *validity, uint64_t row0, uint64_t n, bool utf8) {
+  Node plain = string_chunk(v, validity, row0, n, utf8);
+  if (plain.enc == "vortex.constant") return plain;
+  std::vector<uint32_t> codes;
+  const std::vector<std::string_view> values = sorted_dict<std::string_view>(
+      [&](uint64_t i) { return std::string_view(reinterpret_cast<const char *>(v[row0 + i].ptr), v[row0 + i].len); },
+      validity, row0, n, codes);
+  std::vector<Str> strs(values.size());
+  for (size_t i = 0; i < values.size(); ++i)
+    strs[i] = Str{reinterpret_cast<const uint8_t *>(values[i].data()), static_cast<uint32_t>(values[i].size())};
+  Node vals = string_chunk(strs.data(), nullptr, 0, strs.size(), utf8);
+  vals.stats->sorted = true;
+  vals.stats->strict_sorted = true;
+  Node d = dict_node(codes, values.size(), std::move(vals), validity, row0, *plain.stats->null_count, plain.stats);
+  return node_bytes(d) < node_bytes(plain) ? std::move(d) : std::move(plain);
+}
+
+// ALP (vortex.alp, D13): one (e, f) pair per chunk, chosen by the shared search; a value that does
+// not read back bit for bit (NaN, infinities, -0.0, too many digits) becomes a patch. Kept only
+// when smaller than the plain chunk.
+template <typename F>
+inline Node alp_or_plain(const F *v, const uint8_t *validity, uint64_t row0, uint64_t n) {
+  using S = typename rugo_alp::AlpWriteTraits<F>::Signed;
+  Node plain = float_chunk(v, validity, row0, n);
+  if (plain.enc == "vortex.constant") return plain;
+  std::vector<F> present;
+  present.reserve(n);
+  for (uint64_t i = 0; i < n; ++i)
+    if (row_valid(validity, row0 + i)) present.push_back(v[row0 + i]);
+  rugo_alp::AlpPair p{0, 0};
+  uint64_t best = UINT64_MAX;
+  for (const rugo_alp::AlpPair &c : rugo_alp::alp_page_preset(present.data(), present.size())) {
+    const uint64_t bits = rugo_alp::alp_estimate_bits(present.data(), present.size(), 1, c.e, c.f);
+    if (bits < best) {
+      best = bits;
+      p = c;
+    }
+  }
+  std::vector<S> enc(n, 0);
+  std::vector<uint16_t> patch_rows;  // a chunk holds at most 65 536 rows
+  std::vector<F> patch_values;
+  bool any = false;
+  S first = 0;
+  for (uint64_t i = 0; i < n; ++i) {
+    if (!row_valid(validity, row0 + i)) continue;
+    if (rugo_alp::alp_encode_value(v[row0 + i], p.e, p.f, enc[i])) {
+      if (!any) first = enc[i];
+      any = true;
+    } else {
+      patch_rows.push_back(static_cast<uint16_t>(i));
+      patch_values.push_back(v[row0 + i]);
+    }
+  }
+  if (!any) return plain;
+  for (uint16_t r : patch_rows) enc[r] = first;  // a patched row must not widen the frame of reference
+  const uint64_t nulls = *plain.stats->null_count;
+  const Bytes valid_bits = nulls ? bits_of(validity, row0, n) : Bytes{};
+  Node encoded = int_chunk<S>(enc.data(), nulls ? valid_bits.data() : nullptr, 0, n);
+  Bytes meta;  // ALPMetadata{exp_e 1, exp_f 2, patches 3: PatchesMetadata{len 1, offset 2, indices_ptype 3}}
+  pb_uint_field(meta, 1, p.e);
+  pb_uint_field(meta, 2, p.f);
+  Node alp{"vortex.alp", {}, {}, {std::move(encoded)}, plain.stats};
+  if (!patch_rows.empty()) {
+    Bytes pm;
+    pb_uint_field(pm, 1, patch_rows.size());
+    pb_uint_field(pm, 3, P_U16);
+    meta.push_back(0x1a);
+    pb_varint(meta, pm.size());
+    meta.insert(meta.end(), pm.begin(), pm.end());
+    alp.kids.push_back(Node{"vortex.primitive", {}, {Buf{raw_bytes(patch_rows.data(), patch_rows.size()), 1}}, {}, std::nullopt});
+    alp.kids.push_back(Node{"vortex.primitive", {}, {Buf{raw_bytes(patch_values.data(), patch_values.size()), align_exp_of<F>()}}, {}, std::nullopt});
+  }
+  alp.meta = std::move(meta);
+  return node_bytes(alp) < node_bytes(plain) ? std::move(alp) : std::move(plain);
+}
+
 inline bool is_ext(Kind k) { return k == Kind::Date || k == Kind::Timestamp; }
 inline bool is_string(Kind k) { return k == Kind::Utf8 || k == Kind::Binary; }
 inline bool is_float(Kind k) { return k == Kind::F32 || k == Kind::F64; }
@@ -737,15 +891,15 @@ inline auto with_int_type(Kind k, Fn &&fn) {
 
 inline Node encode_chunk(const ColumnIn &c, uint64_t row0, uint64_t n) {
   switch (c.kind) {
-    case Kind::F32: return float_chunk(static_cast<const float *>(c.values), c.validity, row0, n);
-    case Kind::F64: return float_chunk(static_cast<const double *>(c.values), c.validity, row0, n);
+    case Kind::F32: return alp_or_plain(static_cast<const float *>(c.values), c.validity, row0, n);
+    case Kind::F64: return alp_or_plain(static_cast<const double *>(c.values), c.validity, row0, n);
     case Kind::Bool: return bool_chunk(static_cast<const uint8_t *>(c.values), c.validity, row0, n);
-    case Kind::Utf8: case Kind::Binary: return string_chunk(c.strs, c.validity, row0, n, c.kind == Kind::Utf8);
+    case Kind::Utf8: case Kind::Binary: return string_dict_or_plain(c.strs, c.validity, row0, n, c.kind == Kind::Utf8);
     default: break;
   }
   Node storage = with_int_type(c.kind, [&](auto tag) {
     using T = std::remove_const_t<std::remove_pointer_t<decltype(tag)>>;
-    return int_chunk<T>(static_cast<const T *>(c.values), c.validity, row0, n);
+    return int_dict_or_plain<T>(static_cast<const T *>(c.values), c.validity, row0, n);
   });
   if (!is_ext(c.kind) || storage.enc == "vortex.constant") return storage;  // a constant takes the ext dtype as is
   std::optional<Stats> st = std::move(storage.stats);

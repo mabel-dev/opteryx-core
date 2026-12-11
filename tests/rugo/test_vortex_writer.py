@@ -302,6 +302,65 @@ def test_empty_morsel(tmp_path):
     assert back.num_rows == 0 and back.column_names == ["i", "s"]
 
 
+# --- dictionary: per chunk, sorted values, kept only when it is smaller than the plain chunk ---
+
+@pytest.mark.parametrize("expr, dict_expected", [
+    ("NULLIF(CONCAT('w', CAST(g % 40 AS VARCHAR)), 'w0')", True),   # few strings, nulls in the codes
+    ("CAST(CONCAT('b', CAST(g % 9 AS VARCHAR)) AS VARBINARY)", True),
+    ("(g % 50) * 1000000007", True),                                 # few wide ints: 6-bit codes beat 36-bit FoR
+    ("CAST(FROM_UNIXTIME((g % 30) * 8640000) AS DATE)", True),       # dict inside vortex.ext
+    ("CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 4) * 4000000000 END", True),
+    ("CONCAT('u', CAST(g AS VARCHAR))", False),                      # every value distinct
+    ("g", False),                                                    # sequential: FoR is smaller
+    ("g % 16", False),                                               # 4-bit FoR already beats 4-bit codes + values
+])
+def test_dict_is_written_when_smaller(expr, dict_expected, tmp_path):
+    morsel = _morsel(f"SELECT {expr} AS x FROM generate_series(1, 100000) AS g")
+    want = morsel.to_arrow().column("x").to_pylist()
+    data = vortex.write_vortex(morsel)
+    path = tmp_path / "d.vortex"
+    path.write_bytes(data)
+    assert ("vortex.dict" in vortex.read_metadata(data, encodings=True)["encodings"]) == dict_expected
+    reference = vx.open(str(path)).scan().read_all()
+    assert reference.to_arrow_table().column("x").to_pylist() == want
+    got = [v for b in vortex.read_vortex(data)["batches"] for v in b[0].to_pylist()]
+    assert [g.decode() if type(g) is bytes and type(w) is str else g for g, w in zip(got, want)] == want
+    if dict_expected:  # the values array of every dict chunk carries strict sortedness
+        for chunk in reference.chunks():
+            tree = chunk.display_tree()
+            values = [line for line in tree.splitlines() if line.strip().startswith("values:")]
+            assert values and all("strict]" in line for line in values), tree
+
+
+# --- ALP: one (e, f) per chunk, patches for values that do not read back bit for bit (D13) ---
+
+def _bits(values, fmt):
+    return [None if v is None else struct.pack(fmt, v) for v in values]
+
+
+_DECIMALS = [round((i * 7919 % 100_003) / 100 - 500, 2) for i in range(70_000)]
+_SPECIALS = [float("nan"), float("inf"), float("-inf"), 1e300, 1 / 3, None]  # draken ingests -0.0 as +0.0
+
+
+@pytest.mark.parametrize("dtype, values, alp_expected", [
+    ("FLOAT64", _DECIMALS, True),
+    ("FLOAT64", [v if i % 97 else _SPECIALS[i % 6] for i, v in enumerate(_DECIMALS)], True),  # patches + nulls
+    ("FLOAT32", [round(v / 4, 1) for v in _DECIMALS], True),
+    ("FLOAT64", [struct.unpack("<d", struct.pack("<Q", (i * 0x9E3779B97F4A7C15) % (1 << 62)))[0]
+                 for i in range(1, 70_001)], False),                                          # full-mantissa noise
+])
+def test_alp_is_written_when_smaller(dtype, values, alp_expected, tmp_path):
+    fmt = "<d" if dtype == "FLOAT64" else "<f"
+    vector = vector_from_sequence(values, dtype=dtype)
+    values = vector.to_pylist()  # what the column holds: float32 rounding, draken's canonical NaN
+    data = vortex.write_vortex(Morsel.from_vectors(["x"], [vector]))
+    assert ("vortex.alp" in vortex.read_metadata(data, encodings=True)["encodings"]) == alp_expected
+    path = tmp_path / "a.vortex"
+    path.write_bytes(data)
+    assert _bits(vx.open(str(path)).scan().read_all().to_arrow_table().column("x").to_pylist(), fmt) == _bits(values, fmt)
+    assert _bits([v for b in vortex.read_vortex(data)["batches"] for v in b[0].to_pylist()], fmt) == _bits(values, fmt)
+
+
 def test_unsupported_type_is_refused_by_name():
     with pytest.raises(ValueError, match="column 'd' has draken type"):
         vortex.write_vortex(_morsel("SELECT CAST(1.5 AS DECIMAL(10,2)) AS d"))

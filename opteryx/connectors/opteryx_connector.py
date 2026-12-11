@@ -1789,9 +1789,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         Existence is the catalog's to decide, in one atomic call - deliberately
         NOT a `collection_exists` check followed by a create. That would be a
-        race, and it would also make CREATE COLLECTION depend on
-        `collection_exists`, which this connector's catalog does not currently
-        provide (the same gap that blocks drop_collection).
+        race.
         """
         workspace, relative_id = self._parse_identifier(collection_name)
         catalog = self._get_catalog(workspace)
