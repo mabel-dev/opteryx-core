@@ -3752,6 +3752,18 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         raise DatasetNotFoundError(connector=self, dataset=object_name)
 
 
+def _catalog_profile_config():
+    """The catalog's content-profile pattern set (blob, splits, no_split_mask,
+    version), or None when the installed catalog has none to give (no tyran
+    there, or a catalog from before profile_config)."""
+    try:
+        from opteryx_catalog.catalog import content_types
+    except ImportError:
+        return None
+    profile_config = getattr(content_types, "profile_config", None)
+    return None if profile_config is None else profile_config()
+
+
 class _DataFileWriterHandle:
     """The engine's view of one streaming data file (Writable.open_data_file_writer).
 
@@ -3769,6 +3781,14 @@ class _DataFileWriterHandle:
         self._inner = inner
         self._connector = connector
         self._stats = FileStats()
+        # String columns get the catalog's content profile, computed here as
+        # every other statistic is: the catalog keeps the pattern set and its
+        # version (content_types.profile_config), so a file written here
+        # profiles the same as one the catalog describes itself. Without it,
+        # one engine-written file left a column's content type unknown.
+        profile_config = _catalog_profile_config()
+        if profile_config is not None:
+            self._stats.set_pattern_profile(*profile_config)
 
     @property
     def file_path(self) -> str:

@@ -1457,8 +1457,9 @@ bool column_file_stats(const FileTail& tail, size_t field, FileColumnStats& out)
 
 void zone_segments(const FileTail& tail, size_t field, std::vector<uint32_t>& out) {
     const Layout& l = field_layout(tail, field);
-    if (int_bounded(tail.dtype.children[field]) == nullptr || tail.layout_specs[l.encoding] != "vortex.zoned") return;
-    if (l.children.size() != 2) fail("vortex.zoned has " + std::to_string(l.children.size()) + " children, not 2");
+    const std::string& name = tail.layout_specs[l.encoding];
+    if (int_bounded(tail.dtype.children[field]) == nullptr || (name != "vortex.zoned" && name != "vortex.stats")) return;
+    if (l.children.size() != 2) fail(name + " has " + std::to_string(l.children.size()) + " children, not 2");
     for (const uint32_t s : l.children[1].segments) out.push_back(s);
 }
 
@@ -1468,40 +1469,64 @@ bool column_zone_bounds(const FileTail& tail, const SegmentTable& segments, size
     const DType* bounded = int_bounded(dtype);
     if (bounded == nullptr) return false;
     const DType& phys = *bounded;
-    if (tail.layout_specs[l.encoding] != "vortex.zoned") return false;
-    if (l.children.size() != 2) fail("vortex.zoned has " + std::to_string(l.children.size()) + " children, not 2");
+    const std::string& layout_name = tail.layout_specs[l.encoding];
+    if (layout_name != "vortex.zoned" && layout_name != "vortex.stats") return false;
+    if (l.children.size() != 2) fail(layout_name + " has " + std::to_string(l.children.size()) + " children, not 2");
 
-    // A version byte (1), then ZonedMetadataProto {1: zone_len, 2: repeated AggregateFn {1: id,
-    // 2: options}}; the zone table has one field per aggregate, in this order.
-    if (l.metadata.empty() || l.metadata[0] != 1) fail("vortex.zoned metadata has an unknown version");
-    ProtoReader r(std::string_view(l.metadata).substr(1));
-    uint32_t f, w;
     uint64_t zone_len = 0;
     size_t naggs = 0, imin = SIZE_MAX, imax = SIZE_MAX, inull = SIZE_MAX;
-    while (r.next(f, w)) {
-        if (f == 1 && w == 0) {
-            zone_len = r.varint();
-        } else if (f == 2 && w == 2) {
-            ProtoReader agg(r.bytes());
-            std::string_view id;
-            uint32_t af, aw;
-            while (agg.next(af, aw)) {
-                if (af == 1 && aw == 2) id = agg.bytes();
-                else agg.skip(aw);
+    bool null_count_nullable = false;
+    if (layout_name == "vortex.stats") {
+        // The legacy zone table: a u32 zone length, then a bitset of Stat ids (IsConstant 0,
+        // IsSorted 1, IsStrictSorted 2, Max 3, Min 4, Sum 5, NullCount 6, UncompressedSize 7,
+        // NaNCount 8). One nullable field per set Stat in id order, Max and Min each followed by
+        // a *_is_truncated bool; an integer column has no NaNCount field.
+        if (l.metadata.size() < 4) fail("vortex.stats metadata is shorter than its zone length");
+        zone_len = static_cast<uint64_t>(static_cast<uint8_t>(l.metadata[0])) |
+                   static_cast<uint64_t>(static_cast<uint8_t>(l.metadata[1])) << 8 |
+                   static_cast<uint64_t>(static_cast<uint8_t>(l.metadata[2])) << 16 |
+                   static_cast<uint64_t>(static_cast<uint8_t>(l.metadata[3])) << 24;
+        for (size_t bit = 0; bit < (l.metadata.size() - 4) * 8; ++bit) {
+            if (!((static_cast<uint8_t>(l.metadata[4 + bit / 8]) >> (bit % 8)) & 1)) continue;
+            if (bit > 8) fail("vortex.stats records an unknown Stat id " + std::to_string(bit));
+            if (bit == 8) continue;
+            if (bit == 3) imax = naggs;
+            if (bit == 4) imin = naggs;
+            if (bit == 6) inull = naggs;
+            naggs += (bit == 3 || bit == 4) ? 2 : 1;
+        }
+        null_count_nullable = true;
+    } else {
+        // A version byte (1), then ZonedMetadataProto {1: zone_len, 2: repeated AggregateFn {1: id,
+        // 2: options}}; the zone table has one field per aggregate, in this order.
+        if (l.metadata.empty() || l.metadata[0] != 1) fail("vortex.zoned metadata has an unknown version");
+        ProtoReader r(std::string_view(l.metadata).substr(1));
+        uint32_t f, w;
+        while (r.next(f, w)) {
+            if (f == 1 && w == 0) {
+                zone_len = r.varint();
+            } else if (f == 2 && w == 2) {
+                ProtoReader agg(r.bytes());
+                std::string_view id;
+                uint32_t af, aw;
+                while (agg.next(af, aw)) {
+                    if (af == 1 && aw == 2) id = agg.bytes();
+                    else agg.skip(aw);
+                }
+                if (id == "vortex.min") imin = naggs;
+                else if (id == "vortex.max") imax = naggs;
+                else if (id == "vortex.null_count") inull = naggs;
+                ++naggs;
+            } else {
+                r.skip(w);
             }
-            if (id == "vortex.min") imin = naggs;
-            else if (id == "vortex.max") imax = naggs;
-            else if (id == "vortex.null_count") inull = naggs;
-            ++naggs;
-        } else {
-            r.skip(w);
         }
     }
-    if (zone_len == 0) fail("vortex.zoned has a zone length of 0");
+    if (zone_len == 0) fail(layout_name + " has a zone length of 0");
     if (imin == SIZE_MAX || imax == SIZE_MAX) return false;
     const uint64_t nzones = (l.row_count + zone_len - 1) / zone_len;
     const Layout& zt = l.children[1];
-    if (zt.row_count != nzones) fail("vortex.zoned's zone table has " + std::to_string(zt.row_count) + " zones, not " + std::to_string(nzones));
+    if (zt.row_count != nzones) fail(layout_name + "'s zone table has " + std::to_string(zt.row_count) + " zones, not " + std::to_string(nzones));
     if (tail.layout_specs[zt.encoding] != "vortex.flat" || zt.segments.size() != 1)
         fail("a zone table stored as other than one vortex.flat is not implemented yet");
     const SegmentSpec& s = tail.segments[zt.segments[0]];
@@ -1526,11 +1551,13 @@ bool column_zone_bounds(const FileTail& tail, const SegmentTable& segments, size
     for (uint64_t z = 0; z < nzones; ++z) out.has_value[z] = tmin.valid(z) && tmax.valid(z);
     out.null_count.clear();
     if (inull != SIZE_MAX) {
-        // a non-nullable u64 per zone
-        const DType nd = primitive(PType::U64, false);
-        Temp tn(nd, nzones, false);
+        // a u64 per zone: non-nullable in vortex.zoned, nullable in vortex.stats
+        const DType nd = primitive(PType::U64, null_count_nullable);
+        Temp tn(nd, nzones, null_count_nullable);
         decode(c, flat.root.children[inull], nd, nzones, 0, nzones, tn.out(), 0);
         out.null_count = widen(tn, PType::U64, nzones, "zone null counts");
+        for (uint64_t z = 0; z < nzones; ++z)
+            if (!tn.valid(z)) fail(layout_name + " has a null zone null count");
     }
     return true;
 }

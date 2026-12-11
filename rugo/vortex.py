@@ -19,14 +19,18 @@ rugo/src/vortex/decode.hpp; anything else is refused by name.
 
     for batch in vortex.read_vortex("events.vortex", columns=["id"])["batches"]:
         ...
+
+    # write a Morsel (rugo's own writer, docs/VORTEX_FORMAT_PROPOSAL.md §9.12)
+    data = vortex.write_vortex(morsel)
 """
 
 from typing import Optional, Sequence, Union
 
 from rugo.rugo_native import read_vortex as _read_vortex
 from rugo.rugo_native import read_vortex_metadata as _read_vortex_metadata
+from rugo.rugo_native import write_vortex
 
-__all__ = ["read_metadata", "read_vortex"]
+__all__ = ["read_metadata", "read_vortex", "write_vortex"]
 
 Source = Union[str, bytes, bytearray, memoryview]
 

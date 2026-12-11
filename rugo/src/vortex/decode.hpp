@@ -57,8 +57,8 @@ struct ZoneBounds {
 
 // Top-level field `field`'s zone bounds into `out`. False when there are none this reader
 // reads: the column is not an integer (other than u64), date or timestamp, or its layout is
-// not vortex.zoned with vortex.min and vortex.max. Throws on a zone table that is malformed.
-// shortcut: vortex.stats (the older edition's zone table) is not read; read it with the writer (P4).
+// neither vortex.zoned with vortex.min and vortex.max nor vortex.stats with Min and Max.
+// Throws on a zone table that is malformed.
 bool column_zone_bounds(const FileTail& tail, const SegmentTable& segments, size_t field, ZoneBounds& out);
 
 // The segments column_zone_bounds reads for field `field`, appended to `out`; none when it

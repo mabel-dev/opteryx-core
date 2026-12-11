@@ -126,6 +126,10 @@ struct ManifestCell {
     int64_t element_min = kNoBound;
     int64_t element_max = kNoBound;
     std::vector<uint64_t> element_min_k;
+    // String columns: the content profile a writer computed (file_stats.hpp),
+    // in the catalog's stored layout - written to the manifest's
+    // content_profiles, never decoded or read by the planner. Empty = none.
+    std::vector<int64_t> content_profile;
 };
 
 struct ManifestFile {
@@ -547,7 +551,8 @@ public:
         for (const ManifestCell& c : cells_) {
             total += heap_bytes(c.bounds.min_text) + heap_bytes(c.bounds.max_text) +
                      heap_bytes(c.footer.bounds.min_text) + heap_bytes(c.footer.bounds.max_text) +
-                     (c.distinct_sketch.capacity() + c.element_min_k.capacity()) * sizeof(uint64_t);
+                     (c.distinct_sketch.capacity() + c.element_min_k.capacity()) * sizeof(uint64_t) +
+                     c.content_profile.capacity() * sizeof(int64_t);
         }
         // The path index: its buckets, and per path a node (the entry plus the
         // node's next pointer and cached hash) and the key's heap copy.

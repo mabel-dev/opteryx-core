@@ -30,7 +30,6 @@ from draken.draken_native import LogicalKind
 from opteryx.compiled.platform import cpu_count  # HOST_CPU_COUNT-aware (draken/core/host_cpus.h)
 from opteryx.constants import ResultType
 from opteryx.exceptions import CidrAggTypeError
-from opteryx.exceptions import DatasetReadError
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import MissingDependencyError
@@ -1101,9 +1100,12 @@ def _const_scalar_vector(dtype, value):
 
 
 class _Compiler:
-    def __init__(self, plan, nplan, pool=None):
+    def __init__(self, plan, nplan, pool=None, warnings=None):
         self.plan = plan
         self.nplan = nplan
+        # Things the person running the query should be told (collected at compile
+        # time, where there is no telemetry; execute_native passes them on).
+        self.warnings = warnings if warnings is not None else []
         # The query's PlanContext, carried by the physical plan: every column the
         # compiler mints goes in the same table planning used.
         self.plan_context = plan.plan_context
@@ -4459,19 +4461,26 @@ class _Compiler:
                                           absent=absent,
                                           declared_shapes=self._declared_nested_shapes(scan, read_scs),
                                           footers=footers)
-        # A file written before the table's embedding index existed holds no vectors. When
-        # the query SEARCHES the index that is an error naming the file, never NULL: a search
-        # answering from some files and not others is a silent partial answer (RAG design
-        # §6.3). Any other read (a write carrying vectors forward, a SELECT) reads NULL.
+        # A file written before the table's embedding index existed holds no vectors. Its
+        # rows read as NULL, which a search ranks last and never matches, so a search over
+        # a table with such files can miss rows. That is warned about, once per index,
+        # not refused: the answer is useful, just possibly incomplete (RAG design §6.3).
+        # Any other read (a write carrying vectors forward, a SELECT) reads NULL quietly.
         if absent and scan.connector is not None and scan.connector.searched_embedding_indexes:
+            unembedded: dict = {}
             for path, missing in absent.items():
                 for k in missing:
                     if read_scs[k].name in scan.connector.searched_embedding_indexes:
-                        raise DatasetReadError(
-                            f"{path} has no `{read_scs[k].name}`: it was written before the "
-                            "embedding index was created. Rewrite its rows to embed them (a "
-                            "materialized view's REFRESH does)."
-                        )
+                        unembedded.setdefault(read_scs[k].name, set()).add(path)
+            for index_name, files in sorted(unembedded.items()):
+                message = (
+                    f"Not all rows have the `{index_name}` embedding index ({len(files)} of "
+                    f"{len(paths)} file(s) were written before it was created), so search "
+                    "results may be incomplete. Rewriting those rows embeds them (a "
+                    "materialized view's REFRESH does)."
+                )
+                if message not in self.warnings:
+                    self.warnings.append(message)
         if rejection is not None:
             # R7b: the footer gate (native_scan_rejection) rejected the scan — a row
             # group whose types are not all eligible, or a remote path the filesystem
@@ -7992,7 +8001,7 @@ class _Compiler:
         return self._names.get(identity, identity)
 
 
-def compile_to_native(plan, pool=None):
+def compile_to_native(plan, pool=None, warnings=None):
     """Compile ``plan`` into a runnable ``(NativePlan, PyMorselQueue, scan_sources)``.
     ``scan_sources`` maps each parquet scan node identity to the Source it was wired
     to ("NativeParquetScanSource" or "LatmatScanSource") — WP-INSTR instrument 2.
@@ -8012,7 +8021,7 @@ def compile_to_native(plan, pool=None):
         _unsupported(f"a plan headed by {exit_node.kind}")
 
     nplan = NativePlan()
-    compiler = _Compiler(plan, nplan, pool=pool)
+    compiler = _Compiler(plan, nplan, pool=pool, warnings=warnings)
 
     # Shared CTE bodies FIRST, in dependency order: run() executes pipelines in
     # creation order, so every body's buffer is fully materialized before any
@@ -8032,7 +8041,7 @@ def compile_to_native(plan, pool=None):
     recursive_state: dict = {}  # rcte_key -> plan-time buffer/layout facts
 
     for cte_key, body_plan in plan.plan_context.physical_shared_ctes.items():
-        body_compiler = _Compiler(body_plan, nplan, pool=pool)
+        body_compiler = _Compiler(body_plan, nplan, pool=pool, warnings=compiler.warnings)
         role = leg_roles.get(cte_key)
         if role is not None and role[1] == "term":
             # The term's self-reference must read the WORKING frontier, never
@@ -8234,9 +8243,14 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
     _compile0 = _t.perf_counter_ns()
     # The engine's own cancel checks start with the run; compiling can take minutes on a
     # cold scan of many files, so it answers to the same token at its own checkpoints.
+    _compile_warnings: list = []
     with cancellable(cancel):
         (nplan, out_q, scan_sources, scan_facts,
-         _footer_fetch_ns, _runtime_bounds_wired) = compile_to_native(plan, pool=pool)
+         _footer_fetch_ns, _runtime_bounds_wired) = compile_to_native(
+            plan, pool=pool, warnings=_compile_warnings)
+    if telemetry is not None:
+        for _warning in _compile_warnings:
+            telemetry.add_message(_warning)
     nplan.set_measure_operator_cpu(measure_operator_cpu)
     nplan.set_cancel(cancel)
     _compile_ns = _t.perf_counter_ns() - _compile0 - _footer_fetch_ns

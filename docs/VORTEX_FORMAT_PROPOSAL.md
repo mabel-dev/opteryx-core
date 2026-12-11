@@ -881,7 +881,8 @@ are the column's dtype, nullable: null for a zone with no non-null value.
 
 ### 9.12 Writing for read speed (proposal)
 
-Status: proposal only. Nothing is built, and nothing here has been measured for read speed.
+Status: item 1 of §9.12.9 is built (§9.12.10); its purpose metric is not yet measured. The
+rest is a proposal.
 Date: 2026-12-10. This section revises the writer design in §6 where the two differ, and it
 says so at each point. Query numbers are the 0-based ClickBench numbers used in §9.10 and §9.11.
 
@@ -1209,6 +1210,83 @@ When strings should stay dictionaries:
 
 #### 9.12.8 Q6: decisions for the architect (beyond the standard stat set)
 
+**RULED 2026-12-11 (architect: "it's a stat and we like stats at readtime"):**
+- W2: the integer `sum` goes into `field_stats`. The sum-dtype check in W2 is still made, but
+  only to decide which value fits that slot, not whether to write it.
+- A1: file NDV, yes.
+- A2: exact sums as int128, in user metadata, trusted from rugo only. Every integer column
+  carries one, including the ones the Vortex sum slot cannot hold.
+- A3: key-column bloom filters, yes.
+- A4: a declared, verified cluster key, yes.
+- Each still needs its reader consumer, and is scored by the purpose metric named below.
+
+**RULED 2026-12-11, encodings on write (this closes §6's "ALP, FSST: not ruled"):**
+- **ALP for floats, behind a compression gate.**
+  - The writer encodes each float chunk with ALP, choosing (e, f) as the Parquet writer's ALP
+    encoder does (`_parquet_writer.hpp`, encoding 10, exceptions included in the cost).
+  - It keeps the ALP form only if that is smaller than the raw `vortex.primitive` bytes.
+    Otherwise the chunk is written raw.
+  - This is the Parquet writer's rule for codecs ("raw fallback when a chunk does not shrink").
+  - ALP-RD is not written: a chunk ALP does not shrink stays raw.
+  - The gate is per chunk, so a column can mix ALP and raw chunks. Every reader handles that,
+    because the encoding is per array [S].
+- **FSST for strings on the remote/storage posture only.** Local files keep `vortex.varbinview`.
+  - On dict-shaped columns FSST goes on the dictionary *values*. Plain string views stay the
+    local form.
+
+**FSST predicates without decompressing: confirmed, and a constraint on the writer.**
+- [S] Vortex does this itself. `encodings/fsst/src/compute/compare.rs`, `compare_fsst_constant`:
+  - for Eq and NotEq against a constant, it compresses the literal with the array's own
+    compressor (rebuilt from the stored symbol table);
+  - it then compares the per-row compressed code bytes;
+  - the empty literal is answered from `uncompressed_lengths` alone;
+  - other operators fall back.
+  - IN is a set of such encoded literals. NotEq is the complement, with nulls kept null.
+- [S] It also has a LIKE kernel over FSST codes (`compute/like.rs`, `dfa/prefix.rs`,
+  `dfa/flat_contains.rs`). Not part of this ruling; noted for the LIKE work.
+- Why it is sound: a deterministic encoder sends one string to one code sequence. So code
+  bytes are equal exactly when the strings are equal, *provided the literal is encoded by the
+  same encoder that encoded the rows*. That proviso is the whole risk. A literal encoded
+  differently from the rows matches nothing, and the result is a silently wrong answer
+  (rows dropped).
+
+What the writer must do so the reader can rely on it:
+1. **One FSST encode function in rugo**, used both by the writer for rows and by the scan for
+   predicate literals. It must be deterministic: its output is a function of (symbol table,
+   input) only. How the table was trained does not matter; how a string is encoded against it
+   does.
+2. **One symbol table per FSST array (per 65 536-row chunk, W5)**, stored in the array as
+   Vortex specifies. A literal is encoded once per chunk per literal, which is negligible next
+   to 65 536 rows.
+3. **Codes kept as the array's per-row code strings**, with `uncompressed_lengths` beside them.
+   A row then tests as a length check plus a `memcmp` against the encoded literal; no row is
+   decoded. Nothing else (no zstd or LZ4 wrapper) goes over the codes buffer. Compressing it
+   would force a decompress before the compare and defeat the purpose.
+4. **Dict columns:** values are FSST, codes are bit-packed. Eq/NotEq/IN are resolved once per
+   file against the values, compressed or not, into a set of dictionary codes. The per-row work
+   is then code membership. This is the cheaper path, and the reason FSST goes on the values
+   and not on a dense column that would have been a dict anyway.
+5. **Foreign files** (written by `vortex-data`'s fsst-rs encoder): the compressed compare is
+   sound only if our literal encoder reproduces fsst-rs's encoding for the same table, including
+   its symbol lookup (hash on the leading bytes, then two-byte codes, then escape).
+   - Until a conformance test proves byte-identical encoding (our encode of each stored string
+     equals its stored codes, over `vortex-data` files with FSST columns), the compressed
+     compare is armed **only for rugo-written files** (user metadata `writer`, §6).
+   - Foreign FSST columns decode, then compare. This is a correctness gate, not a performance
+     gate: a mismatch would drop rows.
+
+Consumer: **not built.** The Vortex scan decodes every projected column and then runs the
+relocated `ExprFilter` (§9.9). Compressed predicates need the pushed Eq/NotEq/IN on a string
+column to run inside `decode_unit`, over the FSST codes or dict codes, before any string is
+materialised. That is the Parquet pattern's worker-side `Pass1Pred` and dictionary decode-skip,
+applied at the encoding.
+
+Purpose metric:
+- remote ClickBench string-equality queries on the storage posture (for example
+  `SearchPhrase <> ''`, `URL = …`, `CounterID = 62 AND …` with string predicates). Score decode
+  time per unit and wall time against the same file with predicates run after decode;
+- check that bytes read do not change (the gain is CPU only).
+
 Each of these stays inside D2's letter: no new layout or encoding id. Another Vortex reader
 ignores the content. They do go beyond "write what the floor's stat set defines", so they are
 the architect's.
@@ -1246,6 +1324,58 @@ the architect's.
    with sorted values), float zone bounds, string zone bounds, per-unit coverage, Vortex
    `row_group_key_bounds`, W8 → `DRAKEN_ROW_SORTED`. ALP, FSST and the storage posture wait for
    the ruling §6 left open.
+
+#### 9.12.10 Build log: the writer (2026-12-11)
+
+Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the writer exists).
+- `rugo/src/vortex/_vortex_writer.hpp`: pure C++ over logical-order buffers.
+  - A front-to-back FlatBuffers writer and a ScalarValue protobuf encoder (the reader-side
+    `flatbuf.hpp` / `proto.hpp` only read).
+  - A FastLanes packer: the inverse of `fastlanes::unpack_block`.
+- `rugo/src/vortex/vortex_writer.pxi`: the Draken edge, as `parquet_writer.pxi` is.
+- `rugo.vortex.write_vortex(morsel) -> bytes`.
+- Types:
+  - written: INT8–64, UINT8–64, FLOAT32/64, BOOL, VARCHAR (Utf8), VARBINARY (Binary), DATE32
+    (`vortex.date`, days) and TIMESTAMP64 (`vortex.timestamp`, the int64 in its own unit);
+  - every column nullable;
+  - refused by name: anything else, and an IPV4 UINT32 (it would read back as an integer);
+  - timestamps carry no zone, as the Parquet writer's `isAdjustedToUTC = false` (Draken's UTC
+    offset has no Python accessor).
+- Layout: as W3, W4, W5 and W6.
+  - struct → `vortex.stats` per column → `chunked` (one `flat` per 65 536 rows; a bare `flat`
+    when there is one chunk) plus the zone-table `flat`;
+  - data column-major in blocks of 4 chunks, then every zone table, then the tail;
+  - an empty morsel gives a `chunked` with no chunks, as the reference writes it.
+- Zone tables (W3, per its table): Min, Max and NullCount for ints, dates and timestamps; plus
+  NaNCount for floats; Min and Max (64 B, truncated flag) and NullCount for strings; NullCount
+  only for bool. No zone Sum. A stat null in every zone is left out, bit and field.
+- field_stats (W1, W2): min and max (Exact; a string bound Inexact only when cut to 64 B, and an
+  upper bound then), null count, NaN count for floats, the integer sum (i64 or u64; left out on
+  overflow and for temporal columns), and `is_sorted` / `is_strict_sorted` verified over the
+  rows when the column has no nulls.
+- Per-chunk `ArrayStats` (W8): min, max, null count, and the verified sortedness of a chunk
+  without nulls.
+- Encodings:
+  - integers, dates and timestamps: `constant`, else FoR over `bitpacked` (`bitpacked` alone
+    when the minimum is 0), else `primitive` when the range needs every bit;
+  - floats: `constant` or `primitive`;
+  - bool: `constant` or `bool`;
+  - strings: `constant` or `varbinview`;
+  - a validity child only when a chunk has a null.
+  - shortcut: no dict, ALP or FSST yet (D13 rules them); chunks encode serially.
+- Reader: `column_zone_bounds` and `zone_segments` (`decode.cpp`) now read `vortex.stats` zone
+  tables. This was the "read it with the writer (P4)" shortcut in §9.11. It covers our files
+  and the reference's `core2025.10.0` files.
+- Checked (`tests/rugo/test_vortex_writer.py`):
+  - a 300 000-row, 19-column table (nulls, NaN, constants, an all-null column, 64-byte-crossing
+    UTF-8) reads back row for row in `vortex-data` 0.97.0 and in rugo;
+  - filtered scans in `vortex-data` (which prune with our zone tables) match a Python filter;
+  - every bit-packed width (1–63 for i64, 1–31 for i32) round-trips;
+  - the layout, segment order, field_stats and string bounds are as above;
+  - rugo reads zone bounds from our files and from the reference's `vortex.stats`;
+  - re-writing a file rugo read back gives identical bytes: the writer is deterministic.
+- Not yet measured: the purpose metric (Q06 and Q36–Q42 local, against the same rows written
+  by `vortex-data` at `core2025.10.0` and against the `vortex.zoned` files of §9.11).
 
 ### 9.13 Vortex file statistics for the planner
 
@@ -1495,6 +1625,11 @@ Proposed, each for a ruling:
   - A pruned scan fetches under half the bytes.
   - With planning cached, a scan makes exactly one read per file tail plus one GET per unit
     (3 + 12).
+- **s3:// against hadro** (`tests/integration/test_vortex_s3_hadro.py`): the same seven
+  shapes through the platform `OpteryxS3FileSystem`, as SigV4-signed ranged reads at bind and
+  presigned URLs in the scan. A signature-checking hadro serves locally written files, and the
+  answers equal the local read. The recording-store test above covers the GCS bearer-header
+  path, which hadro (S3 only) cannot.
 - **Not done:** remote ClickBench over `throttle_server` (the purpose metric), fetch-ahead,
   and caches (R8).
 
@@ -1586,3 +1721,13 @@ everything after that outside our control.
   files. **RULED 2026-12-10: read it in v1.** Its decoder is not yet read from the Vortex
   source, so §2.8 has no note for it and its cost is unknown; P0 reads it. Reader only — the
   writer does not emit it.
+- **D12** writer statistics beyond the reference's (§9.12.8). **RULED 2026-12-11:**
+  - the integer `sum` in `field_stats`;
+  - int128 exact sums, file NDV, key-column blooms and a verified cluster key, all in user
+    metadata and trusted from rugo only.
+- **D13** encodings on write (§9.12.8). **RULED 2026-12-11:**
+  - ALP for floats, kept only when it is smaller than raw;
+  - FSST for strings on the remote posture only, with local files staying varbinview;
+  - Eq/NotEq/IN must be able to run on FSST codes, with one shared deterministic rugo encoder.
+    The compressed compare is armed only for rugo-written files until conformance with fsst-rs
+    is proven.

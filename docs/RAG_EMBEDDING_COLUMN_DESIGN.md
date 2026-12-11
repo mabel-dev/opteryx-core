@@ -272,17 +272,19 @@ OData plans `$search` as `COSINE_DISTANCE(body, '<prompt>')` (rank) and
 - AND/OR evaluate MATCH lazily on a narrowed selection view of the index column, as they do
   for ARRAY.
 
-### 6.3 Mismatches are errors
+### 6.3 Mismatches are errors, and an unembedded file is a warning
 
 | situation                                                   | result                          |
 |-------------------------------------------------------------|---------------------------------|
 | the installed embedder's identity ≠ the index's `embedding_identity` | error at bind, names both identities |
-| a file in a scan that searches the index has no index column (written before the index) | error, names the file and says to rewrite it |
+| a file in a scan that searches the index has no index column (written before the index) | warning (query message): not all rows have the index, results may be incomplete; no file named. Its rows read NULL |
 | a row's vector is NULL (source text NULL/empty)             | similarity NULL ⇒ does not match, ranks last |
 
-The second row is strict on purpose: answering from some files and not others is a silent partial
-answer. The cure is a rewrite, which a refresh of a view does anyway. A scan that only selects the
-index column by name reads such a file's rows as NULL; only a search is refused.
+The second row was an error at first (answering from some files and not others is a partial answer),
+and is now a warning, so a search over a half-embedded table still answers. The query says that not all
+rows have the index and that results may be incomplete, with the count of affected files but not their
+paths. The cure is a rewrite, which a refresh of a view does anyway. A scan that only selects the
+index column by name reads such a file's rows as NULL, quietly.
 
 ### 6.4 Expected cost
 

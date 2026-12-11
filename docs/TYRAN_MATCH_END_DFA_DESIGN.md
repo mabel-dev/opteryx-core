@@ -174,6 +174,21 @@ States are keyed by what their closure leaves, not by the kernel.
   §3 queries), identical answers: new/base median 0.966-1.021.
 - **D3, the budget:** no workload went over 2,048 states. The largest was
   `a.{9}$` at 367; the slow inputs need 78 and 60.
+- **D3 revisited, 2026-12-11.** The 20 h fuzz run found two inputs that do go
+  over (crash-30012000, and crash-13093 from the run before). With the DFA
+  given up, `find` fell back to step 3 over the whole subject: 49.6 s against
+  RE2's 0.2 s on 4 KB. Ruled: flush and go on, as RE2 does. A full DFA now
+  drops every state and continues from the one it was building, so at worst
+  one state is built per byte, and no path gives up on the DFAs any more.
+  `usable` and the fallbacks are deleted; only an anchored pattern skips the
+  DFAs. The two inputs now take 2.1 s and 0.32 s. Against RE2 at its default
+  8 MB they are 1.7x slower and 2x faster; RE2 at 256 MB, as the fuzz
+  harness gives it, takes 0.33 s and 0.37 s. A 65,536-state budget brings the
+  first to 0.36 s, so the remaining gap is flush churn at 2,048 states (2 MiB
+  of transitions per DFA). RE2 also gives up on its DFA when it flushes too
+  often for the bytes it covers.
+  - shortcut: tyran never gives up; add RE2's bail-out only if a real pattern
+    is slower flushing than step 3 would be.
 - **A decoded blob can disagree.** A hand-made program that saves slot 1
   partway through makes step 3's end differ from the DFA's. `find` reports it
   as a malformed program (`std::runtime_error`, as `check_span` does).

@@ -74,6 +74,9 @@ struct EncodedManifest {
     // The cells' exact sums (ManifestCell::sum, int128) as their two int64
     // halves: sums_hi = the high 64 bits, sums_lo = the low 64 bits' pattern.
     EncodedList sums_hi, sums_lo;
+    // The cells' content profiles (ManifestCell::content_profile), one int64
+    // list per column: array<array<int64>>, EMPTY for a file with none.
+    EncodedList content_profiles;
 };
 
 namespace encode_detail {
@@ -259,10 +262,13 @@ inline EncodedList nested(const NativeManifest& m, const NestedArrayView& v, Dra
     return out;
 }
 
-// A depth-2 uint64 list per file from the cells' per-column hash lists: EMPTY
-// for a file none of whose columns holds one, else one list per column.
-inline EncodedList cell_hash_lists(const NativeManifest& m,
-                                   const std::vector<uint64_t>& (*read)(const ManifestCell&)) {
+// A depth-2 list per file from the cells' per-column lists (`T` uint64 or
+// int64, `leaf_type` to match): EMPTY for a file none of whose columns holds
+// one, else one list per column.
+template <typename T>
+inline EncodedList cell_lists(const NativeManifest& m, const std::vector<T>& (*read)(const ManifestCell&),
+                              DrakenType leaf_type) {
+    static_assert(sizeof(T) == sizeof(uint64_t), "a 64-bit leaf");
     const size_t rows = m.file_count(), columns = m.column_count();
     std::vector<int32_t> offsets{0}, mid_offsets{0};
     std::vector<uint64_t> leaf;
@@ -271,8 +277,8 @@ inline EncodedList cell_hash_lists(const NativeManifest& m,
         for (size_t c = 0; c < columns && !tracked; ++c) tracked = !read(m.cell(f, c)).empty();
         if (tracked) {
             for (size_t c = 0; c < columns; ++c) {
-                const std::vector<uint64_t>& hashes = read(m.cell(f, c));
-                leaf.insert(leaf.end(), hashes.begin(), hashes.end());
+                const std::vector<T>& values = read(m.cell(f, c));
+                for (T v : values) leaf.push_back(static_cast<uint64_t>(v));
                 mid_offsets.push_back(static_cast<int32_t>(leaf.size()));
             }
         }
@@ -293,8 +299,14 @@ inline EncodedList cell_hash_lists(const NativeManifest& m,
     out.leaf_length = static_cast<uint32_t>(leaf.size());
     out.leaf_validity = bits(leaf.size());
     for (size_t k = 0; k < leaf.size(); ++k) set_bit(out.leaf_validity, k);
-    out.leaf_type = DRAKEN_UINT64;
+    out.leaf_type = leaf_type;
     return out;
+}
+
+// cell_lists over per-column hash lists: a uint64 leaf.
+inline EncodedList cell_hash_lists(const NativeManifest& m,
+                                   const std::vector<uint64_t>& (*read)(const ManifestCell&)) {
+    return cell_lists<uint64_t>(m, read, DRAKEN_UINT64);
 }
 
 // `_histogram_bins_of`: the one width every non-empty histogram slice of the
@@ -397,6 +409,8 @@ inline EncodedManifest encode_manifest(const NativeManifest& m, const std::vecto
     out.element_min_k_hashes = cell_hash_lists(m, [](const ManifestCell& c) -> const std::vector<uint64_t>& {
         return c.element_min_k;
     });
+    out.content_profiles = cell_lists<int64_t>(
+        m, [](const ManifestCell& c) -> const std::vector<int64_t>& { return c.content_profile; }, DRAKEN_INT64);
     out.sums_hi = positional_where(
         m, [](const ManifestCell& c) { return c.has_sum; },
         [](const ManifestCell& c) { return static_cast<int64_t>(c.sum >> 64); });

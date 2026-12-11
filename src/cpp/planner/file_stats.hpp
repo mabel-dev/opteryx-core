@@ -24,7 +24,12 @@
 //     one fine bin of the exact kernel's);
 //   - strings: byte-class counts, total bytes, the length range; ARRAY: the
 //     list length range and statistics over the flat elements (KMV + ordinal
-//     bounds).
+//     bounds);
+//   - strings, when the writer is given a pattern set (set_pattern_profile):
+//     the content profile - pattern-set match counts and an element sketch
+//     (draken/ops/pattern_profile.h) - in the catalog's stored layout, so it
+//     merges with a profile the catalog computed (opteryx_catalog
+//     catalog/content_types.py, which owns the patterns and their version).
 // A statistic with no value stays unknown in the cell (never 0, never the
 // sentinel); the manifest encoder writes the format's own spelling of unknown.
 
@@ -50,6 +55,7 @@
 #include "ops/exact_sum.h"
 #include "ops/hash.h"
 #include "ops/ordinalize.h"
+#include "ops/pattern_profile.h"
 #include "planner/native_manifest.hpp"
 #include "planner/py_numeric.hpp"
 
@@ -188,9 +194,43 @@ class FileStatsAccumulator {
 public:
     explicit FileStatsAccumulator(std::vector<DrakenType> physical)
         : physical_(std::move(physical)), columns_(physical_.size()) {}
+    FileStatsAccumulator(const FileStatsAccumulator&) = delete;
+    FileStatsAccumulator& operator=(const FileStatsAccumulator&) = delete;
 
     size_t column_count() const { return columns_.size(); }
     int64_t uncompressed_size() const { return uncompressed_; }
+
+    // Profile every string column with the tyran pattern set `blob`
+    // (tyran.compile_set): `split_bits[i]` marks a list value whose elements are
+    // separated by `split_delimiters[i]`; a value matching a `no_split_mask` bit
+    // is never split. `version` leads every profile written - it is the
+    // catalog's pattern-set version, which says what the bits mean. Before the
+    // first row group only: a profile must cover every row of the file.
+    void set_pattern_profile(const std::string& blob, const std::vector<uint32_t>& split_bits,
+                             const std::vector<uint32_t>& split_delimiters, uint32_t no_split_mask,
+                             int64_t version) {
+        if (started_) throw std::logic_error("set_pattern_profile after a row group was added");
+        if (split_bits.size() != split_delimiters.size()) {
+            throw std::invalid_argument("set_pattern_profile: one delimiter per split");
+        }
+        pattern_blob_ = blob;   // the program points into it: it must not move after decode
+        tyran::set::SetProgram set;
+        if (!tyran::set::decode(reinterpret_cast<const uint8_t*>(pattern_blob_.data()), pattern_blob_.size(), &set)) {
+            throw std::invalid_argument("set_pattern_profile: not a tyran pattern set program");
+        }
+        std::vector<draken::ops::PatternSplit> splits;
+        for (size_t i = 0; i < split_bits.size(); ++i) {
+            if (split_bits[i] >= set.pattern_count || split_delimiters[i] > 0xFF) {
+                throw std::invalid_argument("set_pattern_profile: a split names no pattern or no byte");
+            }
+            splits.push_back({split_bits[i], static_cast<uint8_t>(split_delimiters[i])});
+        }
+        pattern_set_ = set;
+        splits_ = std::move(splits);
+        no_split_mask_ = no_split_mask;
+        profile_version_ = version;
+        profiles_ = true;
+    }
 
     // One row group: `owners[k]` is its column at position k. The columns are
     // independent, so they are spread over threads, biggest first; GIL-free.
@@ -200,6 +240,7 @@ public:
         if (owners.size() != columns_.size()) {
             throw std::invalid_argument("a row group of a different column count");
         }
+        started_ = true;
         std::vector<size_t> order(owners.size());
         std::vector<int64_t> bytes(owners.size());
         for (size_t k = 0; k < owners.size(); ++k) {
@@ -267,6 +308,9 @@ public:
                     histogram[k] = redistribute(c.groups, c.lo, c.hi);
                 }
             }
+            if (profiles_ && c.profile_ok && draken::ops::is_string_type(category)) {
+                cell.content_profile = profile_layout(c.profile);
+            }
             if (draken::ops::is_string_type(category)) {
                 char_class[k].assign(std::begin(c.chars.counts), std::end(c.chars.counts));
                 cell.char_total_bytes = static_cast<int64_t>(c.chars.total_bytes);
@@ -307,6 +351,16 @@ private:
 
         if (draken::ops::is_string_type(category)) {
             draken::ops::char_class_stats(v, c.chars);
+            if (profiles_ && c.profile_ok) {
+                // A row group whose vector is not a string one cannot be
+                // profiled, and a profile missing rows would be a wrong one.
+                if (draken::ops::is_string_type(v.type)) {
+                    draken::ops::pattern_profile(v, pattern_set_, splits_.data(),
+                                                 static_cast<uint32_t>(splits_.size()), no_split_mask_, c.profile);
+                } else {
+                    c.profile_ok = false;
+                }
+            }
         } else if (category == DRAKEN_ARRAY) {
             fold_list_lengths(c, v);
         }
@@ -346,7 +400,27 @@ private:
         // vector is not an integer one, or an overflowing fold.
         bool sum_ok = true;
         __int128 sum = 0;
+        // String columns, when profiling: the content profile so far.
+        draken::ops::PatternProfile profile;
+        bool profile_ok = true;
     };
+
+    // A profile in the catalog's stored layout (content_types.profile_column):
+    // [version, list_values, list_elements, element_bytes, sketch_len,
+    //  hash * sketch_len (ascending), key, count, ... (keys ascending)].
+    std::vector<int64_t> profile_layout(const draken::ops::PatternProfile& p) const {
+        std::vector<int64_t> out{profile_version_, static_cast<int64_t>(p.list_values),
+                                 static_cast<int64_t>(p.list_elements), static_cast<int64_t>(p.element_bytes),
+                                 static_cast<int64_t>(p.smallest.size())};
+        for (uint64_t h : p.smallest) out.push_back(static_cast<int64_t>(h));
+        std::vector<std::pair<uint64_t, uint64_t>> counts(p.counts.begin(), p.counts.end());
+        std::sort(counts.begin(), counts.end());
+        for (const auto& [key, count] : counts) {
+            out.push_back(static_cast<int64_t>(key));
+            out.push_back(static_cast<int64_t>(count));
+        }
+        return out;
+    }
 
     static void fold_sum(Column& c, const DrakenVector& v) {
         __int128 part = 0;
@@ -434,6 +508,16 @@ private:
     std::vector<DrakenType> physical_;
     std::vector<Column> columns_;
     int64_t uncompressed_ = 0;
+    bool started_ = false;
+    // The pattern set strings are profiled with (set_pattern_profile).
+    // `pattern_set_` points into `pattern_blob_`, so the accumulator is never
+    // copied (see the deleted copy constructor).
+    bool profiles_ = false;
+    std::string pattern_blob_;
+    tyran::set::SetProgram pattern_set_;
+    std::vector<draken::ops::PatternSplit> splits_;
+    uint32_t no_split_mask_ = 0;
+    int64_t profile_version_ = 0;
 };
 
 }  // namespace opteryx::planner

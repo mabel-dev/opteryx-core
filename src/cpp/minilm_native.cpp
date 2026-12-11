@@ -7,6 +7,9 @@
 // talks to it only through the stable C API (third_party/onnxruntime, headers only). The
 // engine wheel therefore carries no ONNX Runtime code at all.
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include "onnxruntime_c_api.h"
 
 // Draken vector ABI — this file produces a DrakenVector result for the embedding
@@ -24,12 +27,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -79,6 +84,52 @@ void load_onnxruntime(const std::string& library_path) {
     // the process, and so must the library behind it.
     g_ort = api;
     loaded_path = library_path;
+}
+
+// ---------------------------------------------------------------------------
+// How many cores the CPU embedder may use
+// ---------------------------------------------------------------------------
+
+// The cores this process may actually run on: the fewest of the CPUs online, the
+// process's affinity mask and a cgroup CPU quota (Linux; cgroup v2, else v1), so a
+// container capped at 4 CPUs on a 64-core host gets 4 threads, not 64. More threads
+// than the quota only queue behind the throttle. OPTERYX_MINILM_THREADS (> 0) overrides
+// all of it. Never less than 1.
+int cpu_embed_threads() {
+    if (const char* env = std::getenv("OPTERYX_MINILM_THREADS")) {
+        const long n = std::strtol(env, nullptr, 10);
+        if (n > 0) return static_cast<int>(n);
+    }
+    long cores = static_cast<long>(std::thread::hardware_concurrency());
+    if (cores <= 0) cores = 1;
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const long allowed = CPU_COUNT(&mask);
+        if (allowed > 0) cores = std::min(cores, allowed);
+    }
+    // ceil(quota / period); "max" (v2) or -1 (v1) means no quota.
+    auto apply_quota = [&cores](long long quota, long long period) {
+        if (quota > 0 && period > 0) {
+            const long capped = static_cast<long>((quota + period - 1) / period);
+            if (capped > 0) cores = std::min(cores, capped);
+        }
+    };
+    std::ifstream v2("/sys/fs/cgroup/cpu.max");
+    if (v2) {
+        std::string quota;
+        long long period = 0;
+        if (v2 >> quota >> period && quota != "max")
+            apply_quota(std::strtoll(quota.c_str(), nullptr, 10), period);
+    } else {
+        std::ifstream q("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+        std::ifstream p("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+        long long quota = 0, period = 0;
+        if (q >> quota && p >> period) apply_quota(quota, period);
+    }
+#endif
+    return static_cast<int>(std::max(cores, 1L));
 }
 
 // Owning handles: every ORT object is released through its own Release function.
@@ -266,7 +317,15 @@ class MiniLMEmbedder {
         OrtSessionOptions* opts = nullptr;
         ort_check(g_ort->CreateSessionOptions(&opts), "CreateSessionOptions");
         OptsPtr opts_owner(opts);
-        ort_check(g_ort->SetIntraOpNumThreads(opts, 1), "SetIntraOpNumThreads");
+        // CoreML: one thread - the GPU does the work (see kCoreMLBatch). CPU: every core
+        // this process may use (cpu_embed_threads). With one thread a write's whole
+        // embedding ran on one core of the worker while the rest sat idle (2026-12-11).
+        // Measured that day (M-series, CPU path, 1,579 NVD descriptions): 617 -> 1,362
+        // rows/s at 12 threads; 139 -> 363 rows/s at 8 on texts ~4x longer; the stored
+        // fp16 vectors byte-identical at 1, 4, 8, 12 and 18 threads. The thread count is
+        // not part of the embedding identity.
+        const int threads = sequence_length > 0 ? 1 : cpu_embed_threads();
+        ort_check(g_ort->SetIntraOpNumThreads(opts, threads), "SetIntraOpNumThreads");
         ort_check(g_ort->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL),
                   "SetSessionGraphOptimizationLevel");
         if (sequence_length > 0) {

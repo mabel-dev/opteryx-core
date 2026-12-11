@@ -149,6 +149,7 @@ cdef extern from "planner/native_manifest.hpp" namespace "opteryx::planner":
         int64_t element_min
         int64_t element_max
         vector[uint64_t] element_min_k
+        vector[int64_t] content_profile
 
     cdef cppclass ManifestFile:
         string path
@@ -440,6 +441,7 @@ cdef extern from "planner/manifest_encode.hpp" namespace "opteryx::planner":
         EncodedList element_min_k_hashes
         EncodedList sums_hi
         EncodedList sums_lo
+        EncodedList content_profiles
 
     EncodedManifest encode_manifest(const CNativeManifest& m, const vector[int64_t]& field_ids) except +
 
@@ -449,6 +451,9 @@ cdef extern from "planner/file_stats.hpp" namespace "opteryx::planner":
         FileStatsAccumulator(vector[DrakenType] physical)
         size_t column_count()
         int64_t uncompressed_size()
+        void set_pattern_profile(const string& blob, const vector[uint32_t]& split_bits,
+                                 const vector[uint32_t]& split_delimiters, uint32_t no_split_mask,
+                                 int64_t version) except +
         void add_row_group(const vector[const VectorOwner*]& owners) except + nogil
         void write(CNativeManifest& m, size_t row, vector[vector[uint64_t]]& min_k,
                    vector[vector[int64_t]]& histogram, vector[vector[int64_t]]& char_class) except +
@@ -755,6 +760,7 @@ cdef class NativeManifest:
         element_min_k_hashes = _list_vector(e.element_min_k_hashes, n)
         sums_hi = _list_vector(e.sums_hi, n)
         sums_lo = _list_vector(e.sums_lo, n)
+        content_profiles = _list_vector(e.content_profiles, n)
         if bounds_as_text:
             min_values, max_values = self._text_bounds()
         morsel = Morsel()
@@ -789,6 +795,8 @@ cdef class NativeManifest:
             # the exact integer sums' int64 halves (manifest_encode.hpp)
             morsel.append_vector("sums_hi", sums_hi)
             morsel.append_vector("sums_lo", sums_lo)
+            # string columns' content profiles (file_stats.hpp), the catalog's layout
+            morsel.append_vector("content_profiles", content_profiles)
         return morsel
 
     cdef tuple _text_bounds(self):
@@ -1719,6 +1727,7 @@ cdef class NativeManifestBuilder:
             target.min_length = prior.min_length
             target.max_length = prior.max_length
             target.char_total_bytes = prior.char_total_bytes
+            target.content_profile = prior.content_profile
             cell_copy_sum(target[0], prior[0])
         cdef uint32_t vector_row = source._manifest.file(source_row).vector_row
         self._min_k.carry(source._manifest.min_k, vector_row, row, columns)
@@ -1735,6 +1744,7 @@ cdef class NativeManifestBuilder:
         cell.min_length = kUnknown
         cell.max_length = kUnknown
         cell.char_total_bytes = kUnknown
+        cell.content_profile.clear()
         cell_clear_sum(cell[0])
         cdef bint k = self._min_k.clear(row, position)
         cdef bint h = self._histogram.clear(row, position)
@@ -1798,9 +1808,23 @@ cdef class FileStats:
     cdef FileStatsAccumulator* _accumulator
     cdef tuple _columns
     cdef tuple _physical
+    cdef tuple _pattern_profile
 
     def __cinit__(self):
         self._accumulator = NULL
+        self._pattern_profile = None
+
+    def set_pattern_profile(self, bytes set_blob not None, list splits, uint32_t no_split_mask, int64_t version):
+        """Profile every string column's content with a tyran pattern set
+        (tyran.compile_set): `splits` is [(pattern bit, delimiter byte), ...]
+        marking list values, a value matching a `no_split_mask` bit is never
+        split, and `version` leads each profile. The catalog owns all four
+        (opteryx_catalog content_types.profile_config). Before the first row
+        group only."""
+        if self._accumulator != NULL:
+            raise ValueError("set_pattern_profile after a row group was added")
+        self._pattern_profile = (set_blob, [(int(bit), int(delimiter)) for bit, delimiter in splits],
+                                 no_split_mask, version)
 
     def __dealloc__(self):
         del self._accumulator
@@ -1817,6 +1841,8 @@ cdef class FileStats:
             for draken_type in self._physical:
                 physical.push_back(<DrakenType><int>draken_type.value)
             self._accumulator = new FileStatsAccumulator(physical)
+            if self._pattern_profile is not None:
+                self._apply_pattern_profile()
         elif names != self._columns:
             raise ValueError(f"a row group of columns {names} in a file of columns {self._columns}")
         for vector in vectors:
@@ -1827,6 +1853,15 @@ cdef class FileStats:
         # `vectors` keeps every owner alive across the GIL-free call
         with nogil:
             self._accumulator.add_row_group(owners)
+
+    cdef void _apply_pattern_profile(self) except *:
+        cdef vector[uint32_t] bits
+        cdef vector[uint32_t] delimiters
+        blob, splits, no_split_mask, version = self._pattern_profile
+        for bit, delimiter in splits:
+            bits.push_back(<uint32_t?>bit)
+            delimiters.push_back(<uint32_t?>delimiter)
+        self._accumulator.set_pattern_profile(<string>blob, bits, delimiters, no_split_mask, version)
 
     @property
     def uncompressed_size(self):

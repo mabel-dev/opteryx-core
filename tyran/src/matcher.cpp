@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -28,10 +29,9 @@ constexpr uint8_t kClassOther = 0;
 constexpr uint8_t kClassWord = 1;
 constexpr uint8_t kClassNewline = 2;
 constexpr uint8_t kClassEdge = 3;
-// Bounds each lazy DFA's memory (1 KiB of transitions per state). Past it the
-// matcher stops using that DFA for the rest of its life.
-// shortcut: no cache flush-and-rebuild as RE2 does; add one if a real pattern
-// overflows this.
+// Bounds each lazy DFA's memory (1 KiB of transitions per state). A DFA that
+// fills it drops every state and goes on from the one it was building, as RE2
+// resets its cache; at worst one state is built per byte.
 constexpr size_t kMaxDfaStates = 2048;
 // find_backtrack's bitmap, in bits (RE2's BitState uses the same bound): 32 KiB.
 constexpr size_t kBitStateBits = 256 * 1024;
@@ -134,10 +134,6 @@ Matcher::Matcher(const Program& program) : program_(program) {
     any_.kind = Dfa::Kind::kAny;
     ordered_.kind = Dfa::Kind::kOrdered;
     reverse_.kind = Dfa::Kind::kReverse;
-    any_.usable = true;
-    // An anchored pattern is tried at one position only: find needs no DFA to
-    // find its bounds (see find).
-    ordered_.usable = reverse_.usable = !program.anchored_start;
     bool context = false; // \b, \B or a line anchor: the DFAs need the byte classes
     for (const Inst& inst : program.insts)
         if (static_cast<Op>(inst.op) == Op::kAssert &&
@@ -258,6 +254,16 @@ int32_t Matcher::dfa_state(Dfa& dfa, std::vector<uint32_t>& kernel, uint8_t cls)
     return id;
 }
 
+void Matcher::dfa_flush(Dfa& dfa) {
+    dfa.states.clear();
+    dfa.closures.clear();
+    dfa.kernels.clear();
+    dfa.waiting.clear();
+    dfa.next.clear();
+    dfa.index.clear();
+    std::fill(std::begin(dfa.start), std::end(dfa.start), -1);
+}
+
 void Matcher::build_reverse() {
     const uint32_t count = static_cast<uint32_t>(program_.insts.size());
     rev_eps_at_.assign(count + 1, 0);
@@ -321,8 +327,13 @@ int32_t Matcher::dfa_start(Dfa& dfa, uint8_t cls) {
         dfa_kernel_ = match_pcs_;
         break;
     }
-    dfa.start[cls] = dfa_state(dfa, dfa_kernel_, cls);
-    return dfa.start[cls];
+    int32_t id = dfa_state(dfa, dfa_kernel_, cls);
+    if (id < 0) {
+        dfa_flush(dfa);
+        id = dfa_state(dfa, dfa_kernel_, cls);
+    }
+    dfa.start[cls] = id;
+    return id;
 }
 
 // Everything the state's threads reach without consuming a byte, with the far
@@ -422,8 +433,14 @@ uint32_t Matcher::dfa_build(Dfa& dfa, int32_t state, uint8_t byte) {
     }
     // kAny: a match may begin at the next byte too.
     if (dfa.kind == Dfa::Kind::kAny && !program_.anchored_start) dfa_kernel_.push_back(0);
-    const int32_t to = dfa_state(dfa, dfa_kernel_, cls);
-    if (to < 0) return kUnbuilt;
+    int32_t to = dfa_state(dfa, dfa_kernel_, cls);
+    // Full: start the table over with the target, as RE2 resets its cache. `state`
+    // is gone with it, so this transition is not recorded.
+    const bool flushed = to < 0;
+    if (flushed) {
+        dfa_flush(dfa);
+        to = dfa_state(dfa, dfa_kernel_, cls);
+    }
     uint32_t value = static_cast<uint32_t>(to);
     if (closure.hit) value |= kHit;
     if (dfa_kernel_.empty()) value |= kDead;
@@ -432,7 +449,7 @@ uint32_t Matcher::dfa_build(Dfa& dfa, int32_t state, uint8_t byte) {
     if (dfa.kind != Dfa::Kind::kReverse && can_skip_ && !program_.anchored_start &&
         dfa_kernel_.size() == 1 && dfa_kernel_[0] == (dfa.kind == Dfa::Kind::kAny ? 0u : restart_pc_))
         value |= kIdle;
-    dfa.next[size_t(state) * 256 + byte] = value;
+    if (!flushed) dfa.next[size_t(state) * 256 + byte] = value;
     return value;
 }
 
@@ -443,20 +460,12 @@ bool Matcher::dfa_may_match(const uint8_t* subject, size_t length, size_t start)
         if (pos >= length) return false; // no empty match: none at the end
     }
     int32_t state = dfa_start(any_, class_before(subject, pos));
-    if (state < 0) {
-        any_.usable = false;
-        return true;
-    }
     const uint32_t* next = any_.next.data();
     for (; pos < length; ++pos) {
         uint32_t to = next[size_t(state) * 256 + subject[pos]];
         if (to & kFlags) {
             if (to == kUnbuilt) {
                 to = dfa_build(any_, state, subject[pos]);
-                if (to == kUnbuilt) {
-                    any_.usable = false;
-                    return true;
-                }
                 next = any_.next.data(); // dfa_build may have grown the table
             }
             if (to & kHit) return true;
@@ -469,10 +478,6 @@ bool Matcher::dfa_may_match(const uint8_t* subject, size_t length, size_t start)
                 // behind `ahead` needs the idle state of its own class.
                 if (class_[subject[ahead - 1]] != class_[subject[pos]]) {
                     state = dfa_start(any_, class_[subject[ahead - 1]]);
-                    if (state < 0) {
-                        any_.usable = false;
-                        return true;
-                    }
                     next = any_.next.data(); // dfa_start may have grown the table
                 }
                 pos = ahead - 1;
@@ -491,10 +496,6 @@ size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t star
         if (pos >= length) return kNoPosition;
     }
     int32_t state = dfa_start(ordered_, class_before(subject, pos));
-    if (state < 0) {
-        ordered_.usable = false;
-        return kNoPosition;
-    }
     size_t last = kNoPosition;
     const uint32_t* next = ordered_.next.data();
     for (; pos < length; ++pos) {
@@ -502,10 +503,6 @@ size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t star
         if (to & kFlags) {
             if (to == kUnbuilt) {
                 to = dfa_build(ordered_, state, subject[pos]);
-                if (to == kUnbuilt) {
-                    ordered_.usable = false;
-                    return kNoPosition;
-                }
                 next = ordered_.next.data();
             }
             if (to & kHit) last = pos;
@@ -518,10 +515,6 @@ size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t star
                 // behind `ahead` needs the idle state of its own class.
                 if (class_[subject[ahead - 1]] != class_[subject[pos]]) {
                     state = dfa_start(ordered_, class_[subject[ahead - 1]]);
-                    if (state < 0) {
-                        ordered_.usable = false;
-                        return kNoPosition;
-                    }
                     next = ordered_.next.data(); // dfa_start may have grown the table
                 }
                 pos = ahead - 1;
@@ -536,10 +529,6 @@ size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t star
 
 size_t Matcher::dfa_match_begin(const uint8_t* subject, size_t length, size_t start, size_t end) {
     int32_t state = dfa_start(reverse_, class_at(subject, length, end));
-    if (state < 0) {
-        reverse_.usable = false;
-        return kNoPosition;
-    }
     size_t best = kNoPosition;
     const uint32_t* next = reverse_.next.data();
     for (size_t pos = end; pos > start; --pos) {
@@ -547,10 +536,6 @@ size_t Matcher::dfa_match_begin(const uint8_t* subject, size_t length, size_t st
         if (to & kFlags) {
             if (to == kUnbuilt) {
                 to = dfa_build(reverse_, state, subject[pos - 1]);
-                if (to == kUnbuilt) {
-                    reverse_.usable = false;
-                    return kNoPosition;
-                }
                 next = reverse_.next.data();
             }
             if (to & kHit) best = pos;
@@ -734,42 +719,26 @@ bool Matcher::find(const uint8_t* subject, size_t length, size_t start, size_t* 
                    uint32_t slot_count) {
     if (program_.tier != Tier::kGeneral) return find_fast(subject, length, start, caps, slot_count);
     if (prefilter_rejects(subject, length, start)) return false;
-    if (ordered_.usable) {
-        const size_t end = dfa_match_end(subject, length, start);
-        if (ordered_.usable) {
-            if (end == kNoPosition) return false;
-            const size_t begin = reverse_.usable ? dfa_match_begin(subject, length, start, end) : kNoPosition;
-            // A compiled program always agrees on the bounds; a decoded blob's
-            // paths are not checked (see check_span), and its DFAs and step 3
-            // could disagree.
-            if (reverse_.usable) {
-                if (begin == kNoPosition || begin > end)
-                    throw std::runtime_error("tyran: malformed program: no match begins before the DFA's end");
-                if (slot_count <= 2) {
-                    if (slot_count == 2) {
-                        caps[0] = begin;
-                        caps[1] = end;
-                    }
-                    return true;
-                }
-                if (!find_anchored(subject, length, begin, end, caps, slot_count) || caps[0] != begin ||
-                    caps[1] != end)
-                    throw std::runtime_error(
-                        "tyran: malformed program: step 3 and the DFAs disagree on the match");
-                return true;
-            }
-            if (!find_bounded(subject, length, end, start, caps, slot_count) ||
-                (slot_count >= 2 && caps[1] != end))
-                throw std::runtime_error(
-                    "tyran: malformed program: step 3 and the DFA disagree on the match end");
-            return true;
+    // An anchored pattern is tried at one position only: step 3 needs no DFA to
+    // find its bounds, and a DFA pass would only add to rows that match.
+    if (program_.anchored_start) return find_bounded(subject, length, length, start, caps, slot_count);
+    const size_t end = dfa_match_end(subject, length, start);
+    if (end == kNoPosition) return false;
+    const size_t begin = dfa_match_begin(subject, length, start, end);
+    // A compiled program always agrees on the bounds; a decoded blob's paths are
+    // not checked (see check_span), and its DFAs and step 3 could disagree.
+    if (begin == kNoPosition || begin > end)
+        throw std::runtime_error("tyran: malformed program: no match begins before the DFA's end");
+    if (slot_count <= 2) {
+        if (slot_count == 2) {
+            caps[0] = begin;
+            caps[1] = end;
         }
+        return true;
     }
-    // An anchored pattern is tried at one position only, so a no-match row costs
-    // the search little and the DFA pass would only add to rows that match.
-    if (any_.usable && !program_.anchored_start && !dfa_may_match(subject, length, start))
-        return false;
-    return find_bounded(subject, length, length, start, caps, slot_count);
+    if (!find_anchored(subject, length, begin, end, caps, slot_count) || caps[0] != begin || caps[1] != end)
+        throw std::runtime_error("tyran: malformed program: step 3 and the DFAs disagree on the match");
+    return true;
 }
 
 bool Matcher::find_bounded(const uint8_t* subject, size_t length, size_t limit, size_t start,
@@ -942,11 +911,7 @@ bool Matcher::is_match(const uint8_t* subject, size_t length) {
         return literal_program::match(&literal_program_, subject, static_cast<uint32_t>(length)) != 0;
     if (program_.tier != Tier::kGeneral) return find_fast(subject, length, 0, nullptr, 0);
     if (prefilter_rejects(subject, length, 0)) return false;
-    if (any_.usable) {
-        const bool may = dfa_may_match(subject, length, 0);
-        if (any_.usable) return may;
-    }
-    return find_bounded(subject, length, length, 0, nullptr, 0);
+    return dfa_may_match(subject, length, 0);
 }
 
 // RE2::GlobalReplace's loop: an empty match directly after the previous match

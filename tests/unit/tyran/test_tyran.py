@@ -232,6 +232,24 @@ def test_general_tier_match_end_is_leftmost_first():
         assert regex.count(subject) == count, pattern
 
 
+def test_general_tier_dfa_flushes_when_full():
+    # `[ab]*a[ab]{11}c` needs ~4096 DFA states, twice the budget: the DFAs drop
+    # their states and go on, and every answer still matches a backtracker's.
+    import re
+
+    rng = random.Random(11)
+    no_c = bytes(rng.choice(b"ab") for _ in range(20000))
+    subject = bytes(b if i % 200 != 199 else ord("c") for i, b in enumerate(no_c))
+    pattern = rb"[ab]*a[ab]{11}c"
+    regex = tyran.Regex(tyran.compile(pattern))
+    assert regex.tier == "general"
+    expected = re.findall(pattern, subject)
+    assert regex.count(subject) == len(expected) > 0
+    assert regex.extract(subject, 0) == expected[0]
+    assert regex.is_match(subject)
+    assert not regex.is_match(no_c)
+
+
 def test_match_only_literal_trailing_plus_takes_a_byte():
     # `b.+$` needs a byte after the last b; the literal program once read it as `b.*$`.
     regex = tyran.Regex(tyran.compile(rb"b.+?$", match_only=True))

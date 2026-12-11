@@ -30,7 +30,6 @@ import opteryx
 from draken.ops.kernels._kernel_registry import lookup_kernel
 from opteryx.connectors import register_workspace
 from opteryx.connectors.local_store_connector import LocalStoreConnector
-from opteryx.exceptions import DatasetReadError
 from opteryx.exceptions import IncompatibleTypesError
 from opteryx.exceptions import MissingDependencyError
 from opteryx.exceptions import UnsupportedSyntaxError
@@ -283,11 +282,17 @@ def test_binding_a_search_needs_no_embedder(store):
         "SELECT COSINE_SIMILARITY(name, 'Earth') FROM ws.planets",
     ],
 )
-def test_a_file_written_before_the_index_is_an_error(store, sql):
-    """ws.planets got its index after its first file was written: never NULL, an error,
-    whether the search filters, ranks or projects."""
-    with pytest.raises(DatasetReadError, match="written before the embedding index"):
-        _rows(sql)
+def test_a_file_written_before_the_index_warns_it_does_not_fail(store, sql):
+    """ws.planets got its index after its first file was written: the search runs, the
+    file's rows read as NULL (never match, rank last), and the reader is told results may
+    be incomplete - without the file's path, which is the engine's business, not theirs."""
+    session = _session()
+    for morsel in session.execute_to_morsels(sql):
+        list(morsel)
+    warnings = [m for m in session.messages if "embedding index" in m]
+    assert len(warnings) == 1, session.messages
+    assert "results may be incomplete" in warnings[0]
+    assert ".parquet" not in warnings[0] and "gs://" not in warnings[0]
 
 
 def test_selecting_the_index_of_a_file_written_before_it_reads_null(store):

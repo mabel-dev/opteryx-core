@@ -13,9 +13,8 @@
 //      priority order that records every (instruction, position) it has tried,
 //      so it never tries one twice (RE2's BitState), when insts x span fits its
 //      bitmap; otherwise a thread-list simulation in priority order. Skipped
-//      when the caller wants no group. Should a DFA outgrow its budget, step 3
-//      searches from the start position instead, jumping over positions where
-//      no match can begin.
+//      when the caller wants no group. An anchored pattern skips the DFAs:
+//      step 3 tries its one position.
 // Linear in the subject length for a given program, no backtracking, and it
 // gives RE2's answer (leftmost match, first alternative wins, greedy unless
 // written lazy).
@@ -103,7 +102,6 @@ private:
             bool hit; // forward: a match ends here; reverse: a match may begin here
         };
         Kind kind = Kind::kAny;
-        bool usable = false;
         std::vector<State> states;
         std::vector<Closure> closures; // 4 per state, by the near side's class
         std::vector<uint32_t> kernels;
@@ -134,22 +132,25 @@ private:
     // First position >= pos where a match could begin; `length` when there is none.
     size_t next_start(const uint8_t* subject, size_t length, size_t pos) const;
     // Step 2: false when no match lies in subject[start, length). True when one
-    // does, or when the DFA outgrew its budget (any_.usable is then false).
+    // does.
     bool dfa_may_match(const uint8_t* subject, size_t length, size_t start);
     // Where the leftmost-first match found from `start` ends; kNoPosition when
-    // there is none, or when the DFA outgrew its budget (ordered_.usable false).
+    // there is none.
     size_t dfa_match_end(const uint8_t* subject, size_t length, size_t start);
     // Where the match ending at `end` begins: the first position >= `start` a
     // match can begin at and run to `end`, which is the leftmost-first match's
-    // beginning. kNoPosition when the DFA outgrew its budget (reverse_.usable).
+    // beginning.
     size_t dfa_match_begin(const uint8_t* subject, size_t length, size_t start, size_t end);
-    // The state for `kernel` at `cls`, built on first sight; -1 past the budget.
+    // The state for `kernel` at `cls`, built on first sight; -1 when the DFA is full.
     int32_t dfa_state(Dfa& dfa, std::vector<uint32_t>& kernel, uint8_t cls);
-    // The start state for the far side's class; -1 past the budget.
+    // The start state for the far side's class; flushes the DFA when full.
     int32_t dfa_start(Dfa& dfa, uint8_t cls);
+    // Drops every state: the DFA starts over.
+    void dfa_flush(Dfa& dfa);
     // `state`'s closure when the near side's class is `near`, taken on first use.
     Dfa::Closure dfa_closure(Dfa& dfa, int32_t state, uint8_t near);
-    // Builds and returns `state`'s transition on `byte`; kUnbuilt past the budget.
+    // Builds and returns `state`'s transition on `byte`. When the DFA is full it is
+    // flushed first: the target is valid, `state` is not.
     uint32_t dfa_build(Dfa& dfa, int32_t state, uint8_t byte);
     void build_reverse();
     // The class of the byte before / at `pos`, kClassEdge past either end.
@@ -185,7 +186,7 @@ private:
     int first_single_ = -1; // the only such byte, or -1
     uint8_t first_[256] = {};
 
-    // The lazy DFAs (see Dfa), each with its own budget.
+    // The lazy DFAs (see Dfa), each with its own budget (kMaxDfaStates).
     Dfa any_;
     Dfa ordered_;
     Dfa reverse_;

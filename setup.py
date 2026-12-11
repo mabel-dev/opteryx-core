@@ -975,6 +975,12 @@ extensions = [
         include_dirs=include_dirs,
         language="c++",
         extra_compile_args=CPP_FLAGS,
+        depends=[
+            "src/cpp/planner/step_row.hpp",
+            # ManifestCell's layout is shared across extensions (a NativeManifest
+            # is filled in place across them): a change to it must rebuild them all.
+            "src/cpp/planner/native_manifest.hpp",
+        ],
     ),
     # The plan graph behind every logical and physical plan: node ids, edges and
     # edge roles native and Python-free (src/cpp/planner/plan_topology.hpp); steps
@@ -988,6 +994,10 @@ extensions = [
         depends=[
             "src/cpp/planner/plan_topology.hpp",
             "src/cpp/planner/_plan_graph.hpp",
+            "src/cpp/planner/step_row.hpp",
+            # ManifestCell's layout is shared across extensions (a NativeManifest
+            # is filled in place across them): a change to it must rebuild them all.
+            "src/cpp/planner/native_manifest.hpp",
         ],
     ),
     # The query's estimated statistics: the store (src/cpp/planner/stats_store.hpp)
@@ -1306,6 +1316,10 @@ extensions = [
             "rugo/src/vortex/decode.hpp",
             "rugo/src/vortex/scan.hpp",
             "src/cpp/engine/native_vortex_scan_source.hpp",
+            "src/cpp/engine/skene_footer_stats.hpp",
+            # ManifestCell's layout is shared across extensions (a NativeManifest
+            # is filled in place across them): a change to it must rebuild them all.
+            "src/cpp/planner/native_manifest.hpp",
         ],
     ),
     Extension(
@@ -1547,6 +1561,12 @@ extensions.append(
         extra_compile_args=CPP_FLAGS + ["-fno-strict-aliasing", "-DNB_COMPACT_ASSERTIONS"],
         extra_link_args=LD_EXTRA + _bitwise_bridge_link_args,
         language="c++",
+        depends=[
+            "src/cpp/planner/manifest_sketch.hpp",
+            # ManifestCell's layout is shared across extensions (a NativeManifest
+            # is filled in place across them): a change to it must rebuild them all.
+            "src/cpp/planner/native_manifest.hpp",
+        ],
     )
 )
 
