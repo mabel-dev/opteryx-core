@@ -98,6 +98,15 @@ inline uint64_t alp_estimate_bits(const F *v, size_t n, size_t stride, uint8_t e
   return n * width + exceptions * (8 * sizeof(F) + 16);
 }
 
+// The step for sampling about `samples` of `count` values. It shares no factor with 10: decimal
+// data has structure in powers of 2 and 5 (i / 8 sampled every 4th value holds only halves), and
+// a stride that aliases with it picks an (e, f) the unsampled values fail.
+inline size_t alp_sample_stride(size_t count, size_t samples) {
+  size_t s = std::max<size_t>(1, count / samples);
+  while (s % 2 == 0 || s % 5 == 0) ++s;
+  return s;
+}
+
 struct AlpPair {
   uint8_t e, f;
 };
@@ -114,7 +123,7 @@ inline std::vector<AlpPair> alp_page_preset(const F *v, size_t n) {
     const size_t vec = s * num_vectors / samples;
     const size_t start = vec * kAlpVectorSize;
     const size_t count = std::min(kAlpVectorSize, n - start);
-    const size_t stride = std::max<size_t>(1, count / kAlpPresetSampleValues);
+    const size_t stride = alp_sample_stride(count, kAlpPresetSampleValues);
     const size_t sn = (count + stride - 1) / stride;
     AlpPair best{0, 0};
     uint64_t best_bits = UINT64_MAX;

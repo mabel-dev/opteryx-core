@@ -348,6 +348,8 @@ _SPECIALS = [float("nan"), float("inf"), float("-inf"), 1e300, 1 / 3, None]  # d
     ("FLOAT32", [round(v / 4, 1) for v in _DECIMALS], True),
     ("FLOAT64", [struct.unpack("<d", struct.pack("<Q", (i * 0x9E3779B97F4A7C15) % (1 << 62)))[0]
                  for i in range(1, 70_001)], False),                                          # full-mantissa noise
+    ("FLOAT64", [i / 8 for i in range(70_000)], True),   # an aliasing sample stride would miss e = 3
+    ("FLOAT64", [i / 5 for i in range(70_000)], True),
 ])
 def test_alp_is_written_when_smaller(dtype, values, alp_expected, tmp_path):
     fmt = "<d" if dtype == "FLOAT64" else "<f"

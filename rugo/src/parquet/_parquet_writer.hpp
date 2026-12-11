@@ -697,7 +697,7 @@ inline void alp_encode(const F *src, const uint8_t *validity, size_t num_rows,
     const size_t count = std::min(kAlpVectorSize, n - start);
     AlpPair p = preset[0];
     if (preset.size() > 1) {
-      const size_t stride = std::max<size_t>(1, count / kAlpVectorSampleValues);
+      const size_t stride = alp_sample_stride(count, kAlpVectorSampleValues);
       const size_t sn = (count + stride - 1) / stride;
       uint64_t best = UINT64_MAX;
       for (const AlpPair &c : preset) {

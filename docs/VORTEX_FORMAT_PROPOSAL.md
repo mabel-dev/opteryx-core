@@ -1436,8 +1436,46 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
     This is the gather cost §9.12 predicted. It goes away when dict shapes reach Draken
     (§9.12.9 item 5). The other queries are within 0.6 ms.
   - Answers: the full grouped results of Q38–Q41 are still identical on all three arms.
-  - The remaining 9 GB has not been broken down by column. ALP and FSST (D13) are the
-    encodings still missing.
+  - Where the gap is (`hits_007`, 831 MiB against 503 MiB, 328 MiB apart; by segment bytes per
+    column):
+    - OriginalURL, URL, Referer and Title make up 245 MiB (75%). They are long strings, which is
+      where FSST applies (D13: remote posture only).
+    - SearchPhrase: 14 MiB.
+    - ClientEventTime, EventTime and LocalEventTime: 29 MiB. The reference uses an integer
+      encoding rugo does not write yet; not examined.
+    - Every other column is within 2.5 MiB, and rugo is smaller on 8 columns.
+- ALP (2026-12-11, D13):
+  - `vortex.alp` uses one (e, f) pair per chunk, from the Parquet writer's search. The values
+    that do not read back bit for bit become patches (u16 row indices plus raw values). The ALP
+    chunk is kept only when it is smaller than the plain chunk.
+  - The search and the per-value test were moved out of `_parquet_writer.hpp` into
+    `rugo/src/_alp_encode.hpp`, unchanged. Both writers use it; the Parquet tests still pass.
+  - Tested in `test_alp_is_written_when_smaller`: both readers, bit for bit. One case has NaN,
+    ±inf, 1e300, 1/3 and nulls as patches, and full-mantissa noise stays plain.
+    - Draken turns -0.0 into +0.0 when it ingests a vector (`vector_from_sequence`), so the
+      -0.0 patch path cannot be reached from Python.
+  - ClickBench has no float columns, so ALP cannot move the purpose metric. The rewrite came out
+    byte for byte the same size as the dict files.
+  - Bytes, 300 000 f64 rows, against `vortex-data` at `core2025.10.0`:
+
+    | data          | raw      | rugo     | reference |
+    |---------------|----------|----------|-----------|
+    | prices, 2 dp  | 2344 KiB | 627 KiB  | 626 KiB   |
+    | sensor, 1 dp  | 2344 KiB | 261 KiB  | 259 KiB   |
+    | `i / 8`       | 2344 KiB | 879 KiB  | 3 KiB     |
+
+  - Fixed the same day (ruled), in both writers: the search sampled every 4th value of each
+    1024-value vector.
+    - On `i / 8` that sample held only whole and half numbers, so the search picked
+      (e 16, f 15), which behaves like e 1. That pair failed on 75% of the full chunk, where
+      (e 3, f 0) fails on none. The bytes test then kept the chunk plain.
+    - The sampling stride now shares no factor with 10 (`alp_sample_stride`), because decimal
+      structure comes in powers of 2 and 5: an odd stride of 5 would alias on `i / 5`.
+    - `i / 8`, before → after: Parquet ALP 2637 → 660 KiB; Vortex 2347 → 879 KiB.
+    - The decimal cases are unchanged.
+    - Tested in `test_alp_sampling_does_not_alias_with_decimal_structure` (Parquet, divisors
+      8, 5, 16 and 25) and in the `i / 8` and `i / 5` cases of `test_alp_is_written_when_smaller`.
+    - The reference's 3 KiB on `i / 8` is not ALP: the data is an arithmetic sequence.
 
 ### 9.13 Vortex file statistics for the planner
 

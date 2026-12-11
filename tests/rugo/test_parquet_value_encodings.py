@@ -227,6 +227,16 @@ def test_alp_footer_declares_the_encoding():
     assert [(s.page_type, s.encoding) for s in meta.encoding_stats] == [(0, ENC_ALP)]
 
 
+@pytest.mark.parametrize("divisor", [8, 5, 16, 25])
+def test_alp_sampling_does_not_alias_with_decimal_structure(divisor):
+    """i / 8 sampled every 4th value holds only halves; the search must still find e = 3. The
+    sampling stride shares no factor with 10 (_alp_encode.hpp alp_sample_stride)."""
+    values = [i / divisor for i in range(65_536)]
+    buf = rp.write_parquet(_alp_morsel(values), alp=True, dictionary=False, compression="none")
+    assert len(buf) < len(values) * 8 / 2  # few exceptions: well under half the plain bytes
+    assert _read(buf) == values
+
+
 def test_alp_dictionary_chunk_is_unchanged():
     """A low-cardinality column still dictionary-encodes; its dictionary page stays PLAIN."""
     buf = rp.write_parquet(_alp_morsel([1.5, 2.5] * 5000), alp=True, dictionary=True)
