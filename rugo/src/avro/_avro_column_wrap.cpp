@@ -28,7 +28,8 @@ PyObject* wrap_avro_column(AvroColumn& c) {
             v = draken_vector_own_decimal128(c.data, c.validity, c.length, c.precision, c.scale);
             break;
         case OutKind::Timestamp:
-            v = draken_vector_own_timestamp(c.data, c.validity, c.length, "us");
+            v = draken_vector_own_timestamp(c.data, c.validity, c.length,
+                                            c.time_unit == 0 ? "ns" : c.time_unit == 2 ? "ms" : c.time_unit == 3 ? "s" : "us");
             break;
         case OutKind::Time64:
             v = draken_vector_own_time64(c.data, c.validity, c.length, "us");

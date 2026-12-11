@@ -90,14 +90,6 @@ DEF _BV_IS_NOT_FALSE = 3
 # to disambiguate DATE vs TIMESTAMP from the BC_TYPE_* int codes on the AnyOp paths.
 _CT_TIMESTAMP = _TIMESTAMP_factory()
 
-cdef bint _is_temporal_type(column_type):
-    """Check if a ColumnType is DATE or TIMESTAMP."""
-    if column_type is None:
-        return False
-    cdef object cat = column_type.category
-    return cat == _LogicalCategory.DATE or cat == _LogicalCategory.TIMESTAMP
-
-
 DEF _HASH_DISPATCH_MIN_ROWS = 1024
 
 # ---------------------------------------------------------------------------

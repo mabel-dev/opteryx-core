@@ -41,6 +41,8 @@ int direct_kind(DrakenType t) {
         case DRAKEN_FLOAT64: return DK_FLOAT64;
         case DRAKEN_BOOL: return DK_BOOL;   // positional bits, LSB first, as DK_BOOL expects
         case DRAKEN_VARCHAR: case DRAKEN_VARBINARY: return DK_VARCHAR;
+        case DRAKEN_DECIMAL: return DK_INT64;   // unscaled; the plan's logical_coerce retags it
+        case DRAKEN_DECIMAL128: return DK_DECIMAL128;
         default: return -1;
     }
 }
@@ -333,6 +335,8 @@ void VortexScan::decode_rows(uint32_t file, uint64_t begin, uint64_t end, Morsel
         if (dk < 0) fail(f.path + ", column '" + columns_[c] + "': no scan output for its Draken type");
         o.direct_kind = dk;
         o.length = col.length;
+        o.dec_precision = col.precision;
+        o.dec_scale = col.scale;
         o.validity = col.validity;
         if (dk == DK_VARCHAR) {
             o.data = col.slots;

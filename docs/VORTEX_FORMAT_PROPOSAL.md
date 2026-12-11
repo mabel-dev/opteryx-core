@@ -1513,8 +1513,13 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
   - F4 conformance, run in scratch: 54 `vortex.fsst` arrays written by vortex-data
     (`edition="core2025.10.0"`; URLs, hex, binary-ish bytes; up to 32 768 rows each). Our
     encoder, given each array's own table, reproduces its codes **byte for byte in all 54**.
-    Not covered: FSST under dict values (the text column came out dict-rooted). The test is
-    not yet in the repository (see the open question below).
+    Not covered: FSST under dict values (the text column came out dict-rooted).
+  - In the repository (architect's choice, a C++ driver over the Python test entry):
+    `make fsst-test` (`rugo/src/fsst_test.cpp`, in `NATIVE_TESTS`) always checks round trips,
+    the stored order and determinism. `tests/rugo/test_fsst_conformance.py` writes the
+    vortex-data files, dumps every chunk-root `vortex.fsst` array and passes them as
+    `FSST_ARRAYS=`. The driver must reproduce every array's codes and report the count; a
+    flipped code byte fails it.
   - Sizes, 200 000 rows, `"local"` → `"remote"`: unique URLs 12.2 MB → 2.7 MB; URLs with nulls
     10.9 → 2.5 MB; 3 000 distinct URLs 974 → 454 KB (dict, FSST values); 40-hex-char strings
     10.9 → 4.6 MB; low-cardinality short words unchanged (values stay varbinview).
@@ -1523,7 +1528,46 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
   - Tests: `test_fsst_is_written_when_smaller_on_the_remote_posture` (5 cases, both readers,
     deterministic bytes), `test_posture_is_local_or_remote`,
     `test_writer_identity_is_in_user_metadata`. `make q` passes.
-  - Not done: F6, the remote ClickBench measurement.
+  - F6, remote, run 2026-12-11 on hadro (`s3://`, SigV4; 50 ms a request, 100 Mbps a response,
+    1 Gbps total), the native scan, medians of 3 interleaved rounds. The remote posture's
+    ClickBench is 15 GiB (local posture 22.4, reference 13.6). All answers identical across the
+    three arms (Q38–Q41 checked in full, ORDER BY/LIMIT stripped: they differ only in LIMIT ties).
+
+    | Q | local ms / MiB | remote ms / MiB | reference ms / MiB |
+    |---|---|---|---|
+    | 36 | 2055 / 107.0 | 1439 / 56.2 | 1243 / 39.2 |
+    | 37 | 1220 / 18.3 | 1073 / 10.9 | 1006 / 23.1 |
+    | 38 | 2169 / 107.5 | 1555 / 56.6 | 1364 / 43.1 |
+    | 39 | 2507 / 196.7 | 1755 / 107.3 | 1482 / 80.3 |
+    | 40 | 1328 / 20.5 | 1313 / 20.5 | 1258 / 31.9 |
+    | 41 | 1259 / 18.9 | 1253 / 18.9 | 1170 / 23.3 |
+    | 42 | 1044 / 9.5 | 1052 / 9.5 | 910 / 7.5 |
+
+    The posture does what it is for: half the bytes and 25–30% less wall on the string
+    queries. The full 43-query run was stopped (the user, 2026-12-11: functional completeness
+    first; performance is months of work). The harness is scratch (`remote_s3.py`, a counting
+    hadro launcher).
+
+- **Beta v1 round (2026-12-11; the bar: release and not die, slow is fine).**
+  - Reader: vortex.timestamp in every unit (s/ms/us/ns) and any zone (UTC instants; the schema
+    keeps the file's unit). Zone pruning scales a timestamp literal into the column's unit and
+    does not prune by one it cannot state exactly (it assumed microseconds before).
+  - Reader: decimals p <= 18 as DECIMAL, p <= 38 as DECIMAL128 (vortex.decimal,
+    vortex.decimal_byte_parts without lower parts, and the generic constant/dict/sparse/masked
+    over a decimal). The shared native column builder emits a direct int64 carrying the
+    DECIMAL64 retag as DECIMAL (it routed it to the temporal builder). p > 38 refused by name.
+  - Crash fixed: rugo's LocalFileTable kept a local file's mapping for the process's life, so a
+    file rewritten in place between queries killed the process (SIGBUS) and one replaced by a
+    rename read the old file. A cached handle is now checked (dev, inode, size, mtime) and
+    replaced when the file changed. A file rewritten during a scan can still fault.
+  - Writer: DECIMAL (p <= 18 as vortex.decimal_byte_parts over the int64 encodings, as
+    vortex-data writes it; wider as vortex.decimal i128). Zones and field stats carry null
+    counts only for decimals.
+  - Fuzzed: 5,000 corrupted/truncated files through rugo.vortex and 400 through SQL, no crash.
+  - Still refused by name: LZ4 buffers (no writer found that emits them), vortex.pco and
+    vortex.zstd (vortex-data's opt-in compact mode), nested columns (D7), INTERVAL/NVARCHAR/
+    VARIANT on write (D1).
+  - make q, make slt and make ci pass.
 
 #### 9.12.11 FSST on write: the open design (proposal, 2026-12-11)
 
@@ -1879,7 +1923,9 @@ everything after that outside our control.
   Not a live decision: the Nimble proposal is unratified, so the codec is written in
   `rugo/src/vortex/` and moves only if Nimble is ever approved.
 - **D6** engine sink + catalog write path, or rugo API + CLI only. **RULED 2026-12-10: the
-  full path** (§5.3, P5).
+  full path** (§5.3, P5). **Superseded for now, 2026-12-11:** the engine stays a Parquet engine.
+  Vortex stands where Avro does: SQL reads it, the rugo API (`write_vortex`) writes it, and every
+  data file SQL writes is Parquet. No engine sink, no catalog path.
 - **D7** nested data. **RULED 2026-12-10: List / FixedSizeList / ListView → ARRAY, nested
   Struct → VARIANT** (as the Parquet reader folds STRUCT today), both on read.
   Consequences, not yet designed:

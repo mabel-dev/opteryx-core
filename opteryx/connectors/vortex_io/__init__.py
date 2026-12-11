@@ -22,14 +22,39 @@ from typing import Tuple
 
 from draken.draken_native import DrakenType
 
+from opteryx.connectors.capabilities import PredicatePushable
+from opteryx.connectors.filesystem_connector import FileSystemTable
 from opteryx.exceptions import NotSupportedError
 from opteryx.types import logical_type as _lt
 from opteryx.types.logical_type import ColumnType
 
 
-def _column_type(physical: DrakenType) -> ColumnType:
+class VortexPredicatePushable(PredicatePushable):
+    """READ_VORTEX's predicate pushdown: the gate a folder of .vortex files takes
+    (FileSystemTable.can_push for VORTEX), over the same operator and type sets, so a dataset
+    scan and READ_VORTEX over the same files push identically. The native Vortex scan applies
+    every pushed predicate and prunes zones by it (compiler `_compile_vortex_scan`)."""
+
+    supports_predicate_pushdown = True
+    PUSHABLE_OPS = FileSystemTable.PUSHABLE_OPS
+    PUSHABLE_TYPES = FileSystemTable.PUSHABLE_TYPES
+
+
+_UNITS = {
+    "s": _lt.TimestampUnit.SECONDS,
+    "ms": _lt.TimestampUnit.MILLISECONDS,
+    "us": _lt.TimestampUnit.MICROSECONDS,
+    "ns": _lt.TimestampUnit.NANOSECONDS,
+}
+
+
+def _column_type(column: dict) -> ColumnType:
+    physical = DrakenType(column["type"])
+    # A timestamp keeps the file's own unit: its ticks read as another unit are wrong dates.
     if physical == DrakenType.TIMESTAMP64:
-        return _lt.TIMESTAMP(_lt.TimestampUnit.MICROSECONDS)
+        return _lt.TIMESTAMP(_UNITS[column["unit"]])
+    if physical in (DrakenType.DECIMAL, DrakenType.DECIMAL128):
+        return _lt.DECIMAL(column["precision"], column["scale"])
     return ColumnType(physical)
 
 
@@ -73,5 +98,5 @@ def header_schema(data, path: str, size: int) -> List[Tuple[str, ColumnType]]:
             raise NotSupportedError(
                 f"Cannot read column '{column['name']}' of the Vortex file {path}: {column['refusal']}."
             )
-        columns.append((column["name"], _column_type(DrakenType(column["type"]))))
+        columns.append((column["name"], _column_type(column)))
     return columns

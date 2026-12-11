@@ -443,6 +443,20 @@ def _create_function_dataset_node(logical_node, query_properties, registry):
             orc_credentialed_filesystem=logical_node.orc_credentialed_filesystem,
             orc_function_scan=True,
         )
+    if logical_node.function == "READ_VORTEX":
+        # READ_VORTEX is the native Vortex scan (NativeVortexScanSource). The projection and the
+        # pushed predicates (on the step, applied by the scan) are a folder scan's; no LIMIT or
+        # Top-N boundary is pushed.
+        return registry.create(
+            "Vortex Reader",
+            query_properties,
+            logical_node,
+            vortex_physical_columns=[column.schema_column.name for column in (logical_node.columns or [])],
+            vortex_files=list(logical_node.vortex_files),
+            vortex_file_sizes=list(logical_node.vortex_file_sizes),
+            vortex_credentialed_filesystem=logical_node.vortex_credentialed_filesystem,
+            vortex_function_scan=True,
+        )
     return registry.create("Function Dataset", query_properties, logical_node)
 
 
@@ -744,6 +758,8 @@ def _build_scan_node(logical_node, query_properties, registry):
                 vortex_physical_columns=[column.name for column in columns],
                 vortex_files=logical_node.manifest.get_file_paths(),
                 vortex_file_sizes=logical_node.manifest.file_sizes(),
+                vortex_credentialed_filesystem=None,
+                vortex_function_scan=False,
             )
         if reader_name == "Skene Reader":
             files, read_schema_columns = _skene_scan_inputs(logical_node)

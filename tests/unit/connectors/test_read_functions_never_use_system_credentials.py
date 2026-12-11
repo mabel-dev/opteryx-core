@@ -27,6 +27,8 @@ time.tzset()
 
 import pyarrow as pa
 import pyarrow.orc as po
+import tempfile
+import vortex as vx
 
 import opteryx
 from opteryx.exceptions import DatasetReadError
@@ -38,8 +40,15 @@ from _recording_object_store import Store
 pytestmark = pytest.mark.usefixtures("allow_local_reads")
 
 ROWS = 40
-EXTENSIONS = {"parquet": "parquet", "avro": "avro", "jsonl": "jsonl", "csv": "csv", "orc": "orc"}
-FUNCTIONS = {"parquet": "READ_PARQUET", "avro": "READ_AVRO", "jsonl": "READ_JSONL", "csv": "READ_CSV", "orc": "READ_ORC"}
+EXTENSIONS = {"parquet": "parquet", "avro": "avro", "jsonl": "jsonl", "csv": "csv", "orc": "orc", "vortex": "vortex"}
+FUNCTIONS = {
+    "parquet": "READ_PARQUET",
+    "avro": "READ_AVRO",
+    "jsonl": "READ_JSONL",
+    "csv": "READ_CSV",
+    "orc": "READ_ORC",
+    "vortex": "READ_VORTEX",
+}
 
 
 def _files():
@@ -57,12 +66,18 @@ def _files():
     morsel = morsels[0]
     for other in morsels[1:]:
         morsel = morsel.combine(other)
+    with tempfile.TemporaryDirectory() as folder:
+        vortex_path = os.path.join(folder, "space_missions.vortex")
+        vx.io.write(table, vortex_path)
+        with open(vortex_path, "rb") as f:
+            vortex_bytes = f.read()
     return {
         "parquet": parquet.write_parquet(morsel),
         "avro": avro.write_avro(morsel),
         "jsonl": jsonl.write_jsonl(morsel),
         "csv": csv.write_csv(morsel),
         "orc": orc_bytes,
+        "vortex": vortex_bytes,
     }
 
 

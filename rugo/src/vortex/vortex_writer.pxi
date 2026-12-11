@@ -18,7 +18,7 @@ from cpython.bytes cimport PyBytes_FromStringAndSize
 
 cdef extern from "vortex/_vortex_writer.hpp":
     cdef enum class VxKind "rugo::vortex::writer::Kind":
-        I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Utf8, Binary, Date, Timestamp
+        I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Utf8, Binary, Date, Timestamp, Decimal
 
     cdef cppclass VxStr "rugo::vortex::writer::Str":
         const uint8_t* ptr
@@ -32,6 +32,8 @@ cdef extern from "vortex/_vortex_writer.hpp":
         const VxStr* strs
         const uint8_t* validity
         uint8_t time_unit
+        uint8_t precision
+        uint8_t scale
 
     cdef enum class VxPosture "rugo::vortex::writer::Posture":
         Local, Remote
@@ -52,6 +54,9 @@ cdef void _vx_gather(const uint8_t* src, const uint32_t* sel, uint64_t n, size_t
     elif width == 2:
         for j in range(n):
             (<uint16_t*>dst)[j] = (<const uint16_t*>src)[sel[j]]
+    elif width == 16:
+        for j in range(n):
+            memcpy(dst + j * 16, src + <size_t>sel[j] * 16, 16)
     else:
         for j in range(n):
             dst[j] = src[sel[j]]
@@ -168,6 +173,17 @@ def write_vortex(Morsel morsel not None, str posture="local") -> bytes:
                 raise ValueError("write_vortex: TIMESTAMP column %r has no logical-type unit"
                                  % (col,))
             ci.time_unit = _vx_time_unit(col, v._nb.logical_type_unit)
+        elif t == DRAKEN_DECIMAL or t == DRAKEN_DECIMAL128:
+            if v._nb.logical_type_precision is None or v._nb.logical_type_scale is None:
+                raise ValueError("write_vortex: DECIMAL column %r has no precision and scale" % (col,))
+            ci.kind = VxKind.Decimal
+            ci.precision = <uint8_t><int>v._nb.logical_type_precision
+            ci.scale = <uint8_t><int>v._nb.logical_type_scale
+            if (t == DRAKEN_DECIMAL) != (ci.precision <= 18):
+                # the encoding is chosen by precision; the buffer's width is the type's
+                raise ValueError("write_vortex: DECIMAL column %r has precision %d in a %d-byte type"
+                                 % (col, ci.precision, 8 if t == DRAKEN_DECIMAL else 16))
+            width = 8 if t == DRAKEN_DECIMAL else 16
         elif t == DRAKEN_BOOL:
             ci.kind = VxKind.Bool
             fixed_store.push_back(vector[uint8_t](nrows))

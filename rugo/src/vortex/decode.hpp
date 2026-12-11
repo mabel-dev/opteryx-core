@@ -24,8 +24,9 @@
 namespace rugo::vortex {
 
 // The DrakenType a column of `dtype` decodes to, or -1 with `refusal` saying why it is not
-// decoded: the one place that decides, for planning and decoding alike.
-int column_draken_type(const DType& dtype, std::string& refusal);
+// decoded: the one place that decides, for planning and decoding alike. `time_unit` is a
+// TIMESTAMP64's stored unit (0 ns, 1 us, 2 ms, 3 s); `precision` and `scale` a DECIMAL's.
+int column_draken_type(const DType& dtype, std::string& refusal, uint8_t& time_unit, uint8_t& precision, uint8_t& scale);
 
 // Where a file's segments are in memory: one pointer per FileTail::segments entry, each to
 // that segment's `length` bytes; null for a segment that was not read (§9.17 R1). Decoding

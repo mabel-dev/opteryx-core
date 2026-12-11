@@ -104,6 +104,8 @@ _READ_PARQUET_OPTIONS = ("credentials",)
 _READ_AVRO_OPTIONS = ("credentials",)
 # READ_ORC, likewise: the schema is in the file's footer.
 _READ_ORC_OPTIONS = ("credentials",)
+# READ_VORTEX, likewise: the schema is in the file's tail.
+_READ_VORTEX_OPTIONS = ("credentials",)
 
 
 def _is_glob_pattern(path: str) -> bool:
@@ -1203,6 +1205,62 @@ def visit_function_dataset(
         # (OrcReadNode.native_scan_locations); otherwise it re-derives the anonymous one from the
         # path's scheme. No predicate is pushed into the reader, so no connector.
         node.orc_credentialed_filesystem = filesystem if credential is not None else None
+    elif node.function == "READ_VORTEX":
+        from opteryx.connectors.vortex_io import VortexPredicatePushable
+        from opteryx.connectors.vortex_io import header_schema
+        from opteryx.connectors.vortex_io import read_tail
+        from opteryx.exceptions import DatasetReadError
+        from opteryx.exceptions import NotSupportedError
+
+        path, vortex_files, filesystem, credential = _bare_reader_source(
+            "READ_VORTEX", "file.vortex", node, context, _READ_VORTEX_OPTIONS
+        )
+
+        # The relation schema is the FIRST file's tail (matches sorted by path), read in ranges as
+        # a Vortex folder's is; the native scan checks every file holds each projected column with
+        # that type, and fails the query naming the file that does not. Each file's size is fixed
+        # here: a remote file's tail is read from its end.
+        try:
+            vortex_file_sizes = [info.size for info in filesystem.get_file_info(vortex_files)]
+            columns = header_schema(
+                read_tail(filesystem, vortex_files[0], vortex_file_sizes[0]),
+                md_code(vortex_files[0]),
+                vortex_file_sizes[0],
+            )
+        except RuntimeError as err:
+            raise DatasetReadError(
+                f"The Vortex file {md_code(vortex_files[0])} could not be read. {md_cause(err)}"
+            ) from err
+
+        if node.column_aliases:
+            raise NotSupportedError(
+                f"READ_VORTEX('{path}') AS alias(...) is not supported -- only AS alias "
+                "(renaming the relation, not its columns) is. Use a **SELECT** ... AS "
+                "new_name wrapper to rename individual columns."
+            )
+
+        relation_name = node.alias or f"$read_vortex-{random_string()}"
+        schema_columns = [
+            context.plan_context.columns.relation_column(
+                relation_name, name, column_type=column_type, origin=[relation_name]
+            )
+            for name, column_type in columns
+        ]
+        schema = RelationSchema(name=relation_name, columns=schema_columns)
+        context.schemas[relation_name] = schema
+
+        node.alias = relation_name
+        # node.columns is left unset, as for READ_ORC: projection pushdown fills it.
+        node.schema = schema
+        node.dataset = path
+        node.vortex_files = vortex_files
+        node.vortex_file_sizes = vortex_file_sizes
+        # With `credentials`, the native scan reads each file through a URL signed with this
+        # filesystem (VortexReadNode.native_scan_locations); otherwise it re-derives the anonymous
+        # one from the path's scheme.
+        node.vortex_credentialed_filesystem = filesystem if credential is not None else None
+        # Predicates push as they do for a folder of .vortex files; the native scan applies them.
+        node.connector = VortexPredicatePushable()
     elif node.function == "READ_PARQUET":
         from opteryx.connectors._rugo_schema import rugo_to_relation_schema
         from opteryx.connectors.filesystem_connector import FileSystemTable

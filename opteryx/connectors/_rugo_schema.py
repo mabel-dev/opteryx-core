@@ -326,14 +326,6 @@ def _map_parquet_type_to_sql(
     return LogicalCategory.VARCHAR
 
 
-def _columns_from_metadata(metadata: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
-    schema_columns = metadata.get("schema_columns")
-    if schema_columns:
-        return schema_columns
-
-    return _fallback_schema_columns(metadata)
-
-
 def _parse_vector_fp16_dimension(logical_type: str) -> int:
     """The n of rugo's "vector_fp16(n)" logical type string (a parquet FINITE_VECTOR)."""
     match = re.fullmatch(r"vector_fp16\((\d+)\)", logical_type)
@@ -528,39 +520,4 @@ def rugo_to_relation_schema(
     schema.row_count_estimate = rugo_metadata.num_rows
 
     return schema
-
-
-def _map_jsonl_type_to_sql(jsonl_type: str) -> str:
-    """
-    Map JSON lines type to sql type.
-
-    Args:
-        jsonl_type: JSON lines type (e.g., "int64", "double", "string", "boolean")
-
-    Returns:
-        SQL type string
-    """
-    jt = jsonl_type.lower()
-    # Direct simple types
-    if jt in JSONL_TYPE_MAP:
-        return JSONL_TYPE_MAP[jt]
-
-    # array or array<elem> -> use LogicalCategory.from_name to parse element type
-    if jt.startswith("array"):
-        # Normalize inner element type names so LogicalCategory.from_name accepts them
-        # supports forms like 'array<int64>' produced by get_jsonl_schema
-        if jt.startswith("array<") and jt.endswith(">"):
-            inner = jt[jt.find("<") + 1 : -1].strip()
-            normalized_inner = JSONL_ARRAY_INNER_TYPE_ALIASES.get(inner.lower(), inner.lower())
-            normalized = f"array<{normalized_inner}>"
-        else:
-            normalized = jt
-
-        from opteryx.types.logical_type import parse_column_type
-        try:
-            return parse_column_type(normalized).category
-        except ValueError:
-            return LogicalCategory.VARBINARY
-
-    return LogicalCategory.VARBINARY
 

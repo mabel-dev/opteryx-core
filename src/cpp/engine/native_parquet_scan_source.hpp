@@ -621,12 +621,14 @@ struct NativeScanColumnBuilder {
         const int packed = coerce_for(i);
         // DATE decodes at its physical int32 width (E33 exact-width integers) while
         // TIMESTAMP stays int64, so both carriers reach the temporal builder.
+        // A direct int64 DECIMAL (Vortex's p <= 18) is retagged to DECIMAL below, not here.
+        const bool int64_decimal = dk == rugo::DK_INT64 && lc_kind(packed) == LC_DECIMAL64;
         if ((dk == rugo::DK_INT64 || dk == rugo::DK_INT64_DICT ||
              dk == rugo::DK_INT32 || dk == rugo::DK_INT32_DICT) &&
-            lc_kind(packed) != LC_NONE && lc_kind(packed) != LC_IPV4)
+            lc_kind(packed) != LC_NONE && lc_kind(packed) != LC_IPV4 && !int64_decimal)
             return build_temporal_column(result, i, dk, packed, out);
         if (!direct_kind_supported(dk)) return false;
-        DrakenType dtype = draken_type_for(dk);
+        DrakenType dtype = int64_decimal ? DRAKEN_DECIMAL : draken_type_for(dk);
         uint32_t length = result.columns[i].length;
         uint8_t* validity = nullptr;
         void* data = rugo::morsel_take_direct(result, i, &validity);
@@ -675,6 +677,13 @@ struct NativeScanColumnBuilder {
             }
             out.own = std::shared_ptr<VectorOwner>(draken_vecresult_child_owner_new_c(wr));
             dtype = want;
+        }
+        if (int64_decimal) {
+            LogicalType lt;
+            lt.kind = LogicalKind::DECIMAL;
+            lt.precision = static_cast<uint8_t>(lc_precision(packed));
+            lt.scale = static_cast<uint8_t>(lc_scale(packed));
+            out.own->logical_type = logical_type_intern(lt);
         }
         if (dk == rugo::DK_DECIMAL128 || dk == rugo::DK_DECIMAL128_DICT) {
             // WP-11: DECIMAL128 carries its precision/scale on the footer (rugo's

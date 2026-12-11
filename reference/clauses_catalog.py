@@ -342,7 +342,7 @@ CLAUSE_DEFINITIONS = {
             "HEADER_X_API_KEY, HEADER_X_AUTH_TOKEN). Each value is a :name parameter or a "
             "string literal; a literal is lifted out of the statement before it is stored "
             "or logged. Use the secret with READ_PARQUET / READ_JSONL / READ_CSV / READ_AVRO / READ_ORC "
-            "credentials => 'workspace.secret_name'."
+            "/ READ_VORTEX credentials => 'workspace.secret_name'."
         ),
         "notes": (
             "Write-only: no statement returns a value. Requires ALTER on the whole "

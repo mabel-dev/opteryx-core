@@ -425,7 +425,7 @@ def test_datetimeparts_is_written_when_smaller(micros, parts_expected, tmp_path)
 
 def test_unsupported_type_is_refused_by_name():
     with pytest.raises(ValueError, match="column 'd' has draken type"):
-        vortex.write_vortex(_morsel("SELECT CAST(1.5 AS DECIMAL(10,2)) AS d"))
+        vortex.write_vortex(_morsel("SELECT INTERVAL '1' DAY AS d"))
 
 
 # --- FSST: the remote posture only, on string chunks and dict values, kept only when smaller (D13) ---

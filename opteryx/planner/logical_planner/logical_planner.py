@@ -3800,14 +3800,15 @@ def create_node_relation(relation: dict, *, plan_context):
         function = relation["relation"]["Table"]
         function_name = relation_name.upper()
 
-        # READ_JSONL/READ_PARQUET/READ_CSV/READ_AVRO/READ_ORC derive their column names from the file's
+        # READ_JSONL/READ_PARQUET/READ_CSV/READ_AVRO/READ_ORC/READ_VORTEX derive their column names from the file's
         # schema at bind time (not yet implemented), so unlike UNNEST/VALUES/
         # GENERATE_SERIES they don't require an AS alias(columns) clause to name
         # their output columns.
         # GENERATE_SERIES is likewise exempt: with no alias its relation and its one
         # column are both named `generate_series`, as DuckDB names them.
         requires_column_alias = function_name not in (
-            "READ_JSONL", "READ_PARQUET", "READ_CSV", "READ_AVRO", "READ_ORC", "GENERATE_SERIES",
+            "READ_JSONL", "READ_PARQUET", "READ_CSV", "READ_AVRO", "READ_ORC", "READ_VORTEX",
+            "GENERATE_SERIES",
         )
 
         if function["alias"] is None and requires_column_alias:

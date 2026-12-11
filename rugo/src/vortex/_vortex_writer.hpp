@@ -236,7 +236,7 @@ inline void fl_pack(const T *in, size_t n, unsigned width, uint8_t *out) {
 // ---------------------------------------------------------------------------------------------
 // The input: one column, in logical row order.
 // ---------------------------------------------------------------------------------------------
-enum class Kind : uint8_t { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Utf8, Binary, Date, Timestamp };
+enum class Kind : uint8_t { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Utf8, Binary, Date, Timestamp, Decimal };
 
 struct Str {
   const uint8_t *ptr;
@@ -250,6 +250,7 @@ struct ColumnIn {
   const Str *strs = nullptr;        // Utf8 / Binary
   const uint8_t *validity = nullptr;  // one LSB-first bit per row; nullptr: no nulls
   uint8_t time_unit = 1;            // Timestamp: Vortex TimeUnit byte (0 ns, 1 µs, 2 ms, 3 s)
+  uint8_t precision = 0, scale = 0;  // Decimal: values are int64 when precision <= 18, else __int128
 };
 
 inline bool row_valid(const uint8_t *validity, uint64_t r) {
@@ -298,6 +299,7 @@ struct DType {
   Bytes ext_meta;
   std::vector<std::string> names;
   std::vector<DType> kids;  // Struct_ fields, or the Extension's storage
+  uint8_t precision = 0, scale = 0;  // Decimal 4
 };
 
 inline DType dt_prim(uint8_t p, bool nullable) { return DType{3, p, nullable, {}, {}, {}, {}}; }
@@ -340,6 +342,9 @@ inline size_t fb_dtype(Fb &fb, const DType &d) {
       break;
     case 3:
       inner = [&](Fb &b) { return fb_table(b, {f_u8(0, d.ptype), f_u8(1, d.nullable)}); };
+      break;
+    case 4:
+      inner = [&](Fb &b) { return fb_table(b, {f_u8(0, d.precision), f_u8(1, d.scale), f_u8(2, d.nullable)}); };
       break;
     case 7:
       inner = [&](Fb &b) {
@@ -952,6 +957,25 @@ inline Node datetime_parts(const int64_t *v, const uint8_t *validity, uint64_t r
 }
 
 inline bool is_ext(Kind k) { return k == Kind::Date || k == Kind::Timestamp; }
+
+// A decimal chunk, as vortex-data writes one: precision <= 18 as vortex.decimal_byte_parts over
+// its int64 unscaled values (field 1: that part's ptype; no lower parts), so the values take the
+// integer encodings; wider as vortex.decimal holding i128 values (DecimalValueType 4).
+inline Node decimal_chunk(const ColumnIn &c, uint64_t row0, uint64_t n) {
+  Bytes meta;
+  if (c.precision <= 18) {
+    pb_uint_field(meta, 1, P_I64);
+    return Node{"vortex.decimal_byte_parts", std::move(meta), {},
+                {int_dict_or_plain<int64_t>(static_cast<const int64_t *>(c.values), c.validity, row0, n)}, std::nullopt};
+  }
+  pb_uint_field(meta, 1, 4);
+  Bytes values(static_cast<const uint8_t *>(c.values) + row0 * 16, static_cast<const uint8_t *>(c.values) + (row0 + n) * 16);
+  Node dec{"vortex.decimal", std::move(meta), {Buf{std::move(values), 4}}, {}, std::nullopt};
+  bool nulls = false;
+  for (uint64_t i = row0; i < row0 + n && !nulls; ++i) nulls = !row_valid(c.validity, i);
+  if (nulls) dec.kids.push_back(validity_node(c.validity, row0, n));
+  return dec;
+}
 inline bool is_string(Kind k) { return k == Kind::Utf8 || k == Kind::Binary; }
 inline bool is_float(Kind k) { return k == Kind::F32 || k == Kind::F64; }
 
@@ -982,6 +1006,7 @@ inline Node encode_chunk(const ColumnIn &c, uint64_t row0, uint64_t n, Posture p
     case Kind::Bool: return bool_chunk(static_cast<const uint8_t *>(c.values), c.validity, row0, n);
     case Kind::Utf8: case Kind::Binary:
       return string_dict_or_plain(c.strs, c.validity, row0, n, c.kind == Kind::Utf8, posture == Posture::Remote);
+    case Kind::Decimal: return decimal_chunk(c, row0, n);
     default: break;
   }
   Node storage = with_int_type(c.kind, [&](auto tag) {
@@ -1018,6 +1043,7 @@ inline DType column_dtype(const ColumnIn &c) {
     case Kind::Date: return DType{9, 0, true, "vortex.date", {4}, {}, {dt_prim(P_I32, true)}};  // TimeUnit::Days
     case Kind::Timestamp:  // TimeUnit, then a u16 time-zone length: 0, no zone (draken has none)
       return DType{9, 0, true, "vortex.timestamp", {c.time_unit, 0, 0}, {}, {dt_prim(P_I64, true)}};
+    case Kind::Decimal: return DType{4, 0, true, {}, {}, {}, {}, c.precision, c.scale};
   }
   fail("internal: unknown kind");
 }
@@ -1152,7 +1178,7 @@ inline ZoneTable zone_table(const ColumnIn &c, uint64_t nrows) {
     };
     if (c.kind == Kind::F32) build(static_cast<const float *>(nullptr));
     else build(static_cast<const double *>(nullptr));
-  } else if (c.kind == Kind::Bool) {
+  } else if (c.kind == Kind::Bool || c.kind == Kind::Decimal) {  // null counts only
     for (uint64_t z = 0; z < zones; ++z) {
       uint64_t r0, n;
       rows_of(z, r0, n);
@@ -1224,7 +1250,7 @@ inline Stats field_stats(const ColumnIn &c, uint64_t nrows) {
   uint64_t nulls = 0;
   for (uint64_t i = 0; i < nrows; ++i) nulls += !row_valid(c.validity, i);
   st.null_count = nulls;
-  if (nulls == nrows) return st;
+  if (nulls == nrows || c.kind == Kind::Decimal) return st;  // shortcut: no decimal bounds; add them with decimal pruning
   if (is_string(c.kind)) {
     const bool utf8 = c.kind == Kind::Utf8;
     const Str *mn = nullptr, *mx = nullptr;

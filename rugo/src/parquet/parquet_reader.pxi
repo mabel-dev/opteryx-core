@@ -885,14 +885,6 @@ cdef Vector _make_string_vector(
 
 
 
-cdef inline uint8_t _code_width_from_dict_size(Py_ssize_t dict_size):
-    if dict_size <= 256:
-        return 1
-    if dict_size <= 65536:
-        return 2
-    return 4
-
-
 cdef inline bint _decoded_has_dictionary(parquet_reader.DecodedColumn& decoded_col):
     cdef bytes col_type = decoded_col.type
     # dict_codes_array path: nullable dict column where C++ scatters codes into a

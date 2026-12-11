@@ -115,8 +115,8 @@ def test_other_columns_match_or_are_refused_by_name(written):
             refused[column] = str(error)
             continue
         assert got == _expected(oracle, column), column
-    # decimals are not decoded yet: the canary that refusal works
-    assert "dec" in refused
+    # every column the reference writer emits here now decodes, decimals included
+    assert refused == {}
 
 
 def test_the_encodings_the_required_columns_exercise(written):
@@ -151,16 +151,15 @@ def test_zero_rows_per_batch_is_refused(written):
         vortex.read_vortex(raw, columns=["seq"], rows_per_batch=0)
 
 
-@pytest.mark.parametrize("unit, tz, message", [
-    ("ns", None, "other than microseconds is not implemented yet"),
-    ("ms", None, "other than microseconds is not implemented yet"),
-    ("us", "Europe/London", "time zone 'Europe/London' is not implemented yet"),
-])
-def test_timestamps_outside_the_implemented_set_are_refused(tmp_path, unit, tz, message):
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("tz", [None, "UTC", "Europe/London"])
+def test_timestamps_in_every_unit_and_zone_decode_to_the_same_instants(tmp_path, unit, tz):
+    # the stored ticks are UTC instants in the column's unit; a zone only says how to show them
     path = str(tmp_path / "ts.vortex")
-    vx.io.write(pa.table({"t": pa.array([datetime.datetime(2026, 1, 1)] * 10, pa.timestamp(unit, tz=tz))}), path)
-    with pytest.raises(RuntimeError, match=message):
-        vortex.read_vortex(path)
+    value = datetime.datetime(2026, 1, 1, 12, 30, 15)
+    vx.io.write(pa.table({"t": pa.array([value] * 10 + [None], pa.timestamp(unit, tz=tz))}), path)
+    got = vortex.read_vortex(path)["batches"][0][0].to_pylist()
+    assert [None if g is None else g.replace(tzinfo=None) for g in got] == [value] * 10 + [None]
 
 
 def test_utc_timestamps_decode(tmp_path):

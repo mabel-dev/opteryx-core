@@ -226,12 +226,34 @@ public:
             return true;
         }
 
+        // Whether `path` is still the file this handle opened (same device, inode, size and
+        // modification time). A handle never opened holds nothing stale.
+        bool unchanged() {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (fd_.load(std::memory_order_relaxed) < 0) return true;
+            struct stat now;
+            return stat(path_.c_str(), &now) == 0 && same_file(now, opened_);
+        }
+
     private:
         static constexpr int kUnknown = 0, kMapped = 1, kFailed = 2;
+        static bool same_file(const struct stat& a, const struct stat& b) {
+#ifdef __APPLE__
+            const auto &ma = a.st_mtimespec, &mb = b.st_mtimespec;
+#else
+            const auto &ma = a.st_mtim, &mb = b.st_mtim;
+#endif
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+                   ma.tv_sec == mb.tv_sec && ma.tv_nsec == mb.tv_nsec;
+        }
         int open_locked() {
             int fd = fd_.load(std::memory_order_relaxed);
             if (fd >= 0) return fd;
             fd = open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0 && fstat(fd, &opened_) != 0) {
+                close(fd);
+                return -1;
+            }
             if (fd >= 0) fd_.store(fd, std::memory_order_release);
             return fd;
         }
@@ -242,6 +264,7 @@ public:
         std::atomic<int> map_state_{kUnknown};
         void*  base_ = nullptr;              // published by map_state_ (release)
         size_t len_  = 0;
+        struct stat opened_ {};              // the file as opened (under mu_)
     };
 
     static LocalFileTable& instance() {
@@ -250,13 +273,19 @@ public:
         return *t;
     }
 
-    // The handle for `path`, created unopened on a miss. No IO.
+    // The handle for `path`, created unopened on a miss. A cached handle whose file was since
+    // replaced or rewritten is dropped for a fresh one (one stat): its mapping would read the old
+    // inode, or fault past a rewritten file's new end. Scans still holding it keep it alive.
+    // A file rewritten WHILE a scan reads it can still fault: no mapped reader survives that.
     std::shared_ptr<File> get(const std::string& path) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = files_.find(path);
         if (it != files_.end()) {
-            it->second.last_use = ++tick_;
-            return it->second.file;
+            if (it->second.file->unchanged()) {
+                it->second.last_use = ++tick_;
+                return it->second.file;
+            }
+            files_.erase(it);
         }
         if (files_.size() >= cap_) evict_locked();
         auto f = std::make_shared<File>(path);

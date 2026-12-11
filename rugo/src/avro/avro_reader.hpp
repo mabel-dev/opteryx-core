@@ -65,6 +65,7 @@ struct AvroColumn {
     uint32_t          dict_len = 0;         // Dict
     uint8_t           precision = 0;
     uint8_t           scale = 0;
+    uint8_t           time_unit = 1;        // Timestamp: 0 ns, 1 us, 2 ms, 3 s (Avro: always us)
     // Array: the child's buffers are data/slots/arena above; these describe it.
     int32_t*          offsets = nullptr;    // length + 1 entries
     uint8_t*          child_validity = nullptr;

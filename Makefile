@@ -352,7 +352,7 @@ st: ## Run skene regression suite (native C++ suite + Python binding/scan/dispat
 NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-test err-latch-test \
 	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
-	variant-encode-test page-index-test rle-dict-test
+	variant-encode-test page-index-test rle-dict-test fsst-test
 
 nt: ## Run every native C++ test binary (runs them all; fails if any failed)
 	@status=0; failed=''; \
@@ -647,6 +647,13 @@ page-index-test: ## Build and run the PageIndex (ColumnIndex/OffsetIndex) parse 
 	    -o page_index_test
 	@$(NATIVE_TEST_DIR)/page_index_test
 	$(call print_green,"✓ PageIndex tests passed")
+
+fsst-test: ## Build and run the FSST encoder checks; FSST_ARRAYS=<file> adds fsst-rs conformance
+	$(call print_blue,"Building and running FSST tests...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -Wall -I$(CURDIR)/rugo/src \
+	  $(CURDIR)/rugo/src/fsst_test.cpp -o $(NATIVE_TEST_DIR)/fsst_test
+	@$(NATIVE_TEST_DIR)/fsst_test $(FSST_ARRAYS)
 
 rle-dict-test: ## Build and run the RLE skip-dense -> Dict direct-builder tests
 	$(call print_blue,"Building and running RLE direct-dict tests...")

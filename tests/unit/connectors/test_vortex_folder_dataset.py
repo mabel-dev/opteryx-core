@@ -14,6 +14,7 @@ folder holding the same rows - the engine's own answer on its canonical format.
 """
 
 import datetime
+import decimal
 import os
 import random
 import sys
@@ -410,9 +411,9 @@ def test_a_later_file_with_a_different_type_fails_naming_it(tmp_path):
 
 def test_a_column_the_decoder_does_not_read_names_itself_at_bind_time(tmp_path):
     table = pa.table({"ok": pa.array([1], pa.int64()),
-                      "t": pa.array([datetime.datetime(2026, 1, 1)], pa.timestamp("ns"))})
+                      "t": pa.array([decimal.Decimal(1)], pa.decimal256(40, 0))})
     vx.io.write(table, str(tmp_path / "a.vortex"))
-    with pytest.raises(NotSupportedError, match=r"column 't'.*other than microseconds"):
+    with pytest.raises(NotSupportedError, match=r"column 't'.*precision 40 has no Draken type"):
         _rows(f"SELECT ok FROM '{tmp_path}'", "vortex")
 
 

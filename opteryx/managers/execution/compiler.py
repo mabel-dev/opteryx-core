@@ -7421,6 +7421,13 @@ class _Compiler:
         from opteryx.connectors.parquet_io.predicates import extract_predicate_stats
 
         physical = {sc.name: sc.column_type.physical.value for sc in read_scs if sc.column_type is not None}
+        # A timestamp's ticks per microsecond, as a fraction (num, den), by its own unit.
+        per_us = {3: (1000, 1), 2: (1, 1), 1: (1, 1000), 0: (1, 1_000_000)}   # by _wp11_unit's code
+        ticks = {
+            sc.name: per_us[_wp11_unit(sc)]
+            for sc in read_scs
+            if sc.column_type is not None and sc.column_type.physical == DrakenType.TIMESTAMP64
+        }
         ints = {
             t.value
             for t in (DrakenType.INT8, DrakenType.INT16, DrakenType.INT32, DrakenType.INT64,
@@ -7430,9 +7437,9 @@ class _Compiler:
         epoch = datetime.datetime(1970, 1, 1)
         ops = {"Eq": 0, "NotEq": 1, "Gt": 2, "GtEq": 3, "Lt": 4, "LtEq": 5, "InList": 6}
 
-        def stored(value, dtype):
-            # The column's stored integer for a literal (a Vortex timestamp is microseconds),
-            # or None when it has none. A temporal literal the extractor gives as an integer is
+        def stored(value, dtype, name):
+            # The column's stored integer for a literal (a timestamp in its own unit), or None
+            # when it has none exactly. A temporal literal the extractor gives as an integer is
             # already in the column's raw domain (its _temporal_domain_mismatch declines others).
             if dtype not in ints and dtype not in (date, timestamp):
                 return None
@@ -7446,7 +7453,9 @@ class _Compiler:
                 return None
             if dtype == date:
                 return (value - epoch).days if value.time() == datetime.time.min else None
-            return (value - epoch) // datetime.timedelta(microseconds=1)
+            num, den = ticks[name]
+            us = (value - epoch) // datetime.timedelta(microseconds=1)
+            return us * num // den if us * num % den == 0 else None
 
         conjuncts, stack = [], list(predicates)
         while stack:
@@ -7462,7 +7471,7 @@ class _Compiler:
             if op not in ops or name not in decode_index:
                 continue
             values = list(value) if op == "InList" else [value]
-            converted = [stored(v, physical.get(name)) for v in values]
+            converted = [stored(v, physical.get(name), name) for v in values]
             if converted and all(v is not None for v in converted):
                 terms.append((decode_index[name], ops[op], converted))
         return terms

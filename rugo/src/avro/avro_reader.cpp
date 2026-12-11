@@ -30,7 +30,7 @@ void AvroColumn::steal(AvroColumn& o) noexcept {
     kind = o.kind; type = o.type; length = o.length;
     data = o.data; validity = o.validity; slots = o.slots; arena = o.arena;
     arena_len = o.arena_len; codes = o.codes; dict_len = o.dict_len;
-    precision = o.precision; scale = o.scale;
+    precision = o.precision; scale = o.scale; time_unit = o.time_unit;
     offsets = o.offsets; child_validity = o.child_validity;
     child_type = o.child_type; child_length = o.child_length;
     child_col = std::move(o.child_col);

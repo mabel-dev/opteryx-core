@@ -42,6 +42,7 @@ namespace {
 enum class Enc : uint8_t {
     Unknown, Primitive, Constant, Bool, Ext, Masked, Sequence, ZigZag, For, BitPacked,
     Alp, AlpRd, Dict, Sparse, RunEnd, DateTimeParts, VarBinView, VarBin, Fsst, OnPair,
+    Decimal, DecimalByteParts,
 };
 
 Enc enc_of(const std::string& id) {
@@ -64,6 +65,8 @@ Enc enc_of(const std::string& id) {
     if (id == "vortex.varbin") return Enc::VarBin;
     if (id == "vortex.fsst") return Enc::Fsst;
     if (id == "vortex.onpair") return Enc::OnPair;
+    if (id == "vortex.decimal") return Enc::Decimal;
+    if (id == "vortex.decimal_byte_parts") return Enc::DecimalByteParts;
     return Enc::Unknown;
 }
 
@@ -76,6 +79,14 @@ size_t ptype_width(PType p) {
     }
     fail("unknown ptype");
 }
+// Bytes per decoded value of a fixed-width dtype: a decimal decodes to its __int128 unscaled
+// value (DECIMAL128), or an int64 when its precision is at most 18 (DECIMAL).
+size_t value_width(const DType& d) {
+    if (d.kind == DTypeKind::Extension) return value_width(d.children[0]);
+    if (d.kind == DTypeKind::Decimal) return d.precision <= 18 ? 8 : 16;
+    return ptype_width(d.ptype);
+}
+
 bool ptype_is_int(PType p) { return p <= PType::I64; }
 bool ptype_is_signed(PType p) { return p >= PType::I8 && p <= PType::I64; }
 
@@ -185,7 +196,7 @@ public:
             sink_ = StrSink{slots_.data(), &arena_};
         } else {
             const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
-            values_.assign(phys.kind == DTypeKind::Bool ? (n + 7) / 8 : n * ptype_width(phys.ptype), 0);
+            values_.assign(phys.kind == DTypeKind::Bool ? (n + 7) / 8 : n * value_width(phys), 0);
         }
         if (track_valid) valid_.assign((n + 7) / 8, 0xFF);
     }
@@ -322,6 +333,15 @@ void each_width(size_t width, F&& f) {
     }
 }
 
+// A value moved whole, never computed on: a decimal's 16 bytes as well as the integer widths.
+struct Bytes16 { uint64_t lo, hi; };
+
+template <typename F>
+void each_copy_width(size_t width, F&& f) {
+    if (width == 16) { f(Bytes16{}); return; }
+    each_width(width, std::forward<F>(f));
+}
+
 void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos);
 
 // A child decoded whole into a Temp.
@@ -415,6 +435,25 @@ void decode_primitive(const Ctx& c, const ArrayNode& node, const DType& dtype, u
     decode_validity(c, node.children.empty() ? nullptr : &node.children[0], dtype, len, b, e, out, pos);
 }
 
+// A little-endian two's-complement integer of 1 to 32 bytes, as an __int128; refused when it
+// does not fit one (an i256 beyond 38 digits).
+__int128 decimal_bytes(std::string_view bytes, const char* what) {
+    const size_t n = bytes.size();
+    if (n == 0 || n > 32) fail(std::string("a decimal ") + what + " has " + std::to_string(n) + " bytes");
+    const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+    const bool negative = p[n - 1] & 0x80;
+    unsigned __int128 u = negative ? ~static_cast<unsigned __int128>(0) : 0;
+    for (size_t i = 0; i < std::min<size_t>(n, 16); ++i) {
+        u &= ~(static_cast<unsigned __int128>(0xFF) << (8 * i));
+        u |= static_cast<unsigned __int128>(p[i]) << (8 * i);
+    }
+    for (size_t i = 16; i < n; ++i)
+        if (p[i] != (negative ? 0xFF : 0x00)) fail(std::string("a decimal ") + what + " does not fit 128 bits");
+    const __int128 v = static_cast<__int128>(u);
+    if (n > 16 && (v < 0) != negative) fail(std::string("a decimal ") + what + " does not fit 128 bits");
+    return v;
+}
+
 // Rows [pos, pos + n) of `out` all hold scalar `s` (a constant, or a sparse array's fill).
 void fill_scalar(const DType& logical, const Scalar& s, uint64_t n, Out out, uint64_t pos, const char* what) {
     // A scalar holds its value in the storage type when its dtype is an extension.
@@ -423,7 +462,7 @@ void fill_scalar(const DType& logical, const Scalar& s, uint64_t n, Out out, uin
         if (!dtype.nullable) fail(std::string("a non-nullable ") + what + " is null");
         if (out.str) for (uint64_t i = 0; i < n; ++i) out.str->slots[pos + i] = DrakenStringSlot{};
         else if (dtype.kind == DTypeKind::Bool) fill_bits(out.values, pos, n, false);
-        else std::memset(out.values + pos * ptype_width(dtype.ptype), 0, n * ptype_width(dtype.ptype));
+        else std::memset(out.values + pos * value_width(dtype), 0, n * value_width(dtype));
         if (out.valid) fill_bits(out.valid, pos, n, false);
         return;
     }
@@ -438,6 +477,19 @@ void fill_scalar(const DType& logical, const Scalar& s, uint64_t n, Out out, uin
     if (dtype.kind == DTypeKind::Bool) {
         if (s.kind != Scalar::Kind::Bool) fail(std::string("a bool ") + what + " holds a non-bool value");
         fill_bits(out.values, pos, n, s.bits != 0);
+        return;
+    }
+    if (dtype.kind == DTypeKind::Decimal) {
+        // A decimal scalar is its unscaled value as little-endian two's-complement bytes.
+        if (s.kind != Scalar::Kind::Bytes) fail(std::string("a decimal ") + what + " holds a non-decimal value");
+        const __int128 v = decimal_bytes(s.bytes, what);
+        if (value_width(dtype) == 8) {
+            if (v < INT64_MIN || v > INT64_MAX) fail(std::string("a decimal ") + what + " does not fit its precision");
+            int64_t* o = reinterpret_cast<int64_t*>(out.values) + pos;
+            std::fill(o, o + n, static_cast<int64_t>(v));
+        } else {
+            for (uint64_t i = 0; i < n; ++i) std::memcpy(out.values + (pos + i) * 16, &v, 16);
+        }
         return;
     }
     if (dtype.kind != DTypeKind::Primitive) fail(std::string(what) + " over a dtype this reader does not decode");
@@ -752,6 +804,69 @@ void decode_datetimeparts(const Ctx& c, const ArrayNode& node, const DType& dtyp
 
 // out[pos + i] = values[codes[i]] for i in [0, n): the dict array and the dict layout.
 // `codes_valid` marks rows whose code is valid (NULL = all); a null code is a null row.
+// ── decimals ────────────────────────────────────────────────────────────────
+
+// The unscaled values of rows [b, e) of a decimal array, each `in_width` bytes of little-endian
+// two's complement at `src`, written to `out` at the column's value width.
+void put_decimals(const uint8_t* src, size_t in_width, const DType& dtype, uint64_t n, Out out, uint64_t pos, const char* what) {
+    const size_t w = value_width(dtype);
+    for (uint64_t i = 0; i < n; ++i) {
+        const __int128 v = decimal_bytes(std::string_view(reinterpret_cast<const char*>(src + i * in_width), in_width), what);
+        if (w == 8) {
+            if (v < INT64_MIN || v > INT64_MAX) fail(std::string(what) + " holds a value wider than its precision");
+            const int64_t x = static_cast<int64_t>(v);
+            std::memcpy(out.values + (pos + i) * 8, &x, 8);
+        } else {
+            std::memcpy(out.values + (pos + i) * 16, &v, 16);
+        }
+    }
+}
+
+// vortex.decimal: one buffer of values at the width its metadata names (field 1, the
+// DecimalValueType: 0 i8, 1 i16, 2 i32, 3 i64, 4 i128, 5 i256), then an optional validity child.
+void decode_decimal(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 1, 0, 1);
+    if (dtype.kind != DTypeKind::Decimal) fail("vortex.decimal over a non-decimal dtype");
+    uint64_t value_type = 0;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) value_type = r.varint();
+        else r.skip(wire);
+    }
+    if (value_type > 5) fail("vortex.decimal has value type " + std::to_string(value_type));
+    const size_t in_width = size_t(1) << value_type;
+    const std::string_view buf = node_buffer(c, node, 0);
+    if (buf.size() != len * in_width) fail("vortex.decimal has " + std::to_string(buf.size()) + " bytes for " + std::to_string(len) + " values");
+    put_decimals(reinterpret_cast<const uint8_t*>(buf.data()) + b * in_width, in_width, dtype, e - b, out, pos, "vortex.decimal");
+    decode_validity(c, node.children.empty() ? nullptr : &node.children[0], dtype, len, b, e, out, pos);
+}
+
+// vortex.decimal_byte_parts: the unscaled value's most significant part as a signed integer
+// array (metadata field 1, its ptype), carrying the validity; field 2 counts lower u64 parts,
+// which this reader does not decode.
+void decode_decimal_byte_parts(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::Decimal) fail("vortex.decimal_byte_parts over a non-decimal dtype");
+    PType msp = PType::U8;   // proto3 default
+    uint64_t lower = 0;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) msp = proto_ptype(r.varint(), "vortex.decimal_byte_parts metadata");
+        else if (field == 2 && wire == 0) lower = r.varint();
+        else r.skip(wire);
+    }
+    if (lower != 0) fail("vortex.decimal_byte_parts with lower parts is not implemented yet");
+    expect_counts(c, node, 0, 1, 1);
+    if (!ptype_is_signed(msp)) fail("vortex.decimal_byte_parts parts are not signed integers");
+    const uint64_t n = e - b;
+    const DType part = primitive(msp, dtype.nullable);
+    Temp t(part, n, dtype.nullable);
+    decode(c, node.children[0], part, len, b, e, t.out(), 0);
+    put_decimals(t.values(), ptype_width(msp), dtype, n, out, pos, "vortex.decimal_byte_parts");
+    if (dtype.nullable && out.valid && t.valid_bits()) copy_bits(t.valid_bits(), 0, out.valid, pos, n);
+}
+
 void gather(const std::vector<uint64_t>& codes, const std::vector<uint8_t>& codes_valid, const Temp& values,
             const DType& dtype, Out out, uint64_t pos, const char* what) {
     const uint64_t n = codes.size();
@@ -804,12 +919,12 @@ void gather(const std::vector<uint64_t>& codes, const std::vector<uint8_t>& code
         }
         return;
     }
-    each_width(ptype_width(phys.ptype), [&](auto t) {
+    each_copy_width(value_width(phys), [&](auto t) {
         using T = decltype(t);
         const T* src = reinterpret_cast<const T*>(values.values());
         T* o = reinterpret_cast<T*>(out.values) + pos;
         for (uint64_t i = 0; i < n; ++i) {
-            if (!row_valid(i)) { o[i] = 0; continue; }
+            if (!row_valid(i)) { o[i] = T{}; continue; }
             if (codes[i] >= nvalues) out_of_range(i);
             o[i] = src[codes[i]];
             if (!values.valid(codes[i]) && out.valid) put_bit(out.valid, pos + i, false);
@@ -865,7 +980,7 @@ void decode_sparse(const Ctx& c, const ArrayNode& node, const DType& dtype, uint
         } else if (phys.kind == DTypeKind::Bool) {
             put_bit(out.values, at, get_bit(values->values(), i));
         } else {
-            const size_t w = ptype_width(phys.ptype);
+            const size_t w = value_width(phys);
             std::memcpy(out.values + at * w, values->values() + i * w, w);
         }
         if (out.valid) put_bit(out.valid, at, values->valid(i));
@@ -1128,6 +1243,8 @@ void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t le
         case Enc::Alp: decode_alp(c, node, dtype, len, b, e, out, pos); return;
         case Enc::AlpRd: decode_alprd(c, node, dtype, len, b, e, out, pos); return;
         case Enc::DateTimeParts: decode_datetimeparts(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::Decimal: decode_decimal(c, node, dtype, len, b, e, out, pos); return;
+        case Enc::DecimalByteParts: decode_decimal_byte_parts(c, node, dtype, len, b, e, out, pos); return;
         case Enc::Ext:
             if (!node.metadata.empty()) fail("vortex.ext has metadata");
             expect_counts(c, node, 0, 1, 1);
@@ -1267,6 +1384,17 @@ std::string column_kind(const DType& d, avro::AvroColumn& col) {
         col.type = map[static_cast<uint8_t>(d.ptype)];
         return {};
     }
+    if (d.kind == DTypeKind::Decimal) {
+        if (d.precision < 1 || d.precision > 38)
+            return "a decimal column of precision " + std::to_string(d.precision) + " has no Draken type";
+        if (d.scale < 0 || d.scale > d.precision)
+            return "a decimal column of scale " + std::to_string(d.scale) + " has no Draken type";
+        col.kind = d.precision <= 18 ? OutKind::Decimal64 : OutKind::Decimal128;
+        col.type = d.precision <= 18 ? DRAKEN_DECIMAL : DRAKEN_DECIMAL128;
+        col.precision = d.precision;
+        col.scale = static_cast<uint8_t>(d.scale);
+        return {};
+    }
     if (d.kind == DTypeKind::Extension) {
         const DType& storage = d.children[0];
         // Extension metadata (observed from vortex-data 0.97.0): byte 0 is the TimeUnit,
@@ -1287,9 +1415,10 @@ std::string column_kind(const DType& d, avro::AvroColumn& col) {
             uint16_t tz_len;
             std::memcpy(&tz_len, m.data() + 1, 2);
             if (m.size() != 3u + tz_len) return "a vortex.timestamp column has malformed metadata";
-            const std::string tz = m.substr(3);
-            if (m[0] != 1) return "a vortex.timestamp column in other than microseconds is not implemented yet";
-            if (!tz.empty() && tz != "UTC") return "a vortex.timestamp column in time zone '" + tz + "' is not implemented yet";
+            // The stored ticks are UTC instants in the column's unit; a time zone only says how to
+            // display them, as Parquet's isAdjustedToUTC, so any zone reads as the same instants.
+            if (static_cast<uint8_t>(m[0]) > 3) return "a vortex.timestamp column has an unknown time unit";
+            col.time_unit = static_cast<uint8_t>(m[0]);
             col.kind = OutKind::Timestamp;
             col.type = DRAKEN_TIMESTAMP64;
             return {};
@@ -1303,9 +1432,12 @@ std::string column_kind(const DType& d, avro::AvroColumn& col) {
 
 }  // namespace
 
-int column_draken_type(const DType& dtype, std::string& refusal) {
+int column_draken_type(const DType& dtype, std::string& refusal, uint8_t& time_unit, uint8_t& precision, uint8_t& scale) {
     avro::AvroColumn col;
     refusal = column_kind(dtype, col);
+    time_unit = col.time_unit;
+    precision = col.precision;
+    scale = col.scale;
     return refusal.empty() ? static_cast<int>(col.type) : -1;
 }
 
@@ -1375,7 +1507,7 @@ avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segment
         out.values = static_cast<uint8_t*>(col.data);
     } else {
         const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
-        col.data = draken_malloc(n ? n * ptype_width(phys.ptype) : 1);
+        col.data = draken_malloc(n ? n * value_width(phys) : 1);
         if (col.data == nullptr) fail("out of memory");
         out.values = static_cast<uint8_t*>(col.data);
     }

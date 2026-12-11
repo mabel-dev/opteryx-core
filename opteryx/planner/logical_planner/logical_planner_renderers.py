@@ -156,6 +156,8 @@ def render_function_dataset(node: PlanStep) -> str:
         return _render_bare_reader(node, "READ_AVRO", "$read_avro-")
     if node.function == "READ_ORC":
         return _render_bare_reader(node, "READ_ORC", "$read_orc-")
+    if node.function == "READ_VORTEX":
+        return _render_bare_reader(node, "READ_VORTEX", "$read_vortex-")
     return node.function
 
 

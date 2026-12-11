@@ -16,8 +16,8 @@
 """
 Vortex Read Node
 
-SQL Query Execution Plan Node for a manifest-backed Scan of Vortex data files: a folder of
-.vortex files (docs/VORTEX_FORMAT_PROPOSAL.md §9.8).
+SQL Query Execution Plan Node for `READ_VORTEX(path)` and for a manifest-backed Scan of Vortex
+data files: a folder of .vortex files (docs/VORTEX_FORMAT_PROPOSAL.md §9.8).
 
 This node is PLANNING ONLY. Execution is the native Source
 (src/cpp/engine/native_vortex_scan_source.hpp, compiled by
@@ -26,8 +26,9 @@ row-range units and decode them through rugo's C++ Vortex decoders. There is no 
 path - `read_morsels` raises.
 
 What this node fixes at plan time:
-- `vortex_files`: the manifest's file list: local paths, or gs:// / s3:// objects read in
-  ranges (§9.17), authenticated as `native_scan_locations` says.
+- `vortex_files`: the files read: local paths, or remote objects read in ranges (§9.17),
+  authenticated as `native_scan_locations` says. A folder's come from its manifest (gs:// /
+  s3://); READ_VORTEX's from its path (also http(s)://).
 - `vortex_file_sizes`: each file's size in bytes, parallel to `vortex_files` (a remote file's
   tail is read from its end).
 - `vortex_physical_columns`: the projection, as the files' column names (parallel to the
@@ -36,6 +37,7 @@ Predicates the optimizer pushed into the scan arrive on `predicates` (ReaderNode
 Parquet; the compiler arms every one of them in the Source.
 """
 
+from opteryx.connectors.io_systems.native_locations import function_scan_urls
 from opteryx.connectors.io_systems.native_locations import native_locations
 from opteryx.connectors.io_systems.native_locations import remote_files
 from opteryx.models import QueryProperties
@@ -49,6 +51,8 @@ cdef class VortexReadNode(ReaderNode):
     cdef public list vortex_files
     cdef public list vortex_file_sizes
     cdef public list vortex_physical_columns
+    cdef public object vortex_credentialed_filesystem
+    cdef public bint vortex_function_scan   # READ_VORTEX('path'), not a manifest-backed Scan
 
     def __init__(
         self,
@@ -57,6 +61,8 @@ cdef class VortexReadNode(ReaderNode):
         list vortex_physical_columns,
         list vortex_files,
         list vortex_file_sizes,
+        object vortex_credentialed_filesystem,
+        bint vortex_function_scan,
     ) -> None:
         ReaderNode.__init__(self, properties, step)
         if len(vortex_file_sizes) != len(vortex_files):
@@ -64,6 +70,8 @@ cdef class VortexReadNode(ReaderNode):
         self.vortex_files = vortex_files
         self.vortex_file_sizes = vortex_file_sizes
         self.vortex_physical_columns = vortex_physical_columns
+        self.vortex_credentialed_filesystem = vortex_credentialed_filesystem
+        self.vortex_function_scan = vortex_function_scan
 
     @property
     def name(self) -> str:  # pragma: no cover
@@ -72,7 +80,14 @@ cdef class VortexReadNode(ReaderNode):
     def native_scan_locations(self) -> tuple:
         """(urls, auth_header) for the native Source: "" for a local file, else the URL its
         ranges are read from, and the one Authorization value every GET carries ("" when the
-        URLs are signed) - the filesystem's own declaration, via `native_locations`."""
+        URLs are signed) - the filesystem's own declaration, via `native_locations`.
+
+        READ_VORTEX (a FUNCTION scan): `function_scan_urls` - gs:// / s3:// read ANONYMOUSLY (or,
+        with `credentials =>`, through a URL signed with the customer's secret), NEVER with the
+        platform's credentials (docs/ANONYMOUS_REMOTE_READS_DESIGN.md §0); no header."""
+        if self.vortex_function_scan:
+            return function_scan_urls(
+                "READ_VORTEX", self.dataset, self.vortex_files, self.vortex_credentialed_filesystem), ""
         remote = remote_files(self.vortex_files)
         filesystem = resolve_scan_filesystem(self.connector, self.vortex_files)[0] if remote else None
         return native_locations(filesystem, self.vortex_files, str(self.relation))

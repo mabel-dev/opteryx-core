@@ -372,14 +372,6 @@ cdef inline void _row_manifest(StepRow* row, object manifest) except *:
     _row_schema_slots(manifest.schema, row.manifest_schema_slots)
 
 
-cdef list _keys_view(const vector[StepKey]& values):
-    cdef list out = []
-    cdef size_t k
-    for k in range(values.size()):
-        out.append((values[k].expr, (<bytes>values[k].identity) if values[k].expr == 0 else None))
-    return out
-
-
 cdef inline int64_t _row_int(object value):
     return kNoStepValue if value is None else <int64_t>value
 
@@ -6085,6 +6077,9 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef dict _orc_physical_by_identity
     cdef tuple _orc_physical_columns
     cdef tuple _orc_reader_columns
+    cdef object _vortex_credentialed_filesystem
+    cdef tuple _vortex_file_sizes
+    cdef tuple _vortex_files
     cdef tuple _column_aliases
     cdef object _connector
     cdef object _csv_fail_on_error
@@ -6122,7 +6117,7 @@ cdef class FunctionDatasetStep(PlanStep):
         _row_str(self._relation, self._row.relation)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, vortex_credentialed_filesystem=None, vortex_file_sizes=None, vortex_files=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None):
         self.node_type = _step_types().FunctionDataset
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -6137,6 +6132,9 @@ cdef class FunctionDatasetStep(PlanStep):
         self.orc_physical_by_identity = orc_physical_by_identity
         self.orc_physical_columns = orc_physical_columns
         self.orc_reader_columns = orc_reader_columns
+        self.vortex_credentialed_filesystem = vortex_credentialed_filesystem
+        self.vortex_file_sizes = vortex_file_sizes
+        self.vortex_files = vortex_files
         self.column_aliases = column_aliases
         self.connector = connector
         self.csv_fail_on_error = csv_fail_on_error
@@ -6276,6 +6274,33 @@ cdef class FunctionDatasetStep(PlanStep):
     def orc_reader_columns(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._orc_reader_columns = _frozen_list("FunctionDatasetStep.orc_reader_columns", value)
+
+    @property
+    def vortex_credentialed_filesystem(self):
+        return self._vortex_credentialed_filesystem
+
+    @vortex_credentialed_filesystem.setter
+    def vortex_credentialed_filesystem(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._vortex_credentialed_filesystem = value
+
+    @property
+    def vortex_file_sizes(self):
+        return self._vortex_file_sizes
+
+    @vortex_file_sizes.setter
+    def vortex_file_sizes(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._vortex_file_sizes = _frozen_list("FunctionDatasetStep.vortex_file_sizes", value)
+
+    @property
+    def vortex_files(self):
+        return self._vortex_files
+
+    @vortex_files.setter
+    def vortex_files(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._vortex_files = _frozen_list("FunctionDatasetStep.vortex_files", value)
 
     @property
     def column_aliases(self):
@@ -6603,6 +6628,9 @@ cdef class FunctionDatasetStep(PlanStep):
         out["orc_physical_by_identity"] = self._orc_physical_by_identity
         out["orc_physical_columns"] = self._orc_physical_columns
         out["orc_reader_columns"] = self._orc_reader_columns
+        out["vortex_credentialed_filesystem"] = self._vortex_credentialed_filesystem
+        out["vortex_file_sizes"] = self._vortex_file_sizes
+        out["vortex_files"] = self._vortex_files
         out["column_aliases"] = self._column_aliases
         out["connector"] = self._connector
         out["csv_fail_on_error"] = self._csv_fail_on_error
@@ -6658,6 +6686,9 @@ cdef class FunctionDatasetStep(PlanStep):
         new._orc_physical_by_identity = _copy_field(self._orc_physical_by_identity, memo)
         new._orc_physical_columns = _copy_field(self._orc_physical_columns, memo)
         new._orc_reader_columns = _copy_field(self._orc_reader_columns, memo)
+        new._vortex_credentialed_filesystem = _copy_field(self._vortex_credentialed_filesystem, memo)
+        new._vortex_file_sizes = _copy_field(self._vortex_file_sizes, memo)
+        new._vortex_files = _copy_field(self._vortex_files, memo)
         new._column_aliases = _copy_field(self._column_aliases, memo)
         new._connector = _copy_field(self._connector, memo)
         new._csv_fail_on_error = _copy_field(self._csv_fail_on_error, memo)
@@ -6708,6 +6739,9 @@ cdef class FunctionDatasetStep(PlanStep):
         new._orc_physical_by_identity = self._orc_physical_by_identity
         new._orc_physical_columns = self._orc_physical_columns
         new._orc_reader_columns = self._orc_reader_columns
+        new._vortex_credentialed_filesystem = self._vortex_credentialed_filesystem
+        new._vortex_file_sizes = self._vortex_file_sizes
+        new._vortex_files = self._vortex_files
         new._column_aliases = self._column_aliases
         new._connector = self._connector
         new._csv_fail_on_error = self._csv_fail_on_error
@@ -11789,6 +11823,9 @@ cpdef frozenset steps_with(str field):
             "orc_physical_by_identity": frozenset({T.FunctionDataset}),
             "orc_physical_columns": frozenset({T.FunctionDataset}),
             "orc_reader_columns": frozenset({T.FunctionDataset}),
+            "vortex_credentialed_filesystem": frozenset({T.FunctionDataset}),
+            "vortex_file_sizes": frozenset({T.FunctionDataset}),
+            "vortex_files": frozenset({T.FunctionDataset}),
             "arguments": frozenset({T.CallProcedure}),
             "asof_condition": frozenset({T.Join}),
             "asof_left_column": frozenset({T.Join}),
