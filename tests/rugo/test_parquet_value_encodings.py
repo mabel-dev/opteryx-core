@@ -41,6 +41,7 @@ from opteryx.connectors import DiskConnector
 
 N_ROWS = 20000
 ENC_PLAIN = 0
+ENC_RLE = 3
 ENC_DELTA_BINARY_PACKED = 5
 ENC_RLE_DICTIONARY = 8
 ENC_ALP = 10
@@ -235,6 +236,47 @@ def test_alp_sampling_does_not_alias_with_decimal_structure(divisor):
     buf = rp.write_parquet(_alp_morsel(values), alp=True, dictionary=False, compression="none")
     assert len(buf) < len(values) * 8 / 2  # few exceptions: well under half the plain bytes
     assert _read(buf) == values
+
+
+def _row_group_encodings(buf, name="x"):
+    """Each row group's (encodings, data-page encoding_stats) for column `name`."""
+    length = int.from_bytes(buf[-8:-4], "little")
+    fmd = deserialize(_THRIFT.FileMetaData(), buf[-8 - length : -8], TCompactProtocolFactory())
+    out = []
+    for rg in fmd.row_groups:
+        (meta,) = [c.meta_data for c in rg.columns if c.meta_data.path_in_schema[0] == name]
+        out.append((sorted(meta.encodings), [s.encoding for s in meta.encoding_stats if s.page_type == 0]))
+    return out
+
+
+_NOISE = [struct.unpack("<d", struct.pack("<Q", (i * 0x9E3779B97F4A7C15) % (1 << 62)))[0]
+          for i in range(1, 8_193)]
+_PRICES = [round((i * 7919 % 100_003) / 100 - 500, 2) for i in range(8_192)]
+
+
+def test_alp_gate_writes_plain_when_alp_is_not_smaller():
+    """Full-mantissa doubles are larger as ALP: the chunk falls back to PLAIN, and says so."""
+    buf = rp.write_parquet(_alp_morsel(_NOISE), alp=True, dictionary=False)
+    assert _row_group_encodings(buf) == [(sorted([ENC_PLAIN, ENC_RLE]), [ENC_PLAIN])]
+    assert _float_bits(_read(buf), 8) == _float_bits(_NOISE, 8)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["file", "streaming"])
+def test_alp_gate_is_decided_per_row_group(streaming):
+    """Each row group's chunk is gated on its own values, and its footer entry matches its pages."""
+    values = _PRICES + _NOISE + [None if i % 5 == 0 else v for i, v in enumerate(_PRICES)]
+    if streaming:
+        sink = io.BytesIO()
+        with rp.open_parquet_writer(sink.write, dictionary=False, alp=True) as w:
+            for k in range(3):
+                w.write_row_group(_alp_morsel(values[k * 8_192:(k + 1) * 8_192]))
+        buf = sink.getvalue()
+    else:
+        buf = rp.write_parquet(_alp_morsel(values), alp=True, dictionary=False,
+                               max_rows_per_row_group=8_192)
+    alp, plain = (sorted([ENC_ALP, ENC_RLE]), [ENC_ALP]), (sorted([ENC_PLAIN, ENC_RLE]), [ENC_PLAIN])
+    assert _row_group_encodings(buf) == [alp, plain, alp]
+    assert _float_bits(_read(buf), 8) == _float_bits(values, 8)
 
 
 def test_alp_dictionary_chunk_is_unchanged():

@@ -262,7 +262,9 @@ def write_parquet(Morsel morsel not None, str compression="zstd",
         to those, and naming a column that is absent or not FLOAT32/FLOAT64
         raises ValueError. ALP is a Preview encoding in the parquet spec: a
         reader without ALP support cannot read those columns, so it is opt-in.
-        A dictionary-encoded chunk is unaffected (its data pages are codes and
+        A chunk keeps ALP only when it is smaller than PLAIN (bytes before
+        compression); otherwise that chunk is written PLAIN. A
+        dictionary-encoded chunk is unaffected (its data pages are codes and
         its dictionary page stays PLAIN).
     statistics: True (default) writes each column chunk's Statistics (null
         count, min/max, distinct count), its `rugo.sum`, its SizeStatistics and

@@ -720,6 +720,29 @@ inline void encode_values_alp(const ColumnInput &col, size_t num_rows,
                                 "(column '" + col.name + "')");
 }
 
+// The ALP gate. A chunk that asks for ALP keeps it only when its ALP values take fewer bytes than
+// PLAIN's (present values x width); otherwise its pages are PLAIN. As in the dictionary gate,
+// both sides are counted before compression. It is set on the per-row-group views, which the
+// pages and the footer both read, so the declared encoding always matches the pages.
+inline void gate_alp(std::vector<ColumnInput> &rg_cols, size_t rg_rows) {
+  for (ColumnInput &c : rg_cols) {
+    if (!c.alp || c.codes) continue;  // a PRESERVE-dict chunk's pages are codes
+    ColumnInput values = c;
+    size_t n = rg_rows, present = rg_rows;
+    if (c.is_array) {
+      values.type = c.elem_type;
+      values.validity = nullptr;
+      n = present = c.num_elements;
+    } else if (c.validity) {
+      present = 0;
+      for (size_t r = 0; r < n; r++) present += is_valid(c.validity, r);
+    }
+    std::vector<uint8_t> body;
+    encode_values_alp(values, n, body);
+    c.alp = body.size() < present * (values.type == PT_FLOAT ? 4 : 8);
+  }
+}
+
 // ---- DELTA_BINARY_PACKED (non-dictionary INT32/INT64 chunks) ----
 //
 // Spec shape: header <block=128><miniblocks=4><count><zigzag first value>, then
@@ -2740,7 +2763,8 @@ struct PageEncStat {
 // What this writer's chunk holds: a dictionary chunk (`data_encoding` ==
 // RLE_DICTIONARY) is ONE PLAIN dictionary page then `data_pages` RLE_DICTIONARY
 // data pages (never a PLAIN fallback); any other chunk is `data_pages` data
-// pages in `data_encoding` (PLAIN, or ALP when the column asks for it). Stating
+// pages in `data_encoding` (PLAIN, or ALP when the column asks for it and gate_alp
+// kept it). Stating
 // it lets a reader know from the footer alone whether every data page is
 // dictionary-encoded.
 inline std::vector<PageEncStat> chunk_encoding_stats(int32_t data_encoding,
@@ -4184,6 +4208,7 @@ inline std::vector<uint8_t> WriteParquet(const std::vector<ColumnInput> &cols,
       size_t rg_start = rg * rg_size;
       size_t rg_rows  = std::min(rg_size, num_rows - rg_start);
       all_rg_cols[rg] = slice_row_group_cols(cols, rg_start, rg_rows);
+      gate_alp(all_rg_cols[rg], rg_rows);
       jobs.push_back(RowGroupJob{&all_rg_cols[rg], rg_rows});
     }
     std::vector<EncodedRowGroup> block =
@@ -4306,11 +4331,13 @@ class StreamingParquetWriter {
     } else {
       require_same_schema(rg_cols);
     }
-    block_.push_back(encode_row_group(rg_cols, rg_rows, codec_, profile_,
+    std::vector<ColumnInput> cols = rg_cols;
+    gate_alp(cols, rg_rows);
+    block_.push_back(encode_row_group(cols, rg_rows, codec_, profile_,
                                       max_page_bytes_, want_index_, statistics_));
     // Footer reads only shape fields (never data pointers) from these — store a
     // stripped copy so no per-batch data buffer is retained across row groups.
-    all_rg_cols_.push_back(strip_data(rg_cols));
+    all_rg_cols_.push_back(strip_data(cols));
     total_rows_ += rg_rows;
     if (block_.size() == row_groups_per_block_)
       flush_block();

@@ -1048,7 +1048,9 @@ def write_parquet(morsel, compression: str = "zstd", bloom_filters=True,
         encoding 10; an iterable of column names limits it to those (a named
         column that is absent or not FLOAT32/FLOAT64 raises ValueError). ALP is
         a Preview encoding: readers without it cannot read those columns, so it
-        is opt-in. Dictionary-encoded chunks are unaffected.
+        is opt-in. A chunk keeps ALP only when it is smaller than PLAIN (bytes
+        before compression); otherwise that chunk is written PLAIN.
+        Dictionary-encoded chunks are unaffected.
     statistics: True (default) writes each column chunk's Statistics (null
         count, min/max, distinct count), its rugo.sum, its SizeStatistics and
         the file's rugo.ndv.* entries — what lets a reader prune row groups.
