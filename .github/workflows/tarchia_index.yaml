@@ -60,5 +60,4 @@ jobs:
         env:
           REF: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
-        run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc \
-          --quality opteryx.ops.code_quality
+        run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc --quality opteryx.ops.code_quality
