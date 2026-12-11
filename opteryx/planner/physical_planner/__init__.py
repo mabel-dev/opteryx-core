@@ -743,6 +743,7 @@ def _build_scan_node(logical_node, query_properties, registry):
                 logical_node,
                 vortex_physical_columns=[column.name for column in columns],
                 vortex_files=logical_node.manifest.get_file_paths(),
+                vortex_file_sizes=logical_node.manifest.file_sizes(),
             )
         if reader_name == "Skene Reader":
             files, read_schema_columns = _skene_scan_inputs(logical_node)

@@ -17,6 +17,7 @@ from opteryx.exceptions import (
     DataError,
     DatasetNotFoundError,
     EmptyDatasetError,
+    NotSupportedError,
     UnsupportedSyntaxError,
     UnsupportedTypeError,
     md_cause,
@@ -281,10 +282,31 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             ]
         if self.dataset_file_format == SKENE:
             return [self._skene_row_group_key_bounds(column, path) for path in paths]
+        if self.dataset_file_format == VORTEX:
+            return [self._vortex_zone_key_bounds(column, path, sized[path]) for path in paths]
         raise RuntimeError(
             f"row_group_key_bounds is not served for {self.dataset_file_format} datasets; "
             "the caller must check supports_row_group_key_bounds"
         )
+
+    def _vortex_zone_key_bounds(self, column: str, path: str, size: int):
+        """A Vortex file's zones as its "row groups" (docs/VORTEX_FORMAT_PROPOSAL.md §9.13):
+        each zone's (min, max, 0), or None when rugo reads no zone bounds for the column. A
+        zone holding no value holds no key, so it is no witness and is left out. Vortex zone
+        tables carry no distinct count, so none is proven."""
+        from rugo.rugo_native import read_vortex_zone_key_bounds
+        from rugo.rugo_native import vortex_zone_segments
+
+        from opteryx.connectors.vortex_io import read_segments
+        from opteryx.connectors.vortex_io import read_tail
+
+        try:
+            tail = read_tail(self.filesystem, path, size)
+            segments = read_segments(self.filesystem, path, vortex_zone_segments(tail, size, column))
+            zones = read_vortex_zone_key_bounds(tail, column, size, segments)
+        except RuntimeError as err:
+            raise DataError(f"The Vortex file {md_code(path)} could not be read. {md_cause(err)}") from err
+        return None if zones is None else [(lo, hi, 0) for lo, hi in zones]
 
     def _skene_row_group_key_bounds(self, column: str, path: str):
         from skene import read_metadata as _skene_read_metadata
@@ -582,14 +604,13 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
     def _read_vortex_schema(self, blob_name: str) -> RelationDescriptor:
         """Schema for a folder of Vortex files, read from the first file's tail alone."""
         from opteryx.connectors.vortex_io import header_schema
+        from opteryx.connectors.vortex_io import read_tail
 
-        file_obj = self.filesystem.open_input_file(blob_name)
+        size = self.filesystem.get_file_info([blob_name])[0].size
         try:
-            columns = header_schema(file_obj.memoryview, md_code(blob_name))
+            columns = header_schema(read_tail(self.filesystem, blob_name, size), md_code(blob_name), size)
         except RuntimeError as err:
             raise DataError(f"The Vortex file {md_code(blob_name)} could not be read. {md_cause(err)}") from err
-        finally:
-            file_obj.close()
         return RelationDescriptor(
             name=self.dataset,
             columns=[ColumnDescriptor(name=name, column_type=column_type) for name, column_type in columns],
@@ -889,7 +910,7 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         self.supports_limit_pushdown = dataset_fmt == PARQUET
         # Only ParquetReadNode reads the top-N stamp; skene/jsonl/csv ignore it.
         self.supports_topn_pushdown = dataset_fmt == PARQUET
-        self.supports_row_group_key_bounds = dataset_fmt in (PARQUET, SKENE)
+        self.supports_row_group_key_bounds = dataset_fmt in (PARQUET, SKENE, VORTEX)
         if dataset_fmt == SKENE:
             # Per-instance, alongside the limit gate above and for the same reason:
             # one class fronts readers with genuinely different capabilities, and
@@ -955,8 +976,9 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         for path in ordered:
             rows[path] = builder.add_file(path, dataset_fmt, -1, sizes.get(path, 0))
 
-        skene_bounded = False
-        skene_nulls = set()
+        # Files whose own statistics wrote bounds / null counts: ANALYZE's do not replace them.
+        file_bounded = False
+        file_nulls = set()
         if dataset_fmt == SKENE:
             from opteryx.operators._operators import read_skene_footers
 
@@ -979,11 +1001,13 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             except ValueError as err:
                 raise DataError(f"A skene file could not be read. {md_cause(err)}") from err
             for path, (any_bounds, any_nulls) in zip(ordered, applied, strict=True):
-                skene_bounded = skene_bounded or any_bounds
+                file_bounded = file_bounded or any_bounds
                 if any_nulls:
-                    skene_nulls.add(path)
-            if skene_bounded:
+                    file_nulls.add(path)
+            if file_bounded:
                 builder.set_bounds_are_ordinal(True)
+        elif dataset_fmt == VORTEX:
+            file_bounded, file_nulls = self._vortex_file_stats(builder, names, rows, ordered, sizes)
         elif dataset_fmt == PARQUET:
             from opteryx.connectors.parquet_io.pool_reader import fetch_column_stats_many
 
@@ -1006,10 +1030,48 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
                     rows[path],
                     analyzed,
                     analyzed_row,
-                    bounds=not skene_bounded,
-                    null_counts=path not in skene_nulls,
+                    bounds=not file_bounded,
+                    null_counts=path not in file_nulls,
                 )
         return builder.build({} if analyzed is None else analyzed.sketches)
+
+    def _vortex_file_stats(self, builder, names, rows, ordered, sizes):
+        """Each Vortex file's row count, and the min, max and null count of each column whose
+        zone tables rugo reads (integers, dates, timestamps; docs/VORTEX_FORMAT_PROPOSAL.md
+        §9.13), into the manifest as the file's own statistics. Bounds are stored integers
+        (days, timestamp ticks), as Parquet's footers give them. (any bounds written, the paths
+        whose null counts were written). Each file is read in ranges: its tail, and the zone tables
+        of any column the tail's statistics do not cover (§9.17 R6)."""
+        from rugo.rugo_native import read_vortex_file_stats
+        from rugo.rugo_native import vortex_stats_segments
+
+        from opteryx.connectors.vortex_io import read_segments
+        from opteryx.connectors.vortex_io import read_tail
+
+        position = {name: k for k, name in enumerate(names)}
+        bounded, nulls = False, set()
+        for path in ordered:
+            size = sizes.get(path, 0)
+            try:
+                tail = read_tail(self.filesystem, path, size)
+                segments = read_segments(self.filesystem, path, vortex_stats_segments(tail, size))
+                stats = read_vortex_file_stats(tail, size, segments)
+            except RuntimeError as err:
+                raise DataError(f"The Vortex file {md_code(path)} could not be read. {md_cause(err)}") from err
+            row = rows[path]
+            builder.set_file_counts(row, stats["row_count"], None)
+            for name, (low, high, null_count) in stats["columns"].items():
+                k = position.get(name)
+                if k is None:
+                    continue
+                if low is not None:
+                    builder.set_int_bound(row, k, True, low)
+                    builder.set_int_bound(row, k, False, high)
+                    bounded = True
+                if null_count is not None:
+                    builder.set_counts(row, k, null_count=null_count)
+                    nulls.add(path)
+        return bounded, nulls
 
     def _read_native_dataset_manifest(self, manifest_path, data_names, names, physical):
         """ANALYZE's per-dataset manifest decoded natively over the schema, or

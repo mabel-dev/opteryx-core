@@ -368,6 +368,15 @@ cdef extern from "vortex/scan.hpp" namespace "rugo::vortex" nogil:
     cdef cppclass VortexPruneTerm "rugo::vortex::PruneTerm":
         pass
     VortexPruneTerm vortex_prune_term "rugo::vortex::prune_term"(uint32_t column, uint8_t op, cppvector[int64_t] values)
+    cdef cppclass VortexRemoteAccess "rugo::vortex::RemoteAccess":
+        string auth_header
+        double waste_ratio
+        int64_t max_bytes
+        int64_t gap_bytes
+    cdef cppclass VortexScanSources "rugo::vortex::ScanSources":
+        cppvector[string] urls
+        cppvector[uint64_t] sizes
+        VortexRemoteAccess access
     cdef cppclass VortexScan:
         size_t unit_count()
         uint64_t total_rows()
@@ -376,7 +385,7 @@ cdef extern from "vortex/scan.hpp" namespace "rugo::vortex" nogil:
 
 cdef extern from "<memory>" namespace "std" nogil:
     shared_ptr[VortexScan] make_vortex_scan "std::make_shared<rugo::vortex::VortexScan>"(
-        cppvector[string] paths, cppvector[string] columns, uint64_t unit_rows,
+        cppvector[string] paths, VortexScanSources sources, cppvector[string] columns, uint64_t unit_rows,
         const cppvector[VortexPruneTerm]& terms) except +
 
 cdef extern from "engine/native_vortex_scan_source.hpp" namespace "opteryx::engine" nogil:
@@ -390,6 +399,18 @@ cdef extern from "engine/native_vortex_scan_source.hpp" namespace "opteryx::engi
         int64_t rows_read
         int64_t units_read
         int64_t rows_emitted
+
+cdef extern from "engine/native_vortex_latmat_scan_source.hpp" namespace "opteryx::engine" nogil:
+    cdef cppclass VortexLatmatSpec:
+        const VortexScanSpec* pass1
+        const VortexScanSpec* pass2
+        cppvector[int] pred_col_to_p1
+        int sort_p1_index
+        bint sort_ascending
+        bint sort_nulls_first
+        int64_t limit
+        void* pred_fn
+        void* pred_ctx
 
 cdef extern from "engine/native_orc_scan_source.hpp" namespace "opteryx::engine" nogil:
     cdef cppclass OrcScanSpec:
@@ -685,6 +706,9 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_native_avro_scan_source(size_t p, const AvroScanSpec* spec)
         void set_native_orc_scan_source(size_t p, const OrcScanSpec* spec)
         void set_native_vortex_scan_source(size_t p, const VortexScanSpec* spec) except +
+        void set_vortex_latmat_scan_source(size_t p, const VortexLatmatSpec* spec) except +
+        void add_vortex_topn_boundary(size_t p, size_t idx, size_t column, bint nulls_first) except +
+        void arm_vortex_latmat_topn_boundary(size_t p, size_t idx) except +
         void set_skene_latmat_scan_source(size_t p,
                                           const cppvector[string]* files,
                                           const cppvector[string]* p1_column_names,
@@ -2250,11 +2274,16 @@ cdef class VortexScanPlan:
     cdef VortexScanSpec spec
     cdef public object scan_identity
 
-    def __init__(self, list files, list decode_names, list out_identities, list emit_index,
+    def __init__(self, list files, list urls, list sizes, str auth_header, tuple coalesce,
+                 list decode_names, list out_identities, list emit_index,
                  list string_types, list logical_coerce, bint zero_columns, uint64_t unit_rows,
                  list prune_terms):
-        """`prune_terms`: (decode_names index, op code, [stored int64 values]) — the WHERE's
-        conjuncts tested against each column's zone bounds; the op code a rugo::vortex::PruneOp."""
+        """`urls` / `sizes`: parallel to `files`, the URL each is read from ("" = local, mapped)
+        and its size in bytes; `auth_header` the Authorization every remote GET carries ("" when
+        the URLs are signed); `coalesce` the range coalescer's (waste_ratio, max_bytes, gap_bytes)
+        (docs/VORTEX_FORMAT_PROPOSAL.md §9.17). `prune_terms`: (decode_names index, op code,
+        [stored int64 values]) — the WHERE's conjuncts tested against each column's zone bounds;
+        the op code a rugo::vortex::PruneOp."""
         if len(out_identities) != len(emit_index):
             raise ValueError("VortexScanPlan: out_identities and emit_index must be parallel")
         if len(set(decode_names)) != len(decode_names):
@@ -2270,10 +2299,21 @@ cdef class VortexScanPlan:
             raise ValueError("VortexScanPlan: the column plan must be parallel to decode_names")
         if not files:
             raise ValueError("VortexScanPlan: no files to read")
+        if len(urls) != len(files) or len(sizes) != len(files):
+            raise ValueError("VortexScanPlan: urls and sizes must be parallel to files")
         cdef cppvector[string] paths
         cdef cppvector[string] columns
+        cdef VortexScanSources sources
         for path in files:
             paths.push_back((<str>path).encode("utf-8"))
+        for url in urls:
+            sources.urls.push_back((<str>url).encode("utf-8"))
+        for size in sizes:
+            sources.sizes.push_back(<uint64_t>size)
+        sources.access.auth_header = auth_header.encode("utf-8")
+        sources.access.waste_ratio = <double>coalesce[0]
+        sources.access.max_bytes = <int64_t>coalesce[1]
+        sources.access.gap_bytes = <int64_t>coalesce[2]
         for name in decode_names:
             columns.push_back((<str>name).encode("utf-8"))
         cdef cppvector[VortexPruneTerm] terms
@@ -2284,7 +2324,8 @@ cdef class VortexScanPlan:
                 values.push_back(<int64_t>value)
             terms.push_back(vortex_prune_term(<uint32_t>column_obj, <uint8_t>op_obj, values))
         try:
-            self.spec.scan = make_vortex_scan(paths, columns, unit_rows, terms)
+            with nogil:   # a remote scan reads every file's tail here
+                self.spec.scan = make_vortex_scan(paths, sources, columns, unit_rows, terms)
         except RuntimeError as err:
             from opteryx.exceptions import DataError
 
@@ -2315,6 +2356,10 @@ cdef class VortexScanPlan:
         return self.spec.scan.get().rows_pruned()
 
     @property
+    def column_count(self):
+        return self.spec.scan.get().column_count()
+
+    @property
     def rows_read(self):
         return self.spec.rows_read
 
@@ -2325,6 +2370,31 @@ cdef class VortexScanPlan:
     @property
     def rows_emitted(self):
         return self.spec.rows_emitted
+
+
+cdef class VortexLatmatScanPlan:
+    """Owns the C++ VortexLatmatSpec NativeVortexLatmatScanSource borrows for a two-pass Vortex
+    scan, and holds the two VortexScanPlans it points at: `pass1` decodes the predicate's
+    columns and the sort key (with the zone prune terms), `pass2` decodes the projection, which
+    is the scan's output. The predicate's C entry and context are set by the NativePlan."""
+
+    cdef VortexLatmatSpec spec
+    cdef public VortexScanPlan pass1
+    cdef public VortexScanPlan pass2
+    cdef public object scan_identity
+
+    def __init__(self, VortexScanPlan pass1, VortexScanPlan pass2, list pred_col_to_p1,
+                 int sort_p1_index, bint sort_ascending, bint sort_nulls_first, int64_t limit):
+        self.pass1 = pass1
+        self.pass2 = pass2
+        self.spec.pass1 = &pass1.spec
+        self.spec.pass2 = &pass2.spec
+        for column in pred_col_to_p1:
+            self.spec.pred_col_to_p1.push_back(<int>column)
+        self.spec.sort_p1_index = sort_p1_index
+        self.spec.sort_ascending = sort_ascending
+        self.spec.sort_nulls_first = sort_nulls_first
+        self.spec.limit = limit
 
 
 cdef class AvroScanPlan:
@@ -2437,7 +2507,7 @@ cdef class NativePlan:
     cdef public list jsonl_scan_plans  # JsonlScanPlan objects the JSONL Source borrows
     cdef public list avro_scan_plans  # AvroScanPlan objects the Avro Source borrows
     cdef public list orc_scan_plans  # OrcScanPlan objects the ORC Source borrows
-    cdef public list vortex_scan_plans  # VortexScanPlan objects the Vortex Source borrows
+    cdef public list vortex_scan_plans  # VortexScanPlan / VortexLatmatScanPlan objects the Vortex Sources borrow
     # Top-N runtime boundaries armed on this plan: (scan identity, boundary slot).
     # Read after the run to report each scan's `row_groups_pruned_topn`; empty for
     # every plan that armed none.
@@ -2708,6 +2778,18 @@ cdef class NativePlan:
         self.vortex_scan_plans.append(plan)
         self._e.set_native_vortex_scan_source(p, &plan.spec)
 
+    def set_vortex_latmat_scan_source(self, size_t p, VortexLatmatScanPlan plan, size_t pred_fn,
+                                      size_t pred_ctx, object pred_anchor):
+        """Source = the two-pass late-materialization Vortex scan
+        (NativeVortexLatmatScanSource). ``pred_anchor`` is the Pass1PredResolver owning
+        ``pred_ctx``, held here because native workers call into it with no reference of
+        their own, as set_skene_latmat_scan_source does."""
+        self.vortex_scan_plans.append(plan)
+        self.held.append(pred_anchor)
+        plan.spec.pred_fn = <void*>pred_fn
+        plan.spec.pred_ctx = <void*>pred_ctx
+        self._e.set_vortex_latmat_scan_source(p, &plan.spec)
+
     def set_native_skene_scan_source(self, size_t p, SkeneScanPlan splan,
                                      CompiledBytecode filter_bc=None,
                                      list read_layout=None):
@@ -2816,6 +2898,30 @@ cdef class NativePlan:
         self._e.arm_topn_sink_boundary(sink_pipeline, idx)
         self._e.add_parquet_topn_boundary(sink_pipeline, idx, <string>column.encode("utf-8"),
                                           nulls_first)
+        self.topn_boundary_scans.append((scan_identity, idx))
+        return idx
+
+    def arm_vortex_topn_boundary(self, size_t sink_pipeline, size_t column, bint ascending,
+                                 bint nulls_first, str scan_identity):
+        """Top-N runtime boundary over a native Vortex scan: pipeline ``sink_pipeline``'s
+        TopNSink PRODUCES the boundary and the same pipeline's Vortex scan CONSUMES it,
+        testing decoded column ``column``'s zone bounds before decoding each unit. Must be
+        called after both ``set_native_vortex_scan_source`` and ``set_topn_sink``. Returns
+        the boundary slot."""
+        cdef size_t idx = self._e.new_topn_boundary(ascending)
+        self._e.arm_topn_sink_boundary(sink_pipeline, idx)
+        with nogil:   # a remote scan fetches the key column's zone tables here
+            self._e.add_vortex_topn_boundary(sink_pipeline, idx, column, nulls_first)
+        self.topn_boundary_scans.append((scan_identity, idx))
+        return idx
+
+    def arm_vortex_latmat_topn_boundary(self, size_t p, bint ascending, str scan_identity):
+        """Top-N runtime boundary over the two-pass Vortex scan: its pass 1 both produces
+        the boundary and consumes it. Raises when pipeline ``p``'s source is not that scan or
+        its sort direction disagrees. Returns the boundary slot."""
+        cdef size_t idx = self._e.new_topn_boundary(ascending)
+        with nogil:   # a remote scan fetches the sort key's zone tables here
+            self._e.arm_vortex_latmat_topn_boundary(p, idx)
         self.topn_boundary_scans.append((scan_identity, idx))
         return idx
 

@@ -4,7 +4,7 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
 """A local object store for tests that must prove what goes over the wire: serves GCS JSON-API and S3
-ListObjectsV2 listings and plain object GETs from a dict, RECORDS every request (path, query, headers),
+ListObjectsV2 listings and plain and single-range object GETs from a dict, RECORDS every request (path, query, headers),
 and can be told to deny everything."""
 
 import http.server
@@ -61,6 +61,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             keys = sorted(k.split("/", 1)[1] for k in self.server.objects if k.startswith(bucket + "/") and k.split("/", 1)[1].startswith(prefix))
             return self._send(200, s3_page(keys))
         data = self.server.objects.get(parts.path.lstrip("/"))
+        rng = self.headers.get("Range")
+        if data is not None and rng:                          # one range: "a-b", "a-" or "-n"
+            lo, _, hi = rng.split("=", 1)[1].partition("-")
+            if lo == "":
+                start, end = max(0, len(data) - int(hi)), len(data) - 1
+            else:
+                start, end = int(lo), min(int(hi), len(data) - 1) if hi else len(data) - 1
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header("Content-Length", str(end + 1 - start))
+            self.end_headers()
+            self.wfile.write(data[start : end + 1])
+            return
         self._send(200 if data is not None else 404, data or b"")
 
     def do_HEAD(self):

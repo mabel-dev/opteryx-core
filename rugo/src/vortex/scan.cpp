@@ -80,26 +80,99 @@ Ranges intersect(const Ranges& a, const Ranges& b) {
 
 }  // namespace
 
-VortexScan::VortexScan(std::vector<std::string> paths, std::vector<std::string> columns, uint64_t unit_rows,
-                       const std::vector<PruneTerm>& terms)
+namespace {
+
+// A file being opened: where it is, and (remote) its tail read.
+struct VortexScanOpen {
+    const std::string* path = nullptr;
+    const std::string* url = nullptr;
+    uint64_t size = 0;
+    std::vector<uint8_t> tail;
+};
+
+#ifdef RUGO_ENABLE_HTTP
+// Every remote file's tail (§9.17 R5): the last kTailRead bytes of each in one batch, then, in
+// one more batch, the earlier bytes of any whose tail starts before that.
+void open_remote_tails(std::vector<VortexScanOpen>& open, const RemoteAccess& access) {
+    std::vector<RangeRead> reads;
+    std::vector<size_t> who;
+    for (size_t i = 0; i < open.size(); ++i) {
+        if (open[i].url->empty()) continue;
+        const uint64_t size = open[i].size;
+        reads.push_back(RangeRead{open[i].url, open[i].path, size - std::min<uint64_t>(size, kTailRead), size});
+        who.push_back(i);
+    }
+    if (reads.empty()) return;
+    Fetched first = fetch_ranges(reads, access);
+    std::vector<RangeRead> again;
+    std::vector<size_t> again_who;
+    for (size_t k = 0; k < reads.size(); ++k) {
+        VortexScanOpen& o = open[who[k]];
+        const uint64_t len = reads[k].end - reads[k].start;
+        uint64_t start;
+        try {
+            start = tail_read_start(first.bytes(k), len, o.size);
+        } catch (const std::runtime_error& e) {
+            fail(*o.path + ": " + e.what());
+        }
+        if (start >= reads[k].start) {
+            o.tail.assign(first.bytes(k), first.bytes(k) + len);
+        } else {
+            again.push_back(RangeRead{o.url, o.path, start, o.size});
+            again_who.push_back(who[k]);
+        }
+    }
+    if (again.empty()) return;
+    Fetched second = fetch_ranges(again, access);
+    for (size_t k = 0; k < again.size(); ++k)
+        open[again_who[k]].tail.assign(second.bytes(k), second.bytes(k) + (again[k].end - again[k].start));
+}
+#endif
+
+}  // namespace
+
+VortexScan::VortexScan(std::vector<std::string> paths, ScanSources sources, std::vector<std::string> columns,
+                       uint64_t unit_rows, const std::vector<PruneTerm>& terms)
     : columns_(std::move(columns)) {
     for (const PruneTerm& t : terms)
         if (t.column >= columns_.size() || t.values.empty() || static_cast<uint8_t>(t.op) > 6) fail("a malformed prune term");
     if (unit_rows == 0 || unit_rows % 8192 != 0) fail("a scan unit must be a positive multiple of 8192 rows");
+    if (sources.urls.size() != paths.size() || sources.sizes.size() != paths.size())
+        fail("the scan's sources are not parallel to its paths");
+#ifdef RUGO_ENABLE_HTTP
+    access_ = sources.access;
+#endif
+    std::vector<VortexScanOpen> open(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        open[i] = VortexScanOpen{&paths[i], &sources.urls[i], sources.sizes[i], {}};
+        if (sources.urls[i].empty()) continue;
+#ifndef RUGO_ENABLE_HTTP
+        fail(paths[i] + " is remote, and this build of rugo reads local files only");
+#endif
+        if (sources.sizes[i] == 0) fail(paths[i] + " is remote and its size is not known");
+    }
+#ifdef RUGO_ENABLE_HTTP
+    open_remote_tails(open, access_);
+#endif
     files_.reserve(paths.size());
-    for (std::string& path : paths) {
+    for (size_t i = 0; i < paths.size(); ++i) {
         OpenFile f;
-        f.path = std::move(path);
-        f.handle = LocalFileTable::instance().get(f.path);
-        void* base = nullptr;
-        size_t len = 0;
-        // shortcut: a file that cannot be mapped is refused; Parquet preads instead. Add the
-        // pread path with remote reads, which need ranged reads anyway.
-        if (!f.handle->mapping(base, len)) fail("cannot open or map " + f.path);
-        f.data = static_cast<const uint8_t*>(base);
-        f.size = len;
+        f.path = paths[i];
+        f.url = sources.urls[i];
         try {
-            f.tail = std::make_unique<FileTail>(f.data, f.size, f.size);
+            if (f.url.empty()) {
+                f.handle = LocalFileTable::instance().get(f.path);
+                void* base = nullptr;
+                size_t len = 0;
+                if (!f.handle->mapping(base, len)) fail("cannot open or map the file");
+                const auto* data = static_cast<const uint8_t*>(base);
+                f.size = len;
+                f.tail = std::make_unique<FileTail>(data, len, len);
+                f.segments = whole_file_segments(*f.tail, data, len);
+            } else {
+                f.size = open[i].size;
+                f.tail = std::make_unique<FileTail>(open[i].tail.data(), open[i].tail.size(), f.size);
+            }
         } catch (const std::runtime_error& e) {
             fail(f.path + ": " + e.what());
         }
@@ -127,7 +200,8 @@ VortexScan::VortexScan(std::vector<std::string> paths, std::vector<std::string> 
             ZoneBounds zb;
             bool zoned = false;
             try {
-                zoned = column_zone_bounds(*f.tail, f.data, f.size, f.fields[t.column], zb);
+                Segments zs;
+                zoned = column_zone_bounds(*f.tail, zone_table_for(f, f.fields[t.column], zs), f.fields[t.column], zb);
             } catch (const std::runtime_error& e) {
                 fail(f.path + ", column '" + columns_[t.column] + "' zone table: " + e.what());
             }
@@ -150,19 +224,107 @@ VortexScan::VortexScan(std::vector<std::string> paths, std::vector<std::string> 
     }
 }
 
+std::vector<UnitKeyBounds> VortexScan::unit_key_bounds(size_t column) const {
+    if (column >= columns_.size()) fail("unit_key_bounds: no column " + std::to_string(column));
+    std::vector<UnitKeyBounds> out(units_.size());
+    uint32_t loaded = UINT32_MAX;
+    ZoneBounds zb;
+    bool zoned = false;
+    for (size_t i = 0; i < units_.size(); ++i) {
+        const ScanUnit& u = units_[i];
+        if (u.file != loaded) {
+            const OpenFile& f = files_[u.file];
+            zb = ZoneBounds();
+            try {
+                Segments zs;
+                zoned = column_zone_bounds(*f.tail, zone_table_for(f, f.fields[column], zs), f.fields[column], zb);
+            } catch (const std::runtime_error& e) {
+                fail(f.path + ", column '" + columns_[column] + "' zone table: " + e.what());
+            }
+            loaded = u.file;
+        }
+        if (!zoned) continue;
+        UnitKeyBounds& b = out[i];
+        b.bounded = true;
+        b.nulls_known = !zb.null_count.empty();
+        const uint64_t last = std::min<uint64_t>((u.end - 1) / zb.zone_len, zb.has_value.size() - 1);
+        for (uint64_t z = u.begin / zb.zone_len; z <= last; ++z) {
+            if (b.nulls_known) b.nulls += zb.null_count[z];
+            if (!zb.has_value[z]) continue;
+            if (!b.any_value || zb.min[z] < b.min) b.min = zb.min[z];
+            if (!b.any_value || zb.max[z] > b.max) b.max = zb.max[z];
+            b.any_value = true;
+        }
+    }
+    return out;
+}
+
+void VortexScan::segments_for(const OpenFile& f, const std::vector<uint32_t>& want, Segments& out) const {
+#ifdef RUGO_ENABLE_HTTP
+    out.table.assign(f.tail->segments.size(), nullptr);
+    std::vector<uint32_t> ids = want;
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::vector<RangeRead> reads;
+    reads.reserve(ids.size());
+    for (const uint32_t id : ids) {
+        if (id >= f.tail->segments.size()) fail(f.path + ": no segment " + std::to_string(id));
+        const SegmentSpec& s = f.tail->segments[id];
+        if (s.length == 0) continue;   // nothing to read; any non-null pointer serves
+        reads.push_back(RangeRead{&f.url, &f.path, s.offset, s.offset + s.length});
+    }
+    if (!reads.empty()) out.held = fetch_ranges(reads, access_);
+    static const uint8_t kEmpty = 0;
+    size_t k = 0;
+    for (const uint32_t id : ids)
+        out.table[id] = f.tail->segments[id].length == 0 ? &kEmpty : out.held.bytes(k++);
+#else
+    (void)want;
+    fail(f.path + " is remote, and this build of rugo reads local files only");
+#endif
+}
+
+const SegmentTable& VortexScan::zone_table_for(const OpenFile& f, size_t field, Segments& holder) const {
+    if (f.url.empty()) return f.segments;
+    std::vector<uint32_t> want;
+    zone_segments(*f.tail, field, want);
+    segments_for(f, want, holder);
+    return holder.table;
+}
+
 void VortexScan::decode_unit(size_t i, MorselRef& out) const {
     const ScanUnit& u = units_.at(i);
-    const OpenFile& f = files_[u.file];
-    out.path = f.path;
+    decode_rows(u.file, u.begin, u.end, out);
     out.unit_idx = static_cast<int>(i);
+}
+
+void VortexScan::decode_rows(uint32_t file, uint64_t begin, uint64_t end, MorselRef& out) const {
+    if (file >= files_.size()) fail("decode_rows: no file " + std::to_string(file));
+    const OpenFile& f = files_[file];
+    if (begin >= end || end > f.tail->row_count())
+        fail(f.path + ": rows [" + std::to_string(begin) + ", " + std::to_string(end) + ") are not in the file");
+    const ScanUnit u{file, begin, end};
+    out.path = f.path;
+    out.unit_idx = -1;
     out.free_fn = &draken_free;
     out.column_names = columns_;
     out.columns.clear();
     out.columns.resize(columns_.size());
+    Segments segs;
+    if (!f.url.empty()) {
+        std::vector<uint32_t> want;
+        try {
+            for (size_t c = 0; c < columns_.size(); ++c) column_segments(*f.tail, f.fields[c], u.begin, u.end, want);
+        } catch (const std::runtime_error& e) {
+            fail(f.path + ": " + e.what());
+        }
+        segments_for(f, want, segs);
+    }
+    const SegmentTable& table = f.url.empty() ? f.segments : segs.table;
     for (size_t c = 0; c < columns_.size(); ++c) {
         avro::AvroColumn col;
         try {
-            col = decode_column(*f.tail, f.data, f.size, f.fields[c], u.begin, u.end);
+            col = decode_column(*f.tail, table, f.fields[c], u.begin, u.end);
         } catch (const std::runtime_error& e) {
             fail(f.path + ", column '" + columns_[c] + "': " + e.what());
         }

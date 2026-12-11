@@ -164,6 +164,27 @@ std::vector<std::string> parse_specs(const FbTable& footer, unsigned slot) {
 
 }  // namespace
 
+uint64_t tail_read_start(const uint8_t* tail, size_t tail_len, uint64_t file_size) {
+    if (tail_len > file_size) fail("the tail read is longer than the file");
+    if (tail_len < kEofSize) fail("the file is too short to be a Vortex file (" + std::to_string(file_size) + " bytes)");
+    const uint8_t* eof = tail + tail_len - kEofSize;
+    if (std::memcmp(eof + 4, kMagic, 4) != 0) fail("not a Vortex file: the last four bytes are not 'VTXF'");
+    uint16_t postscript_len;
+    std::memcpy(&postscript_len, eof + 2, 2);
+    if (file_size < kEofSize + postscript_len) fail("the postscript is longer than the file");
+    uint64_t start = file_size - kEofSize - postscript_len;
+    if (postscript_len > tail_len - kEofSize) return start;   // read the postscript first
+    const FbTable postscript = FbTable::root(FbBuf{eof - postscript_len, postscript_len});
+    for (unsigned slot = 0; slot <= 3; ++slot) {
+        const FbTable s = postscript.table(slot);
+        if (!s.present()) continue;
+        const uint64_t offset = s.scalar<uint64_t>(0, 0);
+        if (offset > file_size) fail("a postscript segment lies outside the file");
+        start = std::min(start, offset);
+    }
+    return start;
+}
+
 FileTail::FileTail(const uint8_t* tail, size_t tail_len, uint64_t file_size) {
     if (tail_len > file_size) fail("the tail read is longer than the file");
     if (tail_len < kEofSize) fail("the file is too short to be a Vortex file (" + std::to_string(file_size) + " bytes)");
@@ -225,6 +246,27 @@ FileTail::FileTail(const uint8_t* tail, size_t tail_len, uint64_t file_size) {
     const FbBuf layout_buf = segment(1, "layout");
     NodeBudget layout_budget(layout_buf);
     layout = parse_layout(FbTable::root(layout_buf), layout_specs.size(), segments.size(), layout_budget, 0);
+
+    // FileStatistics: field_stats, one ArrayStats {0 min, 1 min_precision, 2 max, 3 max_precision,
+    // ..., 8 null_count} per top-level field (the reference reader requires exactly one each). The
+    // aggregate fields after it are a newer writer's and are not read.
+    if (postscript.table(2).present()) {
+        const FbTable stats = FbTable::root(segment(2, "statistics"));
+        const FbVec fields = stats.vec(0, 4);
+        if (fields.count != dtype.names.size())
+            fail("the file statistics describe " + std::to_string(fields.count) + " fields of " + std::to_string(dtype.names.size()));
+        field_stats.resize(fields.count);
+        for (uint32_t i = 0; i < fields.count; ++i) {
+            const FbTable a = stats.table_at(fields, i);
+            FieldStats& f = field_stats[i];
+            if (a.has(0)) f.min = std::string(a.bytes(0));
+            if (a.has(2)) f.max = std::string(a.bytes(2));
+            f.min_exact = a.scalar<uint8_t>(1, 0) == 1;
+            f.max_exact = a.scalar<uint8_t>(3, 0) == 1;
+            f.has_null_count = a.has(8);
+            f.null_count = a.scalar<uint64_t>(8, 0);
+        }
+    }
 }
 
 FlatArray parse_flat_segment(const uint8_t* segment, size_t length, size_t array_spec_count) {

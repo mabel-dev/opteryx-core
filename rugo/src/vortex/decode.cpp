@@ -1155,9 +1155,48 @@ void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t le
 struct File {
     const FileTail& tail;
     const std::vector<Enc>& encs;
-    const uint8_t* data;
-    size_t size;
+    const SegmentTable& segments;
 };
+
+const uint8_t* segment_at(const FileTail& tail, const SegmentTable& segments, uint32_t i) {
+    if (segments.size() != tail.segments.size())
+        fail("a segment table of " + std::to_string(segments.size()) + " entries for " + std::to_string(tail.segments.size()) + " segments");
+    if (segments[i] == nullptr) fail("segment " + std::to_string(i) + " was not read");
+    return segments[i];
+}
+
+// The routing of decode_layout, collecting the flat segments a row range reads.
+void layout_segments(const FileTail& tail, const Layout& l, uint64_t b, uint64_t e, std::vector<uint32_t>& out) {
+    if (b > e || e > l.row_count) fail("a row range lies outside its layout");
+    if (b == e) return;
+    const std::string& name = tail.layout_specs[l.encoding];
+    if (name == "vortex.zoned" || name == "vortex.stats") {
+        if (l.children.size() != 2) fail(name + " has " + std::to_string(l.children.size()) + " children, not 2");
+        layout_segments(tail, l.children[0], b, e, out);
+        return;
+    }
+    if (name == "vortex.chunked") {
+        uint64_t start = 0;
+        for (const Layout& chunk : l.children) {
+            const uint64_t stop = start + chunk.row_count;
+            if (stop > b && start < e) layout_segments(tail, chunk, std::max(b, start) - start, std::min(e, stop) - start, out);
+            start = stop;
+        }
+        return;
+    }
+    if (name == "vortex.dict") {
+        if (l.children.size() != 2) fail("vortex.dict layout has " + std::to_string(l.children.size()) + " children, not 2");
+        layout_segments(tail, l.children[1], b, e, out);
+        layout_segments(tail, l.children[0], 0, l.children[0].row_count, out);
+        return;
+    }
+    if (name == "vortex.flat") {
+        if (l.segments.size() != 1) fail("vortex.flat has " + std::to_string(l.segments.size()) + " segments, not 1");
+        out.push_back(l.segments[0]);
+        return;
+    }
+    fail("layout '" + name + "' is not implemented yet");
+}
 
 void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t b, uint64_t e, Out out, uint64_t pos) {
     if (b > e || e > l.row_count) fail("a row range lies outside its layout");
@@ -1215,8 +1254,7 @@ void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t 
     if (name == "vortex.flat") {
         if (l.segments.size() != 1) fail("vortex.flat has " + std::to_string(l.segments.size()) + " segments, not 1");
         const SegmentSpec& s = f.tail.segments[l.segments[0]];
-        if (s.offset > f.size || f.size - s.offset < s.length) fail("a segment lies outside the file");
-        const uint8_t* segment = f.data + s.offset;
+        const uint8_t* segment = segment_at(f.tail, f.segments, l.segments[0]);
         const FlatArray flat = parse_flat_segment(segment, s.length, f.tail.array_specs.size());
         const Ctx c{f.tail, f.encs, segment, flat};
         decode(c, flat.root, dtype, l.row_count, b, e, out, pos);
@@ -1305,7 +1343,22 @@ std::vector<Enc> encodings_of(const FileTail& tail) {
 
 }  // namespace
 
-avro::AvroColumn decode_column(const FileTail& tail, const uint8_t* file, size_t file_size,
+SegmentTable whole_file_segments(const FileTail& tail, const uint8_t* file, size_t file_size) {
+    SegmentTable out(tail.segments.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        const SegmentSpec& s = tail.segments[i];
+        if (s.offset > file_size || file_size - s.offset < s.length) fail("segment " + std::to_string(i) + " lies outside the file");
+        out[i] = file + s.offset;
+    }
+    return out;
+}
+
+void column_segments(const FileTail& tail, size_t field, uint64_t begin, uint64_t end, std::vector<uint32_t>& out) {
+    if (begin > end || end > tail.row_count()) fail("rows [" + std::to_string(begin) + ", " + std::to_string(end) + ") lie outside the file");
+    layout_segments(tail, field_layout(tail, field), begin, end, out);
+}
+
+avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segments,
                                size_t field, uint64_t begin, uint64_t end) {
     const Layout& layout = field_layout(tail, field);
     if (begin > end || end > tail.row_count()) fail("rows [" + std::to_string(begin) + ", " + std::to_string(end) + ") lie outside the file");
@@ -1344,7 +1397,7 @@ avro::AvroColumn decode_column(const FileTail& tail, const uint8_t* file, size_t
         out.valid = col.validity;
     }
 
-    const File f{tail, encs, file, file_size};
+    const File f{tail, encs, segments};
     decode_layout(f, layout, dtype, begin, end, out, 0);
 
     if (out.str) {
@@ -1367,13 +1420,54 @@ avro::AvroColumn decode_column(const FileTail& tail, const uint8_t* file, size_t
     return col;
 }
 
-bool column_zone_bounds(const FileTail& tail, const uint8_t* file, size_t file_size, size_t field, ZoneBounds& out) {
+namespace {
+
+// The storage of a column whose bounds are read as stored integers (integer other than u64,
+// date, timestamp), or null.
+const DType* int_bounded(const DType& dtype) {
+    avro::AvroColumn probe;
+    if (!column_kind(dtype, probe).empty()) return nullptr;
+    const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+    if (phys.kind != DTypeKind::Primitive || !ptype_is_int(phys.ptype) || phys.ptype == PType::U64) return nullptr;
+    return &phys;
+}
+
+}  // namespace
+
+bool column_file_stats(const FileTail& tail, size_t field, FileColumnStats& out) {
+    out = FileColumnStats();
+    if (tail.field_stats.empty()) return false;
+    field_layout(tail, field);   // the field exists
+    const DType* phys = int_bounded(tail.dtype.children[field]);
+    if (phys == nullptr) return false;
+    const FieldStats& f = tail.field_stats[field];
+    out.has_null_count = f.has_null_count;
+    out.null_count = f.null_count;
+    if (f.min_exact && f.max_exact && !f.min.empty() && !f.max.empty()) {
+        const Scalar lo = parse_scalar(f.min), hi = parse_scalar(f.max);
+        // a null bound: no value in the file
+        if (lo.kind != Scalar::Kind::Null && hi.kind != Scalar::Kind::Null) {
+            out.min = static_cast<int64_t>(int_bits(lo, phys->ptype, "a file minimum"));
+            out.max = static_cast<int64_t>(int_bits(hi, phys->ptype, "a file maximum"));
+            out.has_bounds = true;
+        }
+    }
+    return out.has_bounds || out.has_null_count;
+}
+
+void zone_segments(const FileTail& tail, size_t field, std::vector<uint32_t>& out) {
+    const Layout& l = field_layout(tail, field);
+    if (int_bounded(tail.dtype.children[field]) == nullptr || tail.layout_specs[l.encoding] != "vortex.zoned") return;
+    if (l.children.size() != 2) fail("vortex.zoned has " + std::to_string(l.children.size()) + " children, not 2");
+    for (const uint32_t s : l.children[1].segments) out.push_back(s);
+}
+
+bool column_zone_bounds(const FileTail& tail, const SegmentTable& segments, size_t field, ZoneBounds& out) {
     const Layout& l = field_layout(tail, field);
     const DType& dtype = tail.dtype.children[field];
-    avro::AvroColumn probe;
-    if (!column_kind(dtype, probe).empty()) return false;
-    const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
-    if (phys.kind != DTypeKind::Primitive || !ptype_is_int(phys.ptype) || phys.ptype == PType::U64) return false;
+    const DType* bounded = int_bounded(dtype);
+    if (bounded == nullptr) return false;
+    const DType& phys = *bounded;
     if (tail.layout_specs[l.encoding] != "vortex.zoned") return false;
     if (l.children.size() != 2) fail("vortex.zoned has " + std::to_string(l.children.size()) + " children, not 2");
 
@@ -1383,7 +1477,7 @@ bool column_zone_bounds(const FileTail& tail, const uint8_t* file, size_t file_s
     ProtoReader r(std::string_view(l.metadata).substr(1));
     uint32_t f, w;
     uint64_t zone_len = 0;
-    size_t naggs = 0, imin = SIZE_MAX, imax = SIZE_MAX;
+    size_t naggs = 0, imin = SIZE_MAX, imax = SIZE_MAX, inull = SIZE_MAX;
     while (r.next(f, w)) {
         if (f == 1 && w == 0) {
             zone_len = r.varint();
@@ -1397,6 +1491,7 @@ bool column_zone_bounds(const FileTail& tail, const uint8_t* file, size_t file_s
             }
             if (id == "vortex.min") imin = naggs;
             else if (id == "vortex.max") imax = naggs;
+            else if (id == "vortex.null_count") inull = naggs;
             ++naggs;
         } else {
             r.skip(w);
@@ -1410,8 +1505,7 @@ bool column_zone_bounds(const FileTail& tail, const uint8_t* file, size_t file_s
     if (tail.layout_specs[zt.encoding] != "vortex.flat" || zt.segments.size() != 1)
         fail("a zone table stored as other than one vortex.flat is not implemented yet");
     const SegmentSpec& s = tail.segments[zt.segments[0]];
-    if (s.offset > file_size || file_size - s.offset < s.length) fail("a segment lies outside the file");
-    const uint8_t* segment = file + s.offset;
+    const uint8_t* segment = segment_at(tail, segments, zt.segments[0]);
     const FlatArray flat = parse_flat_segment(segment, s.length, tail.array_specs.size());
     const std::vector<Enc> encs = encodings_of(tail);
     const Ctx c{tail, encs, segment, flat};
@@ -1430,6 +1524,14 @@ bool column_zone_bounds(const FileTail& tail, const uint8_t* file, size_t file_s
     out.max = as_int64(tmax, phys.ptype, nzones, "zone maxima");
     out.has_value.resize(nzones);
     for (uint64_t z = 0; z < nzones; ++z) out.has_value[z] = tmin.valid(z) && tmax.valid(z);
+    out.null_count.clear();
+    if (inull != SIZE_MAX) {
+        // a non-nullable u64 per zone
+        const DType nd = primitive(PType::U64, false);
+        Temp tn(nd, nzones, false);
+        decode(c, flat.root.children[inull], nd, nzones, 0, nzones, tn.out(), 0);
+        out.null_count = widen(tn, PType::U64, nzones, "zone null counts");
+    }
     return true;
 }
 

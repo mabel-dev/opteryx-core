@@ -879,6 +879,625 @@ are the column's dtype, nullable: null for a zone with no non-null value.
   slower. Q36-Q42 fell 10-35x (Q38 348 -> 10 ms, Q37 276 -> 10, Q39 637 -> 26). Still worst:
   Q23 483x, Q17 62x, Q06 45x, Q02 25x, Q24 22x, Q26 21x.
 
+### 9.12 Writing for read speed (proposal)
+
+Status: proposal only. Nothing is built, and nothing here has been measured for read speed.
+Date: 2026-12-10. This section revises the writer design in §6 where the two differ, and it
+says so at each point. Query numbers are the 0-based ClickBench numbers used in §9.10 and §9.11.
+
+Provenance tags:
+- **[S]** read from the `vortex-data` 0.97.0 source tarball. Where a tag older than 0.97.0 was
+  read, it is named.
+- **[P]** observed in this session by probing files that `vortex-data` 0.97.0 wrote: a
+  300 000-row table (sequential int64, random int64 below 1000, 50-value strings, random URLs),
+  written with `edition="core2025.10.0"` and with the default edition, then parsed with
+  `rugo.vortex.read_metadata` and by hand from the postscript.
+- **[C]** read from code in this repository.
+- **[L]** a lesson recorded in `docs/PARQUET_WRITE_FOR_READ_SPEED.md`, `skene/BENCHMARKS.md`,
+  `skene/FORMAT_v2.md` or the blog.
+- **[I]** inference, not checked.
+
+**The rule this section is held to.** On 2026-10-23 a day of Parquet-writer statistics
+(`encoding_stats`, `size_statistics`, file NDV, truncated bounds) was built and landed. The
+read A/B afterwards came out at 1.002, and the footers were 13.6% *bigger*, because two of the
+sections had no reader consumer. So in this section:
+- every proposal names the consumer that reads it, and the purpose metric it must move;
+- a stat with no consumer is either not proposed or marked **needs consumer first**;
+- the writer is not "done" until the purpose metric has been measured against a baseline arm.
+  The baseline for every item is the same rows written by `vortex-data` 0.97.0 at
+  `edition="core2025.10.0"`, so each item is scored against what the reference writer would
+  give us at the same floor.
+
+#### 9.12.1 Q1: can the manifest be filled from the tail alone?
+
+**Yes.** This needs no new format work: it is in the floor edition.
+- [S] `vortex-file/flatbuffers/vortex-file/footer.fbs`: `Postscript { dtype, layout,
+  statistics, footer, metadata }`, and `FileStatistics { field_stats: [ArrayStats], … }`. Then
+  come the appended aggregate fields (`aggregate_specs`, `aggregate_sets`, `entry_sets`,
+  `partials`), which only newer readers use.
+  - The `statistics` postscript segment exists from 0.29.0. It is in the 0.36 order (dtype,
+    layout, statistics, footer) and in 0.54.
+  - A 0.54 reader sees `field_stats` and ignores the appended fields under FlatBuffers rules
+    [I].
+  - Readers require `field_stats` to have exactly one entry per top-level field
+    (`footer/file_statistics.rs`, `vortex_ensure_eq!`).
+- [S] The writer defaults are `write_legacy_statistics: true` and
+  `write_nested_statistics: false` (`vortex-file/src/writer.rs`). Editions before the
+  aggregates, such as `core2025.10.0`, "get the legacy statistics only".
+  - The values come from `default_aggregate_fns`: max, min, null_count, nan_count,
+    uncompressed_size_in_bytes.
+  - Utf8/Binary bounds are capped at 64 bytes and marked Inexact.
+  - Sum is deliberately left out "until the footer records the overflow-aware `SumV2`".
+  - is_sorted, is_strict_sorted and is_constant are never written.
+- [P] Both probe files carry a 368-byte statistics segment for 4 columns:
+  - integers: min and max with precision Exact, null_count, and uncompressed size;
+  - strings: whole min and max values (the URLs were under 64 bytes, so nothing was cut) with
+    no precision flag.
+  - `rugo/src/vortex/envelope.*` does not parse this segment today [C].
+- [S] Reference readers prune whole files with it: `VortexFile::can_prune` (`file.rs`), the
+  DuckDB integration, and DataFusion behind `scan_v2`.
+
+So the cheapest standard way to get file-level min, max and null count is the one that already
+exists. The tail read we already do (§2.1: one 64 KiB read covers postscript, footer, dtype and
+layout) also covers `field_stats`. We read it for foreign files and write it for ours. Reading
+the zone tables to fold them into file bounds is the fallback, for a file that has no statistics
+segment.
+
+#### 9.12.2 What our writer puts in the file tail
+
+**W1. Write `FileStatistics.field_stats` for every top-level column.**
+- Contents:
+  - min and max, Exact, for integers, DATE32, TIMESTAMP64, decimal, bool and float. Floats are
+    over non-NaN values, with `nan_count` beside them.
+  - Strings get a bound cut to at most 64 bytes, marked Inexact. This is the same cap as the
+    reference, and shorter values are written whole.
+  - null_count for every column.
+- Consumers. All are built, but they are fed by Parquet footers only; `_native_manifest` in
+  `filesystem_connector.py` has no Vortex branch [C]. Another session is building the Vortex
+  manifest statistics now. This item is what our files hand to that reader.
+  - Manifest pruning (`Manifest.prune_files`).
+  - `statistics_only_response` (MIN/MAX of DATE, INTEGER and TIMESTAMP columns).
+  - `GroupLimitKeyBound` file level (`Manifest.file_value_bounds`).
+  - Top-N manifest pruning.
+  - LIMIT file pruning, which needs only the root `row_count`, already in the tail.
+- Purpose metric:
+  - Q06 (`MIN/MAX(EventDate)`, 45x Parquet in §9.11) goes to statistics-answered, local and
+    remote.
+  - Q17 (`GROUP BY UserID, SearchPhrase LIMIT 10`, 62x) should prune at file level where
+    there are enough files (canon split); see W3 for the single-file case.
+  - Bind time stays one tail read per file.
+- Cost: on the order of 40 bytes per numeric column per file, and up to about 140 bytes per
+  string column. That is per file, not per zone, so the Parquet footer-diet problem (§P6 of
+  the Parquet doc: per-chunk strings × hundreds of row groups) does not arise.
+
+**W2. Write an exact integer `sum` in `field_stats` (standard ArrayStats slot): needs a check first.**
+- The slot exists in the floor (`array.fbs`: `sum`) [S].
+- The consumer exists: manifest `sums_hi/lo` → `Manifest.get_total_sum` →
+  `statistics_only_response` SUM/AVG [C]. It is ruled for integers of every width.
+- The reference writer does not write sum, because of overflow [S]. We would write it only
+  when the exact sum fits the dtype Vortex assigns to an integer sum. Our reader trusts it only
+  from a rugo writer (user metadata `writer`, §6), as Parquet's `rugo.sum` is trusted only from
+  rugo.
+- To check before building: Vortex's sum dtype per integer ptype, and that `vortex-data` 0.97.0
+  and a 0.54-era reader read such a file without error. Not read: the sum dtype mapping is in
+  `vortex-array` stats compute, not in the files read for this section.
+- Purpose metric: Q02, Q03 and Q29 (SUM/AVG over integer columns; on Parquet these are answered
+  from `rugo.sum`, as the 2026-11-22 Iceberg post records) go from scan to statistics-answered,
+  local and remote.
+
+**W3. Zone tables: `vortex.stats`, 8192-row zones, stats chosen per type by consumer.**
+- [S] Layout metadata is a u32 zone length plus a bitset indexed by the `Stat` id:
+  IsConstant 0, IsSorted 1, IsStrictSorted 2, Max 3, Min 4, Sum 5, NullCount 6,
+  UncompressedSize 7, NaNCount 8.
+  - [P] The reference's `core2025.10.0` file has `00 20 00 00 | 58 00` = zone length 8192, with
+    bits 3, 4 and 6 set (Max, Min, NullCount; NaNCount is dropped because it is null in every
+    zone of a non-float column).
+- [S] Zone table: one nullable column per stat, in Stat order. Min and max are each followed by
+  a non-nullable `*_is_truncated` bool. Strings are cut to 64 bytes.
+  - The 0.97 legacy writer records Max, Min, NullCount and NaNCount. The 0.54 writer recorded
+    Sum as well.
+  - Readers turn the table into aggregates and drop IsConstant, IsSorted and IsStrictSorted
+    (`stat_aggregate_fn` returns None). So those three bits buy nothing in any reader, ours
+    included unless we write a reader for them.
+- The §6 open question is answered: `vortex.stats` does carry truncated string bounds (cut to
+  64 bytes, flagged truncated). String zone pruning over our files therefore loses nothing
+  against `vortex.zoned`'s `bounded_min`/`bounded_max`.
+- What to write, per column type:
+
+| type | stats | consumer | status of consumer |
+|---|---|---|---|
+| int, DATE32, TIMESTAMP64 (via FoR i64, below) | Min, Max, NullCount | `column_zone_bounds` → `VortexScan` zone pruning | built for `vortex.zoned` only; `vortex.stats` is "read it with the writer (P4)" (`decode.hpp`) [C], so it must land with the writer |
+| float | Min, Max, NullCount, NaNCount | zone pruning with IEEE semantics (§5.2) | **needs consumer first**: `column_zone_bounds` has no float branch [C] |
+| string | Min, Max (≤ 64 B, truncated flag), NullCount | string zone pruning | **needs consumer first** ("Not done: string bounds", §9.11), and see below |
+| bool | NullCount | none found | not proposed beyond what the layout needs |
+| int (opt.) | Sum | per-unit statistics coverage (the Parquet `parquet_stats_coverage.hpp` analogue: COUNT/MIN/MAX/SUM WHERE range, answered per unit) | **needs consumer first**: no Vortex coverage path exists |
+
+- Why strings are held back: skene measured string min/max and zone maps rejecting 0.0–0.6% on
+  real unclustered corpora [L] (`skene/BENCHMARKS.md`, "What each index structure actually
+  prunes"). The reference's URL zone table was 3 140 bytes against 248–668 bytes for the integer
+  ones (37 zones) [P].
+  - Default proposed: string zone tables are written, because the reference writes them and
+    their cost is small next to the data. But string pruning is not claimed as a gain until the
+    consumer exists, and it is measured on a clustered string column. This is a perf default,
+    not a ruling (PERFNOTPOLICY).
+  - Leaving the zone table off a column is legal: the reference writes a bare `flat` for a
+    constant column [P] (§9.2).
+- Purpose metric:
+  - Q36–Q42 (CounterID = 62 plus date ranges) must stay at the §9.11 numbers (Q37 and Q38 about
+    10 ms) on rugo-written files. Today they get that from reference-written `vortex.zoned`.
+  - `parquet_rows_before_filter` on those queries must equal the reference file's.
+  - Local first, then remote GETs.
+- Zone length stays 8192:
+  - it is the reference's, and the only grid every reader expects;
+  - Q36–Q42 fell 10–35x at it (§9.11);
+  - 8 zones make one 65 536-row unit (W5), so zone ranges never split a unit unevenly.
+- Also from the zone tables: `GroupLimitKeyBound`'s row-group layer. It calls
+  `connector.row_group_key_bounds`, and `supports_row_group_key_bounds` is PARQUET/SKENE only
+  [C]. Zone min/max per unit are the witnesses it needs, which is **needs consumer first**:
+  a Vortex `row_group_key_bounds` over the zone tables. Purpose metric: Q17 on a single-file or
+  few-file Vortex table. On Parquet that layer took canon-single Q17 from 382 to 5 ms (memory
+  `group_limit_key_bound_rule_2026_09_30`).
+
+**W4. Zone tables sit together, after the data, immediately before the tail.**
+- [S][P] This is where the reference puts them. Segments reach the file in sequence order; each
+  column's zone table is sequenced after that column's data; and with one write call all four
+  zone tables were the last four segments before the dtype/layout/statistics/footer
+  flatbuffers.
+- We write them contiguous, in schema order, right before the tail. Then:
+  - locally, plan-time pruning touches one region of the mapping;
+  - remotely, the zone tables of a query's predicate columns are one coalesced range GET per
+    file, issued with the tail read when the file is small enough that a suffix read covers
+    them.
+- Size check [I]: about 1 526 zones per column for a 12.5 M-row hits file. At the probe's
+  ~7–18 B per zone for integers and ~85 B per zone for URLs, that is roughly 2–4 MiB of zone
+  tables per file over 105 columns. That is the same class as the 6.2 MiB Parquet footer per
+  4 GiB file at 64k row groups (§1.1 of the Parquet doc), so a fixed 64 KiB tail read will not
+  cover them. The reader fetches only the predicate columns' tables. This mirrors Parquet's
+  `footer_suffix_bytes` rule (clamp(size/256, 64 KiB, 8 MiB)), which was measured to cut bind
+  time from 14.0 to 1.7 s on remote ClickBench Q38 [L].
+- Purpose metric: remote bind-plus-prune time and GET count on Q36–Q42, rugo file against
+  reference file, over `dev/throttle_server.py`.
+
+#### 9.12.3 Q3: chunk size, segment order, alignment to scan units
+
+**W5. One chunk per column per 65 536 rows, aligned across columns.** This revises §6's "one
+chunk per `write()` batch, split at a byte ceiling".
+- [P] The reference cuts chunks by bytes, per column: 131 072-row chunks for the integer columns
+  (~164 KB each) and 24 576-row chunks for URLs (~315 KB each). So chunk boundaries differ
+  between columns and from our 65 536-row scan units.
+- [C] `VortexScan::decode_unit` decodes rows [b, e) of every chunk that overlaps the unit.
+  Patches are re-walked in full for every range that touches their array (the §9.3 shortcut),
+  and a unit cut from pruned ranges starts wherever the kept range starts.
+- With chunk = unit = 8 zones:
+  - each unit decodes exactly one flat segment per column, with no slice and no shared-chunk
+    redecode;
+  - pruning drops whole chunks, and a partly kept unit still lands on zone boundaries;
+  - a chunk's per-array `ArrayStats` describe exactly one unit (W8).
+  - This is the Parquet rule that won on TPC-H: 64k row groups, the engine's morsel size
+    [L] (`2026-10-06-grouped-parquet-layout.md`: 8k–32k lose to per-morsel cost, 256k
+    +4.7%).
+- Legal: chunk sizes are the writer's choice, and §6 already noted that aligned chunks are legal
+  for Vortex.
+- Purpose metric:
+  - local ClickBench suite, rugo-written file against the reference file of the same rows,
+    per query and interleaved;
+  - expected to be neutral to faster on wide projections (Q23, Q24, `SELECT *` shapes);
+  - and the per-unit decode CPU on the projection-heavy queries.
+  - This is [I] until measured; §8 risk 4 (unaligned chunk assembly) is the hypothesis it
+    tests.
+
+**W6. Segment order: column-major inside blocks of 4 units (262 144 rows).**
+- Within a block, each column's 4 chunk segments are adjacent; blocks follow each other; zone
+  tables and tail at the end (W4).
+- This is the Parquet grouped layout:
+  - 64k row groups row-major cost 3.56x the GETs of 256k;
+  - blocks of 4 cost 5.8% fewer than 256k [L];
+  - blocks of 16 and 64 were measured on the fleet regime and not adopted (§4.5 of the Parquet
+    doc: wide tables lose, and a block is fetched whole before any of it decodes);
+  - per-column block sizes were built and measured, and stay off (§4.6–§4.7 there).
+- Locally, layout was invisible on Parquet (±0.2%) [L]. So this is a remote item; the local mmap
+  path gains nothing from it and loses nothing.
+- Segments are addressed by offset in `segment_specs`, so any order is legal to every reader [S].
+- The reference writer orders by sequence id per column [S]. That gives whole-file column-major
+  when it can buffer, which is not memory-bounded for a streaming sink [I].
+- Vortex's own case for ~1 MiB segments (§2.6) is S3 request sizing. Blocks of 4 give the same
+  effect by placement, without changing the 65 536-row chunk.
+- Purpose metric: remote ClickBench over `throttle_server`, GETs and wall per query, rugo
+  file at blocks of 4 against the same file at blocks of 1. Expect fewer GETs on narrow
+  projections and neutral on wide ones, as Parquet measured.
+
+**W7. File size and rows per file: follow the Parquet rulings** (4 GiB files; row groups, here
+units, per file in the hundreds). [I] Nothing Vortex-specific changes the reasons: footer and
+zone-table bytes scale with units per file, as Parquet footers scale with row groups.
+
+#### 9.12.4 Q4: encodings, chosen by decode cost
+
+From §9.5 (rugo against `vortex-data`, one thread): integers, dates and ALP decode 2–4x faster in
+rugo; ALP-RD 1.25x faster; dict strings 1.58x slower and OnPair 1.14x slower. Both string arms
+include the Python-edge copy the scan does not pay.
+
+| column | write | why (decode cost / bytes) | consumer or check |
+|---|---|---|---|
+| int, int-backed decimal | `fastlanes.for(fastlanes.bitpacked)`, width from the chunk min/max, no patches (D2, ruled) | fastest decoder we have (§9.4: within 1.0–1.4x of memcpy) | none beyond the decoder |
+| DATE32 | `ext(date)` over FoR + bitpacked i32 | same | |
+| TIMESTAMP64 | `ext(timestamp)` over FoR + bitpacked i64, **not** `vortex.datetimeparts` | the reference default writes datetimeparts [§9.1], a three-child decode plus a combine; FoR i64 decodes as an integer and keeps `column_zone_bounds`' int64 path [I] | Q23/Q24 (`ORDER BY EventTime`) decode time |
+| constant chunk | `vortex.constant` | no data bytes; reaches Draken as the constant shape (§5.2) | |
+| strictly sequential int (`max − min = n − 1`, strict sorted) | `vortex.sequence` (core2025.06.0, inside the floor) | no data bytes; the decoder exists (§9.3) | optional; bytes only |
+| float | `vortex.alp` when the chunk's exceptions are few, else primitive | rugo decodes ALP 2.4x faster than the reference; the Parquet writer already has an ALP encoder (`_parquet_writer.hpp`, encoding 10) to reuse | **§6 did not rule ALP on write**: decision, with the bytes and read measurement |
+| string, Draken dict shape | `vortex.dict` with values sorted and per-array `is_sorted`/`is_strict_sorted` true on the values array, codes bit-packed | whole-chunk dict or none, never a mid-chunk spill [L]; sorted values give code-range predicates and `DRAKEN_DICT_KEYS_SORTED` [L] | **needs consumer first**: dicts do not reach Draken as dict shapes yet (§9.5), so today a dict string costs a gather (1.58x slower than the reference) |
+| string, dense | dict by Parquet's byte gate (dict ≤ 1.05×plain − code bytes); else `vortex.varbinview` (fast posture) or `vortex.fsst` (storage posture) | varbinview copies slots one-to-one (§2.8); FSST is the floor's string compressor (onpair is core2026.08 and excluded by D2) | FSST encode is new work; §6 did not rule it |
+
+When strings should stay dictionaries:
+- **Now:** only when the bytes gate says so. The read gain is IO only, because Draken receives
+  materialised slots.
+- **Once the dict shape reaches Draken:** at the same gate, and as one dictionary per file (the
+  `vortex.dict` *layout*, values decoded once per column per file, as §5.2 plans), not per
+  chunk.
+  - [P] The reference writes exactly that: one 50-value values segment and one codes segment
+    covering all 300 000 rows.
+  - We would chunk the codes on the W5 grid. The dict layout's codes child may be `chunked` [I],
+    to confirm against `vortex-data`.
+  - Measured on Parquet: dictionary files were 34% faster on string-heavy ClickBench [L].
+- Posture: §6 writes nothing compressed beyond the encodings, and `hits_vortex` is 14 GiB
+  against 9.3 GiB of zstd Parquet (§9.10).
+  - skene's measurements set the rule [L]: locally, none and LZ4 tie and zstd costs; remotely
+    at ~64 MB/s zstd wins until ~1.25 GB/s. So the codec states where the file is read.
+  - Within the floor that means buffer-level LZ4 (since 0.36) or `vortex.zstd` (core2025.06.0)
+    over string data for a storage posture. Neither is decoded by rugo today (§9.5 list) [C].
+  - Proposed as a later item, measured on remote bytes and wall. Locally it is expected to be
+    neutral.
+
+#### 9.12.5 W8: per-array statistics on each chunk
+
+- [S] `ArrayStats` in the array flatbuffer: min and max with precision, sum, is_sorted,
+  is_strict_sorted, is_constant, null_count, nan_count, uncompressed size.
+  - The reference computes `Stat::all()` per chunk before compression.
+  - Whether those stats survive onto the serialised compressed root is per encoding and
+    unverified.
+- We write is_sorted, is_strict_sorted, min and max (Exact), and null_count on each chunk's root
+  array. The writer already has min and max for FoR. The sortedness is the verified kind: the
+  writer computes it from the rows. That is skene's cluster-spec rule ("a verified promise,
+  never a trusted claim") [L], and it is stronger than Parquet's caller-asserted `sorted_by`,
+  which rugo does not check [C].
+- Consumer: **needs consumer first.** The decoder would map `is_sorted` on a 65 536-row chunk to
+  `DRAKEN_ROW_SORTED` on the unit's vector, which Parquet gets from `sorting_columns` [L]. That
+  is only possible because of W5: one chunk is one unit.
+- These live inside each data segment, so they are decode-time facts, not plan-time ones; a
+  remote plan cannot see them without fetching the chunk. Plan-time sortedness, if a consumer
+  wants it, is `is_sorted` / `is_strict_sorted` in `field_stats` (W1): standard slots the
+  reference never fills.
+- No consumer is known for file-level sortedness today. `is_strict_sorted` would prove
+  distinct = non-null rows for `GroupLimitKeyBound` (its `proven` count), which matters only for
+  a unique sorted key; Q17 does not need it (witnesses suffice). Not proposed until a shape
+  wants it.
+
+#### 9.12.6 Q5: sorting and clustering at write time
+
+- **What the Parquet side does** [C]:
+  - The rugo writer never sorts. `sorted_by` is the caller's claim, written as
+    `sorting_columns` and trusted only from a rugo `created_by`.
+  - Sorting happens upstream. Sort-aware compaction (`compaction_planning.py`) merges
+    pre-sorted runs on the table's primary key and sets `sink.sorted_by`.
+  - The ClickBench load step sorts by the primary key before writing (2026-10-24 post).
+  - The Iceberg entry does not sort, by the benchmark's rules (2026-11-22 post).
+  - The rugo Parquet mirrors are not sorted (§1.4 of the Parquet doc).
+- **Where it belongs for Vortex: the same place.** Sorting is a sink/catalog decision: compaction
+  and the table's declared key. It is not the writer's: the writer streams, and a sort needs the
+  whole input. The writer's part is to record order, verified (W8 per chunk, and optionally
+  `field_stats` for the file), never to sort.
+- **Why it matters more than any stat above.**
+  - Zone and file min/max prune only clustered data. skene measured zone maps rejecting exactly
+    what file stats rejected on unclustered TPC-H and ClickBench [L], and the IPv4 CIDR pushdown
+    gave zero IO reduction on an interleaved layout (memory
+    `ipv4_cidr_pushdown_value_is_pruning_only`).
+  - Q36–Q42 prune 10–35x in §9.11 only because `hits` is clustered on CounterID.
+  - No new writer code follows from this. The proposal is that the Vortex engine sink honours
+    the same `sorted_by` the Parquet sink receives, and that the catalog compaction path is the
+    same for both formats (D6).
+
+#### 9.12.7 Not proposed
+
+- `vortex.zoned`, `bounded_min`/`bounded_max`, `vortex.onpair`: core2026.08. D2 excludes them,
+  and `vortex.stats` already carries 64-byte truncated string bounds (W3).
+- IsConstant, IsSorted and IsStrictSorted bits in the zone table: every reader drops them [S].
+  Whether a 0.54 reader even accepts the extra bool columns is unverified.
+- Zone-level Sum without the coverage consumer (W3 table).
+- `uncompressed_size_in_bytes` in our zone tables: no consumer. In `field_stats` the slot is
+  filled only if a reader requires it; it does not.
+- A Parquet-style column order inside a block (narrow first, or co-access): modelled for
+  Parquet and lost, or bought 3.5% at best (§3.2 of the Parquet doc) [L].
+
+#### 9.12.8 Q6: decisions for the architect (beyond the standard stat set)
+
+Each of these stays inside D2's letter: no new layout or encoding id. Another Vortex reader
+ignores the content. They do go beyond "write what the floor's stat set defines", so they are
+the architect's.
+
+- **A1. File NDV per column.** Vortex has no NDV stat.
+  - It would go in postscript user metadata (§2.2: at most 16 entries, keys ≤ 64 bytes), so all
+    columns would share one entry, e.g. `rugo.ndv`, as one blob: exact below 1024, else KMV-1024
+    as Parquet's `rugo.ndv.<col>` is.
+  - Consumer: the join and GROUP BY estimators (`Manifest.estimate_cardinality`).
+  - The Parquet record is the case for it: file NDV 5–50x low cost TPC-DS Q72 3.5x [L]. So is
+    the warning: skene footer NDV flipped equality selectivity on skewed JOB columns (memory
+    `ndv_equality_selectivity_beats_flat_fallback_only_without_skew`).
+  - Purpose metric: TPC-DS Q72 and JOB plans on a Vortex mirror against the Parquet mirror.
+- **A2. int128 exact sums**, if W2's check finds that Vortex's integer sum dtype cannot carry the
+  totals Parquet's `rugo.sum` carries. These would go in user metadata, trusted from rugo only.
+- **A3. Key-column bloom filters**, as a user-metadata-indexed segment.
+  - The Parquet remote bloom round took Q20 (point lookup on scattered UserID) from 4.47 to
+    1.30 s remote [L].
+  - Zone min/max cannot do this on an unclustered key [L].
+  - This needs a reader-side round like Parquet's, and a ruling on which columns.
+- **A4. A declared cluster key** (skene §5.3b form: key columns, direction, verified across the
+  whole file) in user metadata.
+  - Consumer: a merge reader or Top-N that may skip sorting.
+  - Not needed while per-chunk and file `is_sorted` (W8, W1) answer single-column order.
+
+#### 9.12.9 Order of work, each closed by its purpose metric
+
+1. Writer with W1 + W3 (int/date/timestamp) + W4 + W5, plus the `vortex.stats` reader branch in
+   `column_zone_bounds`. Score: Q06 and Q36–Q42 local, against the reference-written file.
+2. The Vortex manifest reader of `field_stats` (in progress in another session) consumes W1, and
+   Q06 and Q17 are re-measured.
+3. W6. Score: remote GETs and wall on `throttle_server`.
+4. W2, after its dtype check. Score: Q02, Q03, Q29.
+5. In each item's own order, only after its consumer: dict shapes into Draken (then dict layout
+   with sorted values), float zone bounds, string zone bounds, per-unit coverage, Vortex
+   `row_group_key_bounds`, W8 → `DRAKEN_ROW_SORTED`. ALP, FSST and the storage posture wait for
+   the ruling §6 left open.
+
+### 9.13 Vortex file statistics for the planner
+
+The architect's lead: Q17 (`GROUP BY UserID, SearchPhrase LIMIT 10`) is served on Parquet by
+`GroupLimitKeyBound`, which needs manifest statistics; Vortex gave the manifest none.
+
+- `read_vortex_file_stats` (rugo_native): a file's row count and, for each integer, date and
+  timestamp column, min, max and null count. Ruled (architect, after §9.12.1): read from the
+  tail's statistics segment (`FileStatistics.field_stats`, one `ArrayStats` per field, parsed
+  into `FileTail::field_stats`; bounds used only when recorded Exact). A column the tail does
+  not cover (no segment, inexact bounds, no null count) is folded from its zone tables
+  (`vortex.null_count` read alongside min and max). On the tiny ClickBench file all 77 columns
+  come from the tail, exact, equal to the zone fold, and no zone table is read.
+  `read_vortex_metadata` reports the parsed `field_stats`. `FileSystemConnector._native_manifest` writes them as the
+  file's own statistics, as skene's footers are written: integer bounds in stored units (days,
+  timestamp ticks, as Parquet's footers give them), and they win over ANALYZE's. Local files
+  only, refused by name otherwise, as the scan is.
+- `read_vortex_zone_key_bounds`: one column's per-zone (min, max), zones without a value left
+  out. `row_group_key_bounds` serves Vortex zones as row groups (`supports_row_group_key_bounds`).
+  No distinct count is proven (zone tables carry none).
+- Effects, each checked against Parquet's answers: `COUNT(*)`, `COUNT(col)`, MIN/MAX of
+  integer, date and timestamp columns (Q06) answered from statistics with no scan;
+  `GroupLimitKeyBound` fires (Q17 shape on the tiny ClickBench file: every returned group's
+  count exact).
+- Not done: `LIMIT` with no aggregate is not pushed into the Vortex scan (Parquet pushes it and
+  prunes files by record count); strings and floats have no statistics.
+
+### 9.14 Two-pass top-N scan (late materialisation)
+
+`SELECT <wide> FROM t WHERE <pred> ORDER BY <col> LIMIT n` (ClickBench Q23: 16.7 s against
+Parquet's 34 ms in §9.11's run) decoded all 105 columns of every row and kept 10. Ruled
+(architect, 2026-12-10): a separate Source, as skene and Parquet have, not a mode of the
+Vortex Source as ORC has.
+
+- `NativeVortexLatmatScanSource` (src/cpp/engine/native_vortex_latmat_scan_source.hpp).
+  - Pass 1 decodes the predicate's columns plus the sort key, unit by unit, through a
+    `VortexScan` whose units the zone bounds already cut, and evaluates the predicate through
+    the pass-1 C ABI.
+  - The cut keeps every survivor not strictly worse than the n-th best. It is the shared
+    `topn_keep_mask`, the HeapSort's comparator, so ties, NULLs and NaN are right.
+  - Pass 2 decodes the projection through a second `VortexScan`, over one row range per
+    (file, 8192-row zone) holding kept rows, from the zone's first kept row to its last. It
+    uses `VortexScan::decode_rows`, which `decode_unit` is now built on.
+  - Threading is skene's: claim pass-1 units, a barrier, then claim pass-2 ranges.
+- Compiler: `_vortex_latmat_scan_plan`, tried first in `_compile_vortex_scan`.
+  - The shape is read off the plan above the scan by `_latmat_consumers`, renamed from
+    `_skene_latmat_consumers` because it now serves both formats.
+  - The predicate is the pushed conjuncts plus any residual Filter (which stays and re-runs).
+  - It declines to the one-pass Source when the predicate is not c-native, the sort is not
+    one plain projected column, fewer than 8 projected columns are left for pass 2, or the
+    estimated selectivity is above 0.7 (skene's defaults).
+  - Both passes build their scan with `_vortex_scan_plan_for`, which the one-pass path uses
+    too.
+- Checked:
+  - On the test folder, the answers are Parquet's for unique keys, and for tied or NULL keys
+    the keys are Parquet's and every row passes the predicate. Shapes outside the gates take
+    the one-pass Source.
+  - On the tiny ClickBench file (1M rows, 105 columns), four shapes give Parquet's answer and
+    the one-pass Source's: 6–13 ms against 18 ms one-pass.
+  - Full ClickBench (`FULL_SPLIT_VORTEX/af7416bf-20261210T230123.csv`, min of 5, against
+    §9.11's run): Q23 16,707 → 534 ms (Parquet 34). In the same run the tail statistics
+    (§9.13) took Q06 60 → 1 ms and Q17 399 → 28 ms. Suite sum 25.7 → 10.2 s (Parquet 3.8 s);
+    geomean against Parquet 3.44x → 2.79x. Q16, Q20, Q21 and Q24, which no change touched,
+    were 1.18–1.19x slower: unexplained, not re-run.
+    - Worst left against Parquet: Q24 27x, Q02 27x, Q26 25x, Q03 16x, Q23 16x, Q21 9x.
+- Q24's shape (`SearchPhrase <> '' ORDER BY EventTime LIMIT 10`) is a narrow projection, so
+  pass 2 saves nothing; §9.15 covers it.
+
+### 9.15 Top-N runtime boundary over zone bounds (Q24, Q26)
+
+Parquet's runtime boundary (docs/TOPN_RUNTIME_BOUNDARY_DESIGN.md), with Vortex zone bounds
+as the statistics. Ruled (architect, 2026-12-10: "Yes, Q24 and Q26").
+
+- **Producer:** unchanged. The `TopNSink` publishes its running n-th best leading key.
+- **Consumer:** `NativeVortexScanSource`. Before decoding a claimed unit it applies
+  `topn_excludes_unit`, Parquet's row-group test over the unit's bounds:
+  - skip when every non-null key is strictly worse than the boundary (ascending:
+    min > boundary; descending: max < boundary);
+  - and the NULLs cannot beat it: NULLS LAST, or a zone null count proving there are none;
+  - a unit of NULLs alone is skipped under NULLS LAST only;
+  - anything unknown keeps the unit.
+- **Unit bounds:** `VortexScan::unit_key_bounds` folds them from the zones each unit
+  overlaps, read when the boundary is armed.
+- **Ordinal space:** stored integers are draken's ordinals for every type the compiler arms
+  (`_topn_boundary_type_ok`: integers other than u64, DATE32, TIMESTAMP64).
+- **Optimizer:** `TopNScanPushdownStrategy` now stamps the leading key (`topn_boundary_key`)
+  for every connector, before the `supports_topn_pushdown` gate, because Vortex takes no
+  pushed sort. Only the compiler reads the stamp.
+- **Compiler:** `_arm_topn_boundary` arms it on the one-pass Vortex scan through
+  `vortex_scan_pipelines`. Skip counts reach `row_groups_pruned_topn` through the shared
+  fold.
+- Checked:
+  - On three clustered 200,000-row files with two workers, 8 or more of the 12 units are
+    skipped for Q24- and Q26-shaped queries and for NULLS LAST. A unit holding a NULL is
+    kept under NULLS FIRST.
+  - Answers are Parquet's (keys only where NULLs tie). A float key arms nothing. The existing
+    Parquet boundary and top-N pushdown tests still pass.
+  - On the tiny ClickBench file (16 units, about as many workers), almost every unit is
+    claimed before the first boundary: 0–5 skipped, both arms ~1.8 ms.
+  - Full ClickBench (`FULL_SPLIT_VORTEX/af7416bf-20261210T233623.csv`, min of 5, against
+    §9.14's run): Q24 212 → 28 ms and Q26 217 → 29 ms (Parquet 8 and 9). The other queries'
+    median ratio was 1.03, with a Spotify helper using ~1.2 cores during the run. Suite sum
+    10.2 → 9.9 s (Parquet 3.8 s); geomean against Parquet 2.79x → 2.58x.
+    - Worst left against Parquet: Q02 29x, Q03 17x, Q23 15x, Q21 9.5x, Q20 9.4x, Q22 8.3x.
+  - Rerun with the machine quiet (`af7416bf-20261210T234005.csv`): Q24 28 ms and Q26 28 ms
+    again. Every query was 0.84–0.99x the loaded run's time (median 0.93): suite sum 8.9 s,
+    geomean against Parquet 2.38x. Q16, Q20 and Q21's 1.18x in §9.14's run was load: here
+    they are 324, 404 and 570 ms, below §9.11's numbers.
+- The boundary in the two-pass Source's pass 1 (Q23) is §9.16.
+
+### 9.16 Top-N boundary in the two-pass scan's pass 1 (Q23)
+
+Ruled (architect, 2026-12-10: "Leave them, do Q23", after §9.15 showed the reference files
+carry no sum at any level, so Q02 and Q03 are left to a scan).
+
+- **Producer and consumer:** `NativeVortexLatmatScanSource` pass 1 is both, as Parquet's
+  latmat pass 1 is (§4.2 of docs/TOPN_RUNTIME_BOUNDARY_DESIGN.md).
+- **Trackers:** pass 1 runs on every worker, so each worker keeps its own
+  `TopNBoundaryTracker` over its units' survivor keys and offers its n-th best to the shared
+  boundary. One worker's n-th best over its own survivors is already a sound boundary, and
+  the shared value only tightens.
+- **Skipping:** before decoding a unit, a worker applies `topn_excludes_unit` to the unit's
+  sort-key bounds (`VortexScan::unit_key_bounds` on the pass-1 scan). A skipped unit
+  completes with no survivors, so the barrier and the cut are unchanged.
+- **Arming:** the compiler arms it through `vortex_latmat_scan_pipelines` in
+  `_arm_topn_boundary`, with the same type gate. `arm_vortex_latmat_topn_boundary` refuses a
+  direction that disagrees with the scan's sort, or a LIMIT outside the tracker's range.
+- Checked on the clustered test files (wide, two workers): 8 or more of the 12 pass-1 units
+  are skipped for an ascending `ts` sort and for NULLS LAST. Answers are Parquet's (keys only
+  where NULLs tie under NULLS FIRST). Descending over ascending data skips nothing.
+- Full ClickBench (`FULL_SPLIT_VORTEX/af7416bf-20261211T003119.csv`, min of 5, against
+  §9.15's quiet rerun): **Q23 465 → 82 ms** (Parquet 34). The other queries' median ratio
+  was 1.03 (0.95–1.53), with a video player and a browser using about 0.5 cores in all and
+  slow first tries on several queries. Suite sum 8.89 → 9.01 s; geomean against Parquet
+  2.38x → 2.39x.
+  - Worst left against Parquet: Q02 27x, Q03 16x, Q21 8.7x, Q20 8.2x, Q22 7.9x, Q25 5.4x.
+
+### 9.17 Remote reads (P3)
+
+Asked (architect, 2026-12-11: "do remote reads first"), after §9.16 listed what the day-1 read
+scope still lacks. **RULED 2026-12-11: "Yes, as proposed"**: R1–R8 below, built in that form. Remote reading is refused in three places today:
+- **The scan:** `VortexScan` maps every file, and a remote path fails with "cannot open or
+  map" (`scan.cpp`, a noted shortcut).
+- **The manifest:** `_vortex_file_stats` raises NotSupportedError for a remote file.
+- **Bind:** schema and zone key bounds go through `open_input_file(...).memoryview`, which
+  for a remote file is the whole object.
+
+What already fits:
+- `FileTail` already parses a partial tail (`tail_len < file_size`).
+- The decoder reaches file bytes only at a segment's offset (`File{data, size}` in
+  `decode.cpp`).
+- `vortex/scan.cpp` is compiled into `_operators.so`, which compiles `http_client.cpp`
+  with `RUGO_ENABLE_HTTP=1`.
+- `native_locations` already says how a native read authenticates: a GCS bearer header
+  or S3 signed URLs.
+- `_read_parquet_footer_envelope` is the bind-time tail-read pattern, using at most two
+  `read_ranges`.
+
+Proposed, each for a ruling:
+
+- **R1. Bytes reach the decoder as a segment table, not a file pointer.**
+  - `File` carries one pointer per segment of the file.
+  - Local: every pointer is `map + offset`, computed once per file.
+  - Remote: a unit's pointers are filled from its fetched buffers, and a segment the unit
+    did not fetch is null. Decoding a null segment fails loudly, naming the segment.
+  - One decode path, no dispatch on local versus remote.
+- **R2. A segment walk.** `unit_segments(file, column, begin, end)` follows the same layout
+  routing as `decode_layout` (struct → field, zoned → data child, chunked → overlapping
+  chunks, dict → values and codes) and lists the segments a row range needs. A test holds it
+  to `decode_layout`: every segment decode touches is listed, on the ClickBench files.
+- **R3. The fetch (D8b).** Vortex gets its own short fetch step in rugo under
+  `RUGO_ENABLE_HTTP`, as §5.1's table places the Vortex IO pipeline. It is not extracted
+  from `ParquetIOPipeline`.
+  - It uses the thread-local `HttpClient::get_many`, and gs:// / http(s):// URLs are formed
+    as Parquet forms them.
+  - Parquet's `coalesce_into` is a pure function over byte ranges; it is hoisted to a shared
+    header, verbatim, and Parquet calls the hoisted copy. That is a small edit on the Parquet
+    path, A/B'd as a no-op, rather than a second copy.
+  - The standalone rugo wheel stays local-only, as its Parquet reader is.
+- **R4. When it fetches: on the worker that claims the unit**, all projected columns'
+  segments in one `get_many`, then decode. That's Parquet's coupled path. Fetch concurrency
+  then equals the worker count; Parquet measured that a separate fetch-ahead pool matters
+  remotely. Fetch-ahead is the next step, judged by remote ClickBench against Parquet, not
+  built in the first landing.
+- **R5. Opening files.**
+  - File sizes come from the listing or the manifest.
+  - At compile, one batched suffix GET per file (all files in one `get_many`), and a second
+    GET only for a file whose tail is longer.
+  - Then the zone tables of the columns that prune or bound the top-N, fetched the same
+    way.
+  - Two-pass scans use the same open.
+- **R6. Bind.** Schema, manifest statistics (§9.13) and zone key bounds read through
+  `filesystem.read_ranges`: the tail, plus the zone-table segments of the column asked for.
+  The rugo bindings take (tail bytes, file size) and segment bytes in place of the whole
+  file. The NotSupportedError in `_vortex_file_stats` goes.
+- **R7. Auth and schemes:** `native_locations`, so gs:// and s3:// work as they do for
+  Parquet, Avro and ORC; http(s):// works as Parquet's does.
+- **R8. Caches (D9) wait.** Tail cache and C7 segment cache come after this lands, each
+  justified by remote numbers (GETs and wall per query), not built now.
+- **Tests:**
+  - `tests/unit/connectors/_recording_object_store.py` serves the clustered and
+    ClickBench-tiny folders over HTTP.
+  - Answers must equal the local read, and the GET count is asserted: one tail batch, then
+    one `get_many` per unit.
+  - A live gs:// test is marked `live`.
+- **Purpose metric:** remote ClickBench Vortex against Parquet over `throttle_server`, wall
+  and GETs per query.
+
+**Built 2026-12-11**, in the form above:
+- **R1:** `SegmentTable` (`decode.hpp`) replaces the whole-file pointer in `decode_column` and
+  `column_zone_bounds`. The local table is `whole_file_segments`, built once per file. A null
+  entry fails as "segment N was not read".
+- **R2:** `column_segments` / `zone_segments` walk the layout as `decode_layout` does.
+- **R3:** `rugo/src/_range_coalesce.hpp` holds `coalesce_ranges`, moved verbatim from
+  `ParquetIOPipeline::coalesce_into`, which now calls it; `RemotePlan::Extent` / `Group` alias
+  its types. `rugo/src/vortex/fetch.hpp` (`RUGO_ENABLE_HTTP`) coalesces per object and issues
+  one `get_many` on a thread-local `HttpClient`.
+  - It refuses a response that is not exactly the bytes asked for, so a server that ignores
+    Range fails loudly.
+  - Its errors name the scan's path, never the URL, which may carry a signature.
+  - Coalescing uses Parquet's `PARQUET_IO_COALESCE_*` bounds.
+  - **Not A/B'd with a timer:** the move is textual, with the same code inlined at the same
+    call. No remote Parquet run was taken before and after.
+- **R4:** `decode_rows` fetches a remote unit's segments for every projected column in one
+  batch, then decodes.
+- **R5:** `VortexScan(paths, ScanSources{urls, sizes, access}, ...)` reads every remote tail
+  in one batch (`tail_read_start` decides whether a second read is needed). Zone tables are
+  fetched for the prune-term columns at open, and for the top-N key when the boundary is
+  armed.
+  - The arming calls and the plan build release the GIL, since they read over the network.
+  - The two-pass scan's two plans each open the files, so its tails are read twice.
+  - A remote file of unknown size (0) is refused.
+- **R6:** schema, manifest statistics and zone key bounds read through `read_tail` /
+  `read_segments` (`opteryx/connectors/vortex_io`), local and remote alike. The bindings take
+  (tail, `file_size`, `segments`).
+- **R7:** `VortexReadNode.native_scan_locations` via `native_locations`. The node carries
+  `vortex_file_sizes` from the manifest. The remote refusals in the node and in
+  `_vortex_file_stats` are gone.
+  - `native_locations`' refusal text now says "Native data files" rather than "Avro and ORC".
+  - http(s):// folders are not reachable: `native_locations` takes gs:// and s3://, as for
+    Avro and ORC.
+- **Tests:** `tests/unit/connectors/test_vortex_remote.py`. The recording store gained
+  single-range GETs (`a-b`, `a-`, `-n`).
+  - Seven query shapes equal the local read, using the same Source.
+  - The two-pass scan with its boundary runs remotely.
+  - Every object read is a Range GET carrying the header.
+  - A pruned scan fetches under half the bytes.
+  - With planning cached, a scan makes exactly one read per file tail plus one GET per unit
+    (3 + 12).
+- **Not done:** remote ClickBench over `throttle_server` (the purpose metric), fetch-ahead,
+  and caches (R8).
+
 ## 10. If D0 = (b) FFI instead
 
 The vortex workspace would be vendored at a pinned tag, built by setuptools-rust/cargo as a

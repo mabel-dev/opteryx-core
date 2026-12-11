@@ -61,6 +61,22 @@ struct Layout {
 // read of 64 KiB always covers the EOF marker and the postscript; the dtype, layout and
 // footer segments usually sit just before it. A segment outside the bytes given is an
 // error that names the offset the caller must read from.
+// One top-level field's file statistics (footer.fbs FileStatistics.field_stats, array.fbs
+// ArrayStats). min and max are protobuf ScalarValues, empty when not recorded; a bound is usable
+// as the true min or max only when it is exact.
+struct FieldStats {
+    std::string min, max;
+    bool min_exact = false, max_exact = false;
+    bool has_null_count = false;
+    uint64_t null_count = 0;
+};
+
+// The offset a tail read must start at for FileTail to parse it: the earliest of the postscript
+// and the segments it names. `tail` is the last `tail_len` bytes of the file and must hold the
+// EOF marker (kTailRead always does). Throws on a tail that is not a Vortex file's.
+constexpr size_t kTailRead = 64 * 1024;
+uint64_t tail_read_start(const uint8_t* tail, size_t tail_len, uint64_t file_size);
+
 class FileTail {
 public:
     FileTail(const uint8_t* tail, size_t tail_len, uint64_t file_size);
@@ -71,6 +87,7 @@ public:
     std::vector<std::string> array_specs;   // every id the WRITER registered, used or not
     std::vector<std::string> layout_specs;
     std::vector<SegmentSpec> segments;
+    std::vector<FieldStats> field_stats;    // one per top-level field; empty: no statistics segment
 
     uint64_t row_count() const { return layout.row_count; }
 };

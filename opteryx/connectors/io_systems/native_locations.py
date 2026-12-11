@@ -80,7 +80,7 @@ def native_locations(filesystem, files: List[str], dataset: str) -> Tuple[List[s
         if scheme not in ("",) + REMOTE_SCHEMES:
             raise NotSupportedError(
                 f"The data file {md_code(file)} of {dataset} uses the scheme '{scheme}://'; "
-                f"Avro and ORC data files are read from local paths and {', '.join(s + '://' for s in REMOTE_SCHEMES)} only."
+                f"Native data files are read from local paths and {', '.join(s + '://' for s in REMOTE_SCHEMES)} only."
             )
     if all(scheme == "" for scheme in schemes):
         return ["" for _ in files], ""

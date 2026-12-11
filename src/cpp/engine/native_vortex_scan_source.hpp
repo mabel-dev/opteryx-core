@@ -11,10 +11,16 @@
 // optimizer pushed into the scan runs as the relocated ExprFilter directly after this Source,
 // over the read set it emits (projection plus predicate-only columns), as for Parquet.
 //
+// A Top-N reading straight from this scan may arm its runtime boundary
+// (docs/TOPN_RUNTIME_BOUNDARY_DESIGN.md): the TopNSink publishes its running n-th best leading
+// key and a worker walks past any unit whose zone bounds prove no row can beat it
+// (`set_topn_boundary`, `topn_excludes_unit`).
+//
 // Not yet here: the worker-side predicate (decode the predicate's columns first, the rest only
-// for survivors), LIMIT and top-N pushdown, join key admission, remote files.
+// for survivors), LIMIT pushdown, join key admission, remote files.
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -24,6 +30,7 @@
 
 #include "native_parquet_scan_source.hpp"   // NativeScanColumnBuilder (the shared column builder)
 #include "operator.hpp"
+#include "topn_boundary.hpp"
 
 #include "vortex/scan.hpp"
 
@@ -63,6 +70,24 @@ struct NativeVortexScanGlobal : GlobalSourceState {
     }
 };
 
+// The Top-N boundary's unit test, Parquet's row-group test (topn_excludes_row_group) over a
+// unit's zone bounds: skip only when every non-null key is strictly worse than the boundary
+// (ascending: min > boundary; descending: max < boundary) and the NULLs cannot beat it
+// (NULLS LAST, or a null count proving there are none). A unit of NULLs alone has no value to
+// test and is skipped under NULLS LAST. The stored integers are draken's ordinals for every
+// type the compiler arms (`_topn_boundary_type_ok`): integers other than u64, DATE32 days,
+// TIMESTAMP64 stored ticks. Anything unknown keeps the unit.
+inline bool topn_excludes_unit(const rugo::vortex::UnitKeyBounds& b, bool ascending, bool nulls_first,
+                               int64_t boundary) {
+    if (ascending ? boundary == std::numeric_limits<int64_t>::max()
+                  : boundary == std::numeric_limits<int64_t>::min())
+        return false;
+    if (!b.bounded) return false;
+    if (nulls_first && !(b.nulls_known && b.nulls == 0)) return false;
+    if (!b.any_value) return true;
+    return ascending ? b.min > boundary : b.max < boundary;
+}
+
 class NativeVortexScanSource : public Source, public NativeScanColumnBuilder {
 public:
     explicit NativeVortexScanSource(const VortexScanSpec* spec) : spec_(spec) {
@@ -80,6 +105,17 @@ public:
         logical_coerce = &spec_->logical_coerce;
     }
 
+    // Arm the Top-N boundary on decoded column `column` (the sort's leading key) under its
+    // NULL placement; the units' bounds on it are read now, from the zone tables.
+    void set_topn_boundary(TopNBoundary* boundary, size_t column, bool nulls_first) {
+        if (boundary == nullptr) throw std::runtime_error("NativeVortexScanSource: no Top-N boundary");
+        if (spec_->zero_columns || column >= spec_->scan->column_count())
+            throw std::runtime_error("NativeVortexScanSource: the Top-N key is not a decoded column");
+        unit_key_bounds_ = spec_->scan->unit_key_bounds(column);
+        topn_boundary_ = boundary;
+        topn_nulls_first_ = nulls_first;
+    }
+
     std::unique_ptr<GlobalSourceState> make_global() override {
         auto g = std::make_unique<NativeVortexScanGlobal>();
         g->spec = spec_;
@@ -93,7 +129,13 @@ public:
         auto& g = static_cast<NativeVortexScanGlobal&>(gs);
         const rugo::vortex::VortexScan& scan = *spec_->scan;
         if (g.failed.load(std::memory_order_acquire)) return SourceResult::FINISHED;
-        const size_t u = g.next.fetch_add(1, std::memory_order_relaxed);
+        size_t u = g.next.fetch_add(1, std::memory_order_relaxed);
+        while (topn_boundary_ != nullptr && u < scan.unit_count() &&
+               topn_excludes_unit(unit_key_bounds_[u], topn_boundary_->ascending, topn_nulls_first_,
+                                  topn_boundary_->load())) {
+            topn_boundary_->row_groups_skipped.fetch_add(1, std::memory_order_relaxed);
+            u = g.next.fetch_add(1, std::memory_order_relaxed);
+        }
         if (u >= scan.unit_count()) return SourceResult::FINISHED;
         const rugo::vortex::ScanUnit& unit = scan.unit(u);
         const uint64_t rows = unit.end - unit.begin;
@@ -149,6 +191,10 @@ private:
     }
 
     const VortexScanSpec* spec_;
+    // The Top-N boundary, when armed, and every unit's bounds on its key.
+    TopNBoundary* topn_boundary_ = nullptr;
+    bool topn_nulls_first_ = false;
+    std::vector<rugo::vortex::UnitKeyBounds> unit_key_bounds_;
 };
 
 }  // namespace opteryx::engine

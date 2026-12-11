@@ -58,7 +58,7 @@ Give the ORC prefilter path a **top-N mode**, armed at plan time when the shape 
    is dropped only if the predicate fails (the prefilter already owns that, §6.6) or it is
    strictly worse than the n-th best surviving key, which the HeapSort would have dropped.
 
-Planning stays in Python and reads the plan above the scan, as `_skene_latmat_consumers` does —
+Planning stays in Python and reads the plan above the scan, as `_latmat_consumers` does —
 no optimizer strategy changes, and the Filter is already absorbed by the prefilter.
 
 ## 3. Expected effect (estimates, not measurements)

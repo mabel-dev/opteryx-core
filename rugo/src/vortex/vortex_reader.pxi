@@ -1,4 +1,4 @@
-from libc.stdint cimport int8_t, uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport int8_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libcpp cimport bool as cbool
 from libcpp.string cimport string
 from libcpp.vector cimport vector
@@ -51,6 +51,14 @@ cdef extern from "vortex/envelope.hpp" namespace "rugo::vortex":
         VxArrayNode root
         vector[VxBufferSpec] buffers
 
+    cdef cppclass VxFieldStats "rugo::vortex::FieldStats":
+        string min
+        string max
+        cbool min_exact
+        cbool max_exact
+        cbool has_null_count
+        uint64_t null_count
+
     # except + : a malformed file or a refused construct throws std::runtime_error -> RuntimeError.
     cdef cppclass VxFileTail "rugo::vortex::FileTail":
         VxFileTail(const uint8_t* tail, size_t tail_len, uint64_t file_size) except +
@@ -60,17 +68,123 @@ cdef extern from "vortex/envelope.hpp" namespace "rugo::vortex":
         vector[string] array_specs
         vector[string] layout_specs
         vector[VxSegmentSpec] segments
+        vector[VxFieldStats] field_stats
         uint64_t row_count()
 
     VxFlatArray vx_parse_flat_segment "rugo::vortex::parse_flat_segment"(
         const uint8_t* segment, size_t length, size_t array_spec_count) except +
+    uint64_t vx_tail_read_start "rugo::vortex::tail_read_start"(
+        const uint8_t* tail, size_t tail_len, uint64_t file_size) except +
+    size_t VX_TAIL_READ "rugo::vortex::kTailRead"
 
 
 cdef extern from "vortex/decode.hpp" namespace "rugo::vortex":
+    cdef cppclass VxZoneBounds "rugo::vortex::ZoneBounds":
+        uint64_t zone_len
+        vector[int64_t] min
+        vector[int64_t] max
+        vector[uint8_t] has_value
+        vector[uint64_t] null_count
+    cdef cppclass VxFileColumnStats "rugo::vortex::FileColumnStats":
+        cbool has_bounds
+        int64_t min
+        int64_t max
+        cbool has_null_count
+        uint64_t null_count
+    cbool vx_column_file_stats "rugo::vortex::column_file_stats"(
+        const VxFileTail& tail, size_t field, VxFileColumnStats& out) except +
+    vector[const uint8_t*] vx_whole_file_segments "rugo::vortex::whole_file_segments"(
+        const VxFileTail& tail, const uint8_t* file, size_t file_size) except +
+    void vx_zone_segments "rugo::vortex::zone_segments"(
+        const VxFileTail& tail, size_t field, vector[uint32_t]& out) except +
+    cbool vx_column_zone_bounds "rugo::vortex::column_zone_bounds"(
+        const VxFileTail& tail, const vector[const uint8_t*]& segments, size_t field, VxZoneBounds& out) except +
     int vx_column_draken_type "rugo::vortex::column_draken_type"(const VxDType& dtype, string& refusal)
     AvroColumn vx_decode_column "rugo::vortex::decode_column"(
-        const VxFileTail& tail, const uint8_t* file, size_t file_size, size_t field,
+        const VxFileTail& tail, const vector[const uint8_t*]& segments, size_t field,
         uint64_t begin, uint64_t end) except + nogil
+
+
+cdef vector[const uint8_t*] _vx_segment_table(VxFileTail* tail, const uint8_t* ptr, size_t n, uint64_t size,
+                                              dict segments) except *:
+    """The segment table for `data`: the whole file's when `data` is the whole file, else the
+    segments in `segments` ({segment index: its bytes}) and every other one null."""
+    cdef vector[const uint8_t*] table
+    cdef const uint8_t[::1] seg
+    cdef uint32_t i
+    if n == size:
+        return vx_whole_file_segments(tail[0], ptr, n)
+    table.resize(tail.segments.size(), NULL)
+    for key, value in (segments or {}).items():
+        i = key
+        if i >= tail.segments.size():
+            raise ValueError(f"Vortex: no segment {i}")
+        seg = value
+        if <size_t>seg.shape[0] != tail.segments[i].length:
+            raise ValueError(f"Vortex: segment {i} is {tail.segments[i].length} bytes, not {seg.shape[0]}")
+        table[i] = &seg[0] if seg.shape[0] > 0 else <const uint8_t*>ptr
+    return table
+
+
+cdef cbool _vx_tail_covers(VxFileTail* tail, size_t i) except *:
+    """Whether the tail's statistics give column i both bounds and a null count (else
+    read_vortex_file_stats folds its zone tables)."""
+    cdef VxFileColumnStats fs
+    return vx_column_file_stats(tail[0], i, fs) and fs.has_bounds and fs.has_null_count
+
+
+def vortex_tail_start(data, uint64_t file_size):
+    """The offset a read of a Vortex file's tail must start at, from its last bytes `data`
+    (VORTEX_TAIL_READ of them always hold what this needs): read [start, file_size) and pass it
+    to the readers below with `file_size`."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    if n == 0:
+        raise ValueError("vortex_tail_start: no bytes")
+    return vx_tail_read_start(&buf[0], n, file_size)
+
+
+VORTEX_TAIL_READ = VX_TAIL_READ
+
+
+def vortex_stats_segments(data, uint64_t file_size):
+    """The segments read_vortex_file_stats reads beyond the tail `data`: {segment index: (offset,
+    length)}, the zone tables of the columns the tail's statistics do not cover."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef VxFileTail* tail = new VxFileTail(&buf[0] if n > 0 else NULL, n, file_size)
+    cdef vector[uint32_t] ids
+    cdef size_t i
+    try:
+        if <int>tail.dtype.kind != 7:
+            raise RuntimeError("Vortex: the file's dtype is not a struct")
+        for i in range(tail.dtype.names.size()):
+            if not _vx_tail_covers(tail, i):
+                vx_zone_segments(tail[0], i, ids)
+        return {ids[k]: (tail.segments[ids[k]].offset, tail.segments[ids[k]].length) for k in range(ids.size())}
+    finally:
+        del tail
+
+
+def vortex_zone_segments(data, uint64_t file_size, str column):
+    """The segments read_vortex_zone_key_bounds reads for `column` beyond the tail `data`:
+    {segment index: (offset, length)}. A column the file lacks raises KeyError."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef VxFileTail* tail = new VxFileTail(&buf[0] if n > 0 else NULL, n, file_size)
+    cdef vector[uint32_t] ids
+    cdef size_t i
+    cdef string want = column.encode("utf-8")
+    try:
+        if <int>tail.dtype.kind != 7:
+            raise RuntimeError("Vortex: the file's dtype is not a struct")
+        for i in range(tail.dtype.names.size()):
+            if tail.dtype.names[i] == want:
+                vx_zone_segments(tail[0], i, ids)
+                return {ids[k]: (tail.segments[ids[k]].offset, tail.segments[ids[k]].length) for k in range(ids.size())}
+        raise KeyError(f"the Vortex file has no column {column!r}")
+    finally:
+        del tail
 
 
 # dtype.fbs `union Type` and `enum PType`, by ordinal.
@@ -154,8 +268,11 @@ def read_vortex_metadata(data, uint64_t file_size=0, bint encodings=False):
     kind 'ptype' / 'precision' / 'scale' / 'size' / 'id' / 'metadata' / 'names' /
     'children'), 'array_specs' and 'layout_specs' (every id the writer registered, used or
     not), 'segments' ((offset, length, alignment_exponent) tuples), 'layout' (nested dicts:
-    'encoding', 'row_count', 'metadata', 'segments', 'children'); with `encodings`, also
-    'encodings' and 'buffer_compression' ({name: count}).
+    'encoding', 'row_count', 'metadata', 'segments', 'children'), 'field_stats' (one dict per
+    top-level field from the statistics segment - 'min' / 'max' (protobuf ScalarValue bytes or
+    None), 'min_exact' / 'max_exact', 'null_count' (or None) - or None when the file has no
+    statistics segment); with `encodings`, also 'encodings' and 'buffer_compression'
+    ({name: count}).
     """
     cdef const uint8_t[::1] buf = data
     cdef size_t n = buf.shape[0]
@@ -176,6 +293,16 @@ def read_vortex_metadata(data, uint64_t file_size=0, bint encodings=False):
             "segments": [(tail.segments[i].offset, tail.segments[i].length, tail.segments[i].alignment_exponent)
                          for i in range(tail.segments.size())],
             "layout": _vortex_layout_dict(tail, tail.layout),
+            "field_stats": None if tail.field_stats.empty() else [
+                {
+                    "min": <bytes>tail.field_stats[i].min if tail.field_stats[i].min.size() else None,
+                    "max": <bytes>tail.field_stats[i].max if tail.field_stats[i].max.size() else None,
+                    "min_exact": bool(tail.field_stats[i].min_exact),
+                    "max_exact": bool(tail.field_stats[i].max_exact),
+                    "null_count": tail.field_stats[i].null_count if tail.field_stats[i].has_null_count else None,
+                }
+                for i in range(tail.field_stats.size())
+            ],
         }
         if encodings:
             counts = {}
@@ -207,6 +334,7 @@ def read_vortex(data, columns=None, uint64_t rows_per_batch=65536):
     cdef const uint8_t* ptr = &buf[0] if n > 0 else NULL
     cdef VxFileTail* tail
     cdef vector[size_t] fields
+    cdef vector[const uint8_t*] table
     cdef AvroColumn col
     cdef uint64_t begin, end, total
     cdef size_t i, fi
@@ -224,6 +352,7 @@ def read_vortex(data, columns=None, uint64_t rows_per_batch=65536):
                 raise ValueError(f"Vortex: the file has no column {name!r}")
             fields.push_back(position[name])
         total = tail.row_count()
+        table = vx_whole_file_segments(tail[0], ptr, n)
         batches = []
         batch_rows = []
         begin = 0
@@ -232,7 +361,7 @@ def read_vortex(data, columns=None, uint64_t rows_per_batch=65536):
             vectors = []
             for fi in range(fields.size()):
                 with nogil:
-                    col = vx_decode_column(tail[0], ptr, n, fields[fi], begin, end)
+                    col = vx_decode_column(tail[0], table, fields[fi], begin, end)
                 vectors.append(_rugo_steal(wrap_avro_column(col)))
             batches.append(vectors)
             batch_rows.append(end - begin)
@@ -269,5 +398,102 @@ def read_vortex_columns(data, uint64_t file_size=0):
                 "refusal": refusal.decode("utf-8") if t < 0 else None,
             })
         return columns
+    finally:
+        del tail
+
+
+def read_vortex_file_stats(data, uint64_t file_size=0, dict segments=None):
+    """
+    A Vortex file's statistics (docs/VORTEX_FORMAT_PROPOSAL.md §9.13): a dict of 'row_count' and
+    'columns', {name: (min, max, null_count)} for each top-level column rugo reads bounds for
+    (integer other than u64, date, timestamp). min and max are stored integers (days, timestamp
+    ticks), None when unknown or when the column holds no value; null_count is None when
+    unknown. Each comes from the file's tail statistics (FileStatistics.field_stats; bounds only
+    when recorded exact); a column the tail does not cover is folded from its vortex.zoned zone
+    tables. A column with neither is not listed. `data` is the whole file, or its tail when
+    `file_size` is given; then `segments` ({segment index: bytes}) holds the segments
+    vortex_stats_segments names.
+    """
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef const uint8_t* ptr = &buf[0] if n > 0 else NULL
+    cdef uint64_t size = file_size if file_size else n
+    cdef VxFileTail* tail = new VxFileTail(ptr, n, size)
+    cdef VxFileColumnStats fs
+    cdef VxZoneBounds zb
+    cdef vector[const uint8_t*] table
+    cdef size_t i, z
+    cdef int64_t lo = 0, hi = 0
+    cdef uint64_t nulls
+    cdef cbool any_value
+    try:
+        if <int>tail.dtype.kind != 7:
+            raise RuntimeError("Vortex: the file's dtype is not a struct")
+        table = _vx_segment_table(tail, ptr, n, size, segments)
+        columns = {}
+        for i in range(tail.dtype.names.size()):
+            name = tail.dtype.names[i].decode("utf-8")
+            vx_column_file_stats(tail[0], i, fs)
+            if _vx_tail_covers(tail, i):
+                columns[name] = (fs.min, fs.max, fs.null_count)
+                continue
+            # The tail does not give both (or the file has no statistics segment): fold the zones.
+            if not vx_column_zone_bounds(tail[0], table, i, zb):
+                if fs.has_bounds or fs.has_null_count:
+                    columns[name] = (
+                        fs.min if fs.has_bounds else None,
+                        fs.max if fs.has_bounds else None,
+                        fs.null_count if fs.has_null_count else None,
+                    )
+                continue
+            any_value = False
+            for z in range(zb.has_value.size()):
+                if not zb.has_value[z]:
+                    continue
+                if not any_value or zb.min[z] < lo:
+                    lo = zb.min[z]
+                if not any_value or zb.max[z] > hi:
+                    hi = zb.max[z]
+                any_value = True
+            nulls = 0
+            for z in range(zb.null_count.size()):
+                nulls += zb.null_count[z]
+            columns[name] = (
+                lo if any_value else None,
+                hi if any_value else None,
+                nulls if zb.null_count.size() > 0 else None,
+            )
+        return {"row_count": tail.row_count(), "columns": columns}
+    finally:
+        del tail
+
+
+def read_vortex_zone_key_bounds(data, str column, uint64_t file_size=0, dict segments=None):
+    """
+    One top-level column's per-zone (min, max) as stored integers, in zone order, skipping zones
+    that hold no value (they hold no key); None when rugo reads no zone bounds for it (see
+    read_vortex_file_stats). `data` is the whole file, or its tail when `file_size` is given; then
+    `segments` ({segment index: bytes}) holds the segments vortex_zone_segments names. A column
+    the file lacks raises KeyError.
+    """
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef const uint8_t* ptr = &buf[0] if n > 0 else NULL
+    cdef uint64_t size = file_size if file_size else n
+    cdef VxFileTail* tail = new VxFileTail(ptr, n, size)
+    cdef VxZoneBounds zb
+    cdef vector[const uint8_t*] table
+    cdef size_t i, z
+    cdef string want = column.encode("utf-8")
+    try:
+        if <int>tail.dtype.kind != 7:
+            raise RuntimeError("Vortex: the file's dtype is not a struct")
+        table = _vx_segment_table(tail, ptr, n, size, segments)
+        for i in range(tail.dtype.names.size()):
+            if tail.dtype.names[i] == want:
+                if not vx_column_zone_bounds(tail[0], table, i, zb):
+                    return None
+                return [(zb.min[z], zb.max[z]) for z in range(zb.has_value.size()) if zb.has_value[z]]
+        raise KeyError(f"the Vortex file has no column {column!r}")
     finally:
         del tail

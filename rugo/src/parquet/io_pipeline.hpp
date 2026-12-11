@@ -45,6 +45,7 @@
 #endif
 
 #include "BS_thread_pool.hpp"
+#include "../_range_coalesce.hpp"   // coalesce_ranges, shared with the Vortex scan
 // Remote (HTTP/HTTPS/GCS) reads are gated on RUGO_ENABLE_HTTP — defined by the
 // opteryx_core build (which compiles + links http_client.cpp / libcurl), unset
 // by the standalone rugo wheel (local filesystem only). When unset, libcurl is
@@ -1302,8 +1303,8 @@ class ParquetIOPipeline {
     struct RemotePlan {
         // One byte run to fetch. A slot is one extent (its whole chunk) unless
         // page pruning split it into the runs that survive.
-        struct Extent { int64_t start, end; size_t slot; };
-        struct Group { int64_t start, end, useful; std::vector<size_t> extents; };
+        using Extent = rugo::CoalesceExtent;
+        using Group = rugo::CoalesceGroup;
         std::vector<int64_t> cstart, clen;   // per slot: the chunk frame the decoder sees
         std::vector<Extent>  extents;
         std::vector<Group>   groups;
@@ -2263,36 +2264,8 @@ class ParquetIOPipeline {
     // x its useful bytes. ONE copy of the rule, shared by every remote fetch the
     // pipeline plans (plan_block, coalesce_ranges).
     void coalesce_into(RemotePlan& plan) const {
-        std::vector<size_t> order(plan.extents.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        std::sort(order.begin(), order.end(),
-                  [&](size_t a, size_t b) { return plan.extents[a].start < plan.extents[b].start; });
-
-        const int64_t max_bytes = coalesce_max_bytes_ > 0
-            ? coalesce_max_bytes_ : std::numeric_limits<int64_t>::max();
-        for (size_t k = 0; k < order.size(); ++k) {
-            const size_t  x = order[k];
-            const int64_t st = plan.extents[x].start, e = plan.extents[x].end;
-            const int64_t len = e - st;
-            bool merged = false;
-            if (!plan.groups.empty()) {
-                RemotePlan::Group& g = plan.groups.back();
-                const int64_t ne      = std::max(g.end, e);
-                const int64_t nspan   = ne - g.start;
-                const int64_t nuseful = g.useful + len;
-                const int64_t nwaste  = nspan - nuseful;
-                const int64_t gap     = st > g.end ? st - g.end : 0;
-                if (nspan <= max_bytes &&
-                    (gap <= coalesce_gap_bytes_ ||
-                     static_cast<double>(nwaste) <=
-                         coalesce_waste_ratio_ * static_cast<double>(nuseful))) {
-                    g.end = ne; g.useful = nuseful; g.extents.push_back(x);
-                    merged = true;
-                }
-            }
-            if (!merged)
-                plan.groups.push_back(RemotePlan::Group{st, e, len, {x}});
-        }
+        rugo::coalesce_ranges(plan.extents, coalesce_waste_ratio_, coalesce_max_bytes_,
+                              coalesce_gap_bytes_, plan.groups);
     }
 
     // Compressed bytes of member `m`'s chunks that plan_block pinned from the C7

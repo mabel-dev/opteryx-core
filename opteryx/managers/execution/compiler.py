@@ -491,6 +491,9 @@ def _unsupported(what: str, remedy: str = None):
 
 _INT64_MAX = (1 << 63) - 1
 _INT64_MIN = -(1 << 63)
+# The Vortex two-pass scan's gates, skene's defaults (`_vortex_latmat_scan_plan`).
+_VORTEX_LATMAT_MIN_DEFERRED = 8
+_VORTEX_LATMAT_MAX_SELECTIVITY = 0.7
 
 
 def _estimate_to_int64(value, what: str) -> int:
@@ -1215,6 +1218,12 @@ class _Compiler:
         # it is simply absent from this map and refused. The NativeScanPlan rides
         # along because the Source writes its marginal-prune counter into it.
         self.parquet_scan_pipelines: dict = {}
+        # pipeline index -> (identity -> decoded column index, scan identity) for every
+        # one-pass native Vortex scan: what a Top-N boundary arms on (`_arm_topn_boundary`).
+        self.vortex_scan_pipelines: dict = {}
+        # pipeline index -> scan identity for every two-pass Vortex scan: its pass 1 is the
+        # Top-N boundary's producer and consumer (`_arm_topn_boundary`).
+        self.vortex_latmat_scan_pipelines: dict = {}
         # Runtime min/max join filters: resolved ONCE per compile through the
         # variable chain (default -> env -> SET), not read from `config` at each
         # decision, so a `SET disable_runtime_minmax_join_filter` on this session
@@ -2513,10 +2522,10 @@ class _Compiler:
             return p, out_ids
 
         if node.is_scan:
-            # `nid` so a scan can inspect what CONSUMES it — the skene two-pass path
-            # reads its predicate and top-n spec off the Filter/HeapSort above,
+            # `nid` so a scan can inspect what CONSUMES it — the skene and Vortex two-pass
+            # paths read their predicate and top-n spec off the Filter/HeapSort above,
             # because unlike parquet a skene scan carries no pushed predicate. See
-            # _skene_latmat_consumers.
+            # _latmat_consumers.
             return self._compile_scan(node, kind, nid)
 
         in_edges = list(self.plan.ingoing_edges(nid))
@@ -3873,11 +3882,12 @@ class _Compiler:
                 self._coverage_seeds[scan.identity] = (coverage_request, splan.coverage_seed)
         return splan, filter_bc, read_layout, emit_ids
 
-    def _skene_latmat_consumers(self, nid, has_pushed_predicate):
+    def _latmat_consumers(self, nid, has_pushed_predicate):
         """The residual Filter chain and the HeapSort sitting directly above the
-        skene scan at ``nid``, or None when the plan is not that shape.
+        scan at ``nid``, or None when the plan is not that shape. Used by the skene and
+        Vortex two-pass Sources.
 
-        Shape: ``SkeneReadNode -> FilterNode* -> HeapSortNode``. The chain is 0..N
+        Shape: ``SkeneReadNode | VortexReadNode -> FilterNode* -> HeapSortNode``. The chain is 0..N
         Filters. ZERO is now the ordinary case: `FileSystemTable.can_push` accepts
         for skene (architect ruling, 2026-08-21), so the pushdown strategy CONSUMES
         the Filter and the predicate arrives on `scan.predicates` instead — which
@@ -3931,7 +3941,7 @@ class _Compiler:
         for the 99M rows it discards. Both routes now take their predicate from the
         same place: `scan.predicates` (pushed — `can_push` accepts for skene since
         the 2026-08-21 ruling) plus any residual Filter the connector declined,
-        which `_skene_latmat_consumers` reads off the plan above the scan.
+        which `_latmat_consumers` reads off the plan above the scan.
 
         Safety. Pass 1 drops a row only if it fails the predicate or is strictly
         worse than the n-th best surviving sort key (the downstream TopNSink would
@@ -3988,7 +3998,7 @@ class _Compiler:
             return None
 
         pushed = list(scan.predicates or [])
-        shape = self._skene_latmat_consumers(nid, bool(pushed))
+        shape = self._latmat_consumers(nid, bool(pushed))
         if shape is None:
             return None
         filter_nodes, heapsort = shape
@@ -5171,7 +5181,7 @@ class _Compiler:
         if kind == "OrcReadNode":
             return self._compile_orc_scan(scan)
         if kind == "VortexReadNode":
-            return self._compile_vortex_scan(scan)
+            return self._compile_vortex_scan(scan, nid)
         if (
             kind == "FunctionDatasetNode"
             and scan.function == "GENERATE_SERIES"
@@ -7189,7 +7199,7 @@ class _Compiler:
         self._remember_types(scan.columns)
         return p, identities
 
-    def _compile_vortex_scan(self, scan):
+    def _compile_vortex_scan(self, scan, nid):
         """A Vortex scan: a VortexScanPlan and a NativeVortexScanSource
         (docs/VORTEX_FORMAT_PROPOSAL.md §9.8, the Parquet pattern).
 
@@ -7202,11 +7212,31 @@ class _Compiler:
         scan, as it does for Parquet - it is never dropped. A zero-column scan (COUNT(*) with
         no predicate) emits each unit's row count and decodes nothing."""
         from opteryx.expression import get_all_nodes_of_type
-        from opteryx.operators._operators import VortexScanPlan
         from opteryx.operators._operators import bytecode_is_all_c_native
 
         if scan.limit is not None:
             raise InvalidInternalStateError("A LIMIT reached a Vortex scan, which does not accept one.")
+        lat = self._vortex_latmat_scan_plan(scan, nid)
+        if lat is not None:
+            from opteryx.expression.evaluator.evaluation import get_pass1_eval_fn_ptr
+
+            plan, resolver = lat
+            self.scan_sources[scan.identity] = "NativeVortexLatmatScanSource"
+            self.scan_facts[scan.identity] = {
+                "files_read": len(scan.vortex_files),
+                # pass 1's units and the rows the zone bounds left it; pass 2 re-reads only
+                # the zones holding a top-n candidate
+                "row_groups_read": plan.pass1.unit_count,
+                "row_groups_pruned": 0,
+                "parquet_rows_before_filter": plan.pass1.total_rows - plan.pass1.rows_pruned,
+                "columns_read": plan.pass2.column_count,
+            }
+            p = self.nplan.new_pipeline()
+            self.nplan.set_vortex_latmat_scan_source(
+                p, plan, get_pass1_eval_fn_ptr(), resolver.ctx_ptr(), resolver)
+            self.vortex_latmat_scan_pipelines[p] = scan.identity
+            self._remember_types(scan.columns)
+            return p, [col.schema_column.identity for col in scan.columns]
         predicates = list(scan.predicates or [])
         filter_bc = None
         if predicates:
@@ -7223,28 +7253,8 @@ class _Compiler:
                 if sc is not None and sc.identity not in seen:
                     seen.add(sc.identity)
                     read_scs.append(sc)
-        _kinds, string_types, _decimals, logical_coerce, _widen, bad_type = self._classify_scan_columns(read_scs)
-        if bad_type is not None:
-            raise NativeScanRefusedError(str(scan.relation), f"non_admissible_kind:{bad_type}")
-
-        # Each file column decodes once, though several identities may read it.
-        decode_names = list(dict.fromkeys(sc.name for sc in read_scs))
-        decode_index = {name: i for i, name in enumerate(decode_names)}
-        first = {}
-        for i, sc in enumerate(read_scs):
-            first.setdefault(sc.name, i)
         read_layout = [sc.identity for sc in read_scs]
-        plan = VortexScanPlan(
-            list(scan.vortex_files),
-            decode_names,
-            read_layout,
-            [decode_index[sc.name] for sc in read_scs],
-            [string_types[first[name]] for name in decode_names],
-            [logical_coerce[first[name]] for name in decode_names],
-            not read_scs,
-            65536,
-            self._vortex_prune_terms(predicates, read_scs, decode_index),
-        )
+        plan = self._vortex_scan_plan_for(scan, read_scs, 65536, predicates)
         plan.scan_identity = scan.identity
         self.scan_sources[scan.identity] = "NativeVortexScanSource"
         self.scan_facts[scan.identity] = {
@@ -7253,10 +7263,13 @@ class _Compiler:
             "row_groups_pruned": 0,
             # the rows the zone bounds left to read
             "parquet_rows_before_filter": plan.total_rows - plan.rows_pruned,
-            "columns_read": len(decode_names),
+            "columns_read": plan.column_count,
         }
         p = self.nplan.new_pipeline()
         self.nplan.set_native_vortex_scan_source(p, plan)
+        decode_names = list(dict.fromkeys(sc.name for sc in read_scs))
+        self.vortex_scan_pipelines[p] = (
+            {sc.identity: decode_names.index(sc.name) for sc in read_scs}, scan.identity)
         self._remember_types(scan.columns)
         for sc in read_scs:
             if sc.column_type is not None:
@@ -7268,6 +7281,124 @@ class _Compiler:
         if read_layout != emit_ids:
             self.nplan.add_select(p, [read_layout.index(identity) for identity in emit_ids], emit_ids)
         return p, emit_ids
+
+    def _vortex_scan_plan_for(self, scan, scs, unit_rows, prune_predicates):
+        """A VortexScanPlan decoding the columns `scs` (each file column once, though several
+        identities may read it) and emitting them under their identities, with the zone prune
+        terms of `prune_predicates`; no columns is a zero-column (COUNT(*)) scan."""
+        from opteryx import config
+        from opteryx.operators._operators import VortexScanPlan
+
+        _kinds, string_types, _decimals, logical_coerce, _widen, bad_type = self._classify_scan_columns(scs)
+        if bad_type is not None:
+            raise NativeScanRefusedError(str(scan.relation), f"non_admissible_kind:{bad_type}")
+        decode_names = list(dict.fromkeys(sc.name for sc in scs))
+        decode_index = {name: i for i, name in enumerate(decode_names)}
+        first = {}
+        for i, sc in enumerate(scs):
+            first.setdefault(sc.name, i)
+        urls, auth_header = scan.native_scan_locations()
+        return VortexScanPlan(
+            list(scan.vortex_files),
+            urls,
+            list(scan.vortex_file_sizes),
+            auth_header,
+            # the range coalescer's bounds are Parquet's (one coalescer, rugo/src/_range_coalesce.hpp)
+            (
+                float(config.PARQUET_IO_COALESCE_WASTE_RATIO),
+                int(config.PARQUET_IO_COALESCE_MAX_BYTES),
+                int(config.PARQUET_IO_COALESCE_GAP_BYTES),
+            ),
+            decode_names,
+            [sc.identity for sc in scs],
+            [decode_index[sc.name] for sc in scs],
+            [string_types[first[name]] for name in decode_names],
+            [logical_coerce[first[name]] for name in decode_names],
+            not scs,
+            unit_rows,
+            self._vortex_prune_terms(prune_predicates, scs, decode_index),
+        )
+
+    def _vortex_latmat_scan_plan(self, scan, nid):
+        """A VortexLatmatScanPlan and the Pass1PredResolver its predicate runs through, or None
+        when this scan is not `SELECT <wide> FROM t WHERE <pred> ORDER BY <col> LIMIT n`
+        (ClickBench Q23; docs/VORTEX_FORMAT_PROPOSAL.md §9.14). Pass 1 decodes the predicate's
+        columns and the sort key and keeps the top-n survivors; pass 2 decodes the projection
+        for the zones holding them (native_vortex_latmat_scan_source.hpp).
+
+        The predicate is the pushed conjuncts plus any residual Filter above (the residual
+        Filter stays and re-runs over the survivors). Pass 1 is the only thing applying a
+        pushed conjunct, so a predicate it cannot evaluate declines to the one-pass Source,
+        which applies it. The gates are skene's, for skene's reasons (`_skene_latmat_scan_plan`):
+        at least `_VORTEX_LATMAT_MIN_DEFERRED` projected columns left for pass 2, and an
+        estimated selectivity at most `_VORTEX_LATMAT_MAX_SELECTIVITY`."""
+        from opteryx.expression import get_all_nodes_of_type
+        from opteryx.expression.evaluator.evaluation import Pass1PredResolver
+        from opteryx.operators._operators import VortexLatmatScanPlan
+        from opteryx.operators._operators import bytecode_is_all_c_native
+        from opteryx.planner.optimizer.strategies.split_conjunctive_predicates import _inner_split
+
+        out_scs = [col.schema_column for col in (scan.columns or [])]
+        manifest = scan.manifest
+        if not out_scs or manifest is None:
+            return None
+        pushed = list(scan.predicates or [])
+        shape = self._latmat_consumers(nid, bool(pushed))
+        if shape is None:
+            return None
+        filter_nodes, heapsort = shape
+        limit = heapsort.step.limit
+        order_by = heapsort.step.order_by or []
+        if limit is None or int(limit) <= 0 or len(order_by) != 1:
+            return None
+        sort_expression, ascending, nulls_first = order_by[0]
+        if sort_expression.node_type != NodeType.IDENTIFIER or sort_expression.schema_column is None:
+            return None
+        by_identity = {sc.identity: sc for sc in out_scs}
+        sort_sc = by_identity.get(sort_expression.schema_column.identity)
+        if sort_sc is None:
+            return None
+
+        predicates = pushed + [node.step.condition for node in filter_nodes]
+        # A pushed predicate may read columns nobody projects; a residual one reads projected ones.
+        for pred in predicates:
+            for reference in get_all_nodes_of_type(pred, (NodeType.IDENTIFIER, NodeType.EVALUATED)):
+                sc = reference.schema_column
+                if sc is None:
+                    return None
+                by_identity.setdefault(sc.identity, sc)
+        filter_bc = self._lower_scan_predicate(predicates)
+        if not bytecode_is_all_c_native(filter_bc):
+            return None
+        resolver = Pass1PredResolver(
+            filter_bc,
+            {identity: sc.name for identity, sc in by_identity.items()},
+            {identity: sc.column_type.physical.value for identity, sc in by_identity.items()},
+        )
+        p1_names = list(resolver.col_names)
+        if not p1_names:
+            return None
+        by_name = {sc.name: sc for sc in by_identity.values()}
+        if sort_sc.name not in p1_names:
+            p1_names.append(sort_sc.name)
+        p1_scs = [sort_sc if name == sort_sc.name else by_name[name] for name in p1_names]
+
+        if len({sc.name for sc in out_scs} - set(p1_names)) < _VORTEX_LATMAT_MIN_DEFERRED:
+            return None
+        selectivity = 1.0
+        for pred in predicates:
+            for conjunct in _inner_split(pred):
+                selectivity *= manifest.estimate_selectivity(conjunct)
+        if selectivity > _VORTEX_LATMAT_MAX_SELECTIVITY:
+            return None
+
+        pass1 = self._vortex_scan_plan_for(scan, p1_scs, 65536, predicates)
+        pass2 = self._vortex_scan_plan_for(scan, out_scs, 65536, [])
+        plan = VortexLatmatScanPlan(
+            pass1, pass2, [p1_names.index(name) for name in resolver.col_names],
+            p1_names.index(sort_sc.name), bool(ascending), bool(nulls_first), int(limit))
+        plan.scan_identity = scan.identity
+        return plan, resolver
 
     def _vortex_prune_terms(self, predicates, read_scs, decode_index) -> list:
         """The pushed conjuncts a Vortex scan tests against its columns' zone bounds
@@ -7516,8 +7647,9 @@ class _Compiler:
            sources pipeline `p`, and the optimizer stamped `topn_boundary_key` on
            it (TopNScanPushdownStrategy, which requires that adjacency). Every row
            the Top-N sees therefore came from this scan with its key unchanged.
-        2. The pipeline's source is a native single-pass parquet scan or a
-           two-pass latmat parquet scan. Skene is not in v1 (D2).
+        2. The pipeline's source is a native single-pass parquet scan, a two-pass
+           latmat parquet scan, or a native one-pass or two-pass Vortex scan (its units'
+           zone bounds are the statistics). Skene is not in v1 (D2).
         3. The leading key is a direct column of the scan's read set.
         4-5. Its type and decode pass `_topn_boundary_type_ok`.
         6. 1 <= LIMIT <= 2**32 - 1, the tracker's counting range.
@@ -7528,17 +7660,23 @@ class _Compiler:
             return
         latmat_identity = self.latmat_scan_pipelines.get(p)
         parquet_entry = self.parquet_scan_pipelines.get(p)
+        vortex_entry = self.vortex_scan_pipelines.get(p)
+        vortex_latmat_identity = self.vortex_latmat_scan_pipelines.get(p)
         if latmat_identity is not None:
             scan_identity = latmat_identity
+        elif vortex_latmat_identity is not None:
+            scan_identity = vortex_latmat_identity
         elif parquet_entry is not None:
             scan_identity = parquet_entry[1].scan_identity
+        elif vortex_entry is not None:
+            scan_identity = vortex_entry[1]
         else:
             return
         child = self.plan[child_nid]
         if child is None or child.identity != scan_identity:
             return
         # A Scan or a READ_PARQUET FunctionDataset carries the stamp (the only kinds
-        # that source a parquet pipeline); anything else sourcing it is a planner bug.
+        # that source a parquet or Vortex pipeline); anything else sourcing it is a planner bug.
         if child.step.node_type not in (LogicalPlanStepType.Scan,
                                         LogicalPlanStepType.FunctionDataset):
             raise InvalidInternalStateError(
@@ -7564,6 +7702,14 @@ class _Compiler:
             return
         if latmat_identity is not None:
             self.nplan.arm_latmat_topn_boundary(p, ascending, scan_identity)
+            return
+        if vortex_latmat_identity is not None:
+            self.nplan.arm_vortex_latmat_topn_boundary(p, ascending, scan_identity)
+            return
+        if vortex_entry is not None:
+            column = vortex_entry[0].get(schema_column.identity)
+            if column is not None:
+                self.nplan.arm_vortex_topn_boundary(p, column, ascending, nulls_first, scan_identity)
             return
         physical = parquet_entry[0].get(schema_column.identity)
         if physical is None:

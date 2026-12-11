@@ -44,6 +44,7 @@
 #include "native_avro_scan_source.hpp"        // NativeAvroScanSource (zero-Python READ_AVRO)
 #include "native_orc_scan_source.hpp"         // NativeOrcScanSource (zero-Python ORC scan)
 #include "native_vortex_scan_source.hpp"      // NativeVortexScanSource (zero-Python Vortex scan)
+#include "native_vortex_latmat_scan_source.hpp"  // NativeVortexLatmatScanSource (two-pass Vortex)
 #include "native_sort.hpp"          // SortSink, TopNSink, SortKeySpec, gather_rows
 #include "native_unnest.hpp"        // UnnestOperator — CROSS JOIN UNNEST
 #include "native_window_frame.hpp"  // FramedWindowSink — SUM/COUNT/AVG/MIN/MAX OVER (... ROWS/RANGE ...)
@@ -923,6 +924,24 @@ public:
         src->set_topn_boundary(topn_boundary_slot(idx, "add_parquet_topn_boundary"),
                                std::move(column), nulls_first);
     }
+    // Arm pipeline `p`'s native Vortex scan as the CONSUMER, testing decoded column `column`
+    // (the leading key) under its NULL placement.
+    void add_vortex_topn_boundary(size_t p, size_t idx, size_t column, bool nulls_first) {
+        auto* src = dynamic_cast<NativeVortexScanSource*>(pipelines[p]->source.get());
+        if (src == nullptr)
+            throw std::runtime_error(
+                "add_vortex_topn_boundary: pipeline source is not a native Vortex scan");
+        src->set_topn_boundary(topn_boundary_slot(idx, "add_vortex_topn_boundary"), column,
+                               nulls_first);
+    }
+    // Arm pipeline `p`'s two-pass Vortex scan, whose pass 1 is producer AND consumer.
+    void arm_vortex_latmat_topn_boundary(size_t p, size_t idx) {
+        auto* src = dynamic_cast<NativeVortexLatmatScanSource*>(pipelines[p]->source.get());
+        if (src == nullptr)
+            throw std::runtime_error(
+                "arm_vortex_latmat_topn_boundary: pipeline source is not a two-pass Vortex scan");
+        src->set_topn_boundary(topn_boundary_slot(idx, "arm_vortex_latmat_topn_boundary"));
+    }
     // Arm pipeline `p`'s two-pass latmat scan, which is producer AND consumer (its
     // pass 1 sees the survivors and submits the row groups).
     void arm_latmat_topn_boundary(size_t p, size_t idx) {
@@ -1287,6 +1306,12 @@ public:
 
     void set_native_vortex_scan_source(size_t p, const VortexScanSpec* spec) {
         set_source_(p, std::make_unique<NativeVortexScanSource>(spec));
+    }
+
+    // Source = the two-pass late-materialization Vortex scan. The spec is BORROWED: the
+    // Cython VortexLatmatScanPlan owns it and the two VortexScanPlans it points at.
+    void set_vortex_latmat_scan_source(size_t p, const VortexLatmatSpec* spec) {
+        set_source_(p, std::make_unique<NativeVortexLatmatScanSource>(spec));
     }
 
     void set_skene_latmat_scan_source(size_t p,
