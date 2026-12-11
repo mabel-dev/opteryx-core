@@ -435,15 +435,6 @@ class OpteryxGcsFileSystem:
             access_token=creds.token,
         )
 
-    def _refresh_credentials(self) -> None:
-        """Synchronous credential refresh — safe to call from ``asyncio.to_thread``.
-
-        Acquires the token lock to prevent concurrent refreshes when called
-        alongside parallel _bearer accesses from the range-read pool.
-        """
-        with self._token_lock:
-            self.client_credentials.refresh(self._Request())
-
     def open_input_stream(self, path: str, columns=None, filters=None):
         """Open a GCS object for reading as a stream.
 

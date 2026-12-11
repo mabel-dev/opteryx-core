@@ -353,41 +353,6 @@ def extract_column_alias(logical_plan) -> str:
     return "COUNT(*)"
 
 
-def extract_all_column_aliases(logical_plan) -> list:
-    """
-    Extract all column name/aliases from the Exit node.
-
-    Returns aliases in the same order as the aggregates.
-    Falls back to default names if aliases not found.
-
-    Parameters:
-        logical_plan: The logical plan
-
-    Returns:
-        List of column names/aliases (one per aggregate)
-    """
-    exit_node = find_exit_node(logical_plan)
-    if not exit_node:
-        return []
-
-    if not exit_node.columns:
-        return []
-
-    aliases = []
-    for column in exit_node.columns:
-        # Try to get the alias
-        if column.alias:
-            aliases.append(column.alias)
-        # Try to get the source_column
-        elif column.source_column:
-            aliases.append(column.source_column)
-        else:
-            # Default fallback
-            aliases.append(f"col_{len(aliases)}")
-
-    return aliases
-
-
 def extract_alias_by_identity(logical_plan) -> dict:
     """Map each Exit column's schema identity → its output alias.
 
@@ -461,21 +426,6 @@ def get_count_from_manifest(manifest) -> Optional[int]:
     return manifest.get_record_count()
 
 
-def get_aggregate_type(aggregate_node) -> str:
-    """
-    Get the aggregate function type (COUNT, MIN, MAX) for single aggregate (deprecated).
-
-    Parameters:
-        aggregate_node: The Aggregate node
-
-    Returns:
-        Uppercase aggregate function name (e.g., "COUNT", "MIN", "MAX")
-    """
-    if not aggregate_node or not aggregate_node.aggregates:
-        return ""
-    return aggregate_node.aggregates[0].value.upper()
-
-
 def get_all_aggregate_metadata(aggregate_node) -> list:
     """
     Extract metadata for all aggregates in the node.
@@ -519,25 +469,6 @@ def get_all_aggregate_metadata(aggregate_node) -> list:
         metadata.append((agg_func, column_name, agg))
 
     return metadata
-
-
-def get_column_name_from_aggregate(aggregate_node) -> str:
-    """
-    Get the column name from MIN/MAX aggregate expression (deprecated for single agg).
-
-    Parameters:
-        aggregate_node: The Aggregate node
-
-    Returns:
-        Column name (str), or empty string if not found
-    """
-    if not aggregate_node or not aggregate_node.aggregates:
-        return ""
-    agg = aggregate_node.aggregates[0]
-    if not agg.parameters:
-        return ""
-    param = agg.parameters[0]
-    return param.source_column or ""
 
 
 def get_min_max_from_manifest(manifest, column_name: str, operation: str):

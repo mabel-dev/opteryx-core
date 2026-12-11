@@ -16,6 +16,7 @@
 // format does: an array node stores neither. Strings go to Draken string slots and an arena.
 
 #include "decode.hpp"
+#include "../_fsst.hpp"
 
 #include <algorithm>
 #include <array>
@@ -993,20 +994,8 @@ void decode_fsst(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64
     const size_t start = arena.size();
     if (start + total > UINT32_MAX) fail("a batch's string bytes exceed 4 GiB");
     uint8_t* dst = arena.extend(total + 8);   // + 8: the last symbol's fixed copy
-    size_t w = 0;
-    for (uint64_t k = offsets.front(); k < offsets.back(); ++k) {
-        const uint8_t cd = code[k];
-        if (cd == 255) {
-            if (++k >= offsets.back() || w + 1 > total) fail("a vortex.fsst escape runs past its codes or stored lengths");
-            dst[w++] = code[k];
-        } else {
-            if (cd >= nsym) fail("a vortex.fsst code is outside its symbol table");
-            if (w + sym_len[cd] > total) fail("vortex.fsst codes decode to more bytes than its stored lengths");
-            std::memcpy(dst + w, sym + 8 * cd, 8);
-            w += sym_len[cd];
-        }
-    }
-    if (w != total) fail("vortex.fsst codes decode to fewer bytes than its stored lengths");
+    if (const char* why = rugo_fsst::decode(sym, sym_len, nsym, code + offsets.front(), offsets.back() - offsets.front(), dst, total))
+        fail(why);
     arena.resize_uninit(start + total);
     out.str->slots_for_run(pos, start, lengths);
     decode_validity(c, node.children.size() == 3 ? &node.children[2] : nullptr, dtype, len, b, e, out, pos);

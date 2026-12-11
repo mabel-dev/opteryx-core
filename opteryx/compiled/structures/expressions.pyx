@@ -742,10 +742,6 @@ cdef inline bint _same_items(object items, tuple current):
     return True
 
 
-cdef inline Expression _memo_hit(Expression self, dict memo):
-    return memo.get(id(self))
-
-
 # ---------------------------------------------------------------------------
 # helpers shared by the child-carrying classes
 # ---------------------------------------------------------------------------

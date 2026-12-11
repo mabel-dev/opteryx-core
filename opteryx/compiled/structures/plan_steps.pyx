@@ -429,34 +429,6 @@ cdef class PlanStep:
         if self._row.arena_conflict:
             self._sync_row()
 
-    def row_view(self):
-        """The native row as a dict - for checking it against the step's fields."""
-        cdef StepRow* r = self._row
-        return {
-            "kind": r.kind,
-            "columns": list(r.columns),
-            "relation": r.relation.decode("utf-8"),
-            "alias": r.alias.decode("utf-8"),
-            "predicates": list(r.predicates),
-            "has_schema": r.has_schema,
-            "schema_slots": list(r.schema_slots),
-            "schema_row_count_metric": None if r.schema_row_count_metric == kNoStepValue else r.schema_row_count_metric,
-            "schema_row_count_estimate": None if r.schema_row_count_estimate == kNoStepValue else r.schema_row_count_estimate,
-            "manifest": <uintptr_t>r.manifest,
-            "manifest_schema_slots": list(r.manifest_schema_slots),
-            "limit": None if r.limit == kNoStepValue else r.limit,
-            "has_pushed_aggregates": r.has_pushed_aggregates,
-            "pushed_groups": _keys_view(r.pushed_groups),
-            "pushed_distinct": r.pushed_distinct,
-            "condition": r.condition,
-            "join_type": r.join_type.decode("utf-8") if r.has_join_type else None,
-            "left_keys": _keys_view(r.left_keys),
-            "right_keys": _keys_view(r.right_keys),
-            "groups": _keys_view(r.groups),
-            "offset": None if r.offset == kNoStepValue else r.offset,
-            "cte_key": r.cte_key.decode("utf-8"),
-        }
-
     cdef void _init_common(self, object columns, object all_relations, object pre_update_columns, object uuid):
         self._row.kind = <int32_t>self.node_type.value
         self.uuid = random_string_c(32, None) if uuid is None else uuid
@@ -554,11 +526,6 @@ cdef class PlanStep:
 
     def __repr__(self):
         return f"<{type(self).__name__}>"
-
-
-cpdef bint is_plan_step(object value):
-    """Whether `value` is a logical plan step — the one test for it (exact types)."""
-    return type(value) in PLAN_STEP_TYPES
 
 
 cdef class AddColumnStep(PlanStep):

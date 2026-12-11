@@ -1569,23 +1569,6 @@ cdef class NativeManifestBuilder:
             cell.distinct_sketch.push_back(<uint64_t?>hash_value)
         self._manifest.set_distinct_sketch_family(row, family)
 
-    def copy_manifest_row(self, size_t row, NativeManifest source not None, size_t source_row):
-        """Every column statistic of `source`'s row `source_row` - a decoded
-        manifest over the same columns, ANALYZE's - into this file's row. The
-        file's footer statistics, if set, are kept."""
-        cdef size_t position
-        cdef ManifestCell* target
-        cdef FooterStats footer
-        if source._manifest.column_count() != len(self._columns):
-            raise ValueError("the manifest describes different columns")
-        for position in range(len(self._columns)):
-            target = &self._manifest.cell(row, position)
-            footer = target.footer
-            target[0] = source._manifest.cell(source_row, position)
-            target.footer = footer
-        self._manifest.set_histogram_bins(row, source._manifest.file(source_row).histogram_bins)
-        self._manifest.set_uncompressed_size(row, source._manifest.file(source_row).uncompressed_size)
-
     cdef SketchStaging* _staging(self, str kind) except NULL:
         if kind == "min_k":
             return &self._min_k

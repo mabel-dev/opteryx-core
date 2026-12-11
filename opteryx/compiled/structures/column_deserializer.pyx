@@ -191,15 +191,6 @@ cdef inline const uint8_t* _read_u32(const uint8_t* p, uint32_t* out) noexcept n
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
-cdef inline uint8_t* _copy_validity(const uint8_t* src, uint32_t nbytes) except NULL:
-    """draken_malloc + memcpy a null-bitmap. nbytes must be > 0."""
-    cdef uint8_t* dst = <uint8_t*>draken_malloc(nbytes)
-    if dst == NULL:
-        raise MemoryError()
-    memcpy(dst, src, nbytes)
-    return dst
-
-
 cdef inline Vector _wrap_raw_pyobj(PyObject* raw):
     """Transfer a NEW PyObject* reference into a Vector shim."""
     cdef Vector result = Vector.__new__(Vector)

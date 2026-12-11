@@ -16,6 +16,7 @@
 #include "fastlanes.hpp"         // kFlOrder: the transposed FastLanes row order the packer inverts
 #include "../_column_names.hpp"  // shared duplicate-name refusal
 #include "../_alp_encode.hpp"     // shared ALP parameter search and per-value test (with the Parquet writer)
+#include "../_fsst.hpp"           // shared FSST encoder (with the scan's compares on codes, D13)
 
 #include <algorithm>
 #include <array>
@@ -30,6 +31,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#ifndef RUGO_PARQUET_CREATED_BY
+#error "RUGO_PARQUET_CREATED_BY (the build's writer identity, build_common.py) must be defined"
+#endif
 
 namespace rugo::vortex::writer {
 
@@ -793,8 +798,53 @@ inline Node int_dict_or_plain(const T *v, const uint8_t *validity, uint64_t row0
   return node_bytes(d) < node_bytes(plain) ? std::move(d) : std::move(plain);
 }
 
-inline Node string_dict_or_plain(const Str *v, const uint8_t *validity, uint64_t row0, uint64_t n, bool utf8) {
+// FSST (vortex.fsst, D13: the remote posture only). One symbol table per array, trained on a
+// fixed-stride sample; every row is encoded by rugo_fsst::Encoder, the encoder the scan will use for
+// predicate literals, so equal strings have equal codes. Codes stay raw: a compare reads them as is.
+// FSSTMetadata{uncompressed_lengths_ptype 1, codes_offsets_ptype 2}; children [uncompressed_lengths,
+// codes_offsets (n + 1), validity]; buffers [symbols (u64 each), symbol lengths, codes].
+inline Node fsst_chunk(const Str *v, const uint8_t *validity, uint64_t row0, uint64_t n, std::optional<Stats> st) {
+  uint64_t total = 0, nulls = 0;
+  for (uint64_t i = 0; i < n; ++i) {
+    if (row_valid(validity, row0 + i)) total += v[row0 + i].len;
+    else ++nulls;
+  }
+  const rugo_fsst::Table table = rugo_fsst::train(rugo_fsst::sample(n, total, [&](uint64_t i) {
+    return row_valid(validity, row0 + i) ? rugo_fsst::Span{v[row0 + i].ptr, v[row0 + i].len} : rugo_fsst::Span{nullptr, 0};
+  }));
+  const rugo_fsst::Encoder enc(table);
+  Bytes codes;
+  std::vector<uint32_t> offsets(n + 1, 0), lengths(n, 0);
+  for (uint64_t i = 0; i < n; ++i) {
+    if (row_valid(validity, row0 + i)) {
+      enc.encode(v[row0 + i].ptr, v[row0 + i].len, codes);
+      lengths[i] = v[row0 + i].len;
+    }
+    if (codes.size() > UINT32_MAX) fail("a 65 536-row FSST chunk's codes exceed 4 GiB (u32 offsets)");
+    offsets[i + 1] = static_cast<uint32_t>(codes.size());
+  }
+  Bytes meta;
+  pb_uint_field(meta, 1, P_U32);
+  pb_uint_field(meta, 2, P_U32);
+  Node f{"vortex.fsst", std::move(meta),
+         {Buf{raw_bytes(table.sym.data(), table.sym.size()), 3}, Buf{table.len, 0}, Buf{std::move(codes), 0}},
+         {int_chunk<uint32_t>(lengths.data(), nullptr, 0, n), int_chunk<uint32_t>(offsets.data(), nullptr, 0, n + 1)},
+         std::move(st)};
+  if (nulls) f.kids.push_back(validity_node(validity, row0, n));
+  return f;
+}
+
+// The smaller of the varbinview chunk and, when fsst, its FSST form.
+inline Node string_or_fsst(const Str *v, const uint8_t *validity, uint64_t row0, uint64_t n, bool utf8, bool fsst) {
   Node plain = string_chunk(v, validity, row0, n, utf8);
+  if (!fsst || plain.enc == "vortex.constant") return plain;
+  Node f = fsst_chunk(v, validity, row0, n, plain.stats);
+  return node_bytes(f) < node_bytes(plain) ? std::move(f) : std::move(plain);
+}
+
+inline Node string_dict_or_plain(const Str *v, const uint8_t *validity, uint64_t row0, uint64_t n, bool utf8,
+                                 bool fsst) {
+  Node plain = string_or_fsst(v, validity, row0, n, utf8, fsst);
   if (plain.enc == "vortex.constant") return plain;
   std::vector<uint32_t> codes;
   const std::vector<std::string_view> values = sorted_dict<std::string_view>(
@@ -803,7 +853,7 @@ inline Node string_dict_or_plain(const Str *v, const uint8_t *validity, uint64_t
   std::vector<Str> strs(values.size());
   for (size_t i = 0; i < values.size(); ++i)
     strs[i] = Str{reinterpret_cast<const uint8_t *>(values[i].data()), static_cast<uint32_t>(values[i].size())};
-  Node vals = string_chunk(strs.data(), nullptr, 0, strs.size(), utf8);
+  Node vals = string_or_fsst(strs.data(), nullptr, 0, strs.size(), utf8, fsst);
   vals.stats->sorted = true;
   vals.stats->strict_sorted = true;
   Node d = dict_node(codes, values.size(), std::move(vals), validity, row0, *plain.stats->null_count, plain.stats);
@@ -869,6 +919,38 @@ inline Node alp_or_plain(const F *v, const uint8_t *validity, uint64_t row0, uin
   return node_bytes(alp) < node_bytes(plain) ? std::move(alp) : std::move(plain);
 }
 
+// vortex.datetimeparts: a timestamp as days, seconds within the day and the sub-second count in
+// the column's unit, split with truncating division as the reference does (encodings/datetime-parts
+// timestamp.rs), so days * 86400 * per_second + seconds * per_second + subseconds gives it back.
+// Days carry the validity; seconds and subseconds are non-nullable, 0 on a null row. Each part is
+// encoded as the smallest integer chunk (dict, FoR, constant). Kept only when smaller than the
+// vortex.ext chunk.
+inline Node datetime_parts(const int64_t *v, const uint8_t *validity, uint64_t row0, uint64_t n, uint8_t unit,
+                           const std::optional<Stats> &st) {
+  static const int64_t per_second[] = {1000000000, 1000000, 1000, 1};  // TimeUnit ns, us, ms, s
+  const int64_t d = per_second[unit];
+  std::vector<int64_t> days(n, 0);
+  std::vector<int32_t> seconds(n, 0), subseconds(n, 0);
+  for (uint64_t i = 0; i < n; ++i) {
+    if (!row_valid(validity, row0 + i)) continue;
+    const int64_t t = v[row0 + i];
+    const int64_t total_seconds = t / d;
+    days[i] = t / (86400 * d);
+    seconds[i] = static_cast<int32_t>(total_seconds - days[i] * 86400);
+    subseconds[i] = static_cast<int32_t>(t - total_seconds * d);
+  }
+  const uint64_t nulls = *st->null_count;
+  const Bytes valid_bits = nulls ? bits_of(validity, row0, n) : Bytes{};
+  Bytes meta;  // DateTimePartsMetadata{days_ptype 1, seconds_ptype 2, subseconds_ptype 3}
+  pb_uint_field(meta, 1, P_I64);
+  pb_uint_field(meta, 2, P_I32);
+  pb_uint_field(meta, 3, P_I32);
+  Node days_node = int_dict_or_plain<int64_t>(days.data(), nulls ? valid_bits.data() : nullptr, 0, n);
+  Node seconds_node = int_dict_or_plain<int32_t>(seconds.data(), nullptr, 0, n);
+  Node sub_node = int_dict_or_plain<int32_t>(subseconds.data(), nullptr, 0, n);
+  return Node{"vortex.datetimeparts", std::move(meta), {}, {std::move(days_node), std::move(seconds_node), std::move(sub_node)}, st};
+}
+
 inline bool is_ext(Kind k) { return k == Kind::Date || k == Kind::Timestamp; }
 inline bool is_string(Kind k) { return k == Kind::Utf8 || k == Kind::Binary; }
 inline bool is_float(Kind k) { return k == Kind::F32 || k == Kind::F64; }
@@ -889,12 +971,17 @@ inline auto with_int_type(Kind k, Fn &&fn) {
   }
 }
 
-inline Node encode_chunk(const ColumnIn &c, uint64_t row0, uint64_t n) {
+// Local: files read from local disk (strings as varbinview, copied one-to-one). Remote: files read
+// over the network, where bytes cost more than decode, so strings may also take FSST (D13).
+enum class Posture : uint8_t { Local, Remote };
+
+inline Node encode_chunk(const ColumnIn &c, uint64_t row0, uint64_t n, Posture posture) {
   switch (c.kind) {
     case Kind::F32: return alp_or_plain(static_cast<const float *>(c.values), c.validity, row0, n);
     case Kind::F64: return alp_or_plain(static_cast<const double *>(c.values), c.validity, row0, n);
     case Kind::Bool: return bool_chunk(static_cast<const uint8_t *>(c.values), c.validity, row0, n);
-    case Kind::Utf8: case Kind::Binary: return string_dict_or_plain(c.strs, c.validity, row0, n, c.kind == Kind::Utf8);
+    case Kind::Utf8: case Kind::Binary:
+      return string_dict_or_plain(c.strs, c.validity, row0, n, c.kind == Kind::Utf8, posture == Posture::Remote);
     default: break;
   }
   Node storage = with_int_type(c.kind, [&](auto tag) {
@@ -904,7 +991,10 @@ inline Node encode_chunk(const ColumnIn &c, uint64_t row0, uint64_t n) {
   if (!is_ext(c.kind) || storage.enc == "vortex.constant") return storage;  // a constant takes the ext dtype as is
   std::optional<Stats> st = std::move(storage.stats);
   storage.stats.reset();
-  return Node{"vortex.ext", {}, {}, {std::move(storage)}, std::move(st)};
+  Node ext{"vortex.ext", {}, {}, {std::move(storage)}, st};
+  if (c.kind != Kind::Timestamp) return ext;
+  Node parts = datetime_parts(static_cast<const int64_t *>(c.values), c.validity, row0, n, c.time_unit, st);
+  return node_bytes(parts) < node_bytes(ext) ? std::move(parts) : std::move(ext);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1223,7 +1313,7 @@ inline void put_segment(Bytes &file, std::vector<std::array<uint64_t, 3>> &specs
   file.insert(file.end(), seg.begin(), seg.end());
 }
 
-inline Bytes write_vortex(const std::vector<ColumnIn> &cols, uint64_t nrows) {
+inline Bytes write_vortex(const std::vector<ColumnIn> &cols, uint64_t nrows, Posture posture) {
   if (cols.empty()) fail("no columns to write");
   require_unique_column_names("write_vortex", cols.size(), [&](size_t i) -> const std::string & { return cols[i].name; });
 
@@ -1241,7 +1331,7 @@ inline Bytes write_vortex(const std::vector<ColumnIn> &cols, uint64_t nrows) {
       for (uint64_t k = b0; k < std::min(nchunks, b0 + kBlockChunks); ++k) {
         const uint64_t row0 = k * kChunkRows, n = std::min(kChunkRows, nrows - row0);
         uint8_t align_exp = 3;
-        const Bytes seg = flat_segment(encode_chunk(cols[c], row0, n), arrays, align_exp);
+        const Bytes seg = flat_segment(encode_chunk(cols[c], row0, n, posture), arrays, align_exp);
         chunk_seg[c][k] = static_cast<uint32_t>(segs.size());
         put_segment(file, segs, seg, align_exp);
       }
@@ -1277,6 +1367,13 @@ inline Bytes write_vortex(const std::vector<ColumnIn> &cols, uint64_t nrows) {
   }
   std::vector<Stats> fstats;
   for (const ColumnIn &c : cols) fstats.push_back(field_stats(c, nrows));
+
+  // Postscript user metadata `writer`: this build's identity, the trust key the Parquet writer's
+  // created_by carries (§6). A reader arms rugo-only claims (compares on FSST codes) on it.
+  const std::string writer_id = RUGO_PARQUET_CREATED_BY;
+  file.resize((file.size() + 7) / 8 * 8, 0);
+  const std::array<uint64_t, 3> writer_at{file.size(), writer_id.size(), 0};
+  file.insert(file.end(), writer_id.begin(), writer_id.end());
 
   auto tail = [&](const Bytes &fb) {
     file.resize((file.size() + 7) / 8 * 8, 0);
@@ -1317,7 +1414,13 @@ inline Bytes write_vortex(const std::vector<ColumnIn> &cols, uint64_t nrows) {
   };
   const Bytes ps = fb_finish([&](Fb &b) {
     return fb_table(b, {f_obj(0, ps_segment(dtype_at)), f_obj(1, ps_segment(layout_at)),
-                        f_obj(2, ps_segment(stats_at)), f_obj(3, ps_segment(footer_at))});
+                        f_obj(2, ps_segment(stats_at)), f_obj(3, ps_segment(footer_at)),
+                        f_obj(4, [&](Fb &c) {  // [PostscriptMetadata{key, segment}]
+                          return fb_objs(c, {[&](Fb &e) {
+                            return fb_table(e, {f_obj(0, [](Fb &g) { return fb_string(g, "writer"); }),
+                                                f_obj(1, ps_segment(writer_at))});
+                          }});
+                        })});
   });
   if (ps.size() > UINT16_MAX) fail("internal: postscript exceeds u16");
   file.insert(file.end(), ps.begin(), ps.end());

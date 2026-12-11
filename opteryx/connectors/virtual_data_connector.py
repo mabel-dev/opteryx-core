@@ -12,7 +12,6 @@ $planets.
 - $derived is used as a schema to align virtual columns to
 """
 
-import datetime
 import importlib
 import logging
 import typing
@@ -227,53 +226,3 @@ class VirtualDataTable(BaseTable):
 
         yield projected
 
-
-class SampleDatasetReader:
-    """Legacy reader class - kept for backward compatibility."""
-
-    def __init__(
-        self,
-        dataset_name: str,
-        columns: list,
-        config: typing.Optional[typing.Dict[str, typing.Any]] = None,
-        date: typing.Union[datetime.datetime, datetime.date, None] = None,
-        variables: typing.Dict = None,
-    ) -> None:
-        """
-        Initialize the reader with configuration.
-
-        Args:
-            config: Configuration information specific to the reader.
-        """
-        self.dataset_name = dataset_name
-        self.columns = columns
-        self.exhausted = False
-        self.date = date
-        self.variables = variables
-        self.config = config
-
-    def __next__(self) -> Morsel:
-        """Read the next chunk or morsel from the dataset.
-
-        Returns:
-            A Morsel representing a chunk of the dataset.
-            Raises StopIteration if the dataset is exhausted.
-        """
-        if self.exhausted:
-            raise StopIteration("Dataset has been read.")
-
-        self.exhausted = True
-
-        data_provider, _ = _load_provider(self.dataset_name)
-        if data_provider is None:
-            suggestion = suggest(self.dataset_name.lower())
-            raise DatasetNotFoundError(
-                suggestion=suggestion, dataset=self.dataset_name, connector="SAMPLE"
-            )
-
-        morsel = data_provider.read(self.date, self.variables)
-
-        if self.columns:
-            morsel = _project_morsel(morsel, self.columns)
-
-        return morsel

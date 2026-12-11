@@ -5,8 +5,6 @@
 
 """Shared aggregate metadata and expression helpers used by active operators."""
 
-from opteryx.expression import NodeType
-from opteryx.expression import get_all_nodes_of_type
 
 AGGREGATORS: dict = {
     "APPROX_COUNT_DISTINCT": "approx_count_distinct",
@@ -82,47 +80,3 @@ def is_aggregator(name: str) -> bool:
 def aggregator_names() -> list:
     return list(AGGREGATORS.keys())
 
-
-def extract_evaluations(aggregates):
-    """Collect non-aggregate inner expressions that must be pre-evaluated."""
-
-    all_evaluatable_nodes = get_all_nodes_of_type(
-        aggregates,
-        select_nodes=(
-            NodeType.CASE,
-            NodeType.FUNCTION,
-            NodeType.BINARY_OPERATOR,
-            NodeType.EXTRACTION_OPERATOR,
-            NodeType.COMPARISON_OPERATOR,
-            NodeType.CAST,
-            NodeType.LITERAL,
-        ),
-    )
-
-    evaluatable_nodes = []
-    for node in all_evaluatable_nodes:
-        aggregators = get_all_nodes_of_type(node, select_nodes=(NodeType.AGGREGATOR,))
-        if len(aggregators) == 0:
-            evaluatable_nodes.append(node)
-
-    # A literal that is the DIRECT input of an aggregator (e.g. MIN(1)) must be
-    # materialised so its collector has a column to read. A literal that only
-    # appears nested inside another evaluatable input (e.g. the 0 in SUM(x + 0))
-    # is computed as part of that parent expression, so a separate constant column
-    # would be redundant — drop those. Stripping ALL literals would leave a
-    # direct-input literal collector with no column (CxxMorsel: column not found)
-    # whenever it shares the aggregate with a column-input aggregate.
-    direct_input_ids = {
-        id(aggregator.parameters[0])
-        for aggregator in get_all_nodes_of_type(
-            aggregates, select_nodes=(NodeType.AGGREGATOR,)
-        )
-        if aggregator.parameters
-    }
-    evaluatable_nodes = [
-        node
-        for node in evaluatable_nodes
-        if node.node_type != NodeType.LITERAL or id(node) in direct_input_ids
-    ]
-
-    return evaluatable_nodes

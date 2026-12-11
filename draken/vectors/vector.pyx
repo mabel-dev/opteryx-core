@@ -355,16 +355,6 @@ cdef class Vector:
     def less_than_or_equals_vector(self, other):
         return self._compare_vector(other, 5)
 
-    def _compare_float64_vector(self, other, int op):
-        from draken.vectors.bool_vector import BoolVector
-        cdef object other_nb = other._nb if isinstance(other, Vector) else other
-        return BoolVector(self._nb.compare_vector(other_nb, op))
-
-    def _compare_vector_op(self, other, int op):
-        from draken.vectors.bool_vector import BoolVector
-        cdef object other_nb = other._nb if isinstance(other, Vector) else other
-        return BoolVector(self._nb.compare_vector(other_nb, op))
-
     def between(self, lower, upper, lower_inclusive=True, upper_inclusive=True):
         from draken.vectors.bool_vector import BoolVector
         return BoolVector(self._nb.between(lower, upper, lower_inclusive, upper_inclusive))

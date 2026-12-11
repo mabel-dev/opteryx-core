@@ -70,8 +70,6 @@ cdef class Morsel:
     cdef void _set_column(self, Py_ssize_t i, Vector v)
     # Append a Vector, taking a strong reference.
     cdef void _append_column(self, Vector v)
-    # DECREF and drop all columns.
-    cdef void _clear_columns(self)
 
     # Resolve a Python list of column names (str or bytes), or None for
     # "all columns", to a freshly-malloc'd int32_t array of column indices.

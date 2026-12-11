@@ -502,10 +502,6 @@ def create_gcs_connector(bucket=None, **kwargs):
     return FileSystemConnector(filesystem=filesystem, storage_type="GCS", **kwargs)
 
 
-def known_prefix(prefix) -> bool:
-    return prefix in _storage_prefixes
-
-
 def _fingerprint(entry: dict) -> str:
     """A stable-within-process identity for a resolved config.
 

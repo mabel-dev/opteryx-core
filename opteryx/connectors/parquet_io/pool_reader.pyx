@@ -241,7 +241,7 @@ from opteryx.logging import get_logger
 _logger = get_logger(__name__)
 
 _PARQUET_MAGIC = b"PAR1"
-_PARQUET_FOOTER_SUFFIX = 8
+
 
 # Process-global cache for parsed Parquet footers, shared by reference and bounded
 # by config.PARQUET_FOOTER_CACHE_BYTES. Avoids repeated Thrift deserialization when
@@ -1105,41 +1105,6 @@ cdef class CppIOPipeline:
                 masks_vec.push_back(mask_vec)
         with nogil:
             self.pipeline.submit_block(path_str, idx_vec, col_names_vec, stats_vec, masks_vec)
-
-    def get_result(self):
-        cdef MorselRef result
-        cdef bint got_result
-
-        with nogil:
-            got_result = self.pipeline.try_get_result(result)
-
-        if not got_result:
-            return None
-
-        if not result.success:
-            return {
-                'success': False,
-                'error': result.error.decode('utf-8'),
-                'path': result.path.decode('utf-8'),
-                'rg_idx': result.unit_idx,
-            }
-
-        # Pool columns → ref_ids (deserialized later); direct columns (WP-6b) →
-        # Vectors wrapped here via ownership transfer.
-        cdef dict ref_ids
-        cdef dict direct
-        ref_ids, direct = _split_columns(&result)
-
-        return {
-            'success': True,
-            'path': result.path.decode('utf-8'),
-            'rg_idx': result.unit_idx,
-            'ref_ids': ref_ids,
-            'direct': direct,
-            'bytes_fetched': result.bytes_fetched,
-            'read_ns': result.read_ns,
-            'decode_ns': result.decode_ns,
-        }
 
     def wait_result(self):
         """Block (GIL released) until a result is available or pipeline is drained."""
@@ -2553,28 +2518,6 @@ cdef class IpcRowGroupSource:
         if self.prefetched_footers and path_str in self.prefetched_footers:
             return self.prefetched_footers[path_str]["row_groups"][rg_idx]["num_rows"]
         return 0
-
-    cpdef list rg_row_counts(self, str path_str):
-        """Per-row-group logical row counts for one file, in row-group order.
-
-        Read from the already-parsed footer (native footer_map, or the
-        prefetched footer dict), so this costs no I/O. The read node uses it
-        to map a row group's file-LOCAL row ordinals to the file-global
-        ordinal space that merge-on-read delete vectors are recorded in
-        (offset of rg N = sum of counts[0..N)). Indexed by the file's REAL
-        row-group index, so predicate pruning upstream does not shift it.
-        Empty list when the footer is unknown — the caller must treat that as
-        an error for a delete-bearing file, never as "no rows"."""
-        cdef string key = path_str.encode('utf-8')
-        cdef list out = []
-        cdef size_t i
-        if self.footer_map != NULL and self.footer_map[0].count(key) > 0:
-            for i in range(deref(self.footer_map[0][key]).row_groups.size()):
-                out.append(deref(self.footer_map[0][key]).row_groups[i].num_rows)
-            return out
-        if self.prefetched_footers and path_str in self.prefetched_footers:
-            return [rg["num_rows"] for rg in self.prefetched_footers[path_str]["row_groups"]]
-        return out
 
     cpdef void close(self):
         """Cancel outstanding work, drain the pool, free the footer map. Safe to

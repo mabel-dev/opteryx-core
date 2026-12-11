@@ -545,18 +545,6 @@ def read_skene_footers(uintptr_t manifest_address, tuple physical, list rows, li
     return [(bounded[i] != 0, nulled[i] != 0) for i in range(bounded.size())]
 
 
-def skene_reader_cache_stats():
-    """Resident bytes, budget, entry count and over-budget refusals of the
-    engine's cross-query skene reader cache."""
-    cdef SkeneReaderCache* cache = &SkeneReaderCache.instance()
-    return {
-        "resident_bytes": cache.resident_bytes(),
-        "budget_bytes": cache.budget_bytes(),
-        "entries": cache.entries(),
-        "over_budget": cache.over_budget(),
-    }
-
-
 cdef extern from "engine/native_parquet_scan_source.hpp" namespace "opteryx::engine" nogil:
     cdef cppclass RowAdmission:
         pass
@@ -975,7 +963,6 @@ def groupby_block_pool_stats():
 # reserved0, reserved1). file_id resolves via native_trace_drain_file_symbols();
 # node_id resolves via NativePlan.collect_trace_symbols().
 TRACE_SPAN_STRUCT_FORMAT = "<QQIHHIIIIIII2I4x"
-TRACE_SPAN_SIZE = 64
 
 
 def native_trace_set_enabled(bint on):

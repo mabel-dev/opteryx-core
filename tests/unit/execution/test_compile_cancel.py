@@ -59,10 +59,10 @@ def test_a_cancel_during_compile_stops_the_compile(monkeypatch):
     original = compiler.compile_to_native
     raised_in_compile = []
 
-    def cancel_then_compile(plan, pool=None):
+    def cancel_then_compile(plan, pool=None, warnings=None):
         session.cancel()
         try:
-            return original(plan, pool=pool)
+            return original(plan, pool=pool, warnings=warnings)
         except QueryCancelledError:
             raised_in_compile.append(True)
             raise

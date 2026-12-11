@@ -11,7 +11,7 @@ the values declared on the NodeType IntEnum in opteryx/expression/__init__.py;
 a runtime check in opteryx/expression/evaluator/__init__.py verifies this.
 """
 
-from opteryx.exceptions import ColumnReferencedBeforeEvaluationError, IncompatibleTypesError, NotSupportedError
+from opteryx.exceptions import ColumnReferencedBeforeEvaluationError, NotSupportedError
 from opteryx.types.logical_type import LogicalCategory as _LogicalCategory, TIMESTAMP as _TIMESTAMP_factory
 
 
@@ -98,52 +98,7 @@ cdef bint _is_temporal_type(column_type):
     return cat == _LogicalCategory.DATE or cat == _LogicalCategory.TIMESTAMP
 
 
-cdef _validate_temporal_comparison(left_node, right_node, op):
-    """
-    Validate that temporal comparisons have literals explicitly cast.
-
-    When comparing temporal and non-temporal operands, literals must be explicitly cast.
-    Temporal columns do not require casting. Both operands must have temporal types.
-    """
-    left_sc = left_node.schema_column
-    right_sc = right_node.schema_column
-    left_type = left_sc.column_type if left_sc is not None else None
-    right_type = right_sc.column_type if right_sc is not None else None
-
-    cdef bint left_is_temporal = _is_temporal_type(left_type)
-    cdef bint right_is_temporal = _is_temporal_type(right_type)
-
-    if not (left_is_temporal or right_is_temporal):
-        return
-    if left_is_temporal and right_is_temporal:
-        return
-
-    non_temporal_node = right_node if left_is_temporal else left_node
-    non_temporal_side = "right" if left_is_temporal else "left"
-    # an untyped NULL is no ambiguous string: `date_col = NULL` is NULL
-    non_temporal_type = right_type if left_is_temporal else left_type
-    if non_temporal_type is not None and non_temporal_type.category == _LogicalCategory.NULL:
-        return
-
-    if <int>non_temporal_node.node_type != NT_IDENTIFIER:
-        raise IncompatibleTypesError(
-            message=f"Temporal comparison requires literals to be explicitly cast to temporal types.\n"
-            f"The {non_temporal_side} side is missing an explicit CAST or :: operator.\n\n"
-            f"Examples of valid syntax:\n"
-            f"  - col {op} literal::DATE\n"
-            f"  - col {op} literal::TIMESTAMP[ms]\n"
-            f"  - col::TIMESTAMP[ms] {op} literal::DATE\n\n"
-            f"Supported temporal types: DATE, TIMESTAMP[ms], TIMESTAMP[us], TIMESTAMP[s], TIMESTAMP[ns], TIMESTAMP[d]"
-        )
-
-
 DEF _HASH_DISPATCH_MIN_ROWS = 1024
-
-_TARGET_HASH_CACHE = {}
-_TARGET_HASH_CACHE_MAX = 128
-
-
-
 
 # ---------------------------------------------------------------------------
 # Native bitmap helpers — replace Python BoolVector method dispatch
@@ -2427,10 +2382,6 @@ def set_expr_tile_rows(int rows):
     if rows < 0 or (rows % 8) != 0:
         raise ValueError(f"EXPR_TILE_ROWS must be 0 or a positive multiple of 8, got {rows}")
     _EXPR_TILE_ROWS = <uint32_t>rows
-
-
-def get_expr_tile_rows():
-    return _EXPR_TILE_ROWS
 
 
 def expr_tile_stats(bint reset=False):

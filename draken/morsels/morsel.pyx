@@ -237,13 +237,6 @@ cdef shared_ptr[CxxMorsel] cxx_morsel_from_vectors_sp(list vectors, list names):
     return shared_ptr[CxxMorsel](cxx_morsel_shallow_copy(p))
 
 
-cpdef object _build_from_vectors_for_test(list vectors, list names):
-    """Test seam: exercise cxx_morsel_from_vectors_sp from Python (returns a Morsel via
-    the OUT bridge) so the cdef builder can be differentially verified against
-    Morsel.from_cxx_vectors. Not used in production."""
-    return cxx_to_morsel(cxx_morsel_from_vectors_sp(vectors, names))
-
-
 cdef shared_ptr[CxxMorsel] cxx_select_sp(shared_ptr[CxxMorsel] m, list names):
     """Select/reorder columns of a CxxMorsel by identity name (bytes), returning a new
     owned CxxMorsel that SHARES the column owners (no data copy). Names not present are
@@ -387,12 +380,6 @@ cdef class Morsel:
     cdef void _append_column(self, Vector v):
         Py_INCREF(v)
         self._columns.push_back(<PyObject*>v)
-
-    cdef void _clear_columns(self):
-        cdef Py_ssize_t i
-        for i in range(<Py_ssize_t>self._columns.size()):
-            _morsel_decref(self._columns[i])
-        self._columns.clear()
 
     def __len__(self):
         # Row count — consistent with row-access __getitem__. Production

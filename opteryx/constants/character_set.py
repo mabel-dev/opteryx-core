@@ -62,10 +62,6 @@ class CharacterSet(IntEnum):
             return "utf8"
         return self.name
 
-    @property
-    def default_collation(self) -> Collation:
-        return DEFAULT_COLLATIONS[self]
-
     def decode(self, b: bytes) -> str:
         return b.decode(self.codec)
 

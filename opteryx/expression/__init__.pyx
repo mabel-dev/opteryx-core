@@ -18,9 +18,8 @@ Expressions are evaluated against an entire morsel at a time.
 
 import datetime
 from enum import Enum
-from typing import Callable, Dict, List
+from typing import List
 
-import draken.draken_native as _draken_native_expr
 
 from opteryx.exceptions import (
     ColumnReferencedBeforeEvaluationError,
@@ -33,10 +32,8 @@ from opteryx.types.logical_type import LogicalCategory
 from opteryx.types.timestamps._datetime_conversion import date_to_int64_days, timestamp_to_int64_us
 from opteryx.utils import random_string
 
-# These are bit-masks
-LOGICAL_TYPE: int = int("00010000", 2)
 INTERNAL_TYPE: int = int("00100000", 2)
-MAX_COLUMN_BYTE_SIZE: int = 50000000
+
 
 # ---------------------------------------------------------------------------
 # Top-level expression leaves — textually included so the package compiles
@@ -97,167 +94,6 @@ class NodeType(int, Enum):
     CAST = 45  # 0010 1101 - type casting
     EXTRACTION_OPERATOR = 46  # 0010 1110 - value extraction: ->, ->>, []
     BETWEEN = 47  # 0010 1111 - range comparison: lower <= col <= upper (optimizer-created)
-
-
-def _typed_constant_vector(value, length: int, schema_column):
-    """
-    Create a typed constant-encoded Draken vector when the output type is known.
-
-    Returns `None` when the type is not yet supported by typed constant encoding.
-    """
-    if schema_column is None or length < 0:
-        return None
-
-    target_type = getattr(schema_column, "category", None)
-    is_null = value is None
-
-    if target_type == LogicalCategory.BOOLEAN:
-        from draken.vectors.bool_vector import BoolVector
-
-        return BoolVector.from_constant(False if is_null else value, length, is_null=is_null)
-
-    if target_type == LogicalCategory.INTEGER:
-        return _draken_native_expr.vector_int32_from_constant(
-            None if is_null else int(value), length
-        )
-
-    if target_type == LogicalCategory.FLOAT:
-        return _draken_native_expr.vector_float64_from_constant(
-            None if is_null else float(value), length
-        )
-
-    if target_type == LogicalCategory.VARBINARY:
-        # Explicit binary: opaque bytes, VARBINARY tag.
-        return _draken_native_expr.vector_varbinary_from_constant(
-            None if is_null else value, length
-        )
-
-    if target_type == LogicalCategory.VARCHAR:
-        # VARCHAR edge is bytes-only — encode str to bytes (str must not reach the
-        # Draken edge). Bytes are stored verbatim, preserving non-UTF-8 literals.
-        if not is_null and isinstance(value, str):
-            value = value.encode("utf-8")
-        return _draken_native_expr.vector_varchar_from_constant(
-            None if is_null else value, length
-        )
-
-    if target_type == LogicalCategory.DATE:
-        if not is_null:
-            if isinstance(value, datetime.datetime):
-                value = value.date()
-            if isinstance(value, int):
-                # ordinal days since epoch → datetime.date
-                value = datetime.date(1970, 1, 1) + datetime.timedelta(days=value)
-            elif not isinstance(value, datetime.date):
-                value = datetime.date.fromisoformat(str(value))
-        return _draken_native_expr.vector_date32_from_constant(
-            None if is_null else value, length
-        )
-
-    if target_type == LogicalCategory.TIMESTAMP:
-        if not is_null:
-            if isinstance(value, datetime.datetime):
-                pass  # already correct type
-            elif isinstance(value, int):
-                # microseconds since epoch → datetime.datetime
-                value = datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=value)
-            else:
-                value = datetime.datetime.fromisoformat(str(value))
-        return _draken_native_expr.vector_timestamp_from_constant(
-            None if is_null else value, length
-        )
-
-    if target_type == LogicalCategory.TIME:
-        if not is_null:
-            if isinstance(value, datetime.time):
-                value = (
-                    value.hour * 3_600_000_000
-                    + value.minute * 60_000_000
-                    + value.second * 1_000_000
-                    + value.microsecond
-                )
-            else:
-                value = int(value)
-        return _draken_native_expr.vector_time64_from_constant(
-            None if is_null else int(value), length
-        )
-
-    if target_type == LogicalCategory.DECIMAL:
-        return _draken_native_expr.vector_decimal_from_constant(
-            None if is_null else value, length
-        )
-
-    return None
-
-
-LOGICAL_OPERATIONS: Dict[NodeType, Callable] = {}
-
-
-def _filter_indices_by_mask(indices, mask):
-    """
-    Filter indices based on a boolean mask.
-
-    Args:
-        indices: list of indices [0, 1, 2, ..., n-1]
-        mask: list of boolean values (True/False/None)
-
-    Returns:
-        list of indices where mask is True
-    """
-    return [i for i, m in zip(indices, mask) if m is True]
-
-
-def _invert_bool_mask(mask):
-    """
-    Invert a boolean mask, preserving None values.
-
-    Args:
-        mask: list of boolean values (True/False/None)
-
-    Returns:
-        list where True→False, False→True, None→None
-    """
-    result = []
-    for m in mask:
-        if m is None:
-            result.append(None)
-        else:
-            result.append(not m)
-    return result
-
-
-def _is_null_mask(values):
-    """
-    Create a null mask from values.
-
-    Args:
-        values: list of values (may contain None)
-
-    Returns:
-        list of boolean values indicating which positions are None
-    """
-    return [v is None for v in values]
-
-
-def _restore_nulls(result, null_mask):
-    """
-    Restore null values in result based on null_mask.
-
-    Args:
-        result: list of boolean values
-        null_mask: list indicating which positions were originally null
-
-    Returns:
-        list where null positions are set to None
-    """
-    if not any(null_mask):
-        return result
-
-    result_obj = [v for v in result]
-    for i, is_null in enumerate(null_mask):
-        if is_null:
-            result_obj[i] = None
-    return result_obj
 
 
 def prioritize_evaluation(expressions):

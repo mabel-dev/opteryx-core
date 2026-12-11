@@ -197,10 +197,6 @@ cdef class ColumnTable:
             return None
         return source
 
-    def root_slot(self, uint32_t slot):
-        """The root of `slot`'s derivation chain - the slot that minted its identity."""
-        return self._rows.root(slot)
-
     cdef SchemaColumn _mint(self, type cls, str name, bytes identity, dict fields, uint32_t alias_of):
         # `name` is never None here: every public mint takes it `not None`.
         """Append the row, and make its façade. The one constructor of a column."""

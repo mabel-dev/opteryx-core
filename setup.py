@@ -1322,15 +1322,6 @@ extensions = [
             "src/cpp/planner/native_manifest.hpp",
         ],
     ),
-    Extension(
-        "opteryx.compiled.structures.shuffle_partition",
-        sources=[
-            "opteryx/compiled/structures/shuffle_partition.pyx",
-        ],
-        include_dirs=include_dirs,
-        language="c++",
-        extra_compile_args=CPP_FLAGS,
-    ),
     # NOTE: morsel_ops.sort moved to draken.morsels.sort (a Draken core primitive
     # built by build_common.draken_rugo_extensions, shipped in both wheels).
     # Thread pool (BS::thread_pool via BSThreadPoolBridge). thread_pool_bridge.cpp

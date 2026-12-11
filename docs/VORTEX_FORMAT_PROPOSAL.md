@@ -881,8 +881,8 @@ are the column's dtype, nullable: null for a zone with no non-null value.
 
 ### 9.12 Writing for read speed (proposal)
 
-Status: item 1 of §9.12.9 is built and measured (§9.12.10). With dict, the files are 1.6×
-the reference's (23 GB against 14 GB), and the string-grouping queries Q36, Q38 and Q39 are
+Status: item 1 of §9.12.9 is built and measured (§9.12.10). With dict and datetimeparts, the
+files are 1.6× the reference's (22.4 GiB against 13.6 GiB), and the string-grouping queries Q36, Q38 and Q39 are
 23–30% slower until dict shapes reach Draken. The rest is a proposal.
 Date: 2026-12-10. This section revises the writer design in §6 where the two differ, and it
 says so at each point. Query numbers are the 0-based ClickBench numbers used in §9.10 and §9.11.
@@ -1364,7 +1364,7 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
   - strings: `constant` or `varbinview`;
   - a validity child only when a chunk has a null.
   - strings and integers: `vortex.dict` when it is smaller (see the dict entry below);
-  - shortcut: no ALP or FSST yet (D13 rules them); chunks encode serially.
+  - shortcut: chunks encode serially.
 - Reader: `column_zone_bounds` and `zone_segments` (`decode.cpp`) now read `vortex.stats` zone
   tables. This was the "read it with the writer (P4)" shortcut in §9.11. It covers our files
   and the reference's `core2025.10.0` files.
@@ -1476,6 +1476,120 @@ Built: §9.12.9 item 1, plus W2, W6 and W8 (they cost nothing extra once the wri
     - Tested in `test_alp_sampling_does_not_alias_with_decimal_structure` (Parquet, divisors
       8, 5, 16 and 25) and in the `i / 8` and `i / 5` cases of `test_alp_is_written_when_smaller`.
     - The reference's 3 KiB on `i / 8` is not ALP: the data is an arithmetic sequence.
+- Datetimeparts (2026-12-11, ruled):
+  - Each timestamp chunk is also tried as `vortex.datetimeparts`: days, seconds within the day,
+    and sub-seconds in the column's unit. It splits with truncating division, as the reference's
+    `timestamp.rs` does, so pre-1970 values get negative parts.
+  - Each part is the smallest of dict, FoR or constant. Days carry the validity.
+  - The chunk is kept only when it is smaller than the `vortex.ext` FoR chunk.
+  - Tested in `test_datetimeparts_is_written_when_smaller`, against both readers:
+    - whole seconds;
+    - pre-1970 values with sub-seconds and nulls;
+    - values crossing the epoch;
+    - random µs over 35 years, which stays FoR.
+  - Size: 23.1 → 22.4 GiB in all; `hits_007` 832 → 806 MiB, closing 26 of the 29 MiB
+    timestamp gap. `ref1025` is 13.6 GiB.
+  - Re-measured the same way:
+
+    | Q  | rugo | ref1025 | zoned |
+    |----|------|---------|-------|
+    | 06 | 1.3  | 0.9     | 1.3   |
+    | 36 | 14.0 | 10.7    | 10.2  |
+    | 37 | 8.1  | 8.4     | 8.8   |
+    | 38 | 11.5 | 8.9     | 8.9   |
+    | 39 | 27.9 | 22.3    | 22.2  |
+    | 40 | 7.4  | 6.4     | 6.9   |
+    | 41 | 5.5  | 5.5     | 5.1   |
+    | 42 | 5.9  | 5.2     | 5.4   |
+
+  - Times are the dict run's within noise; these queries filter on EventDate (a date), not on
+    the timestamps. The full grouped results of Q38–Q41 are still identical on all three arms.
+  - Gap now left: strings, which take FSST (remote posture, D13; designed in §9.12.11).
+- **FSST, the writer marker and the posture (2026-12-11, §9.12.11 F1–F4).** Built: user metadata
+  `writer`; `rugo/src/_fsst.hpp` (training, encoder, decoder; the reader's `decode_fsst` now
+  decodes through it); `write_vortex(morsel, posture="local"|"remote")`.
+  - The stored symbol order is the one fsst-rs validates: lengths 2 to 8 ascending, then the
+    1-byte symbols. vortex-data refuses any other order.
+  - F4 conformance, run in scratch: 54 `vortex.fsst` arrays written by vortex-data
+    (`edition="core2025.10.0"`; URLs, hex, binary-ish bytes; up to 32 768 rows each). Our
+    encoder, given each array's own table, reproduces its codes **byte for byte in all 54**.
+    Not covered: FSST under dict values (the text column came out dict-rooted). The test is
+    not yet in the repository (see the open question below).
+  - Sizes, 200 000 rows, `"local"` → `"remote"`: unique URLs 12.2 MB → 2.7 MB; URLs with nulls
+    10.9 → 2.5 MB; 3 000 distinct URLs 974 → 454 KB (dict, FSST values); 40-hex-char strings
+    10.9 → 4.6 MB; low-cardinality short words unchanged (values stay varbinview).
+  - Write time about 2× local (45 → 80 ms for the unique URLs): training plus encode, twice
+    for dict-shaped chunks (rows and values).
+  - Tests: `test_fsst_is_written_when_smaller_on_the_remote_posture` (5 cases, both readers,
+    deterministic bytes), `test_posture_is_local_or_remote`,
+    `test_writer_identity_is_in_user_metadata`. `make q` passes.
+  - Not done: F6, the remote ClickBench measurement.
+
+#### 9.12.11 FSST on write: the open design (proposal, 2026-12-11)
+
+D13 settled the codec: FSST only for the remote posture; FSST on dict values; one deterministic
+rugo encoder shared by the writer and the scan; compares on codes only for rugo-written files.
+This section covers the parts it left open. On `hits_007`, 245 of the 307 MiB still between
+rugo and the reference sit in four long string columns (§9.12.10). The reference writes them as
+dict, then FSST over the dict values (`vortex.dict` → `vortex.shared` → `vortex.fsst`).
+
+**F1. How the writer is told the posture.** Proposed: `write_vortex(morsel, posture="local")`,
+with `"local"` or `"remote"`.
+- `"local"`, the default, is today's writer: dict or varbinview.
+- `"remote"` also tries FSST, and keeps it only when smaller, as dict, ALP and datetimeparts do:
+  - on the values of each string dict chunk;
+  - on every string chunk that stays dense.
+- Any other value raises.
+- No engine sink writes Vortex yet (D6 is not built). When one does, it sets the posture from
+  the destination: an object-store URL means `"remote"`. That rule is part of building the
+  sink, not of this step.
+- Rejected:
+  - a string-encoding knob (`strings="fsst"`): it names the mechanism, not why it is chosen,
+    and a later remote-only choice (for example zstd over string data, §9.12) would need a
+    second knob;
+  - inferring the posture inside rugo: rugo writes bytes and does not know where they go.
+
+**F2. The writer marker is owed by §6 and is not written yet.** §6 specifies user metadata
+`writer` = `rugo/<build id>`, but the writer built in §9.12.10 writes no postscript user
+metadata. The compares on codes are armed by that key, so it is built first, using the Parquet
+writer's build-identity string (`rugo/_build_identity.py`).
+
+**F3. The encoder, our own (D4).**
+- A shared header, `rugo/src/_fsst.hpp`, holds three functions:
+  - `fsst_train(sample) -> table`: the FSST paper's five generations of symbol counting, at most
+    255 symbols of 1–8 bytes;
+  - `fsst_encode(table, string) -> codes`: escape code 255, as `decode_fsst` reads it;
+  - the decode the reader already has.
+- Deterministic: the training sample is a fixed stride over the chunk, with no random seed, so
+  the writer stays byte-deterministic (§9.12.10 checks that a re-write gives identical bytes).
+- `fsst_encode` is the one function D13 requires. The scan uses it to encode predicate literals
+  against each chunk's stored table.
+
+**F4. Conformance with fsst-rs, which decides whether foreign files can be armed.**
+- The test: for each `vortex.fsst` array in files written by `vortex-data` (installed for the
+  tests; no download), encode every stored string with `fsst_encode` and that array's own table.
+  Our codes must equal the stored codes, byte for byte.
+- Pass: compares on codes may be armed for foreign files too (an architect ruling).
+- Fail: they stay rugo-only, as D13 says, and the failing strings are recorded.
+- The test needs no fsst-rs source, only its output.
+
+**F5. The scan side (consumer), not part of this step.**
+- Comparing Eq, NotEq and IN on codes needs the pushed predicate to reach rugo's `decode_unit`,
+  the Parquet `Pass1Pred` pattern.
+- Today pass 1 evaluates the predicate on decoded Draken vectors
+  (`native_vortex_latmat_scan_source.hpp`).
+- It needs its own design: the engine → rugo predicate interface, and how a selection comes
+  back. It follows the writer, scored on decode CPU per unit.
+
+**F6. Purpose metric for the writer step.** Measured remotely over `dev/throttle_server.py`,
+because the posture exists for remote reads:
+- Arms: rugo `"remote"`, rugo `"local"`, `ref1025`.
+- Measures: bytes, GETs and wall for Q06 and Q36–Q42, and for the full ClickBench set.
+- Expected: bytes fall toward the reference's 13.6 GiB, and wall falls where IO dominates.
+- The local arm shows the cost of the posture: FSST decode on every string read.
+
+**Order:** F2 marker → F3 encoder with F4 conformance → F1 posture and gated FSST → F6
+measurement → F5 consumer (its own design).
 
 ### 9.13 Vortex file statistics for the planner
 

@@ -22,7 +22,7 @@ Two surfaces:
     the boundary. Pays the GIL/allocation tax; that's the point of the
     prefix — to make the cost visible at every call site.
 """
-from libc.stdint cimport int64_t, uintptr_t
+from libc.stdint cimport int64_t
 from libcpp.string cimport string
 from libcpp.vector cimport vector
 from cpython.bytes cimport PyBytes_FromStringAndSize
@@ -121,42 +121,18 @@ cdef class MemoryPool:
 
         return PyBytes_FromStringAndSize(<char*>result.ptr, result.length)
 
-    cpdef tuple py_reserve_for_write_ptr(self, int64_t size):
-        cdef ReserveResult result
-        with nogil:
-            result = self._pool.reserve_for_write(size)
-        return (result.ref_id, <uintptr_t>result.ptr, result.capacity)
-
-    cpdef void py_finalize_commit(self, int64_t ref_id, int64_t actual_length):
-        with nogil:
-            self._pool.finalize_commit(ref_id, actual_length)
-
     cpdef void py_release(self, int64_t ref_id):
         with nogil:
             self._pool.release(ref_id)
-
-    cpdef void py_latch(self, int64_t ref_id):
-        with nogil:
-            self._pool.latch(ref_id)
 
     cpdef void py_unlatch(self, int64_t ref_id):
         with nogil:
             self._pool.unlatch(ref_id)
 
-    cpdef void py_clear(self):
-        with nogil:
-            self._pool.clear()
-
     cpdef int64_t py_available_space(self):
         cdef int64_t result
         with nogil:
             result = self._pool.available_space()
-        return result
-
-    cpdef int64_t py_get_fragmentation(self):
-        cdef int64_t result
-        with nogil:
-            result = self._pool.get_fragmentation()
         return result
 
     cpdef void py_compaction(self):

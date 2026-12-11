@@ -97,7 +97,8 @@ _CANONICAL_BY_CATEGORY = {
 }
 
 _DECIMAL_MAX_PRECISION = 38  # int128 (DECIMAL128) now available; raise only past 38
-_DECIMAL_INT64_PRECISION = 18  # int64-backed tier limit
+
+
 _DECIMAL_MIN_SCALE = 6       # SQL Server's floor when reducing scale on overflow
 
 

@@ -65,13 +65,6 @@ cdef class PyMorselQueue:
     cdef MorselQueueStatus _get_cxx(self, shared_ptr[CxxMorsel]& out) noexcept nogil:
         return deref(self._q).get(out)
 
-    cdef void _finish_cxx(self) noexcept nogil:
-        # Graceful end-of-data: out-of-band atomic signal (MorselQueue::finish()),
-        # not an in-band sentinel — safe to call once a producer's writes are
-        # provably complete, regardless of which thread wrote the data vs which
-        # thread calls finish(). See morsel_queue.hpp's class doc.
-        deref(self._q).finish()
-
     # ---- Python test edge -------------------------------------------------------
 
     def put(self, Morsel m):

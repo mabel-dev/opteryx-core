@@ -1485,18 +1485,6 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 telemetry=kwargs.get("telemetry"),
             )
 
-    def view_engine(self, name: str):
-        """
-        Get view definition (for expansion in AST).
-
-        Args:
-            name: The view name
-
-        Returns:
-            ViewDefinition object
-        """
-        return self.get_view(name)
-
     def get_relation(self, name: str):
         """Catalog resolution step: resolve a relation to its kind + payload in
         a single catalog round trip (one get_all over the dataset and view docs).

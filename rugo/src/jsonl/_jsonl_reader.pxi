@@ -29,19 +29,6 @@ from draken.core.buffers cimport (
 
 import warnings
 
-# Type names reported in result['schema'] for INFERRED columns. Deliberately narrower
-# than the DrakenType universe because inference itself is: the speculative path only
-# ever resolves to one of the first four, plus "array"/"variant" when parse_arrays/
-# parse_objects materialise a column (see parse_array_column / ColumnType::Variant in
-# column_builder.cpp).
-#
-# This is NOT the explicit_schema vocabulary. A DECLARED column accepts the platform's
-# canonical type names (IPV4, UINT32, DECIMAL(18, 2), TIMESTAMP[us], DATE, ARRAY<INT64>,
-# VARIANT, …) and is validated by rugo::parse_declared_type — the same C++ parser that
-# then does the parsing, so what validates and what parses cannot drift. Declared names
-# are echoed back into result['schema'] verbatim, which is why they need no entry here.
-_JSONL_INFERRED_SCHEMA_TYPES = ("int64", "double", "boolean", "string")
-
 # Typed-vector cimports removed as part of E.31 migration (same gap registry as E.28):
 #   E.28-gap-1: Integer64Vector dense constructor + ptr.data write access
 #   E.28-gap-2: Float64Vector dense constructor + ptr.data write access

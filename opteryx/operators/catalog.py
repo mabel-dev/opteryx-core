@@ -114,11 +114,6 @@ class OperatorRegistry:
         with self._lock:
             return self._by_kind.get(kind)
 
-    def get_by_name(self, name: str) -> Optional[OperatorMetadata]:
-        """Get metadata by registered name."""
-        with self._lock:
-            return self._by_name.get(name)
-
     def _metadata_named(self, name: str) -> OperatorMetadata:
         with self._lock:
             meta = self._by_name.get(name)

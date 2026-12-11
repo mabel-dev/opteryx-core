@@ -3,7 +3,7 @@
 # Python/Cython edge for the rugo Vortex writer (vortex/_vortex_writer.hpp,
 # docs/VORTEX_FORMAT_PROPOSAL.md §9.12).
 #
-# write_vortex(morsel) -> bytes
+# write_vortex(morsel, posture="local") -> bytes
 #
 # Reads each column's DrakenVector in LOGICAL ROW ORDER (data[selection[i]]) into a
 # contiguous buffer and hands plain typed buffers plus the (already logical-row-indexed)
@@ -33,8 +33,11 @@ cdef extern from "vortex/_vortex_writer.hpp":
         const uint8_t* validity
         uint8_t time_unit
 
+    cdef enum class VxPosture "rugo::vortex::writer::Posture":
+        Local, Remote
+
     vector[uint8_t] vx_write_vortex "rugo::vortex::writer::write_vortex"(
-        const vector[VxColumnIn]& cols, uint64_t nrows) except + nogil
+        const vector[VxColumnIn]& cols, uint64_t nrows, VxPosture posture) except + nogil
 
 
 cdef void _vx_gather(const uint8_t* src, const uint32_t* sel, uint64_t n, size_t width,
@@ -68,7 +71,7 @@ cdef uint8_t _vx_time_unit(str col, object unit) except 255:
                      "TimeUnit" % (col, unit))
 
 
-def write_vortex(Morsel morsel not None) -> bytes:
+def write_vortex(Morsel morsel not None, str posture="local") -> bytes:
     """Encode a Morsel as a Vortex file (the core2025.10.0 edition floor) and return its bytes.
 
     Columns: INT8-64, UINT8-64, FLOAT32/64, BOOL, VARCHAR, VARBINARY, DATE32 and TIMESTAMP64
@@ -79,7 +82,18 @@ def write_vortex(Morsel morsel not None) -> bytes:
     Layout: one chunk per 65 536 rows; a vortex.stats zone table per column (8 192-row zones);
     file statistics per column (min, max, null count, NaN count for floats, the integer sum,
     and sortedness when the column has no nulls).
+
+    posture: where the file will be read from (§9.12.11 F1). "local" writes strings as dict or
+    varbinview. "remote" also tries FSST, on string chunks and on dict values, and keeps it only
+    when smaller. Any other value raises ValueError.
     """
+    cdef VxPosture vx_posture
+    if posture == "local":
+        vx_posture = VxPosture.Local
+    elif posture == "remote":
+        vx_posture = VxPosture.Remote
+    else:
+        raise ValueError("write_vortex: posture must be 'local' or 'remote', not %r" % (posture,))
     cdef Py_ssize_t ncols = morsel._num_columns()
     cdef uint64_t nrows = morsel.num_rows
     cdef list names = morsel._col_names
@@ -187,5 +201,5 @@ def write_vortex(Morsel morsel not None) -> bytes:
 
     cdef vector[uint8_t] out
     with nogil:
-        out = vx_write_vortex(cols, nrows)
+        out = vx_write_vortex(cols, nrows, vx_posture)
     return PyBytes_FromStringAndSize(<const char*>out.data(), out.size())

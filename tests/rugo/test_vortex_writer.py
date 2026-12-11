@@ -9,6 +9,7 @@ column with the stats ruled per type (W3), every zone table after the data (W4),
 field_stats with the integer sum and verified sortedness (W1, W2).
 """
 
+import datetime
 import math
 import struct
 import sys
@@ -133,6 +134,38 @@ def _file_stats(data):
                 s[name] = struct.unpack_from("<Q", fb, at + get(k))[0]
         out.append(s)
     return out
+
+
+def _user_metadata(data):
+    """Postscript user metadata {key: value bytes} (footer.fbs Postscript.metadata, slot 4)."""
+    ps_len = struct.unpack_from("<H", data, len(data) - 6)[0]
+    ps = data[len(data) - 8 - ps_len:len(data) - 8]
+    root = _deref(ps, 0)
+    slots = _table(ps, root)
+    if len(slots) < 5 or not slots[4]:
+        return {}
+    vec = _deref(ps, root + slots[4])
+    out = {}
+    for i in range(struct.unpack_from("<I", ps, vec)[0]):
+        entry = _deref(ps, vec + 4 + 4 * i)
+        key_at = _deref(ps, entry + _table(ps, entry)[0])
+        key = ps[key_at + 4:key_at + 4 + struct.unpack_from("<I", ps, key_at)[0]].decode()
+        seg = _deref(ps, entry + _table(ps, entry)[1])
+        seg_slots = _table(ps, seg)
+        off = struct.unpack_from("<Q", ps, seg + seg_slots[0])[0]
+        length = struct.unpack_from("<I", ps, seg + seg_slots[1])[0]
+        out[key] = bytes(data[off:off + length])
+    return out
+
+
+def test_writer_identity_is_in_user_metadata(written):
+    """§6: user metadata `writer` is this build's identity, the Parquet created_by trust key."""
+    from rugo._build_identity import RUGO_WRITER_ID
+
+    _, data, path = written
+    assert _user_metadata(data) == {"writer": RUGO_WRITER_ID.encode()}
+    assert "rugo" in RUGO_WRITER_ID
+    vx.open(path)  # the reference validates postscript metadata entries on open
 
 
 # --- round trips ---
@@ -363,9 +396,80 @@ def test_alp_is_written_when_smaller(dtype, values, alp_expected, tmp_path):
     assert _bits([v for b in vortex.read_vortex(data)["batches"] for v in b[0].to_pylist()], fmt) == _bits(values, fmt)
 
 
+# --- vortex.datetimeparts: days / seconds / subseconds, kept only when smaller than FoR ---
+
+_EPOCH = datetime.datetime(1970, 1, 1)
+
+
+def _micros(us):
+    return [None if u is None else _EPOCH + datetime.timedelta(microseconds=u) for u in us]
+
+
+@pytest.mark.parametrize("micros, parts_expected", [
+    ([1_373_000_000_000_000 + i * 37_000_000 for i in range(70_000)], True),          # whole seconds, ~30 days
+    ([None if i % 7 == 0 else -10**12 + i * 10**6 + 250_000 for i in range(70_000)], True),  # pre-1970: negative parts
+    ([(i - 35_000) * 10**6 + 250_000 for i in range(70_000)], True),                  # crosses the epoch
+    ([(i * 0x9E3779B97F4A7C15) % (35 * 365 * 86_400 * 10**6) for i in range(70_000)], False),  # random µs over 35 years
+])
+def test_datetimeparts_is_written_when_smaller(micros, parts_expected, tmp_path):
+    vector = vector_from_sequence(_micros(micros), dtype="TIMESTAMP")
+    want = [None if v is None else v.replace(tzinfo=None) for v in vector.to_pylist()]
+    data = vortex.write_vortex(Morsel.from_vectors(["t"], [vector]))
+    assert ("vortex.datetimeparts" in vortex.read_metadata(data, encodings=True)["encodings"]) == parts_expected
+    path = tmp_path / "t.vortex"
+    path.write_bytes(data)
+    assert vx.open(str(path)).scan().read_all().to_arrow_table().column("t").to_pylist() == want
+    got = [v for b in vortex.read_vortex(data)["batches"] for v in b[0].to_pylist()]
+    assert [None if g is None else g.replace(tzinfo=None) for g in got] == want
+
+
 def test_unsupported_type_is_refused_by_name():
     with pytest.raises(ValueError, match="column 'd' has draken type"):
         vortex.write_vortex(_morsel("SELECT CAST(1.5 AS DECIMAL(10,2)) AS d"))
+
+
+# --- FSST: the remote posture only, on string chunks and dict values, kept only when smaller (D13) ---
+
+_URL = "CONCAT('https://www.example.com/category/item?id=', CAST(g * 7919 % 1000003 AS VARCHAR), '&ref=search')"
+
+
+@pytest.mark.parametrize("expr, shapes", [
+    (_URL, {"x: vortex.fsst"}),                                                   # every value distinct
+    ("NULLS_AND_EMPTIES", {"x: vortex.fsst"}),                                     # nulls and '' among them
+    (f"CAST({_URL} AS VARBINARY)", {"x: vortex.fsst"}),
+    ("CONCAT('https://www.example.com/category/', CAST(g % 3000 AS VARCHAR))",   # dict-shaped: FSST values
+     {"x: vortex.dict", "values: vortex.fsst"}),
+    ("CONCAT('w', CAST(g % 40 AS VARCHAR))", {"x: vortex.dict", "values: vortex.varbinview"}),  # too short
+])
+def test_fsst_is_written_when_smaller_on_the_remote_posture(expr, shapes, tmp_path):
+    if expr == "NULLS_AND_EMPTIES":
+        values = [None if g % 7 == 0 else "" if g % 5 == 0 else f"https://www.example.com/item?id={g * 7919 % 1000003}"
+                  for g in range(1, 100001)]
+        morsel = Morsel.from_vectors(["x"], [vector_from_sequence(values, dtype="VARCHAR")])
+    else:
+        morsel = _morsel(f"SELECT {expr} AS x FROM generate_series(1, 100000) AS g")
+    want = morsel.to_arrow().column("x").to_pylist()
+    local, remote = vortex.write_vortex(morsel), vortex.write_vortex(morsel, posture="remote")
+    assert vortex.write_vortex(morsel, posture="local") == local
+    assert "vortex.fsst" not in vortex.read_metadata(local, encodings=True)["encodings"]
+    assert vortex.write_vortex(morsel, posture="remote") == remote  # training has no seed
+    if "vortex.fsst" in str(shapes):
+        assert len(remote) < len(local)
+    path = tmp_path / "f.vortex"
+    path.write_bytes(remote)
+    reference = vx.open(str(path)).scan().read_all()
+    assert reference.to_arrow_table().column("x").to_pylist() == want
+    got = [v for b in vortex.read_vortex(remote)["batches"] for v in b[0].to_pylist()]
+    assert [g.decode() if type(g) is bytes and type(w) is str else g for g, w in zip(got, want)] == want
+    for chunk in reference.chunks():
+        lines = {line.strip().split("(")[0] for line in chunk.display_tree().splitlines()}
+        assert shapes <= lines, chunk.display_tree()
+
+
+def test_posture_is_local_or_remote():
+    morsel = _morsel("SELECT g AS x FROM generate_series(1, 10) AS g")
+    with pytest.raises(ValueError, match="posture must be 'local' or 'remote'"):
+        vortex.write_vortex(morsel, posture="storage")
 
 
 # --- rugo's reader of vortex.stats zone tables (decode.cpp column_zone_bounds) ---

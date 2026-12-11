@@ -11,9 +11,6 @@ from typing import Union
 
 from opteryx.exceptions import InvalidFunctionParameterError
 
-UNIX_EPOCH: datetime.date = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-
-
 def add_months(start_date: datetime.datetime, number_of_months: int):
     """
     Add months to a date, makes assumptions about how to handle the end of the month.

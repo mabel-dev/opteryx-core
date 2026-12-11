@@ -199,11 +199,6 @@ class LayeredKeyValueStore(BaseKeyValueStore):
             except Exception as err:
                 logger.debug(f"Failed to touch in layer {layer_index}: {err}")
 
-    # Testing and telemetry helpers.
-    def layer_usage_bytes(self) -> list[int]:
-        with self._lock:
-            return [layer.used_bytes for layer in self._layers]
-
     def layer_for_key(self, key: bytes) -> int | None:
         normalized_key = self._normalize_key(key)
         with self._lock:

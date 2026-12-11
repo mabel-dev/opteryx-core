@@ -85,7 +85,7 @@ def get_telemetry():
 
 cimport parquet_reader
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, int32_t, int64_t
-from libc.stdlib cimport malloc, free
+from libc.stdlib cimport free
 from libc.string cimport memcpy, memset
 from libcpp.string cimport string
 from libcpp.vector cimport vector
@@ -263,23 +263,6 @@ def decode_value(
         return b[0] != 0
     else:
         return b.hex()
-
-
-cdef parquet_reader.MetadataParseOptions _build_options(
-        bint schema_only,
-        bint include_statistics,
-        Py_ssize_t max_row_groups):
-    cdef parquet_reader.MetadataParseOptions opts = parquet_reader.MetadataParseOptions()
-    opts.schema_only = schema_only
-    if schema_only:
-        opts.include_statistics = False
-    else:
-        opts.include_statistics = include_statistics
-    if max_row_groups >= 0:
-        opts.max_row_groups = <long long>max_row_groups
-    else:
-        opts.max_row_groups = -1
-    return opts
 
 
 cdef class SchemaColumn:
@@ -704,35 +687,12 @@ cdef inline void _expand_rle_int64_into(int64_t* dst,
         off += cnt
 
 
-cdef inline void _expand_rle_float64_into(double* dst,
-                                           parquet_reader.DecodedColumn& decoded_col,
-                                           int32_t num_rows):
-    """Expand rle_float64_values × rle_run_lengths into dense float64 output."""
-    cdef Py_ssize_t off = 0
-    cdef Py_ssize_t r, j
-    cdef Py_ssize_t cnt
-    cdef double val
-    for r in range(decoded_col.rle_run_lengths.size()):
-        val = decoded_col.rle_float64_values[r]
-        cnt = decoded_col.rle_run_lengths[r]
-        for j in range(cnt):
-            dst[off + j] = val
-        off += cnt
-
-
 # --- E.28 reconstruction helpers ---------------------------------------------
 # Materialize a decoded column's values (any shape: plain dense, dictionary via
 # indices or packed codes, or RLE) into a Python list with None for nulls, then
 # build a Draken vector via the null-safe native sequence constructor. Dense and
 # dictionary value buffers hold only NON-NULL values, indexed past nulls via the
 # valid_bits bitmap (Arrow-style, 1 = valid), matching the C++ decoder.
-
-cdef inline bint _row_valid(parquet_reader.DecodedColumn& col, Py_ssize_t i) noexcept:
-    if col.valid_bits.size() == 0:
-        return True
-    return ((col.valid_bits[i >> 3] >> (i & 7)) & 1) != 0
-
-
 
 # _DRAKEN_LK_IPV4 is defined once for the whole extension in rugo_native.pyx
 # (the parquet reader and writer are two .pxi in ONE translation unit).
@@ -900,12 +860,6 @@ cdef Vector _make_float32_vector(
     return Vector(rugo_float_vector(decoded_col, num_rows, True))
 
 
-cdef Vector _make_int32_as_int64_vector(
-        parquet_reader.DecodedColumn& decoded_col,
-        int32_t num_rows):
-    return _make_int_vector(decoded_col, num_rows, True)
-
-
 cdef Vector _make_float64_vector(
         parquet_reader.DecodedColumn& decoded_col,
         int32_t num_rows):
@@ -1036,61 +990,6 @@ cdef inline bint _should_emit_constant_vector(
     return _decoded_all_valid(decoded_col, num_rows) or _decoded_all_null(decoded_col, num_rows)
 
 
-cdef inline void _record_dictionary_decode(parquet_reader.DecodedColumn& decoded_col):
-    cdef Py_ssize_t dict_size = _decoded_dict_size(decoded_col)
-    cdef uint8_t code_width
-
-    if dict_size <= 0:
-        return
-
-    code_width = decoded_col.code_width if decoded_col.code_width in (1, 2, 4) else _code_width_from_dict_size(dict_size)
-    _TEL["parquet_dict_columns_decoded"] += 1
-    _TEL["parquet_dict_unique_values"] += dict_size
-    _TEL["parquet_dict_code_width_bytes"] += code_width
-
-
-cdef int _fill_dict_codes_and_validity(
-        parquet_reader.DecodedColumn& decoded_col,
-        int32_t num_rows,
-        int32_t* codes,
-        uint8_t** validity_out) except -1:
-    """Fill pre-allocated codes[num_rows]; malloc and fill validity when nullable.
-
-    Returns 1 (nullable — *validity_out is a malloc'd buffer owned by caller),
-            0 (all valid — *validity_out is NULL).
-    Caller must free(*validity_out) if non-NULL.
-    """
-    cdef Py_ssize_t i
-    cdef Py_ssize_t val_idx = 0
-    cdef uint8_t* validity
-
-    validity_out[0] = NULL
-
-    if decoded_col.valid_bits.size() > 0:
-        validity = <uint8_t*>malloc(num_rows)
-        if validity == NULL:
-            raise MemoryError()
-        for i in range(num_rows):
-            if (decoded_col.valid_bits[i >> 3] >> (i & 7)) & 1:
-                if val_idx >= <Py_ssize_t>decoded_col.dict_indices.size():
-                    free(validity)
-                    raise ValueError("dictionary index stream shorter than number of valid rows")
-                codes[i] = decoded_col.dict_indices[val_idx]
-                validity[i] = 1
-                val_idx += 1
-            else:
-                codes[i] = 0
-                validity[i] = 0
-        validity_out[0] = validity
-        return 1
-    else:
-        if decoded_col.dict_indices.size() != <size_t>num_rows:
-            raise ValueError("dictionary index stream length does not match row count")
-        for i in range(num_rows):
-            codes[i] = decoded_col.dict_indices[i]
-        return 0
-
-
 cdef Vector _make_typed_int64_dictionary_vector(
         parquet_reader.DecodedColumn& decoded_col,
         int32_t num_rows):
@@ -1122,36 +1021,6 @@ cdef Vector _make_typed_string_dictionary_vector(
     # dense shape through the same resolver, so there is ONE byte_array
     # materializer and the text/binary tag cannot drift between the two.
     return _make_string_vector(decoded_col, num_rows)
-
-
-cdef Vector _make_dictionary_vector(
-        parquet_reader.DecodedColumn& decoded_col,
-        int32_t num_rows):
-    """Build a Vector from a decoded parquet dictionary payload, for rugo's
-    STANDALONE reader endpoint (see module banner).
-
-    NOTE: despite the name, this does NOT preserve the on-disk dictionary. It
-    routes to the `_make_typed_*_dictionary_vector` makers, which EXPAND the
-    column per row into a dense vector — because this path serves Python
-    consumers (read_parquet / catalog / tests), not the engine. The expansion is
-    native (no Python object per row); it is the dict SHAPE that is dropped, not
-    the cost that is paid. The opteryx execution scan keeps dict shape natively
-    in pool_reader; it never calls this.
-    """
-    cdef bytes col_type = decoded_col.type
-
-    if col_type == b"byte_array":
-        return _make_typed_string_dictionary_vector(decoded_col, num_rows)
-    elif col_type == b"int32":
-        return _make_typed_int64_from_int32_dictionary_vector(decoded_col, num_rows)
-    elif col_type == b"int64":
-        return _make_typed_int64_dictionary_vector(decoded_col, num_rows)
-    elif col_type == b"float32":
-        return _make_typed_float32_dictionary_vector(decoded_col, num_rows)
-    elif col_type == b"float64":
-        return _make_typed_float64_dictionary_vector(decoded_col, num_rows)
-
-    raise ValueError(f"unsupported dictionary type for decoded column: {col_type!r}")
 
 
 cdef Vector _make_typed_constant_vector(

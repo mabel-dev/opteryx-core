@@ -420,8 +420,9 @@ def test_catalog_scan_with_predicate(s3_catalog_table):
 
 
 def test_catalog_aggregate_forces_a_read(s3_catalog_table):
-    """SUM is not answerable from manifest stats, so the bytes must come off S3."""
-    assert _rows(f"SELECT SUM(a) AS s FROM {s3_catalog_table}") == [{"s": 36 + 406}]
+    """SUM(a) is answered from the manifest's exact sums; SUM(a * a) is not, so the
+    bytes must come off S3."""
+    assert _rows(f"SELECT SUM(a * a) AS s FROM {s3_catalog_table}") == [{"s": 204 + 41214}]
 
 
 def test_catalog_scan_signs_with_platform_credentials(s3_cold_catalog_table, caplog):
@@ -433,7 +434,9 @@ def test_catalog_scan_signs_with_platform_credentials(s3_cold_catalog_table, cap
     reset_credential_cache()
     try:
         with pytest.raises(DatasetDataReadError) as refused:
-            _rows(f"SELECT SUM(a) AS s FROM {s3_cold_catalog_table}")
+            # A plain scan: SUM(a) is answered from the manifest's exact sums and
+            # never makes a request, so it could not be refused.
+            _rows(f"SELECT a FROM {s3_cold_catalog_table}")
         # The refusal says what the status means; the status and the object are
         # logged. Neither carries the presigned credential the URL held.
         assert "access to the data file was denied" in str(refused.value)

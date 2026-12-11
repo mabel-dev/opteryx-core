@@ -88,9 +88,6 @@ class Manifest:
         """Row groups across every file, or None when any file's is unknown."""
         return self.native.row_group_count()
 
-    def get_total_size(self) -> int:
-        return self.native.total_size()
-
     def get_file_paths(self) -> List[str]:
         return self.native.file_paths()
 

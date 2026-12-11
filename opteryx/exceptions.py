@@ -54,7 +54,7 @@ Exception
 """
 
 import re
-from typing import Any, Iterable, NamedTuple, Optional, Union
+from typing import Any, NamedTuple, Optional, Union
 
 # ======================== Begin Message Markup ========================
 # Error messages ARE markdown. The surface that displays them renders it; this
@@ -147,11 +147,6 @@ def md_cause(text: Any) -> str:
     """The underlying error, underlined. Every caller passes an exception; one raised
     without a message (a bare `NotImplementedError`) is named by its type instead."""
     return f"__{_escape_emphasis(str(text) or type(text).__name__)}__"
-
-
-def md_list(values: Iterable[Any], style=md_code) -> str:
-    """A comma-separated list of styled values, for 'supported values are ...'."""
-    return ", ".join(style(value) for value in values)
 
 
 _TERMINATORS = ".?!"

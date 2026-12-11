@@ -153,9 +153,5 @@ cdef class LRU_K:
     def items(self):
         raise NotImplementedError("items() not available in C++ backend")
 
-    @property
-    def memory_usage(self):
-        return self._lru.current_memory()
-
     def reset(self, bint reset_stats=False):
         self.clear(reset_stats)

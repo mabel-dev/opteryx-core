@@ -97,7 +97,8 @@ from opteryx.compiled.structures.expressions import rewrite_children
 # fmt: off
 IN_REWRITES = {"InList": "Eq", "NotInList": "NotEq"}
 LIKE_REWRITES = {"Like": "Eq", "NotLike": "NotEq"}
-LITERALS_TO_THE_RIGHT = {"Plus": "Minus", "Minus": "Plus"}
+
+
 INSTR_REWRITES = {"Like": "InStr", "NotLike": "NotInStr", "ILike": "IInStr", "NotILike": "NotIInStr"}
 # fmt: on
 
@@ -1909,6 +1910,13 @@ def _rewrite_case_node(node, telemetry: QueryTelemetry):
 
 def _rewrite_predicate(predicate, telemetry: QueryTelemetry, *, plan_context):
     if predicate.node_type == NodeType.CASE:
+        # the conditions and branches first: a CONCAT in a branch has no kernel and
+        # is only runnable once desugared to `||` here
+        predicate = rewrite_children(
+            predicate,
+            lambda child: _rewrite_predicate(child, telemetry, plan_context=plan_context),
+            share=True,
+        )
         return _rewrite_case_node(predicate, telemetry)
     if predicate.node_type == NodeType.FUNCTION:
         # the arguments first: a call nested in another function's arguments

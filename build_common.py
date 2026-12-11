@@ -1067,6 +1067,7 @@ def draken_rugo_extensions(parquet_created_by):
                 "rugo/src/vortex/vortex_reader.pxi",
                 "rugo/src/vortex/_vortex_writer.hpp",
                 "rugo/src/_alp_encode.hpp",
+                "rugo/src/_fsst.hpp",
                 "rugo/src/vortex/vortex_writer.pxi",
                 # Generated from the same string as -DRUGO_PARQUET_CREATED_BY;
                 # rewritten only on change (write_rugo_build_identity).

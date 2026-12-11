@@ -720,29 +720,6 @@ def _split_outer_referencing(condition):
     return condition, None
 
 
-def _reject_residual_correlation(plan: LogicalPlan) -> None:
-    """
-    Fail loudly if the subquery still depends on the outer row after the equi
-    correlations have been lifted out.
-
-    Only equalities can become join keys. A correlation like
-    `WHERE t.a > outer.b` stays inside the subquery, where `outer.b` is out of
-    scope the moment the subquery becomes the join's right-hand relation. Left
-    alone that surfaces much later as an opaque "expression references column X
-    which the stream does not carry", so it is caught here with a description of
-    the actual limitation.
-    """
-    for _nid, node in plan.nodes(True):
-        for candidate in (node.condition, *(node.columns or [])):
-            found = _find_outer_reference(candidate)
-            if found is not None:
-                raise UnsupportedSyntaxError(
-                    "A correlated scalar subquery can only be decorrelated on equality "
-                    f"correlations; `{found.source_column}` correlates to the outer query "
-                    "through a non-equality predicate, which is not supported."
-                )
-
-
 def _aggregate_node(plan: LogicalPlan):
     for nid, node in plan.nodes(True):
         if node.node_type in (

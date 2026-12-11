@@ -1,6 +1,6 @@
 # distutils: language = c++
 # cython: language_level=3
-from libc.stdint cimport int64_t, uint8_t, uintptr_t
+from libc.stdint cimport int64_t, uint8_t
 from libcpp.vector cimport vector
 from libcpp.string cimport string
 
@@ -80,14 +80,13 @@ cdef class MemoryPool:
     # ─── Python surface (py_* prefix; for tests and rare Python callers) ────
     cpdef int64_t  py_commit(self, const uint8_t[::1] data)
     cpdef object   py_read(self, int64_t ref_id, bint zero_copy=*, bint latch=*)
-    cpdef tuple    py_reserve_for_write_ptr(self, int64_t size)
-    cpdef void     py_finalize_commit(self, int64_t ref_id, int64_t actual_length)
+
     cpdef void     py_release(self, int64_t ref_id)
-    cpdef void     py_latch(self, int64_t ref_id)
+
     cpdef void     py_unlatch(self, int64_t ref_id)
-    cpdef void     py_clear(self)
+
     cpdef int64_t  py_available_space(self)
-    cpdef int64_t  py_get_fragmentation(self)
+
     cpdef dict     py_get_stats(self)
     cpdef list     py_get_free_segments(self)
     cpdef void     py_compaction(self)

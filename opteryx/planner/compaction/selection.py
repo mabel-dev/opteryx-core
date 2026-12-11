@@ -123,19 +123,6 @@ class CompactionPlan:
     def input_bytes(self) -> int:
         return sum(entry_size(entry) for entry in self.files)
 
-    @property
-    def input_records(self) -> Optional[int]:
-        """Total rows rewritten, or None when any file's count is unknown.
-
-        None is not zero. ``CompactionFile.record_count`` is ``Optional[int]`` and a
-        producer with no count gives None, so summing with a 0 default would
-        report a confident row count for files nobody counted.
-        """
-        counts = [entry.record_count for entry in self.files]
-        if any(count is None for count in counts):
-            return None
-        return sum(counts)  # type: ignore[arg-type]
-
     def __len__(self) -> int:
         return len(self.files)
 

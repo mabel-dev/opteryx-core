@@ -93,14 +93,6 @@ GATHERED_FUNCTIONS: frozenset = NAVIGATION_FUNCTIONS | VALUE_FUNCTIONS
 # other non-gathered window output is INT64.
 FLOAT_VALUED: frozenset = frozenset({"PERCENT_RANK", "CUME_DIST"})
 
-# Functions taking a trailing constant-only integer that is NOT a row offset:
-# NTILE's bucket count and NTH_VALUE's 1-based position. Both must be >= 1 (a
-# zero bucket count has no meaning, and positions are 1-based), unlike LAG/LEAD's
-# offset which may be 0. They travel in the same `offset` slot through the plan
-# and into WindowFnSpec — one constant-integer parameter per function — so the
-# minimum is the only thing that differs.
-POSITIVE_INT_PARAM: frozenset = frozenset({"NTILE", "NTH_VALUE"})
-
 # name -> engine kind code (must match WinAggFn in src/cpp/engine/native_window_frame.hpp).
 # A SEPARATE registry from WINDOW_FUNCTIONS above, deliberately: a framed aggregate
 # (SUM/COUNT/AVG/MIN/MAX OVER (... ROWS/RANGE BETWEEN ...)) is a different computation
@@ -114,15 +106,6 @@ FRAMED_AGGREGATE_FUNCTIONS: dict[str, int] = {
     "MIN": 3,
     "MAX": 4,
 }
-
-# Of those, the ones whose DISTINCT variant is a DIFFERENT computation — the sink
-# runs its sliding distinct-multiset path for these (FramedAggFnSpec::distinct).
-# MIN/MAX are deliberately absent, and that is not a gap: an extremum cannot be
-# changed by removing duplicates, so MIN(DISTINCT x)/MAX(DISTINCT x) OVER (...) is
-# the plain sliding-extremum answer and is lowered to it rather than paying for a
-# multiset that could not alter the result. Anything NOT in FRAMED_AGGREGATE_FUNCTIONS
-# is refused with or without DISTINCT, so this set only ever narrows that one.
-FRAMED_DISTINCT_AGGREGATE_FUNCTIONS: frozenset = frozenset({"SUM", "COUNT", "AVG"})
 
 # name -> engine kind code (must match FrameUnits in native_window_frame.hpp).
 FRAME_UNITS: dict[str, int] = {

@@ -10,4 +10,3 @@ from enum import auto
 class QueryStatus(Enum):
     _UNDEFINED = auto()
     SQL_SUCCESS = auto()
-    SQL_FAILURE = auto()

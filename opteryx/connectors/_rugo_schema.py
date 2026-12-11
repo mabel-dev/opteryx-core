@@ -3,7 +3,7 @@ Convert rugo parquet metadata schemas to RelationDescriptor format.
 """
 
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from opteryx.types.logical_type import LogicalCategory
 from opteryx.types.schema import ColumnDescriptor, RelationDescriptor
@@ -530,35 +530,6 @@ def rugo_to_relation_schema(
     return schema
 
 
-def extract_schema_only(
-    rugo_metadata: Dict[str, Any], schema_name: str = "parquet_schema"
-) -> Dict[str, str]:
-    """
-    Extract just the column name to type mapping from rugo metadata.
-
-    Args:
-        rugo_metadata: The metadata dictionary returned by rugo.parquet.read_metadata()
-        schema_name: Name for the schema (included in result for completeness)
-
-    Returns:
-        Dictionary with schema name and column type mappings
-    """
-    column_types = {}
-    for entry in _columns_from_metadata(rugo_metadata):
-        name = entry.get("name")
-        if not name:
-            continue
-        physical = entry.get("physical_type")
-        logical = entry.get("logical_type")
-        column_types[name] = _map_parquet_type_to_sql(physical, logical)
-
-    return {
-        "schema_name": schema_name,
-        "columns": column_types,
-        "row_count": rugo_metadata.get("num_rows"),
-    }
-
-
 def _map_jsonl_type_to_sql(jsonl_type: str) -> str:
     """
     Map JSON lines type to sql type.
@@ -593,49 +564,3 @@ def _map_jsonl_type_to_sql(jsonl_type: str) -> str:
 
     return LogicalCategory.VARBINARY
 
-
-def jsonl_to_sql_schema(
-    jsonl_schema: List[Dict[str, Any]], schema_name: str = "jsonl_schema"
-) -> RelationDescriptor:
-    """
-    Convert JSON lines schema to a RelationDescriptor.
-
-    Args:
-        jsonl_schema: The schema list returned by rugo.jsonl.get_jsonl_schema()
-        schema_name: Name for the resulting schema (default: "jsonl_schema")
-
-    Returns:
-        SqlRelationSchema object
-
-    Raises:
-        ValueError: If the schema format is invalid
-    """
-    if not isinstance(jsonl_schema, list):
-        raise ValueError("jsonl_schema must be a list")
-
-    if not jsonl_schema:
-        raise ValueError("jsonl_schema cannot be empty")
-
-    columns = []
-    for entry in jsonl_schema:
-        name = entry.get("name")
-        if not name:
-            continue
-
-        jsonl_type = entry.get("type", "string")
-        nullable = bool(entry.get("nullable", True))
-
-        sql_type = _map_jsonl_type_to_sql(jsonl_type)
-        from opteryx.types.logical_type import _CATEGORY_TO_CANONICAL
-        columns.append(ColumnDescriptor(name=name, column_type=_CATEGORY_TO_CANONICAL.get(sql_type), nullable=nullable))
-
-    if not columns:
-        raise ValueError("No columns could be derived from jsonl schema")
-
-    # Create and populate the RelationSchema
-    schema = RelationDescriptor(name=schema_name)
-
-    # Add all columns to the schema
-    schema.columns.extend(columns)
-
-    return schema

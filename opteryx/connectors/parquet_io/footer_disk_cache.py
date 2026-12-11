@@ -34,11 +34,6 @@ _metrics: Dict[str, int] = {
 }
 
 
-def get_footer_disk_cache_metrics() -> Dict[str, int]:
-    """Counters for the process-wide footer disk cache."""
-    return dict(_metrics)
-
-
 class FooterDiskCache(DiskLRUCache):
     """Byte-bounded LRU of Parquet footer envelopes on local disk, keyed by data-file path."""
 

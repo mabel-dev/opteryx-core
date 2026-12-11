@@ -1272,10 +1272,6 @@ cdef class CompiledBytecode:
     def length(self):
         return self.count
 
-    @property
-    def stack_depth(self):
-        return self.max_stack_depth
-
     cdef BytecodeInstr* _push_instr(self) except NULL:
         cdef Py_ssize_t new_cap
         cdef BytecodeInstr* new_buf

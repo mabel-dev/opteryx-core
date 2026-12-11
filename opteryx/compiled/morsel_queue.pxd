@@ -38,4 +38,3 @@ cdef class PyMorselQueue:
 
     cdef cbool _put_cxx(self, shared_ptr[CxxMorsel] m) noexcept nogil
     cdef MorselQueueStatus _get_cxx(self, shared_ptr[CxxMorsel]& out) noexcept nogil
-    cdef void _finish_cxx(self) noexcept nogil
