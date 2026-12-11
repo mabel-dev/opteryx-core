@@ -1,7 +1,9 @@
 #
 # Rebuild tarchia's code index (tarchia.opteryx_core.files/symbols/tokens) from main
 # as pushed, and record the commit in tarchia.opteryx_core.code_ref. Memory anchors
-# are checked for staleness against this index (`python -m tarchia stale`).
+# are checked for staleness against this index (`python -m tarchia stale`). The same walk's
+# code-quality findings (possibly dead code, long functions, clashing names) replace
+# opteryx.ops.code_quality, which the client must hold `writer` on.
 #
 # Authenticates as this workflow over GitHub OIDC - no stored secret. The repository
 # must be registered against an opteryx.app client pinned to this file on main; see
@@ -58,4 +60,5 @@ jobs:
         env:
           REF: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
-        run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc
+        run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc \
+          --quality opteryx.ops.code_quality
