@@ -12,7 +12,7 @@ a runtime check in opteryx/expression/evaluator/__init__.py verifies this.
 """
 
 from opteryx.exceptions import ColumnReferencedBeforeEvaluationError, NotSupportedError
-from opteryx.types.logical_type import LogicalCategory as _LogicalCategory, TIMESTAMP as _TIMESTAMP_factory
+from opteryx.types.logical_type import TIMESTAMP as _TIMESTAMP_factory
 
 
 # Imports from draken are safe at module level — draken does not import opteryx.expression.

@@ -3,7 +3,7 @@ Convert rugo parquet metadata schemas to RelationDescriptor format.
 """
 
 import re
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Optional
 
 from opteryx.types.logical_type import LogicalCategory
 from opteryx.types.schema import ColumnDescriptor, RelationDescriptor
@@ -362,52 +362,6 @@ def _parse_decimal_params(logical_type: Optional[str]) -> tuple:
     except (ValueError, IndexError):
         scale = None
     return precision, scale
-
-
-def _fallback_schema_columns(metadata: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
-    row_groups = metadata.get("row_groups") or []
-    if not row_groups:
-        return []
-
-    first_row_group = row_groups[0]
-    columns_meta = first_row_group.get("columns") or []
-
-    columns: Dict[str, Dict[str, Any]] = {}
-    for col_metadata in columns_meta:
-        col_name = col_metadata.get("name")
-        if not col_name:
-            continue
-
-        logical_type = col_metadata.get("logical_type")
-        physical_type = col_metadata.get("physical_type") or ""
-
-        top_name = col_name.split(".", 1)[0]
-        if top_name != col_name:
-            if top_name in columns:
-                continue
-            columns[top_name] = {
-                "name": top_name,
-                "physical_type": "struct",
-                "logical_type": "json",
-                "nullable": True,
-            }
-            continue
-
-        col_entry: Dict[str, Any] = {
-            "name": col_name,
-            "physical_type": physical_type,
-            "logical_type": logical_type,
-            "nullable": bool(col_metadata.get("null_count", 0)),
-        }
-        # Propagate precision/scale from decimal logical type (e.g. "decimal(15,2)")
-        _prec, _scale = _parse_decimal_params(logical_type)
-        if _prec is not None:
-            col_entry["precision"] = _prec
-        if _scale is not None:
-            col_entry["scale"] = _scale
-        columns[col_name] = col_entry
-
-    return columns.values()
 
 
 def rugo_to_relation_schema(
