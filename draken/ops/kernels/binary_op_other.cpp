@@ -55,6 +55,64 @@ VecResult draken_string_concat(void* ctx, const DrakenVector* left, const Draken
     });
 }
 
+// Per-row IPv4 containment for a column-valued network. Row i is NULL when
+// either the address or the network is NULL; a valid network that is not a
+// well-formed CIDR is an error, never a non-match.
+static VecResult ipv4_in_cidr_per_row(const DrakenVector* addr, const DrakenVector* cidr) {
+    const uint32_t n = addr->length;
+    if (cidr->length != n)
+        return draken_error_sentinel(
+            "draken_ipv4_in_cidr: address and network operands differ in length");
+    const uint32_t* data = static_cast<const uint32_t*>(addr->data);
+    const DrakenStringArena* ca = static_cast<const DrakenStringArena*>(cidr->data);
+
+    uint8_t* dst = draken::ops::cmp_alloc_bool_buf(n);  // zero-initialised
+    if (dst == nullptr)
+        return draken_error_sentinel("draken_ipv4_in_cidr: bool buffer alloc failed");
+    const bool has_nulls = addr->validity != nullptr || cidr->validity != nullptr;
+    uint8_t* validity = nullptr;
+    if (has_nulls) {
+        validity = draken::ops::cmp_alloc_bool_buf(n);
+        if (validity == nullptr)
+            return draken_error_sentinel("draken_ipv4_in_cidr: bool buffer alloc failed");
+    }
+
+    // Dict-shaped networks repeat slots; remember the last parse.
+    uint32_t last_slot = UINT32_MAX, base_ip = 0u, netmask = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint8_t bit = static_cast<uint8_t>(1u << (i & 7u));
+        if (has_nulls) {
+            const bool a_ok = addr->validity == nullptr || ((addr->validity[i >> 3] >> (i & 7u)) & 1u);
+            const bool c_ok = cidr->validity == nullptr || ((cidr->validity[i >> 3] >> (i & 7u)) & 1u);
+            if (!(a_ok && c_ok)) continue;  // NULL: data 0, validity 0
+            validity[i >> 3] |= bit;
+        }
+        const uint32_t slot = cidr->selection[i];
+        if (slot != last_slot) {
+            const DrakenStringSlot* cslot = &ca->slots[slot];
+            uint32_t prefix = 0u;
+            if (!draken::ipv4::parse_cidr(str_data(cslot, ca->arena), str_length(cslot),
+                                          &base_ip, &prefix))
+                return draken_error_sentinel(
+                    "draken_ipv4_in_cidr: invalid CIDR (expected A.B.C.D/prefix, prefix 0..32)");
+            netmask = draken::ipv4::netmask(prefix);
+            last_slot = slot;
+        }
+        if ((data[addr->selection[i]] & netmask) == base_ip) dst[i >> 3] |= bit;
+    }
+
+    VecResult r;
+    r.data           = dst;
+    r.validity       = validity;
+    r.selection      = draken_identity_sel(n);
+    r.owns_selection = false;
+    r.data_length    = n;
+    r.length         = n;
+    r.type           = DRAKEN_BOOL;
+    r.flags = static_cast<uint8_t>(DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION);
+    return r;
+}
+
 // IPv4 CIDR containment over a UINT32 address column, backing `<<=` and `>>=`.
 //
 // ORDER-AGNOSTIC by design: `addr <<= cidr` and `cidr >>= addr` are the same
@@ -98,8 +156,13 @@ VecResult draken_ipv4_in_cidr(void* ctx, const DrakenVector* const* args, uint32
         if (cidr->length == 0u)
             return draken_error_sentinel("draken_ipv4_in_cidr: CIDR operand is empty");
 
-        // The CIDR is a scalar: only row 0 is read. A constant-shape vector maps
-        // every logical row to the same slot, so this is correct for a literal.
+        // A column-valued network (more than one distinct value) is evaluated per
+        // row; reading row 0 and reusing it would silently answer wrong rows.
+        if (cidr->type != DRAKEN_NULL && !draken_is_constant(cidr))
+            return ipv4_in_cidr_per_row(addr, cidr);
+
+        // A constant network (a literal) is a scalar: only row 0 is read. A
+        // constant-shape vector maps every logical row to the same slot.
         const uint32_t cidr_slot = cidr->selection[0];
         // Validity is per LOGICAL row: row 0 is bit 0, whatever slot it reads.
         // A NULL network (typed, or an untyped NULL) answers NULL for every address.

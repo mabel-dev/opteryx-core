@@ -1089,6 +1089,88 @@ def test_a_varchar_address_is_not_stripped_of_its_cast():
     assert telemetry.get("optimization_predicate_pushdown_into_scan") is None
 
 
+# ---------------------------------------------------------------------------
+# COLUMN-valued network. The kernel once parsed the network from row 0 and
+# reused it for every row, silently answering wrong rows; each row's network
+# must be evaluated on its own.
+# ---------------------------------------------------------------------------
+
+_IPS = "SELECT '10.1.2.3' AS ip UNION ALL SELECT '203.0.113.9' UNION ALL SELECT '8.8.8.8'"
+_NETS = "SELECT '10.0.0.0/8' AS cidr UNION ALL SELECT '203.0.113.0/24'"
+
+
+def _rows(sql):
+    session = opteryx.session()
+    out = []
+    for morsel in session.execute_to_morsels(sql):
+        cols = [morsel.column(n).to_pylist() for n in morsel.column_names]
+        out.extend(zip(*cols))
+    return out
+
+
+@pytest.mark.parametrize("op,lhs,rhs", [
+    (">>=", "n.cidr", "CAST(i.ip AS IPV4)"),
+    ("<<=", "CAST(i.ip AS IPV4)", "n.cidr"),
+])
+def test_column_network_in_cross_join_where(op, lhs, rhs):
+    sql = (
+        f"SELECT i.ip, n.cidr FROM ({_IPS}) AS i CROSS JOIN ({_NETS}) AS n "
+        f"WHERE {lhs} {op} {rhs}"
+    )
+    assert sorted(_rows(sql)) == [("10.1.2.3", "10.0.0.0/8"), ("203.0.113.9", "203.0.113.0/24")]
+
+
+def test_column_network_with_a_match_everything_first_row_is_still_filtered():
+    nets = "SELECT '0.0.0.0/0' AS cidr UNION ALL SELECT '10.0.0.0/8' UNION ALL SELECT '203.0.113.0/24'"
+    sql = (
+        f"SELECT i.ip, n.cidr FROM ({_IPS}) AS i CROSS JOIN ({nets}) AS n "
+        f"WHERE n.cidr >>= CAST(i.ip AS IPV4)"
+    )
+    assert len(_rows(sql)) == 3 + 2  # three via /0, plus 10/8 and 203.0.113/24
+
+
+@pytest.mark.parametrize("op", [">>=", "<<="])
+def test_column_network_as_a_projection(op):
+    swap = op == "<<="
+    sql = (
+        "SELECT cidr, ip FROM (SELECT '10.0.0.0/8' AS cidr, '10.1.2.3' AS ip "
+        "UNION ALL SELECT '203.0.113.0/24', '10.1.2.3') AS t"
+    )
+    pred = "CAST(ip AS IPV4) <<= cidr" if swap else "cidr >>= CAST(ip AS IPV4)"
+    rows = _rows(f"SELECT cidr, {pred} AS hit FROM ({sql}) AS q")
+    assert sorted(rows) == [("10.0.0.0/8", True), ("203.0.113.0/24", False)]
+
+
+def test_column_network_null_network_and_null_address_give_null():
+    sql = (
+        "SELECT cidr, ip, cidr >>= CAST(ip AS IPV4) AS hit FROM ("
+        "SELECT '10.0.0.0/8' AS cidr, '10.1.2.3' AS ip "
+        "UNION ALL SELECT NULL, '10.1.2.3' "
+        "UNION ALL SELECT '10.0.0.0/8', NULL "
+        "UNION ALL SELECT '203.0.113.0/24', '10.1.2.3') AS t"
+    )
+    assert sorted(_rows(sql), key=repr) == sorted(
+        [
+            ("10.0.0.0/8", "10.1.2.3", True),
+            (None, "10.1.2.3", None),
+            ("10.0.0.0/8", None, None),
+            ("203.0.113.0/24", "10.1.2.3", False),
+        ],
+        key=repr,
+    )
+
+
+@pytest.mark.parametrize("op", [">>=", "<<="])
+def test_column_network_with_an_invalid_cidr_row_raises(op):
+    sql = (
+        "SELECT cidr, ip FROM (SELECT '10.0.0.0/8' AS cidr, '10.1.2.3' AS ip "
+        "UNION ALL SELECT 'not-a-cidr', '10.1.2.3') AS t "
+        + ("WHERE cidr >>= CAST(ip AS IPV4)" if op == ">>=" else "WHERE CAST(ip AS IPV4) <<= cidr")
+    )
+    with pytest.raises(Exception, match="(?i)cidr"):
+        _rows(sql)
+
+
 if __name__ == "__main__":  # pragma: no cover
     import pytest as _pytest
 
