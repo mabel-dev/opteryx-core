@@ -409,12 +409,20 @@ def test_a_later_file_with_a_different_type_fails_naming_it(tmp_path):
         _rows(f"SELECT x FROM '{tmp_path}'", "vortex")
 
 
-def test_a_column_the_decoder_does_not_read_names_itself_at_bind_time(tmp_path):
-    table = pa.table({"ok": pa.array([1], pa.int64()),
-                      "t": pa.array([decimal.Decimal(1)], pa.decimal256(40, 0))})
+@pytest.mark.parametrize("source", ["'{d}'", "READ_VORTEX('{d}/a.vortex')"], ids=["folder", "read_vortex"])
+def test_a_column_the_decoder_does_not_read_fails_only_the_queries_that_read_it(tmp_path, source):
+    """The file binds with the column untyped: a query not reading it answers, and one that
+    reads it, however, fails naming the column and why."""
+    table = pa.table({"ok": pa.array([1, 2, 3], pa.int64()),
+                      "t": pa.array([decimal.Decimal(1)] * 3, pa.decimal256(40, 0))})
     vx.io.write(table, str(tmp_path / "a.vortex"))
-    with pytest.raises(NotSupportedError, match=r"column 't'.*precision 40 has no Draken type"):
-        _rows(f"SELECT ok FROM '{tmp_path}'", "vortex")
+    relation = source.format(d=tmp_path)
+    assert _rows(f"SELECT ok FROM {relation} WHERE ok > 1", "vortex")[0] == [(2,), (3,)]
+    assert _rows(f"SELECT COUNT(*) FROM {relation}", "vortex")[0] == [(3,)]
+    for query in ("SELECT * FROM {r}", "SELECT t FROM {r}", "SELECT ok FROM {r} WHERE t IS NULL",
+                  "SELECT COUNT(t) FROM {r}", "SELECT ok FROM {r} ORDER BY t LIMIT 1"):
+        with pytest.raises(NotSupportedError, match=r"column 't'.*precision 40 has no Draken type"):
+            _rows(query.format(r=relation), "vortex")
 
 
 def test_a_corrupt_first_file_names_itself_at_bind_time(tmp_path):

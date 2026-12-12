@@ -18,13 +18,13 @@ the segments a reader names beyond it (`read_segments`), never the whole object.
 
 from typing import Dict
 from typing import List
+from typing import Optional
 from typing import Tuple
 
 from draken.draken_native import DrakenType
 
 from opteryx.connectors.capabilities import PredicatePushable
 from opteryx.connectors.filesystem_connector import FileSystemTable
-from opteryx.exceptions import NotSupportedError
 from opteryx.types import logical_type as _lt
 from opteryx.types.logical_type import ColumnType
 
@@ -55,6 +55,11 @@ def _column_type(column: dict) -> ColumnType:
         return _lt.TIMESTAMP(_UNITS[column["unit"]])
     if physical in (DrakenType.DECIMAL, DrakenType.DECIMAL128):
         return _lt.DECIMAL(column["precision"], column["scale"])
+    if physical == DrakenType.ARRAY:
+        element = ColumnType(DrakenType(column["element"]))
+        for _ in range(column["array_depth"]):
+            element = _lt.ARRAY(element)
+        return element
     return ColumnType(physical)
 
 
@@ -84,19 +89,15 @@ def read_segments(filesystem, path: str, wanted: Dict[int, Tuple[int, int]]) -> 
     return segments
 
 
-def header_schema(data, path: str, size: int) -> List[Tuple[str, ColumnType]]:
+def header_schema(data, size: int) -> List[Tuple[str, Optional[ColumnType]]]:
     """The file's top-level columns, (name, ColumnType) in file order, from its tail `data` (of a
-    `size`-byte file) alone.
-    Raises RuntimeError for a file rugo refuses (not Vortex, corrupt, an unsupported
-    container feature) and NotSupportedError, naming the column, for one the decoder does not
-    decode."""
+    `size`-byte file) alone. A column the decoder does not decode is typed None: it binds, so a
+    query that does not read it runs, and a scan that reads it is refused with rugo's reason
+    (compiler `_vortex_scan_plan_for`). Raises RuntimeError for a file rugo refuses (not
+    Vortex, corrupt, an unsupported container feature)."""
     from rugo.rugo_native import read_vortex_columns
 
-    columns = []
-    for column in read_vortex_columns(data, size):
-        if column["type"] is None:
-            raise NotSupportedError(
-                f"Cannot read column '{column['name']}' of the Vortex file {path}: {column['refusal']}."
-            )
-        columns.append((column["name"], _column_type(column)))
-    return columns
+    return [
+        (column["name"], None if column["type"] is None else _column_type(column))
+        for column in read_vortex_columns(data, size)
+    ]

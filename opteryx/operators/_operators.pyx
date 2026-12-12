@@ -382,6 +382,7 @@ cdef extern from "vortex/scan.hpp" namespace "rugo::vortex" nogil:
         uint64_t total_rows()
         uint64_t rows_pruned()
         size_t column_count()
+        string column_refusal(size_t column)
 
 cdef extern from "<memory>" namespace "std" nogil:
     shared_ptr[VortexScan] make_vortex_scan "std::make_shared<rugo::vortex::VortexScan>"(
@@ -2345,6 +2346,10 @@ cdef class VortexScanPlan:
     @property
     def column_count(self):
         return self.spec.scan.get().column_count()
+
+    def column_refusal(self, size_t column):
+        """Why decode column `column` is not read, "" when it is (rugo's column_draken_type)."""
+        return self.spec.scan.get().column_refusal(column).decode("utf-8")
 
     @property
     def rows_read(self):

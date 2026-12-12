@@ -2,13 +2,17 @@
 // rugo/src/vortex/decode.hpp — decode a row range of one top-level column of a Vortex file
 // into Draken buffers (docs/VORTEX_FORMAT_PROPOSAL.md §2.4-§2.8, §5.2). Pure C++, no Python.
 //
-// Implemented so far — integer, float, bool, date, timestamp, utf8 and binary columns stored as:
-//   layouts  vortex.struct, vortex.zoned / vortex.stats (data child only), vortex.chunked,
-//            vortex.dict, vortex.flat
+// Implemented so far — integer, float, bool, date, timestamp, decimal, utf8 and binary columns;
+// lists of the integer, float, bool, utf8 and binary values to any depth as ARRAY; and structs,
+// or lists holding structs, as NVARCHAR JSON text (the Parquet nested-JSON rules), stored as:
+//   layouts  vortex.struct (the root, and struct columns), vortex.zoned / vortex.stats (data
+//            child only), vortex.chunked, vortex.dict, vortex.flat
 //   arrays   vortex.primitive, vortex.constant, vortex.bool, vortex.ext, vortex.masked,
 //            vortex.sequence, vortex.zigzag, fastlanes.for, fastlanes.bitpacked (with patches),
 //            vortex.alp, vortex.alprd, vortex.dict, vortex.sparse, vortex.runend,
-//            vortex.datetimeparts, vortex.varbinview, vortex.varbin, vortex.fsst, vortex.onpair
+//            vortex.datetimeparts, vortex.decimal, vortex.decimal_byte_parts, vortex.varbinview,
+//            vortex.varbin, vortex.fsst, vortex.onpair, vortex.list, vortex.listview,
+//            vortex.fixed_size_list, vortex.struct
 // Strings are materialised into Draken slots; a dictionary does not yet reach Draken as a
 // dict-shaped vector.
 // Anything else is refused by name ("... is not implemented yet"), never skipped.
@@ -23,10 +27,20 @@
 
 namespace rugo::vortex {
 
+// What a column decodes to, beyond its DrakenType: a TIMESTAMP64's stored unit (0 ns, 1 us,
+// 2 ms, 3 s); a DECIMAL's precision and scale; an ARRAY's levels of nesting (1 = a plain array)
+// and its innermost element's DrakenType.
+struct ColumnInfo {
+    uint8_t time_unit = 1;
+    uint8_t precision = 0;
+    uint8_t scale = 0;
+    uint8_t array_depth = 0;
+    int element_type = -1;
+};
+
 // The DrakenType a column of `dtype` decodes to, or -1 with `refusal` saying why it is not
-// decoded: the one place that decides, for planning and decoding alike. `time_unit` is a
-// TIMESTAMP64's stored unit (0 ns, 1 us, 2 ms, 3 s); `precision` and `scale` a DECIMAL's.
-int column_draken_type(const DType& dtype, std::string& refusal, uint8_t& time_unit, uint8_t& precision, uint8_t& scale);
+// decoded: the one place that decides, for planning and decoding alike.
+int column_draken_type(const DType& dtype, std::string& refusal, ColumnInfo& info);
 
 // Where a file's segments are in memory: one pointer per FileTail::segments entry, each to
 // that segment's `length` bytes; null for a segment that was not read (§9.17 R1). Decoding

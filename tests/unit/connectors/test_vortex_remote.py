@@ -80,6 +80,30 @@ class StoreFileSystem:
         return out
 
 
+class UrlFileSystem(StoreFileSystem):
+    """The dataset `vxhttp.vx`: the vxremote/vx/ objects listed as http:// URLs, which are read
+    as they are, with no credential."""
+
+    def list_file_infos(self, prefix, recursive=True):
+        key = "vxremote/" + prefix.split("://", 1)[-1].strip("/").split("/", 1)[1] + "/"
+        return [
+            FileInfoLike(path=f"{self.store.base}/{name}", size=len(data))
+            for name, data in sorted(self.store.objects.items())
+            if name.startswith(key)
+        ]
+
+    def get_file_info(self, paths):
+        return [FileInfoLike(path=p, size=len(self.store.objects[p[len(self.store.base) + 1:]])) for p in paths]
+
+    def read_ranges(self, path, ranges):
+        out = []
+        for offset, length in ranges:
+            request = urllib.request.Request(path, headers={"Range": f"bytes={offset}-{offset + length - 1}"})
+            with urllib.request.urlopen(request) as response:
+                out.append(response.read())
+        return out
+
+
 def _table(k):
     rng = random.Random(k)
     ids = range(k * ROWS, (k + 1) * ROWS)
@@ -111,14 +135,18 @@ def folders(tmp_path_factory):
         "vxremote",
         lambda telemetry=None, **_: _connector(store),
     )
+    opteryx.register_workspace(
+        "vxhttp",
+        lambda telemetry=None, **_: _connector(store, UrlFileSystem),
+    )
     yield store, str(local)
     store.shutdown()
 
 
-def _connector(store):
+def _connector(store, filesystem=StoreFileSystem):
     from opteryx.connectors.filesystem_connector import FileSystemConnector
 
-    return FileSystemConnector(filesystem=StoreFileSystem(store), storage_type="GCS")
+    return FileSystemConnector(filesystem=filesystem(store), storage_type="GCS")
 
 
 def _run(sql):
@@ -148,6 +176,22 @@ def test_a_remote_folder_answers_as_the_local_one(folders, query):
     assert got == want
     # the same Source as the local read (none when COUNT(*) is answered from the manifest)
     assert sorted(telemetry["scan_sources"].values()) == sorted(local_telemetry["scan_sources"].values())
+
+
+@pytest.mark.parametrize("query", QUERIES)
+def test_an_http_folder_answers_as_the_local_one(folders, query):
+    """A folder whose files are http:// URLs: every object is read in ranges, with no credential."""
+    store, local = folders
+    store.requests.clear()
+    got, telemetry = _run(query.format(d="vxhttp.vx"))
+    want, local_telemetry = _run(query.format(d=f"'{local}'"))
+    assert got == want
+    assert sorted(telemetry["scan_sources"].values()) == sorted(local_telemetry["scan_sources"].values())
+    objects = [r for r in store.requests if r[0].endswith(".vortex")]
+    assert objects, "nothing was read"
+    for path, _, headers in objects:
+        assert headers.get("Range", "").startswith("bytes="), path
+        assert "Authorization" not in headers, path
 
 
 def test_the_two_pass_scan_reads_remotely(folders):

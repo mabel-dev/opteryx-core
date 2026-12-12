@@ -40,9 +40,10 @@ int direct_kind(DrakenType t) {
         case DRAKEN_FLOAT32: return DK_FLOAT32;
         case DRAKEN_FLOAT64: return DK_FLOAT64;
         case DRAKEN_BOOL: return DK_BOOL;   // positional bits, LSB first, as DK_BOOL expects
-        case DRAKEN_VARCHAR: case DRAKEN_VARBINARY: return DK_VARCHAR;
+        case DRAKEN_VARCHAR: case DRAKEN_NVARCHAR: case DRAKEN_VARBINARY: return DK_VARCHAR;
         case DRAKEN_DECIMAL: return DK_INT64;   // unscaled; the plan's logical_coerce retags it
         case DRAKEN_DECIMAL128: return DK_DECIMAL128;
+        case DRAKEN_ARRAY: return DK_ARRAY;
         default: return -1;
     }
 }
@@ -226,6 +227,15 @@ VortexScan::VortexScan(std::vector<std::string> paths, ScanSources sources, std:
     }
 }
 
+std::string VortexScan::column_refusal(size_t column) const {
+    if (column >= columns_.size()) fail("column_refusal: column " + std::to_string(column) + " is not projected");
+    const OpenFile& f = files_.front();
+    std::string refusal;
+    ColumnInfo info;
+    column_draken_type(f.tail->dtype.children[f.fields[column]], refusal, info);
+    return refusal;
+}
+
 std::vector<UnitKeyBounds> VortexScan::unit_key_bounds(size_t column) const {
     if (column >= columns_.size()) fail("unit_key_bounds: no column " + std::to_string(column));
     std::vector<UnitKeyBounds> out(units_.size());
@@ -337,6 +347,10 @@ void VortexScan::decode_rows(uint32_t file, uint64_t begin, uint64_t end, Morsel
         o.length = col.length;
         o.dec_precision = col.precision;
         o.dec_scale = col.scale;
+        if (dk == DK_ARRAY) {   // the array owns its validity; the ColumnOut holds none of its buffers
+            o.nested = std::make_shared<avro::AvroColumn>(std::move(col));
+            continue;
+        }
         o.validity = col.validity;
         if (dk == DK_VARCHAR) {
             o.data = col.slots;

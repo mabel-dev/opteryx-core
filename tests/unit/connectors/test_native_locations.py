@@ -82,10 +82,20 @@ def test_exactly_one_mechanism_never_neither():
         native_locations(NeitherFilesystem(), FILES, "t")
 
 
-@pytest.mark.parametrize("path", ["s3a://b/a.avro", "gcs://b/a.avro", "https://h/a.avro", "abfs://c/a.avro"])
+@pytest.mark.parametrize("path", ["s3a://b/a.avro", "gcs://b/a.avro", "ftp://h/a.avro", "abfs://c/a.avro"])
 def test_a_scheme_the_sources_do_not_read_names_the_file(path):
     with pytest.raises(NotSupportedError, match=r"scheme '[a-z0-9]+://'"):
         native_locations(HeaderFilesystem(), [path], "t")
+
+
+def test_http_urls_are_fetched_as_they_are_with_no_credential():
+    files = ["https://h/t/a.vortex", "http://h/t/b.vortex"]
+    assert native_locations(None, files, "t") == (files, "")
+
+
+def test_a_dataset_mixing_urls_and_store_objects_is_refused():
+    with pytest.raises(NotSupportedError, match="mixes http"):
+        native_locations(HeaderFilesystem(), ["https://h/a.avro", "gs://b/a.avro"], "t")
 
 
 def test_a_dataset_mixing_local_and_remote_files_is_refused():

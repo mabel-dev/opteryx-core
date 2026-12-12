@@ -13,7 +13,7 @@ Ruled 2026-12-10 (detail in §11):
 - D3 `vortex-data==0.97.0`, test-only (`tests/requirements.txt`).
 - D4 our own minimal FastLanes / ALP / FSST / onpair codecs; nothing vendored.
 - D6 the full write path: engine sink and catalog.
-- D7 lists → ARRAY, nested structs → VARIANT, on read.
+- D7 lists → ARRAY, nested structs → JSON text (NVARCHAR, as Parquet folds them), on read. Built (§9.18).
 - D8a the Parquet pipeline's local-IO and output-contract block moves to a shared rugo header.
 - D11 `vortex.onpair` is read.
 
@@ -253,8 +253,8 @@ strings and editions. If current default files use them, they are v1.
 | Ext `vortex.time` | TIME32 / TIME64 by unit | |
 | Ext `vortex.timestamp` (unit, tz) | TIMESTAMP64 | tz semantics follow our existing Parquet `isAdjustedToUTC` handling |
 | Ext `vortex.uuid` | UUID | |
-| List / FixedSizeList / ListView | ARRAY | D7 (ruled) |
-| Struct (nested, non-root) | VARIANT | D7 (ruled): one JSON document per row, by the rendering rules at the top of `rugo/src/parquet/nested_json.hpp` |
+| List / FixedSizeList / ListView | ARRAY | D7 (built, §9.18): elements integer, float, bool, utf8, binary, or lists of them; other elements refused by name |
+| Struct (nested, non-root), or a list holding structs | NVARCHAR | D7 (built, §9.18): one JSON document per row, by the rendering rules at the top of `rugo/src/parquet/nested_json.hpp` |
 | Ext `opteryx.nvarchar` / `opteryx.interval` / `opteryx.variant` | NVARCHAR / INTERVAL / VARIANT | D1 (ruled); written by rugo only |
 | other Extension ids | — | **refuse by name**. Never read as their storage type |
 | Map, Union, Variant | — | refuse |
@@ -279,8 +279,8 @@ would mean a table holding one of these types could not be Vortex at all.
   P4, not assumed. So the writer's hard requirement is narrower than Parquet's "PyArrow must
   read it": **a file with no `opteryx.*` column must read in `vortex-data`; a file with one
   is Opteryx-readable by design.**
-- A nested struct read as VARIANT (D7) is written back as `opteryx.variant`, not as a Vortex
-  struct.
+- A nested struct read as JSON text (D7) is an NVARCHAR column from then on, and is written as
+  one; the writer has no struct path.
 
 ## 4. Placement, dependencies, build
 
@@ -1873,8 +1873,8 @@ Proposed, each for a ruling:
   `vortex_file_sizes` from the manifest. The remote refusals in the node and in
   `_vortex_file_stats` are gone.
   - `native_locations`' refusal text now says "Native data files" rather than "Avro and ORC".
-  - http(s):// folders are not reachable: `native_locations` takes gs:// and s3://, as for
-    Avro and ORC.
+  - http(s):// folders were not reachable at first: `native_locations` took gs:// and s3://
+    only. Fixed 2026-12-12 (§9.19).
 - **Tests:** `tests/unit/connectors/test_vortex_remote.py`. The recording store gained
   single-range GETs (`a-b`, `a-`, `-n`).
   - Seven query shapes equal the local read, using the same Source.
@@ -1890,6 +1890,85 @@ Proposed, each for a ruling:
   path, which hadro (S3 only) cannot.
 - **Not done:** remote ClickBench over `throttle_server` (the purpose metric), fetch-ahead,
   and caches (R8).
+
+### 9.18 Nested reads: D7 built (2026-12-12)
+
+**Lists → ARRAY.**
+- `vortex.list`, `vortex.listview` and `vortex.fixed_size_list` are decoded, along with
+  constant, sparse and masked lists, to any depth.
+- They decode into a list level per depth: offsets, element validity, and the elements.
+- They reach the engine as a new direct kind, `DK_ARRAY = 30`.
+  - The `ColumnOut` carries the decoded `AvroColumn` in a new `nested` member.
+  - The engine builds it with Avro's array builder, which moved to the shared
+    `src/cpp/engine/native_array_column.hpp`.
+  - Parquet's arrays are unchanged: they still go through `DK_POOL`.
+- Refused by name: lists of dates, timestamps and decimals. The ARRAY child types do not carry
+  them yet.
+
+**Structs → NVARCHAR JSON text.**
+- This applies to a struct column, or a list holding structs at any depth.
+- The type is NVARCHAR, not VARIANT: Parquet's, Avro's and ORC's struct folds all produce
+  NVARCHAR. VARIANT is Parquet's separate VARIANT logical type.
+- **Rules:** fields in file order, a NULL field `null`, a NULL row SQL NULL, NaN and the
+  infinities `null`, decimals bare, dates and timestamps quoted ISO 8601, binary quoted base64.
+  - The value renderers are draken's shared `interop/value_format.hpp`, as Parquet's are.
+  - A row's text is byte-identical to READ_PARQUET of the same row (tested).
+- **Mechanism:**
+  - Each field is decoded for the row range by the existing decoders.
+  - A list of plain values inside a struct is decoded as a list level and rendered from it.
+  - One pass over the rows then writes the text.
+  - Every encoding over a struct column that is not struct-specific (constant, dict, sparse,
+    masked, run-end) works on the text unchanged.
+- **Found on disk** (vortex-data 0.97.0):
+  - The `vortex.struct` layout's children are [validity when nullable, fields…].
+  - The `vortex.struct` array's children are [validity when present, fields…], so validity
+    comes first in both.
+  - A constant struct is a `ListValue` scalar of its field values.
+- A struct field of a type not read is refused, naming the field, e.g. `struct field 'm': a map
+  column is not implemented yet`.
+- **Not done:**
+  - No pruning or predicate inside a folded struct.
+  - No statistics.
+  - Every field is decoded even when SQL reads one.
+  - The text is built per row in a `std::string` (a `shortcut:` comment).
+  - Map, Union and Variant stay refused.
+
+**Checks:**
+- `tests/unit/connectors/test_read_vortex_lists.py` (19 tests) and
+  `test_read_vortex_structs.py` (10 tests): every element and leaf type, nesting, NULL and
+  constant columns, and SQL.
+- Subprocess-per-file fuzzes against vortex-data:
+  - lists: 1 000 files, 0 bad;
+  - structs: 480 files, 0 bad.
+  - The first struct batch found the validity-first ordering above.
+
+### 9.19 Unreadable columns and http(s):// folders (2026-12-12)
+
+- **An unreadable column fails only a query that reads it.**
+  - Before: bind refused the whole file when any column was one the decoder does not read,
+    selected or not.
+  - Now `vortex_io.header_schema` binds such a column untyped (ColumnType None), for
+    READ_VORTEX and folder datasets alike.
+  - Every query that reads it (projection, `*`, a predicate, a sort key, an aggregate) puts
+    it in the scan's read set. There `_vortex_scan_plan_for` refuses with rugo's reason,
+    e.g. `Cannot read column 'h' of the Vortex file …: an f16 column has no Draken type.`
+  - The reason comes from `VortexScan::column_refusal`, on a plan over the first file and
+    that column alone: no bind-time plumbing, no second copy of the rule.
+  - The folder manifest leaves the column out (no statistics; `Manifest.position_of` finds
+    columns by name), so COUNT(h) or MIN(h) is never answered from metadata.
+- **http(s):// data files** are fetched as they are, with no credential, as Parquet's and
+  READ_*'s are.
+  - Built in `native_locations`, which Avro and ORC share, so their folders take
+    http(s):// too.
+  - A dataset mixing http(s):// files with gs:// or s3:// objects is refused, since one
+    header serves the whole scan.
+- **Checks:**
+  - `test_vortex_folder_dataset.py`: an unreadable column, through a folder and through
+    READ_VORTEX, fails only the five reading shapes.
+  - `test_vortex_remote.py`: an http:// folder answers all seven query shapes as the local
+    read does, with Range reads and no Authorization header.
+  - `test_native_locations.py`: URLs pass through as they are; mixing URLs with store
+    objects is refused.
 
 ## 10. If D0 = (b) FFI instead
 
@@ -1927,8 +2006,9 @@ everything after that outside our control.
   Vortex stands where Avro does: SQL reads it, the rugo API (`write_vortex`) writes it, and every
   data file SQL writes is Parquet. No engine sink, no catalog path.
 - **D7** nested data. **RULED 2026-12-10: List / FixedSizeList / ListView → ARRAY, nested
-  Struct → VARIANT** (as the Parquet reader folds STRUCT today), both on read.
-  Consequences, not yet designed:
+  Struct → VARIANT** (as the Parquet reader folds STRUCT today), both on read. **Built
+  2026-12-12 (§9.18)**; the folded type is NVARCHAR, which is what Parquet, Avro and ORC
+  produce (the first open point below). Consequences, as written before the build:
   - The rendering rules are Parquet's, already ruled (member order = file order, NULL field
     = `null`, NaN/Inf = `null`, quoted ISO temporals, base64 binary). The *assembly* is not
     reusable: `nested_json.cpp` does Dremel record assembly over leaf chunks with

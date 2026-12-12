@@ -7,7 +7,8 @@
 Where a native whole-file Source reads each of a scan's files from
 (docs/REMOTE_AVRO_ORC_DATA_FILES_DESIGN.md).
 
-The native Avro and ORC Sources map a local file or fetch a remote one whole with one GET.
+The native Avro and ORC Sources map a local file or fetch a remote one whole with one GET;
+the Vortex Source reads a remote one in ranges.
 This resolves, once per scan and at compile time, the URL each remote file is fetched from
 and the credential that authenticates the fetch - exactly one of a signed URL or an
 `Authorization` header, never both and never neither, which is the rule the Parquet
@@ -24,6 +25,8 @@ from opteryx.exceptions import md_code
 
 # The schemes a catalog table's data files can be read from natively.
 REMOTE_SCHEMES = ("gs", "s3")
+# Data files at a plain URL: fetched as they are, with no credential, as Parquet's are.
+URL_SCHEMES = ("http", "https")
 
 
 def remote_files(files: List[str]) -> List[str]:
@@ -71,22 +74,30 @@ def native_locations(filesystem, files: List[str], dataset: str) -> Tuple[List[s
 
     `urls` is parallel to `files`: "" for a local path (memory-mapped), else the URL to GET.
     `auth_header` is the one `Authorization` value every remote GET carries, "" when the
-    URLs are signed. Raises NotSupportedError, naming the file, for a scheme the Sources do
-    not read, for a dataset mixing local and remote files, and for a remote filesystem that
-    declares neither a signing hook nor a header (an anonymous request would be refused by
-    the store and must not be sent)."""
+    URLs are signed or are http(s):// URLs, which are fetched as they are, with no credential.
+    Raises NotSupportedError, naming the file, for a scheme the Sources do not read, for a
+    dataset mixing local and remote files or http(s):// URLs and store objects, and for a
+    remote filesystem that declares neither a signing hook nor a header (an anonymous request
+    would be refused by the store and must not be sent)."""
     schemes = [file.partition("://")[0] if "://" in file else "" for file in files]
     for file, scheme in zip(files, schemes):
-        if scheme not in ("",) + REMOTE_SCHEMES:
+        if scheme not in ("",) + REMOTE_SCHEMES + URL_SCHEMES:
             raise NotSupportedError(
                 f"The data file {md_code(file)} of {dataset} uses the scheme '{scheme}://'; "
-                f"Native data files are read from local paths and {', '.join(s + '://' for s in REMOTE_SCHEMES)} only."
+                f"Native data files are read from local paths and "
+                f"{', '.join(s + '://' for s in REMOTE_SCHEMES + URL_SCHEMES)} only."
             )
     if all(scheme == "" for scheme in schemes):
         return ["" for _ in files], ""
     if any(scheme == "" for scheme in schemes):
         raise NotSupportedError(
             f"{dataset} mixes local and remote data files, which is not supported."
+        )
+    if all(scheme in URL_SCHEMES for scheme in schemes):
+        return list(files), ""
+    if any(scheme in URL_SCHEMES for scheme in schemes):
+        raise NotSupportedError(
+            f"{dataset} mixes http(s):// data files with store objects, which is not supported."
         )
 
     if filesystem.signs_urls:

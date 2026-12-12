@@ -78,9 +78,9 @@ private:
 // A decoded `vortex.scalar.ScalarValue` (scalar.proto): the fixed-width kinds, and string /
 // bytes values as a view into the message.
 struct Scalar {
-    enum class Kind : uint8_t { Absent, Null, Bool, Int64, Uint64, F32, F64, Bytes } kind = Kind::Absent;
+    enum class Kind : uint8_t { Absent, Null, Bool, Int64, Uint64, F32, F64, Bytes, List } kind = Kind::Absent;
     uint64_t bits = 0;       // Bool 0/1; Int64 two's complement; Uint64; F32 / F64 raw IEEE bits
-    std::string_view bytes;  // Bytes: a string_value or bytes_value
+    std::string_view bytes;  // Bytes: a string_value or bytes_value; List: the ListValue message
 };
 
 inline Scalar parse_scalar(std::string_view msg) {
@@ -106,12 +106,25 @@ inline Scalar parse_scalar(std::string_view msg) {
             case 5: set(Scalar::Kind::F32, 5); s.bits = r.fixed<uint32_t>(); break;
             case 6: set(Scalar::Kind::F64, 1); s.bits = r.fixed<uint64_t>(); break;
             case 7: case 8: set(Scalar::Kind::Bytes, 2); s.bytes = r.bytes(); break;
+            case 9: set(Scalar::Kind::List, 2); s.bytes = r.bytes(); break;
             default:
-                // list, f16, variant, union: no column this reader decodes holds them
+                // f16, variant, union: no column this reader decodes holds them
                 fail("a scalar value of kind " + std::to_string(field) + " is not implemented yet");
         }
     }
     return s;
+}
+
+// The elements of a List scalar (ListValue: repeated ScalarValue values = 1).
+inline std::vector<Scalar> list_scalar_values(const Scalar& list) {
+    std::vector<Scalar> values;
+    ProtoReader r(list.bytes);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 2) values.push_back(parse_scalar(r.bytes()));
+        else r.skip(wire);
+    }
+    return values;
 }
 
 }  // namespace rugo::vortex

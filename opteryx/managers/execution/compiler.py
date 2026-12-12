@@ -7298,6 +7298,29 @@ class _Compiler:
         from opteryx import config
         from opteryx.operators._operators import VortexScanPlan
 
+        urls, auth_header = scan.native_scan_locations()
+        # the range coalescer's bounds are Parquet's (one coalescer, rugo/src/_range_coalesce.hpp)
+        coalesce = (
+            float(config.PARQUET_IO_COALESCE_WASTE_RATIO),
+            int(config.PARQUET_IO_COALESCE_MAX_BYTES),
+            int(config.PARQUET_IO_COALESCE_GAP_BYTES),
+        )
+        # An untyped column is one the decoder does not decode (vortex_io.header_schema binds it
+        # so a query not reading it runs). This query reads it: refuse with rugo's reason, read
+        # from the first file's tail by a plan over that column alone.
+        for sc in scs:
+            if sc.column_type is None:
+                probe = VortexScanPlan(
+                    list(scan.vortex_files[:1]), urls[:1], list(scan.vortex_file_sizes[:1]), auth_header,
+                    coalesce, [sc.name], [sc.identity], [0], [0], [0], False, unit_rows, [])
+                refusal = probe.column_refusal(0)
+                if not refusal:
+                    raise InvalidInternalStateError(
+                        f"Vortex column '{sc.name}' is untyped but rugo decodes it.")
+                raise NotSupportedError(
+                    f"Cannot read column '{sc.name}' of the Vortex file "
+                    f"{md_code(scan.vortex_files[0])}: {refusal}."
+                )
         _kinds, string_types, _decimals, logical_coerce, _widen, bad_type = self._classify_scan_columns(scs)
         if bad_type is not None:
             raise NativeScanRefusedError(str(scan.relation), f"non_admissible_kind:{bad_type}")
@@ -7306,18 +7329,12 @@ class _Compiler:
         first = {}
         for i, sc in enumerate(scs):
             first.setdefault(sc.name, i)
-        urls, auth_header = scan.native_scan_locations()
         return VortexScanPlan(
             list(scan.vortex_files),
             urls,
             list(scan.vortex_file_sizes),
             auth_header,
-            # the range coalescer's bounds are Parquet's (one coalescer, rugo/src/_range_coalesce.hpp)
-            (
-                float(config.PARQUET_IO_COALESCE_WASTE_RATIO),
-                int(config.PARQUET_IO_COALESCE_MAX_BYTES),
-                int(config.PARQUET_IO_COALESCE_GAP_BYTES),
-            ),
+            coalesce,
             decode_names,
             [sc.identity for sc in scs],
             [decode_index[sc.name] for sc in scs],

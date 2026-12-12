@@ -608,7 +608,7 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
 
         size = self.filesystem.get_file_info([blob_name])[0].size
         try:
-            columns = header_schema(read_tail(self.filesystem, blob_name, size), md_code(blob_name), size)
+            columns = header_schema(read_tail(self.filesystem, blob_name, size), size)
         except RuntimeError as err:
             raise DataError(f"The Vortex file {md_code(blob_name)} could not be read. {md_cause(err)}") from err
         return RelationDescriptor(
@@ -964,8 +964,11 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         source wins where it does."""
         from opteryx.compiled.planner.native_manifest import NativeManifestBuilder
 
-        names = tuple(column.name for column in schema.columns)
-        physical = tuple(column.column_type.physical for column in schema.columns)
+        # An untyped column (a Vortex one the decoder does not decode) has no statistics: the
+        # manifest, which finds a column by name, holds none for it.
+        typed = [column for column in schema.columns if column.column_type is not None]
+        names = tuple(column.name for column in typed)
+        physical = tuple(column.column_type.physical for column in typed)
         analyzed = self._read_native_dataset_manifest(manifest_path, data_names, names, physical)
         # The sketch vectors' rows are positional to the manifest's rows, so an
         # analyzed dataset's files keep the manifest's order.

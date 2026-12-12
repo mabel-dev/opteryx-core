@@ -119,6 +119,7 @@
 #include "native_vector_pool_decode.hpp"   // build_pool_vector_fp16_column
 #include "native_varchar_pool_decode.hpp"  // build_pool_varchar_dict_column
 #include "native_array_pool_decode.hpp"    // build_pool_array_column (R6)
+#include "native_array_column.hpp"         // build_array_column (DK_ARRAY)
 #include "engine/ladder_widening.hpp"     // is_ladder_widening / ladder_widen (declared-width coercion)
 #include "ops/kernels/error_handling.h"    // draken_error_sentinel
 #include "core/draken_capi.h"            // draken_vecresult_child_owner_new_c
@@ -501,6 +502,10 @@ struct NativeScanColumnBuilder {
             err.msg = "NativeParquetScanSource: column planned as ARRAY did not decode "
                       "to the pool path";
             return false;
+        }
+        if (dk == rugo::DK_ARRAY) {
+            build_array_column(*static_cast<rugo::avro::AvroColumn*>(result.columns[i].nested.get()), out);
+            return true;
         }
         if (dk == rugo::DK_POOL) {
             if (is_vector) {

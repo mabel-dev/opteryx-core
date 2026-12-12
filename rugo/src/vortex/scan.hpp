@@ -90,6 +90,9 @@ public:
     uint64_t total_rows() const { return total_rows_; }
     uint64_t rows_pruned() const { return rows_pruned_; }   // rows in zones the terms dropped
     size_t column_count() const { return columns_.size(); }
+    // Why projected column `column` is not decoded, "" when it is: column_draken_type's
+    // refusal for the first file's dtype, which every file shares (the constructor checks).
+    std::string column_refusal(size_t column) const;
 
     // Unit i's projected columns into `out`: one ColumnOut per projected column, in order;
     // `out.free_fn` is draken_free. Throws std::runtime_error naming the file and the column.

@@ -31,6 +31,9 @@
 #include "core/alloc.h"
 #include "core/append_buffer.h"
 #include "core/string_slot.h"
+#include "base64/_base64.h"         // mabel bintob64: binary in JSON text is quoted base64
+#include "interop/value_format.hpp" // the JSON value rendering Parquet's, Avro's and ORC's structs use
+#include "ops/float_ops.h"          // fp_canon: the same -0.0 / NaN canon as the scan
 #include "fastlanes.hpp"
 #include "flatbuf.hpp"
 #include "proto.hpp"
@@ -42,7 +45,7 @@ namespace {
 enum class Enc : uint8_t {
     Unknown, Primitive, Constant, Bool, Ext, Masked, Sequence, ZigZag, For, BitPacked,
     Alp, AlpRd, Dict, Sparse, RunEnd, DateTimeParts, VarBinView, VarBin, Fsst, OnPair,
-    Decimal, DecimalByteParts,
+    Decimal, DecimalByteParts, List, FixedSizeList, ListView, Struct,
 };
 
 Enc enc_of(const std::string& id) {
@@ -67,6 +70,10 @@ Enc enc_of(const std::string& id) {
     if (id == "vortex.onpair") return Enc::OnPair;
     if (id == "vortex.decimal") return Enc::Decimal;
     if (id == "vortex.decimal_byte_parts") return Enc::DecimalByteParts;
+    if (id == "vortex.list") return Enc::List;
+    if (id == "vortex.fixed_size_list") return Enc::FixedSizeList;
+    if (id == "vortex.listview") return Enc::ListView;
+    if (id == "vortex.struct") return Enc::Struct;
     return Enc::Unknown;
 }
 
@@ -109,6 +116,12 @@ DType primitive(PType p, bool nullable) {
 }
 
 bool is_string(const DType& d) { return d.kind == DTypeKind::Utf8 || d.kind == DTypeKind::Binary; }
+// A struct, or a list holding structs at any depth: read as JSON text, one value per row.
+bool is_json(const DType& d) {
+    if (d.kind == DTypeKind::Struct) return true;
+    if (d.kind == DTypeKind::List || d.kind == DTypeKind::FixedSizeList) return is_json(d.children[0]);
+    return false;
+}
 
 // ── bits ────────────────────────────────────────────────────────────────────
 
@@ -177,13 +190,36 @@ struct StrSink {
     }
 };
 
+struct ListLevel;
+
 // Where decoded rows go. A fixed-width column writes `values` (bits when the dtype is Bool); a
-// string column writes `str`. `valid` holds validity bits (1 = valid), preset to all-ones, or
-// is NULL to discard validity.
+// string column writes `str`; a list column appends to `list`. `valid` holds validity bits
+// (1 = valid), preset to all-ones, or is NULL to discard validity.
 struct Out {
     uint8_t* values;
     uint8_t* valid;
     StrSink* str;
+    ListLevel* list = nullptr;
+};
+
+// One level of a list column, rows appended in order: its offsets (row i's elements are
+// [offsets[i], offsets[i + 1])), its elements' validity, and the elements themselves - fixed-width
+// values (bits for Bool), string slots and arena, or (a list of lists) the next level, whose
+// rows are these elements.
+struct ListLevel {
+    const DType* element;
+    std::vector<int32_t> offsets{0};
+    std::vector<uint8_t> element_valid;   // bits, preset to all-ones
+    std::vector<uint8_t> values;
+    std::vector<DrakenStringSlot> slots;
+    draken::AppendBuffer<uint8_t> arena;
+    std::unique_ptr<ListLevel> child;
+
+    explicit ListLevel(const DType& e) : element(&e) {
+        if (e.kind == DTypeKind::List || e.kind == DTypeKind::FixedSizeList) child = std::make_unique<ListLevel>(e.children[0]);
+    }
+    uint64_t rows() const { return offsets.size() - 1; }
+    uint64_t elements() const { return static_cast<uint64_t>(offsets.back()); }
 };
 
 // A whole array decoded into memory this reader owns: dictionary values, patch values, and
@@ -191,7 +227,7 @@ struct Out {
 class Temp {
 public:
     Temp(const DType& dtype, uint64_t n, bool track_valid) : n_(n) {
-        if (is_string(dtype)) {
+        if (is_string(dtype) || is_json(dtype)) {
             slots_.assign(n, DrakenStringSlot{});
             sink_ = StrSink{slots_.data(), &arena_};
         } else {
@@ -207,6 +243,8 @@ public:
     const uint8_t* values() const { return values_.data(); }
     const uint8_t* valid_bits() const { return valid_.empty() ? nullptr : valid_.data(); }
     bool valid(uint64_t i) const { return valid_.empty() || get_bit(valid_.data(), i); }
+    const DrakenStringSlot* slots() const { return slots_.data(); }
+    const uint8_t* arena() const { return arena_.data(); }
     std::string_view string(uint64_t i) const {
         const DrakenStringSlot& s = slots_[i];
         return std::string_view(reinterpret_cast<const char*>(str_data(&s, arena_.data())), str_length(&s));
@@ -455,7 +493,18 @@ __int128 decimal_bytes(std::string_view bytes, const char* what) {
 }
 
 // Rows [pos, pos + n) of `out` all hold scalar `s` (a constant, or a sparse array's fill).
+void scalar_json(const DType& d, const Scalar& s, std::string& o);
+
 void fill_scalar(const DType& logical, const Scalar& s, uint64_t n, Out out, uint64_t pos, const char* what) {
+    if (is_json(logical) && s.kind != Scalar::Kind::Null) {
+        if (!out.str) fail("internal: a JSON value decoded to other than text");
+        if (n == 0) return;
+        std::string text;
+        scalar_json(logical, s, text);
+        out.str->put(pos, reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        for (uint64_t i = 1; i < n; ++i) out.str->slots[pos + i] = out.str->slots[pos];
+        return;
+    }
     // A scalar holds its value in the storage type when its dtype is an extension.
     const DType& dtype = logical.kind == DTypeKind::Extension ? logical.children[0] : logical;
     if (s.kind == Scalar::Kind::Null) {
@@ -510,6 +559,117 @@ void fill_scalar(const DType& logical, const Scalar& s, uint64_t n, Out out, uin
         T* o = reinterpret_cast<T*>(out.values) + pos;
         std::fill(o, o + n, static_cast<T>(v));
     });
+}
+
+// ── JSON text ───────────────────────────────────────────────────────────────
+// A struct column, or a list holding structs, reads as NVARCHAR JSON text, one value per row, by
+// the rules Parquet's, Avro's and ORC's struct columns read by (rugo/src/parquet/nested_json.cpp):
+// fields in file order, a null field `null`, a null row SQL NULL; NaN and the infinities `null`;
+// decimals bare; dates and timestamps quoted ISO 8601; binary quoted base64.
+
+template <typename T>
+T value_at(const uint8_t* values, uint64_t i) {
+    T v;
+    std::memcpy(&v, values + i * sizeof(T), sizeof(T));
+    return v;
+}
+
+// The JSON text of non-null value i of a decoded leaf (anything column_kind admits but a list).
+void leaf_json(const DType& d, const uint8_t* values, const DrakenStringSlot* slots, const uint8_t* arena, uint64_t i, std::string& o) {
+    if (d.kind == DTypeKind::Extension) {
+        if (d.ext_id == "vortex.date") return rugo_text::fmt_date_quoted(o, value_at<int32_t>(values, i));
+        // vortex units 0 ns, 1 us, 2 ms, 3 s; value_format's U_S 0, U_MS 1, U_US 2, U_NS 3
+        if (d.ext_id == "vortex.timestamp")
+            return rugo_text::fmt_timestamp_quoted(o, value_at<int64_t>(values, i), 3 - static_cast<uint8_t>(d.ext_metadata[0]));
+        fail("internal: extension type '" + d.ext_id + "' rendered as JSON");
+    }
+    switch (d.kind) {
+        case DTypeKind::Bool: o.append(get_bit(values, i) ? "true" : "false"); return;
+        case DTypeKind::Utf8: {
+            const DrakenStringSlot& s = slots[i];
+            return rugo_text::json_string(o, reinterpret_cast<const char*>(str_data(&s, arena)), str_length(&s));
+        }
+        case DTypeKind::Binary: {
+            const DrakenStringSlot& s = slots[i];
+            const size_t len = str_length(&s);
+            o.push_back('"');
+            const size_t at = o.size();
+            o.resize(at + b64_encoded_size(len));   // includes bintob64's trailing NUL
+            bintob64(&o[at], str_data(&s, arena), len);
+            o.resize(at + b64_encoded_size(len) - 1);
+            o.push_back('"');
+            return;
+        }
+        case DTypeKind::Decimal:
+            if (d.precision <= 18) return rugo_text::fmt_decimal_i64(o, value_at<int64_t>(values, i), d.scale);
+            return rugo_text::fmt_decimal_ptr128(o, values + i * 16, d.scale);
+        case DTypeKind::Primitive: break;
+        default: fail("internal: a dtype with no JSON rendering");
+    }
+    switch (d.ptype) {
+        case PType::U8: return rugo_text::fmt_uint64(o, value_at<uint8_t>(values, i));
+        case PType::U16: return rugo_text::fmt_uint64(o, value_at<uint16_t>(values, i));
+        case PType::U32: return rugo_text::fmt_uint64(o, value_at<uint32_t>(values, i));
+        case PType::U64: return rugo_text::fmt_uint64(o, value_at<uint64_t>(values, i));
+        case PType::I8: return rugo_text::fmt_int64(o, value_at<int8_t>(values, i));
+        case PType::I16: return rugo_text::fmt_int64(o, value_at<int16_t>(values, i));
+        case PType::I32: return rugo_text::fmt_int64(o, value_at<int32_t>(values, i));
+        case PType::I64: return rugo_text::fmt_int64(o, value_at<int64_t>(values, i));
+        case PType::F32: {
+            const float v = draken::ops::fp_canon(value_at<float>(values, i));
+            if (rugo_text::double_is_nan_or_inf(static_cast<double>(v))) o.append("null");
+            else rugo_text::fmt_float(o, v);
+            return;
+        }
+        case PType::F64: {
+            const double v = draken::ops::fp_canon(value_at<double>(values, i));
+            if (rugo_text::double_is_nan_or_inf(v)) o.append("null");
+            else rugo_text::fmt_double(o, v);
+            return;
+        }
+        case PType::F16: break;
+    }
+    fail("internal: an f16 value rendered as JSON");
+}
+
+// A struct's keys, each `"name":`.
+std::vector<std::string> json_keys(const DType& d) {
+    if (d.names.size() != d.children.size()) fail("a struct dtype has " + std::to_string(d.names.size()) + " names for " +
+                                                  std::to_string(d.children.size()) + " fields");
+    std::vector<std::string> keys(d.names.size());
+    for (size_t k = 0; k < keys.size(); ++k) {
+        rugo_text::json_string(keys[k], d.names[k].data(), d.names[k].size());
+        keys[k].push_back(':');
+    }
+    return keys;
+}
+
+// The JSON text of a constant value of `d`; a struct value is its fields' values in order.
+void scalar_json(const DType& d, const Scalar& s, std::string& o) {
+    if (s.kind == Scalar::Kind::Null) {
+        if (!d.nullable) fail("a non-nullable constant value is null");
+        o.append("null");
+        return;
+    }
+    if (d.kind == DTypeKind::Struct || d.kind == DTypeKind::List || d.kind == DTypeKind::FixedSizeList) {
+        if (s.kind != Scalar::Kind::List) fail("a constant struct or list holds a value of another kind");
+        const std::vector<Scalar> values = list_scalar_values(s);
+        const bool is_struct = d.kind == DTypeKind::Struct;
+        if (is_struct && values.size() != d.children.size())
+            fail("a constant struct holds " + std::to_string(values.size()) + " values for " + std::to_string(d.children.size()) + " fields");
+        const std::vector<std::string> keys = is_struct ? json_keys(d) : std::vector<std::string>{};
+        o.push_back(is_struct ? '{' : '[');
+        for (size_t k = 0; k < values.size(); ++k) {
+            if (k) o.push_back(',');
+            if (is_struct) o.append(keys[k]);
+            scalar_json(is_struct ? d.children[k] : d.children[0], values[k], o);
+        }
+        o.push_back(is_struct ? '}' : ']');
+        return;
+    }
+    Temp t(d, 1, false);
+    fill_scalar(d, s, 1, t.out(), 0, "constant value");
+    leaf_json(d, t.values(), t.slots(), t.arena(), 0, o);
 }
 
 void decode_bool(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
@@ -867,6 +1027,322 @@ void decode_decimal_byte_parts(const Ctx& c, const ArrayNode& node, const DType&
     if (dtype.nullable && out.valid && t.valid_bits()) copy_bits(t.valid_bits(), 0, out.valid, pos, n);
 }
 
+// ── lists ───────────────────────────────────────────────────────────────────
+
+// Elements [eb, ee) of a list's element array `node` (of `len` elements), appended to `lvl`.
+void append_elements(const Ctx& c, const ArrayNode& node, ListLevel& lvl, uint64_t len, uint64_t eb, uint64_t ee) {
+    const uint64_t at = lvl.elements(), n = ee - eb;
+    if (at + n > static_cast<uint64_t>(INT32_MAX)) fail("a list column holds more than 2^31 elements in one batch");
+    const DType& e = *lvl.element;
+    lvl.element_valid.resize((at + n + 7) / 8, 0xFF);
+    Out out{nullptr, lvl.element_valid.data(), nullptr, nullptr};
+    StrSink sink{nullptr, &lvl.arena};
+    if (lvl.child) {
+        out.list = lvl.child.get();
+    } else if (is_string(e)) {
+        lvl.slots.resize(at + n);
+        sink.slots = lvl.slots.data();
+        out.str = &sink;
+    } else if (e.kind == DTypeKind::Bool) {
+        lvl.values.resize((at + n + 7) / 8, 0);
+        out.values = lvl.values.data();
+    } else {
+        lvl.values.resize((at + n) * value_width(e));
+        out.values = lvl.values.data();
+    }
+    decode(c, node, e, len, eb, ee, out, at);
+}
+
+// The rows [b, e) of a list whose row i holds elements [starts[i - b], starts[i - b + 1]) of
+// its element array: their offsets appended to `lvl`, then the elements.
+void append_rows(const Ctx& c, const ArrayNode& elements, uint64_t elements_len, const std::vector<uint64_t>& starts,
+                 ListLevel& lvl) {
+    // the elements first: a nested level's next row is this level's element count before the push
+    const int64_t shift = static_cast<int64_t>(lvl.elements()) - static_cast<int64_t>(starts.front());
+    append_elements(c, elements, lvl, elements_len, starts.front(), starts.back());
+    for (size_t i = 1; i < starts.size(); ++i)
+        lvl.offsets.push_back(static_cast<int32_t>(static_cast<int64_t>(starts[i]) + shift));   // fits: checked above
+}
+
+void put_json_list_rows(const Ctx& c, const ArrayNode& elements, uint64_t elements_len, const std::vector<uint64_t>& starts,
+                        const DType& element, Out out, uint64_t pos);
+
+// A run of list rows whose row i holds elements [starts[i], starts[i + 1]) of its element array,
+// for the rows from `pos`: appended to the list level, or (a list of structs) as JSON text.
+void list_run(const Ctx& c, const ArrayNode& elements, uint64_t elements_len, const std::vector<uint64_t>& starts,
+              const DType& dtype, Out out, uint64_t pos, const char* what) {
+    for (size_t i = 1; i < starts.size(); ++i)
+        if (starts[i] < starts[i - 1]) fail(std::string(what) + " offsets are not ascending");
+    if (starts.back() > elements_len) fail(std::string(what) + " offsets run past its elements");
+    if (!out.list) return put_json_list_rows(c, elements, elements_len, starts, dtype.children[0], out, pos);
+    if (pos != out.list->rows()) fail("internal: list rows decoded out of order");
+    append_rows(c, elements, elements_len, starts, *out.list);
+}
+
+// vortex.list: children [elements, offsets (len + 1), optional validity]; metadata field 1 the
+// element count, field 2 the offsets' ptype.
+void decode_list(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::List) fail("vortex.list over a non-list dtype");
+    expect_counts(c, node, 0, 2, 3);
+    uint64_t elements_len = 0;
+    PType offsets_ptype = PType::U8;   // proto3 default
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) elements_len = r.varint();
+        else if (field == 2 && wire == 0) offsets_ptype = proto_ptype(r.varint(), "vortex.list metadata");
+        else r.skip(wire);
+    }
+    const std::vector<uint64_t> starts = decode_uints(c, node.children[1], offsets_ptype, len + 1, b, e + 1, "vortex.list offsets");
+    list_run(c, node.children[0], elements_len, starts, dtype, out, pos, "vortex.list");
+    decode_validity(c, node.children.size() == 3 ? &node.children[2] : nullptr, dtype, len, b, e, out, pos);
+}
+
+// vortex.listview: children [elements, offsets (len), sizes (len), optional validity]; metadata
+// field 1 the element count, fields 2 and 3 the offsets' and sizes' ptypes. Row i holds elements
+// [offsets[i], offsets[i] + sizes[i]), anywhere in the elements: each run of rows whose ranges
+// follow one another is appended with one call.
+void decode_list_view(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::List) fail("vortex.listview over a non-list dtype");
+    expect_counts(c, node, 0, 3, 4);
+    uint64_t elements_len = 0;
+    PType offsets_ptype = PType::U8, sizes_ptype = PType::U8;   // proto3 defaults
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) elements_len = r.varint();
+        else if (field == 2 && wire == 0) offsets_ptype = proto_ptype(r.varint(), "vortex.listview metadata");
+        else if (field == 3 && wire == 0) sizes_ptype = proto_ptype(r.varint(), "vortex.listview metadata");
+        else r.skip(wire);
+    }
+    const std::vector<uint64_t> offsets = decode_uints(c, node.children[1], offsets_ptype, len, b, e, "vortex.listview offsets");
+    const std::vector<uint64_t> sizes = decode_uints(c, node.children[2], sizes_ptype, len, b, e, "vortex.listview sizes");
+    const uint64_t n = e - b;
+    for (uint64_t i = 0; i < n; ++i)
+        if (offsets[i] > elements_len || sizes[i] > elements_len - offsets[i]) fail("vortex.listview row runs past its elements");
+    for (uint64_t i = 0; i < n;) {
+        uint64_t j = i + 1;
+        while (j < n && offsets[j] == offsets[j - 1] + sizes[j - 1]) ++j;
+        std::vector<uint64_t> starts{offsets[i]};
+        for (uint64_t k = i; k < j; ++k) starts.push_back(offsets[k] + sizes[k]);
+        list_run(c, node.children[0], elements_len, starts, dtype, out, pos + i, "vortex.listview");
+        i = j;
+    }
+    decode_validity(c, node.children.size() == 4 ? &node.children[3] : nullptr, dtype, len, b, e, out, pos);
+}
+
+// vortex.fixed_size_list: children [elements (len * size), optional validity]; the size is the
+// dtype's.
+void decode_fixed_size_list(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::FixedSizeList) fail("vortex.fixed_size_list over a non-list dtype");
+    expect_counts(c, node, 0, 1, 2);
+    std::vector<uint64_t> starts(e - b + 1);
+    for (uint64_t i = b; i <= e; ++i) starts[i - b] = i * dtype.size;
+    list_run(c, node.children[0], len * dtype.size, starts, dtype, out, pos, "vortex.fixed_size_list");
+    decode_validity(c, node.children.size() == 2 ? &node.children[1] : nullptr, dtype, len, b, e, out, pos);
+}
+
+// `rows` rows that each hold the list scalar `s` (a List, or Null), appended to `lvl`; their
+// validity goes to `valid` (may be NULL) from `pos`. A list of lists recurses one element at a time.
+// shortcut: a nested constant re-parses its element lists per row; batch it if one is ever hot.
+void append_scalar_rows(ListLevel& lvl, const DType& dtype, const Scalar& s, uint64_t rows, uint8_t* valid, uint64_t pos) {
+    if (s.kind == Scalar::Kind::Null) {
+        if (!dtype.nullable) fail("a non-nullable list column is null");
+        lvl.offsets.insert(lvl.offsets.end(), rows, lvl.offsets.back());
+        if (valid) fill_bits(valid, pos, rows, false);
+        return;
+    }
+    if (s.kind != Scalar::Kind::List) fail("a constant list column holds a non-list value");
+    const std::vector<Scalar> values = list_scalar_values(s);
+    const uint64_t k = values.size(), at = lvl.elements(), n = rows * k;
+    if (at + n > static_cast<uint64_t>(INT32_MAX)) fail("a list column holds more than 2^31 elements in one batch");
+    const DType& el = *lvl.element;
+    lvl.element_valid.resize((at + n + 7) / 8, 0xFF);
+    if (lvl.child) {
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t j = 0; j < k; ++j)
+                append_scalar_rows(*lvl.child, el, values[j], 1, lvl.element_valid.data(), at + r * k + j);
+            lvl.offsets.push_back(static_cast<int32_t>(at + (r + 1) * k));
+        }
+        return;
+    }
+    // every row the same k elements: element j of each row is values[j]
+    Out eo{nullptr, lvl.element_valid.data(), nullptr, nullptr};
+    StrSink sink{nullptr, &lvl.arena};
+    if (is_string(el)) {
+        lvl.slots.resize(at + n);
+        sink.slots = lvl.slots.data();
+        eo.str = &sink;
+    } else if (el.kind == DTypeKind::Bool) {
+        lvl.values.resize((at + n + 7) / 8, 0);
+        eo.values = lvl.values.data();
+    } else if (k) {
+        lvl.values.resize((at + n) * value_width(el));
+        eo.values = lvl.values.data();
+    }
+    for (uint64_t r = 0; r < rows; ++r) {
+        for (uint64_t j = 0; j < k; ++j) fill_scalar(el, values[j], 1, eo, at + r * k + j, "constant list element");
+        lvl.offsets.push_back(static_cast<int32_t>(at + (r + 1) * k));
+    }
+}
+
+void decode_list_rows(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos);
+
+// vortex.sparse over a list column: the fill value's rows, and the patched rows from the patch
+// values, appended in row order (each run of patches on consecutive rows in one call).
+void decode_sparse_list(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    expect_counts(c, node, 1, 2, 2);
+    PatchesMeta patches;
+    ProtoReader r(node.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 2) patches = parse_patches(r.bytes());
+        else r.skip(wire);
+    }
+    if (!patches.present) fail("vortex.sparse metadata has no patches");
+    const Scalar fill = parse_scalar(node_buffer(c, node, 0));
+    const std::vector<uint64_t> rows = patches.len ? patch_rows(c, node.children[0], patches, len) : std::vector<uint64_t>{};
+    ListLevel& lvl = *out.list;
+    uint64_t at = b;   // the next row to append
+    for (uint64_t i = 0; i < rows.size();) {
+        if (rows[i] < b || rows[i] >= e) { ++i; continue; }
+        if (rows[i] < at) fail("vortex.sparse patch rows are not ascending");
+        if (rows[i] > at) append_scalar_rows(lvl, dtype, fill, rows[i] - at, out.valid, pos + at - b);
+        uint64_t j = i + 1;
+        while (j < rows.size() && rows[j] == rows[j - 1] + 1 && rows[j] < e) ++j;
+        decode_list_rows(c, node.children[1], dtype, patches.len, i, j, out, pos + rows[i] - b);
+        at = rows[j - 1] + 1;
+        i = j;
+    }
+    if (at < e) append_scalar_rows(lvl, dtype, fill, e - at, out.valid, pos + at - b);
+}
+
+// A list column's rows: a list encoding, or a constant, sparse or masked list.
+void decode_list_rows(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    const Enc enc = c.encs[node.encoding];
+    if (enc == Enc::List) return decode_list(c, node, dtype, len, b, e, out, pos);
+    if (enc == Enc::FixedSizeList) return decode_fixed_size_list(c, node, dtype, len, b, e, out, pos);
+    if (enc == Enc::ListView) return decode_list_view(c, node, dtype, len, b, e, out, pos);
+    if (enc == Enc::Constant) {
+        expect_counts(c, node, 1, 0, 0);
+        if (pos != out.list->rows()) fail("internal: list rows decoded out of order");
+        return append_scalar_rows(*out.list, dtype, parse_scalar(node_buffer(c, node, 0)), e - b, out.valid, pos);
+    }
+    if (enc == Enc::Sparse) return decode_sparse_list(c, node, dtype, len, b, e, out, pos);
+    if (enc == Enc::Masked) {
+        if (!node.metadata.empty()) fail("vortex.masked has metadata");
+        expect_counts(c, node, 0, 1, 2);
+        DType child = dtype;
+        child.nullable = false;
+        decode_list_rows(c, node.children[0], child, len, b, e, out, pos);
+        decode_validity(c, node.children.size() == 2 ? &node.children[1] : nullptr, dtype, len, b, e, out, pos);
+        return;
+    }
+    fail("array encoding '" + enc_name(c, node) + "' over a list column is not implemented yet");
+}
+
+// The JSON text of row `row` of a decoded list level, whose rows' validity is `valid`.
+void level_json(const ListLevel& lvl, const uint8_t* valid, uint64_t row, std::string& o) {
+    if (!get_bit(valid, row)) { o.append("null"); return; }
+    o.push_back('[');
+    for (int32_t k = lvl.offsets[row]; k < lvl.offsets[row + 1]; ++k) {
+        if (k > lvl.offsets[row]) o.push_back(',');
+        if (lvl.child) level_json(*lvl.child, lvl.element_valid.data(), k, o);
+        else if (!get_bit(lvl.element_valid.data(), k)) o.append("null");
+        else leaf_json(*lvl.element, lvl.values.data(), lvl.slots.data(), lvl.arena.data(), k, o);
+    }
+    o.push_back(']');
+}
+
+// n rows of one part of a JSON value - a struct's fields, a list's elements - decoded to out(),
+// then rendered one row at a time: a leaf, a list of leaves (as a list level), or JSON text.
+class JsonPart {
+public:
+    JsonPart(const DType& d, uint64_t n) : d_(&d) {
+        if ((d.kind == DTypeKind::List || d.kind == DTypeKind::FixedSizeList) && !is_json(d)) {
+            list_ = std::make_unique<ListLevel>(d.children[0]);
+            list_valid_.assign((n + 7) / 8, 0xFF);
+        } else {
+            temp_ = std::make_unique<Temp>(d, n, true);
+        }
+    }
+    Out out() { return list_ ? Out{nullptr, list_valid_.data(), nullptr, list_.get()} : temp_->out(); }
+    void render(uint64_t i, std::string& o) const {
+        if (list_) return level_json(*list_, list_valid_.data(), i, o);
+        if (!temp_->valid(i)) { o.append("null"); return; }
+        if (is_json(*d_)) { o.append(temp_->string(i)); return; }
+        leaf_json(*d_, temp_->values(), temp_->slots(), temp_->arena(), i, o);
+    }
+
+private:
+    const DType* d_;
+    std::unique_ptr<Temp> temp_;
+    std::unique_ptr<ListLevel> list_;
+    std::vector<uint8_t> list_valid_;
+};
+
+// shortcut: every row's text is built in a std::string and copied to the arena, one row at a
+// time; write straight into the arena if a struct column ever profiles hot.
+void put_json_list_rows(const Ctx& c, const ArrayNode& elements, uint64_t elements_len, const std::vector<uint64_t>& starts,
+                        const DType& element, Out out, uint64_t pos) {
+    if (!out.str) fail("internal: a JSON value decoded to other than text");
+    const uint64_t first = starts.front();
+    JsonPart part(element, starts.back() - first);
+    decode(c, elements, element, elements_len, first, starts.back(), part.out(), 0);
+    std::string row;
+    for (size_t i = 0; i + 1 < starts.size(); ++i) {
+        row.assign(1, '[');
+        for (uint64_t k = starts[i]; k < starts[i + 1]; ++k) {
+            if (k > starts[i]) row.push_back(',');
+            part.render(k - first, row);
+        }
+        row.push_back(']');
+        out.str->put(pos + i, reinterpret_cast<const uint8_t*>(row.data()), row.size());
+    }
+}
+
+// n struct rows from their decoded fields: a row whose bit in `valid` is clear is a null row.
+void put_struct_rows(const DType& dtype, const std::vector<JsonPart>& fields, const std::vector<uint8_t>& valid,
+                     uint64_t n, Out out, uint64_t pos) {
+    if (!out.str) fail("internal: a JSON value decoded to other than text");
+    const std::vector<std::string> keys = json_keys(dtype);
+    std::string row;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (!get_bit(valid.data(), i)) {
+            if (!out.valid) fail("internal: a null struct row with no validity to record it");
+            out.str->slots[pos + i] = DrakenStringSlot{};
+            put_bit(out.valid, pos + i, false);
+            continue;
+        }
+        row.assign(1, '{');
+        for (size_t k = 0; k < fields.size(); ++k) {
+            if (k) row.push_back(',');
+            row.append(keys[k]);
+            fields[k].render(i, row);
+        }
+        row.push_back('}');
+        out.str->put(pos + i, reinterpret_cast<const uint8_t*>(row.data()), row.size());
+    }
+}
+
+// vortex.struct: children [optional validity, then one per field]; no buffers, no metadata.
+void decode_struct(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    if (dtype.kind != DTypeKind::Struct) fail("vortex.struct over a non-struct dtype");
+    const size_t nf = dtype.children.size();
+    expect_counts(c, node, 0, nf, nf + 1);
+    const size_t skip = node.children.size() - nf;
+    const uint64_t n = e - b;
+    std::vector<JsonPart> fields;
+    fields.reserve(nf);
+    for (size_t k = 0; k < nf; ++k) {
+        fields.emplace_back(dtype.children[k], n);
+        decode(c, node.children[skip + k], dtype.children[k], len, b, e, fields.back().out(), 0);
+    }
+    std::vector<uint8_t> valid((n + 7) / 8, 0xFF);
+    decode_validity(c, skip ? &node.children[0] : nullptr, dtype, len, b, e, Out{nullptr, valid.data(), nullptr}, 0);
+    put_struct_rows(dtype, fields, valid, n, out, pos);
+}
+
 void gather(const std::vector<uint64_t>& codes, const std::vector<uint8_t>& codes_valid, const Temp& values,
             const DType& dtype, Out out, uint64_t pos, const char* what) {
     const uint64_t n = codes.size();
@@ -1202,6 +1678,7 @@ void decode_onpair(const Ctx& c, const ArrayNode& node, const DType& dtype, uint
 void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
     if (b > e || e > len) fail("a row range lies outside its array");
     if (b == e) return;
+    if (out.list) return decode_list_rows(c, node, dtype, len, b, e, out, pos);
     const Enc enc = c.encs[node.encoding];
     // encodings whose output is the same for fixed-width and string columns
     switch (enc) {
@@ -1221,6 +1698,17 @@ void decode(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t le
             return;
         }
         default: break;
+    }
+    if (is_json(dtype)) {
+        if (!out.str) fail("internal: a JSON value decoded to other than text");
+        switch (enc) {
+            case Enc::Struct: decode_struct(c, node, dtype, len, b, e, out, pos); return;
+            case Enc::List: decode_list(c, node, dtype, len, b, e, out, pos); return;
+            case Enc::ListView: decode_list_view(c, node, dtype, len, b, e, out, pos); return;
+            case Enc::FixedSizeList: decode_fixed_size_list(c, node, dtype, len, b, e, out, pos); return;
+            default: break;
+        }
+        fail("array encoding '" + enc_name(c, node) + "' over a struct column is not implemented yet");
     }
     if (out.str) {
         if (!is_string(dtype)) fail(enc_name(c, node) + " decoded as strings over a non-string dtype");
@@ -1301,6 +1789,10 @@ void layout_segments(const FileTail& tail, const Layout& l, uint64_t b, uint64_t
         out.push_back(l.segments[0]);
         return;
     }
+    if (name == "vortex.struct") {
+        for (const Layout& child : l.children) layout_segments(tail, child, b, e, out);
+        return;
+    }
     fail("layout '" + name + "' is not implemented yet");
 }
 
@@ -1366,7 +1858,44 @@ void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t 
         decode(c, flat.root, dtype, l.row_count, b, e, out, pos);
         return;
     }
+    if (name == "vortex.struct") {
+        // children [validity, when the struct is nullable; then one per field]
+        if (dtype.kind != DTypeKind::Struct) fail("vortex.struct layout over a non-struct dtype");
+        const size_t skip = dtype.nullable ? 1 : 0, nf = dtype.children.size();
+        if (l.children.size() != nf + skip) fail("vortex.struct layout does not have one child per field");
+        for (const Layout& child : l.children)
+            if (child.row_count != l.row_count) fail("vortex.struct layout child has the wrong row count");
+        const uint64_t n = e - b;
+        std::vector<JsonPart> fields;
+        fields.reserve(nf);
+        for (size_t k = 0; k < nf; ++k) {
+            fields.emplace_back(dtype.children[k], n);
+            decode_layout(f, l.children[skip + k], dtype.children[k], b, e, fields.back().out(), 0);
+        }
+        std::vector<uint8_t> valid((n + 7) / 8, 0xFF);
+        if (skip) decode_layout(f, l.children[0], bool_dtype(), b, e, Out{valid.data(), nullptr, nullptr}, 0);
+        put_struct_rows(dtype, fields, valid, n, out, pos);
+        return;
+    }
     fail("layout '" + name + "' is not implemented yet");
+}
+
+std::string column_kind(const DType& d, avro::AvroColumn& col);
+
+// Why a struct column, or a list holding structs, is not read as JSON text; empty when it is:
+// every leaf is one column_kind admits.
+std::string json_refusal(const DType& d) {
+    if (d.kind == DTypeKind::Struct) {
+        if (d.names.size() != d.children.size()) return "a struct dtype whose names do not match its fields";
+        for (size_t k = 0; k < d.children.size(); ++k) {
+            const std::string why = json_refusal(d.children[k]);
+            if (!why.empty()) return "struct field '" + d.names[k] + "': " + why;
+        }
+        return {};
+    }
+    if (d.kind == DTypeKind::List || d.kind == DTypeKind::FixedSizeList) return json_refusal(d.children[0]);
+    avro::AvroColumn leaf;
+    return column_kind(d, leaf);
 }
 
 // The Draken form of a top-level column's dtype into `col`; an empty string, or the refusal.
@@ -1382,6 +1911,29 @@ std::string column_kind(const DType& d, avro::AvroColumn& col) {
         if (d.ptype == PType::F16) return "an f16 column has no Draken type";
         col.kind = OutKind::Raw;
         col.type = map[static_cast<uint8_t>(d.ptype)];
+        return {};
+    }
+    if (is_json(d)) {
+        const std::string why = json_refusal(d);
+        if (!why.empty()) return why;
+        col.kind = OutKind::String;
+        col.type = DRAKEN_NVARCHAR;
+        return {};
+    }
+    if (d.kind == DTypeKind::List || d.kind == DTypeKind::FixedSizeList) {
+        // ARRAY: the elements draken's array vectors carry (integers, floats, bool, strings),
+        // or lists of them to any depth.
+        const DType* e = &d.children[0];
+        while (e->kind == DTypeKind::List || e->kind == DTypeKind::FixedSizeList) e = &e->children[0];
+        avro::AvroColumn element;
+        const std::string why = column_kind(*e, element);
+        if (!why.empty()) return "a list whose elements are not decoded: " + why;
+        if (element.kind != OutKind::String && (element.kind != OutKind::Raw || e->kind == DTypeKind::Extension))
+            return "a list of " + (e->kind == DTypeKind::Extension ? "'" + e->ext_id + "'" : std::string("decimal")) +
+                   " values is not implemented yet";
+        col.kind = OutKind::Array;
+        col.type = DRAKEN_ARRAY;
+        col.child_type = element.type;
         return {};
     }
     if (d.kind == DTypeKind::Decimal) {
@@ -1432,12 +1984,15 @@ std::string column_kind(const DType& d, avro::AvroColumn& col) {
 
 }  // namespace
 
-int column_draken_type(const DType& dtype, std::string& refusal, uint8_t& time_unit, uint8_t& precision, uint8_t& scale) {
+int column_draken_type(const DType& dtype, std::string& refusal, ColumnInfo& info) {
     avro::AvroColumn col;
     refusal = column_kind(dtype, col);
-    time_unit = col.time_unit;
-    precision = col.precision;
-    scale = col.scale;
+    info = ColumnInfo{col.time_unit, col.precision, col.scale, 0, -1};
+    if (refusal.empty() && col.kind == avro::OutKind::Array) {
+        const DType* e = &dtype;
+        for (; e->kind == DTypeKind::List || e->kind == DTypeKind::FixedSizeList; e = &e->children[0]) ++info.array_depth;
+        info.element_type = static_cast<int>(col.child_type);
+    }
     return refusal.empty() ? static_cast<int>(col.type) : -1;
 }
 
@@ -1479,6 +2034,48 @@ void column_segments(const FileTail& tail, size_t field, uint64_t begin, uint64_
     layout_segments(tail, field_layout(tail, field), begin, end, out);
 }
 
+namespace {
+
+template <typename T>
+T* draken_copy(const std::vector<T>& v) {
+    void* p = draken_malloc(v.empty() ? 1 : v.size() * sizeof(T));
+    if (p == nullptr) fail("out of memory");
+    if (!v.empty()) std::memcpy(p, v.data(), v.size() * sizeof(T));
+    return static_cast<T*>(p);
+}
+
+// A decoded list level into the array carrier `col` (kind Array, rows and validity already set):
+// its offsets, then its elements - the next level as `child_col`, or the leaf values.
+void take_list(ListLevel& lvl, avro::AvroColumn& col) {
+    col.offsets = draken_copy(lvl.offsets);
+    col.child_length = static_cast<uint32_t>(lvl.elements());
+    uint8_t* element_valid = lvl.element->nullable ? draken_copy(lvl.element_valid) : nullptr;
+    if (lvl.child) {
+        col.child_type = DRAKEN_ARRAY;
+        col.child_col = std::make_unique<avro::AvroColumn>();
+        avro::AvroColumn& inner = *col.child_col;
+        inner.kind = avro::OutKind::Array;
+        inner.type = DRAKEN_ARRAY;
+        inner.length = col.child_length;
+        inner.validity = element_valid;
+        take_list(*lvl.child, inner);
+        return;
+    }
+    col.child_validity = element_valid;
+    avro::AvroColumn leaf;
+    column_kind(*lvl.element, leaf);   // admitted by the column's own column_kind
+    col.child_type = leaf.type;
+    if (is_string(*lvl.element)) {
+        col.slots = draken_copy(lvl.slots);
+        col.arena_len = lvl.arena.size();
+        col.arena = lvl.arena.release();
+    } else {
+        col.data = draken_copy(lvl.values);
+    }
+}
+
+}  // namespace
+
 avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segments,
                                size_t field, uint64_t begin, uint64_t end) {
     const Layout& layout = field_layout(tail, field);
@@ -1495,7 +2092,11 @@ avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segment
     draken::AppendBuffer<uint8_t> arena;
     StrSink sink{nullptr, &arena};
     Out out{nullptr, nullptr, nullptr};
-    if (is_string(dtype)) {
+    std::unique_ptr<ListLevel> list;
+    if (col.kind == avro::OutKind::Array) {
+        list = std::make_unique<ListLevel>(dtype.children[0]);
+        out.list = list.get();
+    } else if (col.kind == avro::OutKind::String) {
         // not zeroed: every string decoder writes the slot of every row in its range
         col.slots = static_cast<DrakenStringSlot*>(draken_malloc((n ? n : 1) * sizeof(DrakenStringSlot)));
         if (col.slots == nullptr) fail("out of memory");
@@ -1520,6 +2121,10 @@ avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segment
 
     const File f{tail, encs, segments};
     decode_layout(f, layout, dtype, begin, end, out, 0);
+    if (list) {
+        if (list->rows() != n) fail("internal: a list column decoded " + std::to_string(list->rows()) + " of " + std::to_string(n) + " rows");
+        take_list(*list, col);
+    }
 
     if (out.str) {
         col.arena_len = arena.size();

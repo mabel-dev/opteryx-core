@@ -99,9 +99,14 @@ cdef extern from "vortex/decode.hpp" namespace "rugo::vortex":
         const VxFileTail& tail, size_t field, vector[uint32_t]& out) except +
     cbool vx_column_zone_bounds "rugo::vortex::column_zone_bounds"(
         const VxFileTail& tail, const vector[const uint8_t*]& segments, size_t field, VxZoneBounds& out) except +
+    cdef cppclass VxColumnInfo "rugo::vortex::ColumnInfo":
+        uint8_t time_unit
+        uint8_t precision
+        uint8_t scale
+        uint8_t array_depth
+        int element_type
     int vx_column_draken_type "rugo::vortex::column_draken_type"(const VxDType& dtype, string& refusal,
-                                                                 uint8_t& time_unit, uint8_t& precision,
-                                                                 uint8_t& scale)
+                                                                 VxColumnInfo& info)
     AvroColumn vx_decode_column "rugo::vortex::decode_column"(
         const VxFileTail& tail, const vector[const uint8_t*]& segments, size_t field,
         uint64_t begin, uint64_t end) except + nogil
@@ -379,7 +384,8 @@ def read_vortex_columns(data, uint64_t file_size=0):
     a list of dicts, in file order - 'name', 'type' (a DrakenType ordinal, or None), 'refusal'
     (why the column is not decoded, or None), 'unit' (a TIMESTAMP64's stored unit, 'ns', 'us',
     'ms' or 's'; None for any other type), 'precision' and 'scale' (a DECIMAL or DECIMAL128's;
-    None for any other type). The decision is the decoder's own
+    None for any other type), 'array_depth' and 'element' (an ARRAY's levels of nesting and its
+    innermost element's DrakenType ordinal; None for any other type). The decision is the decoder's own
     (rugo::vortex::column_draken_type), so planning and decoding cannot disagree.
     """
     cdef const uint8_t[::1] buf = data
@@ -389,22 +395,24 @@ def read_vortex_columns(data, uint64_t file_size=0):
     cdef VxFileTail* tail = new VxFileTail(ptr, n, size)
     cdef string refusal
     cdef int t
-    cdef uint8_t unit, precision, scale
+    cdef VxColumnInfo info
     cdef size_t i
     try:
         if <int>tail.dtype.kind != 7:
             raise RuntimeError("Vortex: the file's dtype is not a struct")
         columns = []
         for i in range(tail.dtype.names.size()):
-            t = vx_column_draken_type(tail.dtype.children[i], refusal, unit, precision, scale)
+            t = vx_column_draken_type(tail.dtype.children[i], refusal, info)
             decimal = t == <int>DRAKEN_DECIMAL or t == <int>DRAKEN_DECIMAL128
             columns.append({
                 "name": tail.dtype.names[i].decode("utf-8"),
                 "type": t if t >= 0 else None,
                 "refusal": refusal.decode("utf-8") if t < 0 else None,
-                "unit": ("ns", "us", "ms", "s")[unit] if t == <int>DRAKEN_TIMESTAMP64 else None,
-                "precision": precision if decimal else None,
-                "scale": scale if decimal else None,
+                "unit": ("ns", "us", "ms", "s")[info.time_unit] if t == <int>DRAKEN_TIMESTAMP64 else None,
+                "precision": info.precision if decimal else None,
+                "scale": info.scale if decimal else None,
+                "array_depth": info.array_depth if t == <int>DRAKEN_ARRAY else None,
+                "element": info.element_type if t == <int>DRAKEN_ARRAY else None,
             })
         return columns
     finally:

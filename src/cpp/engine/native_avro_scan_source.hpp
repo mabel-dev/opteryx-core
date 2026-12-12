@@ -73,7 +73,8 @@
 #include "core/vector_alloc.h"             // draken_vector_from_dense / _from_dict
 #include "core/vector_owner.h"             // VectorOwner, OwnedBuffer
 #include "logical_type.h"                  // LogicalType / logical_type_intern
-#include "native_varchar_pool_decode.hpp"  // emit_dense_string_column, string_arena_block
+#include "native_varchar_pool_decode.hpp"  // emit_dense_string_column
+#include "native_array_column.hpp"         // build_array_column
 #include "disk_io.h"                       // read_all_mmap / unmap_memory_c
 #include "http_client.hpp"                 // HttpClient — remote files, whole-object GET
 #include "native_expression.hpp"           // ExprProgram / ExprFilterFn — the prefilter
@@ -189,31 +190,6 @@ inline const LogicalType* logical_for(DrakenType type, uint8_t precision, uint8_
 // AvroColumn -> CxxColumn, taking ownership of every buffer it carries. Mirrors
 // rugo's wrap_avro_column (_avro_column_wrap.cpp) branch for branch, minus the
 // Python box.
-// The owner of an Array column's child: a scalar vector, or (an array of arrays) a whole Array vector with
-// its own child, to any depth. Takes the buffers `c` holds for the child.
-inline std::unique_ptr<VectorOwner> array_child_owner(rugo::avro::AvroColumn& c) {
-    if (c.child_col) {
-        rugo::avro::AvroColumn& inner = *c.child_col;
-        DrakenVector pv = draken_vector_from_dense(inner.offsets, inner.length, DRAKEN_ARRAY, inner.validity);
-        auto owner = std::make_unique<VectorOwner>(pv, OwnedBuffer<void>(inner.offsets),
-                                                   OwnedBuffer<uint8_t>(inner.validity));
-        owner->child_owner = array_child_owner(inner);
-        inner.disown();
-        return owner;
-    }
-    if (c.child_type == DRAKEN_VARCHAR || c.child_type == DRAKEN_VARBINARY) {
-        DrakenStringArena* sa = nullptr;
-        uint8_t* block = string_arena_block(c.slots, c.child_length, c.arena, c.arena_len, c.child_type, &sa);
-        draken_free(c.slots);
-        sa->null_bitmap = c.child_validity;
-        DrakenVector cv = draken_vector_from_dense(sa, c.child_length, c.child_type, c.child_validity);
-        return std::make_unique<VectorOwner>(cv, OwnedBuffer<void>(block), OwnedBuffer<uint8_t>(c.child_validity),
-                                             OwnedBuffer<void>(nullptr), OwnedBuffer<uint8_t>(c.arena));
-    }
-    DrakenVector cv = draken_vector_from_dense(c.data, c.child_length, c.child_type, c.child_validity);
-    return std::make_unique<VectorOwner>(cv, OwnedBuffer<void>(c.data), OwnedBuffer<uint8_t>(c.child_validity));
-}
-
 inline void build_column(rugo::avro::AvroColumn& c, CxxColumn& out) {
     using rugo::avro::OutKind;
     switch (c.kind) {
@@ -237,14 +213,9 @@ inline void build_column(rugo::avro::AvroColumn& c, CxxColumn& out) {
             out.view = out.own->vec;
             break;
         }
-        case OutKind::Array: {
-            DrakenVector pv = draken_vector_from_dense(c.offsets, c.length, DRAKEN_ARRAY, c.validity);
-            out.own = std::make_shared<VectorOwner>(pv, OwnedBuffer<void>(c.offsets),
-                                                    OwnedBuffer<uint8_t>(c.validity));
-            out.own->child_owner = array_child_owner(c);
-            out.view = out.own->vec;
+        case OutKind::Array:
+            build_array_column(c, out);
             break;
-        }
         default: {
             // Raw, Decimal64/128, Timestamp, Time64, Ipv4: fixed-width data. A TIME is the engine's
             // TIME: DRAKEN_TIME64, microseconds since midnight, LogicalKind::TIME (ruled 2026-12-09).

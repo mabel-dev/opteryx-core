@@ -1218,13 +1218,13 @@ def visit_function_dataset(
 
         # The relation schema is the FIRST file's tail (matches sorted by path), read in ranges as
         # a Vortex folder's is; the native scan checks every file holds each projected column with
-        # that type, and fails the query naming the file that does not. Each file's size is fixed
-        # here: a remote file's tail is read from its end.
+        # that type, and fails the query naming the file that does not. A column rugo does not
+        # decode binds untyped and is refused only by a scan that reads it. Each file's size is
+        # fixed here: a remote file's tail is read from its end.
         try:
             vortex_file_sizes = [info.size for info in filesystem.get_file_info(vortex_files)]
             columns = header_schema(
                 read_tail(filesystem, vortex_files[0], vortex_file_sizes[0]),
-                md_code(vortex_files[0]),
                 vortex_file_sizes[0],
             )
         except RuntimeError as err:

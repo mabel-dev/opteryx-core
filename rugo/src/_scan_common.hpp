@@ -412,7 +412,10 @@ enum DirectKind {
     DK_UUID = 26, DK_UUID_DICT = 27,
     // INTERVAL (FLBA(12) + INTERVAL converted type): the same 16-byte buffers, which
     // the decoder already filled with the DRAKEN_INTERVAL slot [int64 months][int64 us].
-    DK_INTERVAL = 28, DK_INTERVAL_DICT = 29
+    DK_INTERVAL = 28, DK_INTERVAL_DICT = 29,
+    // An ARRAY already decoded (Vortex lists): `nested` holds a rugo::avro::AvroColumn of kind
+    // Array, the carrier the Avro and ORC readers produce. Parquet's arrays go through DK_POOL.
+    DK_ARRAY = 30
 };
 
 struct ColumnOut {
@@ -461,6 +464,9 @@ struct ColumnOut {
     // draken_vector_own_string* COPIES it, so unlike the buffers above this is NOT
     // "taken" — the MorselRef dtor always frees it. nullptr for non-string columns.
     void*    keyhash = nullptr;
+    // DK_ARRAY: the decoded array (a rugo::avro::AvroColumn), freed with the ColumnOut
+    // unless the consumer takes its buffers.
+    std::shared_ptr<void> nested;
 };
 
 // Owns the direct-path Draken buffers (data + validity) it carries: any not
