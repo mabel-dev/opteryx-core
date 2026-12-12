@@ -212,17 +212,6 @@ class KmvSketch {
         if (smallest_.size() >= K) threshold_ = smallest_.back();
     }
 
-    // Union with a narrower sketch of the same family. A K=32 sketch's hashes
-    // are the 32 smallest of its column, so folding them into a K=1024 sketch
-    // is the same union in the other direction — this is how per-file stored
-    // sketches roll up. Widening the other way would be a lie (the wide sketch
-    // would claim a precision its inputs never had), so only narrow→wide.
-    template <std::size_t OtherK>
-    void merge_narrower(const KmvSketch<OtherK, Family>& other) {
-        static_assert(OtherK <= K, "merging a WIDER sketch would overstate its precision");
-        for (const uint64_t hash : other.hashes()) add(hash);
-    }
-
     // The k smallest hashes, ascending. Taking the k smallest of the K smallest
     // IS the k smallest overall, so a K=1024 sketch yields an EXACT K=32 one —
     // which is why a decision can keep 3% accuracy while the STORED sketch

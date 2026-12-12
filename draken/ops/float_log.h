@@ -61,24 +61,6 @@ static inline bool fl_row_valid(const uint8_t* validity, uint32_t i) noexcept {
     return (validity == nullptr) || ((validity[i >> 3] >> (i & 7)) & 1u);
 }
 
-// Combine two validity bitmaps: output null if either input is null.
-// Returns nullptr only when both inputs have no nulls.
-static inline uint8_t* fl_combine_validity(
-    const uint8_t* va, const uint8_t* vb, uint32_t n)
-{
-    if (va == nullptr && vb == nullptr) return nullptr;
-    const uint32_t nb = (n + 7u) >> 3;
-    uint8_t* out = static_cast<uint8_t*>(draken_malloc(nb > 0u ? nb : 1u));
-    if (!out) throw std::bad_alloc();
-    if (va != nullptr && vb != nullptr)
-        for (uint32_t k = 0; k < nb; ++k) out[k] = va[k] & vb[k];
-    else if (va != nullptr)
-        std::memcpy(out, va, nb);
-    else
-        std::memcpy(out, vb, nb);
-    return out;
-}
-
 // ---------------------------------------------------------------------------
 // float_log — element-wise LOG(v, base) = ln(v) / ln(base).
 //

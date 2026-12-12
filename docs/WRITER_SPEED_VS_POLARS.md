@@ -357,7 +357,7 @@ touches is above 1.00.
 | Parallel Parquet column-chunk encode | `encode_row_groups` / `encode_column_chunk` in `_parquet_writer.hpp`: every chunk of a block is a task on the shared pool; placement stays serial, so the bytes are unchanged | 0.14–0.22 on every Parquet shape |
 | Shared writer pool sized to the core count (was 8 for JSONL) | `rugo/src/_writer_pool.hpp`, used by both writers | 0.71–0.88 on large shapes; 1.00 on 5k rows |
 | Parallel CSV render | `csv_write` returns per-worker chunks, the same partitioning as JSONL; `_csv_writer.pxi` concatenates them into one `bytes` | 0.20–0.23 (csv_wide, csv_float); 1.00 on 5k rows, which stays serial |
-| Direct float text | `fmt_double` / `fmt_float` lay out ryu's integer decimal directly (`fmt_decimal_shortest`), without printing scientific text and parsing it back | 0.72–0.85 on all six CSV/JSONL shapes |
+| Direct float text | `fmt_double` / `fmt_float` lay out ryu's integer decimal directly (`wr_decimal_shortest`), without printing scientific text and parsing it back | 0.72–0.85 on all six CSV/JSONL shapes |
 | Presized PLAIN encode | `encode_fixed_plain`; BYTE_ARRAY sized once | 0.91–0.98 |
 | Exact bloom NDV via a hash set | `bloom_ndv`: no copy, no sort; still exact, so `distinct_count` is unchanged | 0.90–0.98 |
 

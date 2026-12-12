@@ -87,26 +87,6 @@ public:
     }
 
     /**
-     * Get number of tasks currently in queue.
-     */
-    size_t get_queued_tasks_count() const {
-        if (pool_) {
-            return pool_->get_tasks_queued();
-        }
-        return 0;
-    }
-
-    /**
-     * Get number of currently running tasks.
-     */
-    size_t get_running_tasks_count() const {
-        if (pool_) {
-            return pool_->get_tasks_running();
-        }
-        return 0;
-    }
-
-    /**
      * Wait for all queued and running tasks to complete.
      */
     void wait() {

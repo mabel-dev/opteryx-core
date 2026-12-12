@@ -130,15 +130,6 @@ static inline DrakenValidityWord draken_validity_classify(
     return DRAKEN_VW_MIXED;
 }
 
-// Convenience: load + classify in one call, handing back the bits.
-static inline DrakenValidityWord draken_validity_word(
-    const uint8_t* validity, uint32_t word_idx, uint32_t n, uint64_t* out_bits)
-{
-    const uint64_t bits = draken_validity_bits(validity, word_idx, n);
-    if (out_bits) *out_bits = bits;
-    return draken_validity_classify(bits, word_idx, n);
-}
-
 // ---------------------------------------------------------------------------
 // SET-BIT ITERATION (for kernels that SKIP null rows rather than mask them)
 // ---------------------------------------------------------------------------

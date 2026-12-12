@@ -135,57 +135,6 @@ namespace {
     }
 } // anonymous namespace
 
-std::vector<uint8_t> DecompressSnappy(
-    const uint8_t* data,
-    size_t size,
-    size_t uncompressed_size) {
-
-    std::vector<uint8_t> output(uncompressed_size);
-    snappy_decode(data, size, output.data(), uncompressed_size);
-    return output;
-}
-
-std::vector<uint8_t> DecompressZstd(
-    const uint8_t* data, 
-    size_t size, 
-    size_t uncompressed_size) {
-    
-    std::vector<uint8_t> output(uncompressed_size);
-    
-    size_t result = ZSTD_decompressDCtx(
-        get_thread_dctx(),
-        output.data(), 
-        uncompressed_size, 
-        data, 
-        size
-    );
-    
-    if (ZSTD_isError(result)) {
-        std::ostringstream oss;
-        oss << "Zstd decompression failed: " << ZSTD_getErrorName(result);
-        throw std::runtime_error(oss.str());
-    }
-    
-    if (result != uncompressed_size) {
-        std::ostringstream oss;
-        oss << "Zstd decompressed size mismatch: expected " 
-            << uncompressed_size << ", got " << result;
-        throw std::runtime_error(oss.str());
-    }
-    
-    return output;
-}
-
-std::vector<uint8_t> DecompressGzip(
-    const uint8_t* data, 
-    size_t size, 
-    size_t uncompressed_size) {
-    
-    std::vector<uint8_t> output(uncompressed_size);
-    gzip_decode(data, size, output.data(), uncompressed_size);
-    return output;
-}
-
 CompressionCodec CodecFromInt(int32_t codec_int) {
     switch (codec_int) {
         case 0: return CompressionCodec::UNCOMPRESSED;

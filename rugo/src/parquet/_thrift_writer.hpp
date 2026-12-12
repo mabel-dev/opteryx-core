@@ -122,11 +122,6 @@ struct TCompactWriter {
     last_field_id = id;
   }
 
-  void writeI16Field(int16_t id, int16_t value) {
-    writeFieldHeader(CT_I16, id);
-    writeVarint(ZigZagEncode32(value));
-  }
-
   void writeI32Field(int16_t id, int32_t value) {
     writeFieldHeader(CT_I32, id);
     writeVarint(ZigZagEncode32(value));
@@ -135,17 +130,6 @@ struct TCompactWriter {
   void writeI64Field(int16_t id, int64_t value) {
     writeFieldHeader(CT_I64, id);
     writeVarint(ZigZagEncode64(value));
-  }
-
-  void writeDoubleField(int16_t id, double value) {
-    writeFieldHeader(CT_DOUBLE, id);
-    // Compact protocol writes doubles as 8 raw bytes, little-endian.
-    uint64_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    for (int i = 0; i < 8; i++) {
-      buf.push_back(static_cast<uint8_t>(bits & 0xFF));
-      bits >>= 8;
-    }
   }
 
   void writeBinaryField(int16_t id, const void *data, size_t len) {

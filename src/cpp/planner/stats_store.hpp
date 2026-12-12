@@ -195,17 +195,6 @@ struct RelationStats {
     // (root slot, stats) in the order the columns were recorded.
     std::vector<std::pair<Slot, ColumnStatsPtr>> columns;
 
-    static RelationStats with_metric(int64_t rows) {
-        RelationStats r;
-        r.row_count_metric = rows;
-        return r;
-    }
-    static RelationStats with_estimate(int64_t rows) {
-        RelationStats r;
-        r.row_count_estimate = rows;
-        return r;
-    }
-
     void check() const {
         if ((row_count_metric == kNoStat) == (row_count_estimate == kNoStat)) {
             throw std::logic_error("exactly one of row_count_metric / row_count_estimate must be set");
@@ -219,12 +208,6 @@ struct RelationStats {
     const ColumnStats* column(Slot root) const {
         for (const auto& entry : columns) {
             if (entry.first == root) return entry.second.get();
-        }
-        return nullptr;
-    }
-    ColumnStatsPtr column_ptr(Slot root) const {
-        for (const auto& entry : columns) {
-            if (entry.first == root) return entry.second;
         }
         return nullptr;
     }

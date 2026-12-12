@@ -109,39 +109,6 @@ static inline VecResult kernel_pred_compressed(const DrakenVector* v, F&& hit) n
     }
 }
 
-// Same, for a verdict that can FAIL. Only slots a valid row reads are evaluated
-// (kernel_live_slots); `f(j, &hit)` returns nullptr on success or the error
-// message, raised exactly as the row loop would raise it.
-template <typename F>
-static inline VecResult kernel_pred_compressed_live(const DrakenVector* v, F&& f) noexcept {
-    const uint32_t k = v->data_length;
-    uint8_t* db = static_cast<uint8_t*>(draken_malloc(k > 0u ? k : 1u));
-    if (db == nullptr) return draken_error_sentinel("allocation failed");
-    try {
-        std::vector<uint8_t> live;
-        const uint8_t* lv = kernel_live_slots(v, live);
-        for (uint32_t j = 0u; j < k; ++j) {
-            db[j] = 0u;
-            if (lv != nullptr && !lv[j]) continue;
-            bool hit = false;
-            const char* err = f(j, &hit);
-            if (err != nullptr) {
-                draken_free(db);
-                return draken_error_sentinel(err);
-            }
-            db[j] = hit ? 1u : 0u;
-        }
-        VecResult r = draken_is_constant(v)
-            ? draken::ops::cmp_constant_bool_result(db[0] != 0u, v->validity, v->length)
-            : draken::ops::cmp_dict_bool_result(db, *v);
-        draken_free(db);
-        return r;
-    } catch (...) {
-        draken_free(db);
-        return draken_error_sentinel("allocation failed");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Code-space blend — CASE / IIF / COALESCE family, STRING results (architect,
 // 2026-10-19: "try it, see if there's a win for strings, and fixed width").

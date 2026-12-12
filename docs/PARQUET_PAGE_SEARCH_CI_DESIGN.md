@@ -142,7 +142,7 @@ The subject type comes from `schema_column.type` at extraction, which is plannin
 
 **Stage 0 — baseline. Needs your go-ahead to benchmark.**
 - Kernel microbenchmark of the **real** `fk_contains_hit` case-insensitive path against `simd_find_ci_pair`, on the URL and Title samples, on the Mac (NEON) and on n4a (SVE2 and NEON).
-- §8's "shipped" figures came from `volnitsky_contains_ci`, which has no callers, so the real per-value baseline is unmeasured. It is probably slower still, being scalar O(n·m) with no first-byte skip.
+- §8's "shipped" figures came from `volnitsky_contains_ci`, a function with no callers that has since been deleted, so the real per-value baseline is unmeasured. It is probably slower still, being scalar O(n·m) with no first-byte skip.
 - Canon ILIKE-variant query baselines, with the D6 telemetry count if (ii) or (iii) is chosen.
 
 **Stage 1 — primitive.**

@@ -103,13 +103,6 @@ static inline void tf_iso_week(int64_t days, int wday, int* iso_year, int* iso_w
     *iso_week = static_cast<int>((thu - ta_ymd_to_days(y, 1, 1)) / 7) + 1;
 }
 
-// MySQL %X: year for the week where Sunday is the first day (mode 2).
-static inline int tf_sunday_week_year(int64_t days, int wday) {
-    const int64_t wed = days + 3 - static_cast<int64_t>(wday);
-    int y, m, d; ta_days_to_ymd(wed, &y, &m, &d);
-    return y;
-}
-
 // Emit one specifier; returns the advanced write pointer.
 static inline char* tf_emit_spec(char* p, char c, const TfFields& f) {
     switch (c) {

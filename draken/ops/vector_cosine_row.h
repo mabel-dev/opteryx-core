@@ -136,13 +136,6 @@ static inline void cosine_lanes_neon(const uint16_t* a, const uint16_t* b, uint3
 }
 #endif
 
-static inline double cosine_row_fp16_scalar(const uint16_t* a, const uint16_t* b,
-                                            uint32_t dims) noexcept {
-    CosineLanes l;
-    cosine_lanes_scalar(a, b, dims, l);
-    return cosine_lanes_finish(l);
-}
-
 static inline double cosine_row_fp16(const uint16_t* a, const uint16_t* b,
                                      uint32_t dims) noexcept {
     CosineLanes l;

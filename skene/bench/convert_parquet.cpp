@@ -126,12 +126,6 @@ bool kind_is_dict(int kind) {
 
 // ─── Buffer helpers ─────────────────────────────────────────────────────────
 
-// Validity bitmaps get padded to 8 bytes, matching what draken's own allocators
-// do so SIMD bitmap ops can read whole words.
-OwnedBuffer<uint8_t> adopt_validity(uint8_t* rugo_validity) {
-    return OwnedBuffer<uint8_t>(rugo_validity);
-}
-
 // The string family: rugo hands back the slot array and the arena as SEPARATE
 // allocations, but draken expects one DrakenStringArena whose slots and arena
 // pointers live inside a single owned block. So this copies both into the same

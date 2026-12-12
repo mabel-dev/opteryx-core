@@ -134,11 +134,6 @@ struct extraction_ctx {
     uint32_t blob_len;     // bytes of token text the tokens index into
 };
 
-/* Verbatim key bytes trailing the struct. NOT NUL-terminated — pair with nav_len. */
-static inline const char* extraction_ctx_nav(const struct extraction_ctx* c) {
-    return (const char*)((const unsigned char*)c + sizeof(struct extraction_ctx));
-}
-
 /* Token text blob (JSON sub-ops). NOT NUL-terminated — tokens carry their lengths. */
 static inline const char* extraction_ctx_blob(const struct extraction_ctx* c) {
     return (const char*)((const unsigned char*)c + sizeof(struct extraction_ctx)

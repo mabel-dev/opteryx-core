@@ -101,32 +101,6 @@ static inline uint8_t* iv_normalize_validity(uint8_t* validity, uint32_t n) noex
     return nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// Bool result allocation helper
-// ---------------------------------------------------------------------------
-static inline void iv_alloc_bool_result(uint32_t n,
-    uint8_t*& out_bits, uint8_t*& out_null, uint8_t*& out_null_if_any)
-{
-    const uint32_t nb     = (n + 7u) >> 3;
-    const uint32_t padded = ((nb + 7u) & ~7u);
-    const size_t   alloc  = (padded > 0u) ? padded : 8u;
-    out_bits = static_cast<uint8_t*>(draken_malloc(alloc));
-    if (!out_bits) throw std::bad_alloc();
-    memset(out_bits, 0, alloc);
-    out_null = nullptr;
-    out_null_if_any = nullptr;
-}
-
-static inline uint8_t* iv_alloc_null_bitmap(uint32_t n) {
-    const uint32_t nb     = (n + 7u) >> 3;
-    const uint32_t padded = ((nb + 7u) & ~7u);
-    const size_t   alloc  = (padded > 0u) ? padded : 8u;
-    uint8_t* bm = static_cast<uint8_t*>(draken_malloc(alloc));
-    if (!bm) throw std::bad_alloc();
-    memset(bm, 0xFF, alloc);  // all-valid; nulls cleared below
-    return bm;
-}
-
 static inline VecResult iv_make_bool_result(uint8_t* bits, uint8_t* validity, uint32_t n) {
     VecResult r;
     r.data           = bits;

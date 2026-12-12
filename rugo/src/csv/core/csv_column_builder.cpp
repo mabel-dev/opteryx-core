@@ -149,25 +149,6 @@ static bool eval_predicate(const PredEval& p, const uint8_t* fptr, uint32_t flen
     }
 }
 
-// Build a draken_malloc'd validity bitmap. Returns nullptr if all rows valid.
-static uint8_t* build_validity(const std::vector<uint8_t>& null_bm, uint32_t n) {
-    if (n == 0 || null_bm.empty()) return nullptr;
-    const size_t nb = (static_cast<size_t>(n) + 7) >> 3;
-    bool has_nulls = false;
-    for (size_t b = 0; b < nb && !has_nulls; ++b) {
-        uint8_t mask = 0xFF;
-        if (b == nb - 1 && (n & 7)) mask = static_cast<uint8_t>((1u << (n & 7)) - 1);
-        if ((null_bm[b] & mask) != mask) has_nulls = true;
-    }
-    if (!has_nulls) return nullptr;
-    const size_t alloc = std::max(static_cast<size_t>(8), (nb + 7u) & ~7u);
-    uint8_t* v = static_cast<uint8_t*>(draken_malloc(alloc));
-    std::memset(v, 0xFF, alloc);
-    std::memcpy(v, null_bm.data(), nb);
-    if (n & 7) v[nb - 1] &= static_cast<uint8_t>((1u << (n & 7)) - 1);
-    return v;
-}
-
 // bit_copy: copy n_bits from src[0..] (LSB first) into dst starting at dst_bit_offset.
 static void bit_copy(uint8_t* dst, size_t dst_bit_offset,
                      const uint8_t* src, uint32_t n_bits) noexcept

@@ -44,26 +44,6 @@ void DecompressIntoRaw(
     uint8_t* out
 );
 
-// Codec-specific implementations
-std::vector<uint8_t> DecompressSnappy(
-    const uint8_t* data, 
-    size_t size, 
-    size_t uncompressed_size
-);
-
-std::vector<uint8_t> DecompressZstd(
-    const uint8_t* data, 
-    size_t size, 
-    size_t uncompressed_size
-);
-
-// Future extension point for GZIP
-std::vector<uint8_t> DecompressGzip(
-    const uint8_t* data, 
-    size_t size, 
-    size_t uncompressed_size
-);
-
 // Helper to convert parquet codec integers to our enum
 CompressionCodec CodecFromInt(int32_t codec_int);
 

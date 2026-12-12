@@ -117,16 +117,6 @@ struct Deriver {
         return type_id == kNoColumnType ? nullptr : &in.types->entry(type_id);
     }
 
-    ColumnTypeId column_type_id_of(ExprId identifier) const {
-        const ExprRow& r = row(identifier);
-        if (!r.source_column.empty()) {
-            auto found = in.live_types->find(r.source_column);
-            if (found != in.live_types->end()) return found->second;
-        }
-        if (r.column_slot == kNoColumnSlot) return kNoColumnType;
-        return in.columns->row(r.column_slot).type_id;
-    }
-
     static bool temporal(const ColumnTypeEntry* t) {
         return t != nullptr && (t->physical == DRAKEN_DATE32 || t->physical == DRAKEN_TIMESTAMP64);
     }

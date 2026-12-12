@@ -165,14 +165,4 @@ static inline JsonPtrPath tokenize_jsonptr(const char* ptr, size_t len) {
     return out;
 }
 
-// A single verbatim key — the top-level-object-key navigation mode
-// (`vector_map_access`), where the bytes are used exactly as given: no pointer
-// syntax, no escape resolution, never an array index.
-static inline JsonPtrPath single_key_path(const char* key, size_t len) {
-    JsonPtrPath out;
-    out.blob.assign(key, len);
-    out.tokens.push_back(JsonPtrToken{0u, static_cast<uint32_t>(len), kJsonPtrNotIndex});
-    return out;
-}
-
 } // namespace draken::ops

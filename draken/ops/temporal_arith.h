@@ -73,16 +73,6 @@ static inline int64_t ta_ticks_per_second(int unit_code) noexcept {
     }
 }
 
-static inline int64_t ta_ticks_per_day(int unit_code) noexcept {
-    switch (unit_code) {
-        case 0:  return         86400LL;
-        case 1:  return      86400000LL;
-        case 2:  return   86400000000LL;
-        case 3:  return 86400000000000LL;
-        default: return   86400000000LL;
-    }
-}
-
 // Resolve a unit code to its ticks-per-second as a COMPILE-TIME constant: `f` is
 // invoked with std::integral_constant<int64_t, TPS>, so every division by TPS (or
 // TPS * 86400, ...) inside f's row loop lowers to multiply-high + shift instead of

@@ -112,25 +112,6 @@ static inline uint8_t code_width_for(size_t dict_size) {
     return 4;
 }
 
-// Pack plain int32 codes into code_width bytes each.
-static inline void pack_codes(ByteSink& out,
-                               const std::vector<int32_t>& codes,
-                               uint8_t cw) {
-    uint8_t* dst = out.advance(codes.size() * cw);
-    if (!dst) return;
-    for (size_t i = 0; i < codes.size(); ++i) {
-        uint32_t c = static_cast<uint32_t>(codes[i]);
-        if (cw == 1) {
-            dst[i] = static_cast<uint8_t>(c);
-        } else if (cw == 2) {
-            uint16_t v = static_cast<uint16_t>(c);
-            std::memcpy(dst + i * 2, &v, 2);
-        } else {
-            std::memcpy(dst + i * 4, &c, 4);
-        }
-    }
-}
-
 // ── null bitmap ────────────────────────────────────────────────────────────
 
 static inline void write_null_bitmap(ByteSink& out,

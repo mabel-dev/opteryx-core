@@ -264,11 +264,6 @@ inline char *wr_decimal_shortest(char *buf, bool neg, uint64_t m, int32_t e10) {
   return q;
 }
 
-inline void fmt_decimal_shortest(std::string &out, bool neg, uint64_t m, int32_t e10) {
-  char buf[64];
-  out.append(buf, wr_decimal_shortest(buf, neg, m, e10) - buf);
-}
-
 // The shortest round-trip decimal of a double, |v| == m * 10^e10, from
 // dragonbox. false for zero, infinities and NaN, which have no such decimal (the
 // caller renders those). A double that is a whole number below 2^53 skips the
