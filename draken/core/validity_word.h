@@ -51,13 +51,6 @@
 #error "draken validity bitmaps are LSB-first within a byte; the word view assumes little-endian byte order"
 #endif
 
-// Classification of one 64-logical-row window of a validity bitmap.
-typedef enum {
-    DRAKEN_VW_ALL_NULL  = 0,   // no meaningful bit set   — every row NULL
-    DRAKEN_VW_MIXED     = 1,   // some set, some clear
-    DRAKEN_VW_ALL_VALID = 2    // every meaningful bit set — no row NULL
-} DrakenValidityWord;
-
 // Number of 64-row words spanning `n` logical rows (the last may be partial).
 static inline uint32_t draken_validity_word_count(uint32_t n) {
     return (n + 63u) >> 6;
@@ -117,17 +110,6 @@ static inline uint64_t draken_validity_full_bits(
     uint64_t w;
     memcpy(&w, validity + (word_idx << 3), 8);   // LE: byte k -> bits 8k..8k+7
     return w;
-}
-
-// Classify one word. `bits` must be the value returned by draken_validity_bits
-// for the same (word_idx, n) — i.e. already tail-masked.
-static inline DrakenValidityWord draken_validity_classify(
-    uint64_t bits, uint32_t word_idx, uint32_t n)
-{
-    const uint64_t mask = draken_validity_word_mask(word_idx, n);
-    if (bits == mask) return DRAKEN_VW_ALL_VALID;   // includes the empty-mask case
-    if (bits == 0u)   return DRAKEN_VW_ALL_NULL;
-    return DRAKEN_VW_MIXED;
 }
 
 // ---------------------------------------------------------------------------

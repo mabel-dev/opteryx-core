@@ -50,11 +50,6 @@ static inline void volnitsky_free(VolnitskyTable* t) noexcept {
     free(t);
 }
 
-// ASCII fold: A-Z → a-z, everything else unchanged.
-static inline uint8_t _vn_lower(uint8_t b) noexcept {
-    return static_cast<uint8_t>((b >= 'A' && b <= 'Z') ? b | 0x20u : b);
-}
-
 // ---------------------------------------------------------------------------
 // Build the bigram table.
 // Fill right-to-left so the rightmost occurrence of each bigram is stored.
@@ -73,64 +68,6 @@ static inline void volnitsky_build(
         if (!t->entries[h])
             t->entries[h] = static_cast<uint16_t>(i + 1);   // 1-based
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helper: find first occurrence of a byte (case‑insensitive).
-// lo = lowercase version of the pattern's first character.
-// hi = uppercase version (may equal lo if not a letter).
-// Returns index or SIZE_MAX.
-// ---------------------------------------------------------------------------
-static inline size_t _find_first_byte_ci(
-    const uint8_t* hay,
-    size_t hay_len,
-    uint8_t lo,
-    uint8_t hi) noexcept
-{
-    const bool two_cases = (lo != hi);
-#if defined(__AVX2__)
-    const __m256i vlo = _mm256_set1_epi8(static_cast<char>(lo));
-    const __m256i vhi = _mm256_set1_epi8(static_cast<char>(hi));
-    size_t i = 0;
-    for (; i + 32 <= hay_len; i += 32) {
-        const __m256i chunk = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(hay + i));
-        const __m256i mlo = _mm256_cmpeq_epi8(chunk, vlo);
-        unsigned mask = two_cases
-            ? _mm256_movemask_epi8(_mm256_or_si256(mlo, _mm256_cmpeq_epi8(chunk, vhi)))
-            : _mm256_movemask_epi8(mlo);
-        if (mask) {
-            return i + __builtin_ctz(mask);
-        }
-    }
-    for (; i < hay_len; ++i) {
-        if (hay[i] == lo || hay[i] == hi) return i;
-    }
-    return SIZE_MAX;
-#elif defined(__ARM_NEON)
-    const uint8x16_t vlo = vdupq_n_u8(lo);
-    const uint8x16_t vhi = vdupq_n_u8(hi);
-    size_t i = 0;
-    for (; i + 16 <= hay_len; i += 16) {
-        const uint8x16_t chunk = vld1q_u8(hay + i);
-        const uint8x16_t cmp = two_cases
-            ? vorrq_u8(vceqq_u8(chunk, vlo), vceqq_u8(chunk, vhi))
-            : vceqq_u8(chunk, vlo);
-        // vshrn nibble-mask (see _find_first_byte): ctzll>>2 = first match lane.
-        const uint64_t mask = vget_lane_u64(
-            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4)), 0);
-        if (mask) return i + (__builtin_ctzll(mask) >> 2);
-    }
-    for (; i < hay_len; ++i) {
-        if (hay[i] == lo || hay[i] == hi) return i;
-    }
-    return SIZE_MAX;
-#else
-    for (size_t i = 0; i < hay_len; ++i) {
-        if (hay[i] == lo || hay[i] == hi) return i;
-    }
-    return SIZE_MAX;
-#endif
 }
 
 // ---------------------------------------------------------------------------
