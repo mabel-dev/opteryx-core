@@ -7,7 +7,7 @@
 OpteryxTable must accept the single-key top-N spec.
 
 Without the capability TopNScanPushdownStrategy never stamps a catalog scan, so
-TopNManifestPruningStrategy never runs and `ORDER BY created_at DESC LIMIT 50`
+the top-N runtime boundary never arms and `ORDER BY created_at DESC LIMIT 50`
 over public.github.events read every file (~238GB) instead of the newest one.
 """
 

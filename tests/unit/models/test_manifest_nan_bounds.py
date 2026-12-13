@@ -214,10 +214,9 @@ def test_between_keeps_the_arm_a_nan_cannot_satisfy():
     assert manifest.get_file_count() == 0, "BETWEEN lost the sound half of its float pruning"
 
 
-def test_topn_pruning_stands_down_for_float_columns():
-    # DESC top-n: the NaN rows ARE the top-n but sit outside every `hi`, so a
-    # file holding them ranks last and is dropped. The zero-NULL precondition
-    # this method documents does not cover a NaN — a NaN is not a null.
+def test_topn_bound_stands_down_for_float_columns():
+    # DESC top-n: the NaN rows ARE the top-n but sit outside every `hi`, so a bound
+    # from the bounds would drop them. A NaN is not a null, so no null count covers it.
     plan_context = PlanContext()
     manifest = build_manifest(
         _schema(plan_context, FLOAT64),
@@ -225,9 +224,7 @@ def test_topn_pruning_stands_down_for_float_columns():
         bounds_are_ordinal=False,
     )
 
-    manifest = manifest.prune_files_for_topn("value", descending=True, limit=1)
-
-    assert manifest.get_file_count() == 2, "top-n pruning dropped a float file that may hold a NaN"
+    assert manifest.topn_row_bound("value", descending=True, limit=1) is None
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,9 @@ no install dependencies.
 - **RE2 syntax, RE2 answers.** Patterns are parsed by RE2's parser. The match is
   the one RE2 would give: leftmost, first alternative wins, greedy unless
   written lazy. RE2's matchers are not used; tyran runs the pattern itself.
+  One exception: in a loop whose body can match empty, RE2's answer is not
+  consistent, and tyran gives Perl's (an iteration that matches empty ends
+  the loop).
 - **Bytes.** Patterns and subjects are `bytes`. `.` is one byte and a class
   member is one byte. Text is matched as its UTF-8 bytes.
 - **Linear time.** No backtracking: `(a*)*b` against 20,000 `a`s returns at once.

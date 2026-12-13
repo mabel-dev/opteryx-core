@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <stdexcept>
 #include <vector>
 
 #include "re2/regexp.h"
@@ -162,17 +163,7 @@ public:
             return true;
         }
         case re2::kRegexpStar: {
-            if (nullable(re->sub()[0])) {
-                // As RE2: (e*)* over a nullable e is (e+)?, which keeps the
-                // priority order right when e matches the empty string.
-                const uint32_t skip = push(Op::kSplit);
-                const uint32_t body = here();
-                if (!emit(re->sub()[0])) return false;
-                const uint32_t loop = push(Op::kSplit);
-                branch(skip, body, here(), greedy);
-                branch(loop, body, here(), greedy);
-                return true;
-            }
+            if (nullable(re->sub()[0])) return empty_ending_loop(re->sub()[0], greedy, true);
             const uint32_t loop = push(Op::kSplit);
             if (!emit(re->sub()[0])) return false;
             const uint32_t back = push(Op::kJump);
@@ -181,6 +172,7 @@ public:
             return true;
         }
         case re2::kRegexpPlus: {
+            if (nullable(re->sub()[0])) return empty_ending_loop(re->sub()[0], greedy, false);
             const uint32_t body = here();
             if (!emit(re->sub()[0])) return false;
             const uint32_t loop = push(Op::kSplit);
@@ -238,6 +230,39 @@ public:
 private:
     bool refuse(const char* message) {
         error_ = message;
+        return false;
+    }
+
+    // A loop over a body that can match empty, with Perl's rule: an iteration
+    // that matches empty ends the loop. The body is emitted twice. B0, entered
+    // from the loop, has consumed nothing yet, and each of its byte steps goes on
+    // in B1, the same code one byte later. B0's end leaves the loop (an empty
+    // iteration); B1's end loops back. `star`: the loop may run no iterations.
+    bool empty_ending_loop(Regexp* body, bool greedy, bool star) {
+        const uint32_t entry = star ? push(Op::kSplit) : 0;
+        const uint32_t b0 = here();
+        if (!emit(body)) return too_large_if_full();
+        const uint32_t leave = push(Op::kJump);
+        const uint32_t b1 = here();
+        if (!emit(body)) return too_large_if_full();
+        // The same tree emits the same code; a different length is a bug here.
+        if (here() - b1 != leave - b0) throw std::logic_error("tyran: a loop body's copies differ");
+        const uint32_t loop = push(Op::kSplit);
+        const uint32_t exit = here();
+        for (uint32_t pc = b0; pc < leave; ++pc) {
+            const Op op = static_cast<Op>(program_.insts[pc].op);
+            if (op == Op::kByte || op == Op::kClass) program_.insts[pc].x += b1 - b0;
+        }
+        program_.insts[leave].x = exit;
+        branch(loop, b0, exit, greedy);
+        if (star) branch(entry, b0, exit, greedy);
+        return true;
+    }
+
+    bool too_large_if_full() {
+        if (here() >= kMaxInsts)
+            error_ = "pattern too large: each loop whose body can match empty is compiled twice, "
+                     "so nested ones double again";
         return false;
     }
 

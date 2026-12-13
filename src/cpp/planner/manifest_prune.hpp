@@ -6,7 +6,7 @@
 // src/cpp/planner/manifest_prune.hpp — which files of a NativeManifest a query
 // must read (native plan graph Q8, M-d2).
 //
-// The native port of Manifest.prune_files / prune_files_for_topn /
+// The native port of Manifest.prune_files / topn_row_bound /
 // ordinal_zone_map_terms (opteryx/models/manifest.py). Terms come from
 // predicate_bounds.hpp; this decides them against each file's MANIFEST bounds
 // (never the footer's - file pruning has only ever read the manifest), null
@@ -590,57 +590,177 @@ inline std::vector<size_t> prune_files(const NativeManifest& m, const PruneColum
     return kept;
 }
 
-// `prune_files_for_topn`: for `ORDER BY column LIMIT limit` over a column with
-// no NULLs (the caller's precondition), the rows of the files that can hold a
-// top-`limit` row.
-inline std::vector<size_t> prune_files_for_topn(const NativeManifest& m, const PruneColumns& cols,
-                                                const std::string& column, bool descending, int64_t limit) {
-    using namespace prune_detail;
-    std::vector<size_t> all(m.file_count());
-    for (size_t k = 0; k < all.size(); ++k) all[k] = k;
-    size_t position;
-    if (!cols.position_of(column, position) || limit <= 0) return all;
-    if (bounds_may_omit_nan(m, cols, column)) return all;
+// The proven Top-N bound of `ORDER BY column [DESC] LIMIT limit` over the files
+// of `m` (docs/TOPN_KEY_BOUND_PREDICATE_DESIGN.md §3): a value T such that at least
+// `limit` NON-NULL rows have column >= T (descending) or <= T (ascending), so the
+// answer lies inside that range. The caller turns it into a predicate; T must be a
+// proof, because an estimated T loses rows.
+//
+// Units, each claiming rows only where its whole range is beyond T, counted once per
+// file (the larger claim wins):
+//   - a file: all its non-null rows lie within its bounds;
+//   - a histogram bin, under opteryx_catalog `_redistribute_histograms`' CONTRACT:
+//     the rows binned at or above bin b lie at or above edge(b) - margin, less one
+//     row per bin for rounding (ascending mirrors).
+// Integer and temporal keys whose ordinal IS the value take both units and the
+// result is the value (`kind` TOPN_BOUND_VALUE). Any other non-float key takes the
+// file unit alone in its comparison order, and the result is the file whose bound is
+// T (`kind` TOPN_BOUND_FILE: its min when descending, its max when ascending);
+// whether that bound prunes anything is the caller's question.
+// Abandoned (TOPN_BOUND_NONE) when nothing proves `limit` rows, or (value kind) T
+// lies outside every bound and so would prune nothing.
+enum TopNBoundKind : uint8_t { TOPN_BOUND_NONE = 0, TOPN_BOUND_VALUE = 1, TOPN_BOUND_FILE = 2 };
 
-    struct Ranked { size_t row; Cmp lo, hi; };
-    std::vector<Ranked> bounded;
-    std::vector<int8_t> has(m.file_count(), 0);
-    std::vector<Cmp> lows(m.file_count()), highs(m.file_count());
-    for (size_t row = 0; row < m.file_count(); ++row) {
-        Cmp lo, hi;
-        if (!file_bounds(m, row, position, lo, hi)) continue;
-        bounded.push_back({row, lo, hi});
-        has[row] = 1;
-        lows[row] = lo;
-        highs[row] = hi;
+struct TopNBound {
+    TopNBoundKind kind = TOPN_BOUND_NONE;
+    int64_t value = 0;
+    size_t row = 0;
+};
+
+namespace topn_bound_detail {
+
+// The catalog's histogram geometry (opteryx_catalog manifest HISTOGRAM_BINS /
+// FINE_HISTOGRAM_BINS, mirrored by file_stats.hpp); the contract is stated in them.
+inline constexpr int64_t kBins = 32;
+inline constexpr int64_t kFineBins = kBins * 8;
+
+inline __int128 floor_div(__int128 a, __int128 b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); }
+inline __int128 ceil_div(__int128 a, __int128 b) { return -floor_div(-a, b); }
+
+// File `row`'s integer bounds of the column: its own, else its footer's.
+inline bool int_bounds(const NativeManifest& m, size_t row, size_t position, bool own_only, int64_t& lo, int64_t& hi) {
+    const ManifestCell& c = m.cell(row, position);
+    const Bounds* b = &c.bounds;
+    if (b->min_tag != DECODED_INT64 || b->max_tag != DECODED_INT64) {
+        if (own_only || !m.file(row).has_footer) return false;
+        b = &c.footer.bounds;
+        if (b->min_tag != DECODED_INT64 || b->max_tag != DECODED_INT64) return false;
     }
-    if (bounded.empty()) return all;
-    std::stable_sort(bounded.begin(), bounded.end(), [&](const Ranked& a, const Ranked& b) {
-        return descending ? order(a.hi, b.hi) == 1 : order(a.lo, b.lo) == -1;
-    });
-    int64_t accumulated = 0;
-    Cmp threshold;
-    bool have_threshold = false;
-    for (const Ranked& r : bounded) {
-        const int64_t rows = m.file(r.row).record_count;
-        accumulated += rows == kUnknown ? 0 : rows;
-        const Cmp& candidate = descending ? r.lo : r.hi;
-        if (!have_threshold) {
-            threshold = candidate;
-            have_threshold = true;
-        } else if (descending ? order(candidate, threshold) == -1 : order(threshold, candidate) == -1) {
-            threshold = candidate;
+    lo = b->min_int;
+    hi = b->max_int;
+    // INT64_MIN is the "no bound" sentinel (real_bound): as a max it would claim rows <= it
+    return lo != kNoBound && hi != kNoBound && lo <= hi;
+}
+
+// Non-null rows of file `row` in the column, or kUnknown.
+inline int64_t non_null_rows(const NativeManifest& m, size_t row, size_t position) {
+    const int64_t records = m.file(row).record_count;
+    const int64_t nulls = m.cell(row, position).null_count;
+    if (records == kUnknown || nulls == kUnknown || nulls > records) return kUnknown;
+    return records - nulls;
+}
+
+struct Event {
+    __int128 key;     // in "descending space": larger is better, rows claimed are >= key
+    size_t file;
+    int64_t rows;     // the file's claim once the sweep passes `key`
+};
+
+}  // namespace topn_bound_detail
+
+inline TopNBound topn_row_bound(const NativeManifest& m, const PruneColumns& cols, const std::string& column,
+                                bool descending, int64_t limit) {
+    using namespace prune_detail;
+    using namespace topn_bound_detail;
+    TopNBound none;
+    size_t position;
+    if (!cols.position_of(column, position) || limit <= 0) return none;
+    const ColumnTypeEntry* type = cols.live_type(column);
+    if (type == nullptr || is_float(type)) return none;
+
+    if (!ordinal_is_value(type->physical)) {
+        // file unit alone, in the bounds' own comparison order
+        struct Ranked { size_t row; Cmp key; int64_t rows; };
+        std::vector<Ranked> ranked;
+        for (size_t row = 0; row < m.file_count(); ++row) {
+            Cmp lo, hi;
+            const int64_t rows = non_null_rows(m, row, position);
+            if (rows == kUnknown || rows == 0 || !file_bounds(m, row, position, lo, hi)) continue;
+            ranked.push_back({row, descending ? lo : hi, rows});
         }
-        if (accumulated >= limit) break;
-    }
-    std::vector<size_t> kept;
-    for (size_t row = 0; row < m.file_count(); ++row) {
-        if (has[row]) {
-            if (descending ? order(highs[row], threshold) == -1 : order(lows[row], threshold) == 1) continue;
+        for (size_t i = 1; i < ranked.size(); ++i) {
+            if (order(ranked[0].key, ranked[i].key) == 2) return none;
         }
-        kept.push_back(row);
+        std::stable_sort(ranked.begin(), ranked.end(), [&](const Ranked& a, const Ranked& b) {
+            return descending ? order(a.key, b.key) == 1 : order(a.key, b.key) == -1;
+        });
+        int64_t proven = 0;
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            proven += ranked[i].rows;
+            if (proven >= limit) return TopNBound{TOPN_BOUND_FILE, 0, ranked[i].row};
+        }
+        return none;
     }
-    return kept;
+
+    // descending space: s(v) = v (DESC) or -v (ASC); a unit claims rows >= its key
+    auto s = [&](__int128 v) { return descending ? v : -v; };
+    std::vector<Event> events;
+    __int128 best_s = 0, worst_s = 0;   // the extremes of every bound, in s-space
+    bool any = false;
+    for (size_t row = 0; row < m.file_count(); ++row) {
+        int64_t lo, hi;
+        if (!int_bounds(m, row, position, false, lo, hi)) continue;
+        const __int128 near = s(descending ? lo : hi), far = s(descending ? hi : lo);
+        if (!any || far > best_s) best_s = far;
+        if (!any || near < worst_s) worst_s = near;
+        any = true;
+        const int64_t rows = non_null_rows(m, row, position);
+        if (rows == kUnknown || rows == 0) continue;
+        events.push_back({near, row, rows});
+
+        // histogram bins: own bounds only (the histogram is over them), the catalog's width
+        const ManifestFile& f = m.file(row);
+        int64_t hlo, hhi;
+        if (f.histogram_bins != kBins || !int_bounds(m, row, position, true, hlo, hhi) || hlo == hhi) continue;
+        std::vector<int64_t> counts;
+        bool valid = true;
+        m.histogram.with_field_slice(f.vector_row, static_cast<int64_t>(position), [&](int32_t g0, int32_t g1) {
+            for (int32_t g = g0; g < g1; ++g) {
+                if (!m.histogram.leaf_valid(g)) { valid = false; return; }
+                counts.push_back(m.histogram.i64(g));
+            }
+        });
+        if (!valid || static_cast<int64_t>(counts.size()) != kBins) continue;
+        int64_t total = 0;
+        for (int64_t c : counts) {
+            if (c < 0) { valid = false; break; }
+            total += c;
+        }
+        if (!valid || total != rows) continue;
+        const __int128 span = static_cast<__int128>(hhi) - hlo;
+        const __int128 magnitude = std::max(hlo < 0 ? -static_cast<__int128>(hlo) : hlo,
+                                            hhi < 0 ? -static_cast<__int128>(hhi) : hhi);
+        // the CONTRACT's margin: one fine bin of the widest group range, plus double rounding
+        const __int128 margin = ceil_div(span, kFineBins - 1) + ceil_div(magnitude, static_cast<__int128>(1) << 50) + 1;
+        int64_t claimed = 0;
+        for (int64_t i = 0; i < kBins; ++i) {
+            // walk from the far end: bin b (DESC) or bin kBins-1-i (ASC)
+            const int64_t b = descending ? kBins - 1 - i : i;
+            claimed += counts[static_cast<size_t>(b)];
+            const int64_t proven = claimed - (i + 1);
+            if (proven <= 0) continue;
+            const __int128 edge = descending ? hlo + floor_div(b * span, kBins - 1) - margin
+                                             : hlo + ceil_div((b + 1) * span, kBins - 1) + margin;
+            events.push_back({s(edge), row, proven});
+        }
+    }
+    if (!any) return none;
+    std::stable_sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.key > b.key; });
+    std::vector<int64_t> claim(m.file_count(), 0);
+    int64_t proven = 0;
+    for (const Event& e : events) {
+        if (e.rows > claim[e.file]) {
+            proven += e.rows - claim[e.file];
+            claim[e.file] = e.rows;
+        }
+        if (proven < limit) continue;
+        // T at or beyond the far extreme proves rows exist there and bounds nothing;
+        // at or before the near extreme it excludes nothing
+        if (e.key <= worst_s || e.key > best_s) return none;
+        const __int128 t = descending ? e.key : -e.key;
+        return TopNBound{TOPN_BOUND_VALUE, static_cast<int64_t>(t), 0};
+    }
+    return none;
 }
 
 // One `(column, op, ordinal)` a row-group zone map is tested against

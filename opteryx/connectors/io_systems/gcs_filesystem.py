@@ -20,9 +20,18 @@ from opteryx.exceptions import MissingDependencyError
 
 _GCP_AUTH_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 
+# The process's ambient (ADC) credential: resolving and refreshing one is a network
+# round trip (~80-100 ms) that every new filesystem used to pay. It is the service's
+# own identity, never a caller's, and it refreshes itself on expiry under this lock.
+_AMBIENT_CREDENTIALS = None
+_CREDENTIALS_LOCK = threading.Lock()
+
 
 def get_storage_credentials():
-    """Get GCS credentials - copied from gcp_cloudstorage_connector."""
+    """The process's GCS credentials: application default credentials, resolved once
+    and shared (refreshed on expiry by the filesystem's `_bearer`); anonymous under
+    the storage emulator."""
+    global _AMBIENT_CREDENTIALS
     try:
         import google.auth
         from google.cloud import storage
@@ -36,8 +45,10 @@ def get_storage_credentials():
         storage_client = storage.Client(credentials=AnonymousCredentials())
         return storage_client._credentials
 
-    credentials, _ = google.auth.default(scopes=_GCP_AUTH_SCOPES)
-    return credentials
+    with _CREDENTIALS_LOCK:
+        if _AMBIENT_CREDENTIALS is None:
+            _AMBIENT_CREDENTIALS, _ = google.auth.default(scopes=_GCP_AUTH_SCOPES)
+        return _AMBIENT_CREDENTIALS
 
 
 class GcsFile:
@@ -104,12 +115,13 @@ class OpteryxGcsFileSystem:
         # Get GCS credentials
         self.client_credentials = get_storage_credentials()
         self._Request = Request  # stash for token refresh
-        self._token_lock = threading.Lock()  # serialize concurrent token refreshes
+        # the credential is shared by every filesystem, so its refreshes are serialized together
+        self._token_lock = _CREDENTIALS_LOCK
 
-        # Cache access tokens for accessing GCS
         if not self.client_credentials.valid:
-            request = Request()
-            self.client_credentials.refresh(request)
+            with self._token_lock:
+                if not self.client_credentials.valid:
+                    self.client_credentials.refresh(Request())
 
         self.http_client = HttpClient(max_connections=128)
 

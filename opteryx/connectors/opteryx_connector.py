@@ -97,7 +97,7 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
     supports_predicate_pushdown = True  # Allow optimizer to push predicates to reader
     supports_limit_pushdown = True  # Allow optimizer to push LIMIT to OpteryxTable
     # Served by ParquetReadNode (see below), which consumes the single-key
-    # top-N spec; the stamp also arms TopNManifestPruningStrategy.
+    # top-N spec.
     supports_topn_pushdown = True
     # The reader that serves a catalog scan is not this class - it is chosen
     # from the manifest's file formats (physical_planner
@@ -108,6 +108,9 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
     # reader decodes timestamps as the Avro schema declares them.
     supports_int64_timestamp_retag = True
     data_files_match_field_ids = True  # Iceberg Avro data files carry a field-id per field
+    # Parquet data files' footers serve per-row-group key units at plan time
+    # (GroupLimitKeyBoundStrategy); declined for AVRO / ORC in _declare_reader_capabilities.
+    supports_row_group_key_bounds = True
 
     def declared_nested_fields(self):
         """{field id: NestedField} for each nested column the catalog declared a shape for."""
@@ -951,6 +954,25 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         self.supports_limit_pushdown = False
         self.supports_topn_pushdown = False
         self.supports_int64_timestamp_retag = False
+        self.supports_row_group_key_bounds = False
+
+    def row_group_key_bounds(self, column: str, paths, sizes):
+        """Per-row-group ``(min, max, proven_distinct, non_null_rows)`` of one top-level
+        integer column for each of `paths` - FileSystemTable.row_group_key_bounds'
+        contract, read from the parquet data files' footers through the scan's own
+        footer cache, so the scan that follows finds them already fetched."""
+        from opteryx.connectors.filesystem_connector import parquet_key_unit
+        from opteryx.connectors.parquet_io.pool_reader import row_group_int_bounds
+        from opteryx.operators._operators import resolve_scan_filesystem
+        from opteryx.operators._operators import scan_footer_bytes_cache
+
+        paths = list(paths)
+        filesystem, _ = resolve_scan_filesystem(self, paths)
+        sized = {path: size for path, size in zip(paths, sizes, strict=True)}
+        return [
+            None if groups is None else [parquet_key_unit(*group) for group in groups]
+            for groups in row_group_int_bounds(filesystem, paths, column, sized, scan_footer_bytes_cache())
+        ]
 
     def _decoded_manifest(self, bounds_are_ordinal: bool):
         """The resolved snapshot's manifest parquet, decoded natively over the

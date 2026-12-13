@@ -44,6 +44,40 @@ bool non_ascii_literal(re2::Regexp* re) {
     return false;
 }
 
+// Whether `re` can match the empty string (the same rule tyran's compiler uses).
+bool nullable(re2::Regexp* re) {
+    switch (re->op()) {
+    case re2::kRegexpEmptyMatch:
+    case re2::kRegexpStar:
+    case re2::kRegexpQuest:
+    case re2::kRegexpBeginLine:
+    case re2::kRegexpEndLine:
+    case re2::kRegexpWordBoundary:
+    case re2::kRegexpNoWordBoundary:
+    case re2::kRegexpBeginText:
+    case re2::kRegexpEndText:
+        return true;
+    case re2::kRegexpPlus:
+    case re2::kRegexpCapture:
+        return nullable(re->sub()[0]);
+    case re2::kRegexpConcat:
+        return std::all_of(re->sub(), re->sub() + re->nsub(), nullable);
+    case re2::kRegexpAlternate:
+        return std::any_of(re->sub(), re->sub() + re->nsub(), nullable);
+    default:
+        return false;
+    }
+}
+
+// Whether the simplified tree holds a `*` or `+` over a body that can match
+// empty. There tyran follows Perl (an empty iteration ends the loop) and RE2
+// has no consistent answer (docs/TYRAN_EMPTY_ITERATION_DESIGN.md), so RE2
+// cannot judge where a match ends or what its groups hold.
+bool loop_over_nullable(re2::Regexp* re) {
+    if ((re->op() == re2::kRegexpStar || re->op() == re2::kRegexpPlus) && nullable(re->sub()[0])) return true;
+    return std::any_of(re->sub(), re->sub() + re->nsub(), loop_over_nullable);
+}
+
 std::string show(std::string_view s) {
     std::string out = "\"";
     for (unsigned char c : s) {
@@ -176,7 +210,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         (re2::Regexp::LikePerl & ~re2::Regexp::UnicodeGroups) | re2::Regexp::Latin1);
     re2::Regexp* tree = re2::Regexp::Parse(std::string(pattern), parse_flags, nullptr);
     const bool needs_prefix = tree != nullptr && non_ascii_literal(tree);
-    if (tree != nullptr) tree->Decref();
+    bool positions = true; // false: RE2 judges is_match only
+    if (tree != nullptr) {
+        re2::Regexp* simple = tree->Simplify();
+        if (simple != nullptr) {
+            positions = !loop_over_nullable(simple);
+            simple->Decref();
+        }
+        tree->Decref();
+    }
     const std::string oracle_pattern = (needs_prefix ? "(?:\\b|\\B)" : "") + std::string(pattern);
     RE2 re(oracle_pattern, options);
     if (!re.ok()) {
@@ -213,6 +255,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 fail(c, which, s, got ? "match" : "no match", want_match ? "match" : "no match");
             }
         }
+
+        if (!positions) continue;
 
         // count: RE2's number of global replacements
         std::string scratch(s);

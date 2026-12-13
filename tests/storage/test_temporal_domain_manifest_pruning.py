@@ -358,7 +358,8 @@ def test_order_by_limit_over_cross_domain_predicate(dataset):
 
 # ---------------------------------------------------------------------------
 # A second silent-wrong-answer defect, found while building the tests above:
-# `TopNManifestPruningStrategy` ranked files by the sort column's bounds and
+# `TopNManifestPruningStrategy` (since replaced by the top-N key bound in
+# GroupLimitKeyBoundStrategy, which keeps the same gate) ranked files by the sort column's bounds and
 # accumulated `record_count` until it reached the LIMIT, then dropped every
 # file below that threshold. `record_count` is the file's TOTAL row count, so
 # the moment the Scan also carried a residual WHERE filter, the accumulation
@@ -370,8 +371,7 @@ def test_order_by_limit_over_cross_domain_predicate(dataset):
 # a WHERE clause" did not prevent it.
 #
 # Fixed by gating the strategy on `node.predicates` being empty (same gate,
-# same reason, as LimitFilesPruningStrategy) - see the module docstring on
-# TopNManifestPruningStrategy. Measured on an unmodified build before the fix,
+# same reason, as LimitFilesPruningStrategy). Measured on an unmodified build before the fix,
 # no temporal types involved, and the second case is about as ordinary a
 # predicate as exists:
 #
@@ -380,7 +380,7 @@ def test_order_by_limit_over_cross_domain_predicate(dataset):
 # ---------------------------------------------------------------------------
 
 
-def test_topn_manifest_pruning_is_unsound_under_a_residual_filter(dataset):
+def test_topn_pruning_is_unsound_under_a_residual_filter(dataset):
     unlimited, _ = _query(f"SELECT * FROM {dataset} WHERE n IN (4, 5, 6) ORDER BY date_added ASC")
     limited, _ = _query(
         f"SELECT * FROM {dataset} WHERE n IN (4, 5, 6) ORDER BY date_added ASC LIMIT 3"
@@ -390,7 +390,7 @@ def test_topn_manifest_pruning_is_unsound_under_a_residual_filter(dataset):
     assert limited == [4, 5, 6]
 
 
-def test_topn_manifest_pruning_returns_a_short_page_for_an_ordinary_filter(dataset):
+def test_topn_pruning_returns_a_short_page_for_an_ordinary_filter(dataset):
     # `n <> 1` excludes exactly one row out of nine, so LIMIT 3 has eight rows to
     # choose from and must return three. It returns two.
     limited, _ = _query(f"SELECT * FROM {dataset} WHERE n <> 1 ORDER BY date_added ASC LIMIT 3")

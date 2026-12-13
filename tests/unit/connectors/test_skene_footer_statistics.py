@@ -492,13 +492,12 @@ def disjoint_skene_files(tmp_path):
     return tmp_path
 
 
-def test_topn_manifest_pruning_can_now_fire_on_skene(disjoint_skene_files):
+def test_topn_key_bound_can_now_fire_on_skene(disjoint_skene_files):
     """The null count is a CORRECTNESS precondition, not a cost input.
 
-    `prune_files_for_topn` drops whole files and explicitly does not re-check
-    nullability — `TopNManifestPruningStrategy` must have proved
-    `get_total_null_count(col) == 0` first. That proof was impossible for skene
-    (the count was always None), so the strategy could never fire on a skene
+    `topn_row_bound` counts a file's rows toward the limit only as non-null rows,
+    `record_count - null_count`, so a file with no null count proves nothing. For
+    skene that count was always None, so no bound could ever be proven on a skene
     relation whatever the data looked like. The fixture is three files with
     disjoint `id` ranges, so an `ORDER BY id LIMIT n` needs exactly one of them.
     (Built here: the benchmark mirrors pack a table into as few 4 GiB files as
@@ -507,17 +506,14 @@ def test_topn_manifest_pruning_can_now_fire_on_skene(disjoint_skene_files):
     manifest, columns, plan_context = _relation_statistics(str(disjoint_skene_files))
     assert manifest.get_file_count() > 1, "fixture is meant to be multi-file"
 
-    # The precondition the strategy gates on — None before this wiring.
+    # The count the proof needs — None before this wiring.
     assert manifest.get_total_null_count("id") == 0
 
-    pruned = manifest.prune_files_for_topn("id", descending=False, limit=6)
-    assert pruned is not manifest, "a real prune must hand back a NEW manifest"
-    assert pruned.get_file_count() < manifest.get_file_count()
-
-    # The survivors must still cover the rows the query will return: the file
-    # holding the global minimum cannot have been dropped.
-    lowest, _ = columns["id"].ordinal_bounds
-    assert _scan_columns(plan_context, pruned)["id"].ordinal_bounds[0] == lowest
+    bound = manifest.topn_row_bound("id", descending=False, limit=6)
+    assert bound is not None and bound[0] == "value"
+    # The bound keeps the global minimum and excludes some file entirely.
+    lowest, highest = columns["id"].ordinal_bounds
+    assert lowest <= bound[1] < highest
 
 
 # ── The stored KMV sketch ────────────────────────────────────────────────────

@@ -291,7 +291,9 @@ def test_no_predicate_declines(tmp_path, monkeypatch):
     is no predicate to reduce with and every row is a candidate. This is also what
     stops an unfiltered `ORDER BY ... LIMIT` being admitted as a two-pass shape now
     that a zero-Filter chain is the ordinary case (see
-    `compiler._latmat_consumers`)."""
+    `compiler._latmat_consumers`). The top-N key bound would inject a real `k <= T`
+    predicate into this query, so it is off here to keep the premise."""
+    monkeypatch.setattr(config.features, "disable_group_limit_key_bound", True)
     assert _source_for(tmp_path, "nowhere", "* FROM {DATASET} ORDER BY k LIMIT 10",
                        monkeypatch) == ["NativeSkeneScanSource"]
 

@@ -19,7 +19,7 @@ Order:
             JsonlNestedExtraction (both add predicates for this to push).
     Before: everything that reads a scan's predicates or a Filter's final position —
             CrossJoinFilterPushdown, CorrelatedFilters, SemiJoinPushdown,
-            SemiJoinReducer, ManifestPruning, TopNManifestPruning,
+            SemiJoinReducer, ManifestPruning,
             AggregateScanPushdown, DistinctScanPushdown, GroupJoin (all declare
             requires predicates-pushed), LimitPushdown, JoinRewrite, JoinAlgorithm,
             PredicateOrdering, TimestampCastSink, ProjectionPushdown.

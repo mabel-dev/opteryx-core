@@ -16,8 +16,8 @@ counts to "unknown" regardless of what the entry actually carried.
 
 Consequence: Manifest.get_total_null_count() made every catalog-backed file
 look like it had "unknown nullability" no matter how many real nulls the
-column had. Anything gated on that - e.g. TopNManifestPruningStrategy's
-NULL-safety check - silently never fired for catalog-backed tables.
+column had. Anything gated on that - e.g. the top-N key bound's
+non-null row count - silently never fired for catalog-backed tables.
 """
 
 from __future__ import annotations

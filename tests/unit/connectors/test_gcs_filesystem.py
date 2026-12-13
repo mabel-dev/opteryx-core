@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
+from opteryx.connectors.io_systems import gcs_filesystem
 from opteryx.connectors.io_systems.gcs_filesystem import _GCP_AUTH_SCOPES
 from opteryx.connectors.io_systems.gcs_filesystem import OpteryxGcsFileSystem
 from opteryx.connectors.io_systems.gcs_filesystem import get_storage_credentials
@@ -64,11 +65,44 @@ def test_get_storage_credentials_requests_cloud_platform_scope(monkeypatch):
     fake_credentials = object()
 
     monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
+    monkeypatch.setattr(gcs_filesystem, "_AMBIENT_CREDENTIALS", None)
     with patch("google.auth.default", return_value=(fake_credentials, "project-id")) as auth_default:
         credentials = get_storage_credentials()
 
     assert credentials is fake_credentials
     auth_default.assert_called_once_with(scopes=_GCP_AUTH_SCOPES)
+
+
+class _ExpiringCredentials:
+    def __init__(self):
+        self.valid = False
+        self.token = None
+        self.refreshes = 0
+
+    def refresh(self, _request):
+        self.refreshes += 1
+        self.valid = True
+        self.token = f"token-{self.refreshes}"
+
+
+def test_ambient_credentials_are_resolved_once_and_refreshed_only_when_expired(monkeypatch):
+    """Every filesystem shares the process's one credential: resolving it is a
+    network round trip each new filesystem used to pay at plan time."""
+    credentials = _ExpiringCredentials()
+    monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
+    monkeypatch.setattr(gcs_filesystem, "_AMBIENT_CREDENTIALS", None)
+    with patch("google.auth.default", return_value=(credentials, "project-id")) as auth_default:
+        first = OpteryxGcsFileSystem()
+        second = OpteryxGcsFileSystem()
+
+    auth_default.assert_called_once()
+    assert first.client_credentials is second.client_credentials is credentials
+    assert credentials.refreshes == 1
+    assert first._bearer == second._bearer == "Bearer token-1"
+    credentials.valid = False  # expired
+    assert second._bearer == "Bearer token-2"
+    assert first._bearer == "Bearer token-2"
+    assert credentials.refreshes == 2
 
 
 def test_rewrite_to_signed_url_uses_resolved_workload_identity_principal():

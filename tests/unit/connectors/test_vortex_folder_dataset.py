@@ -222,11 +222,37 @@ def test_late_reads_keep_ties_and_nulls_where_the_sort_puts_them(folders, order)
     # a sort key that is an expression
     "SELECT * FROM '{d}' WHERE small = 3 ORDER BY id + 1 LIMIT 5",
 ])
-def test_other_shapes_take_the_one_pass_source(folders, query):
+def test_other_shapes_take_the_one_pass_source(folders, query, monkeypatch):
+    # the top-N key bound would give the no-predicate shape a real `id <= T`; off here
+    from opteryx import config
+
+    monkeypatch.setattr(config.features, "disable_group_limit_key_bound", True)
     vortex_dir, parquet_dir = folders
     got, telemetry = _run(query.format(d=vortex_dir))
     assert set(telemetry["scan_sources"].values()) == {"NativeVortexScanSource"}
     assert got == _run(query.format(d=parquet_dir))[0]
+
+
+def test_order_by_limit_takes_the_late_source_through_its_derived_bound(folders):
+    """No WHERE, but the top-N key bound (GroupLimitKeyBoundStrategy) derives a proven
+    `id <= T` and pushes it, so the scan carries a predicate and takes the late reads.
+    With the bound off the same query has no predicate and takes the one-pass source."""
+    from opteryx import config
+
+    vortex_dir, parquet_dir = folders
+    query = "SELECT * FROM '{d}' ORDER BY id LIMIT 5"
+    got, telemetry = _run(query.format(d=vortex_dir))
+    assert telemetry["optimization_topn_key_bound"] == 1
+    assert set(telemetry["scan_sources"].values()) == {"NativeVortexLatmatScanSource"}
+    assert got == _run(query.format(d=parquet_dir))[0]
+    original = config.features.disable_group_limit_key_bound
+    try:
+        config.features.disable_group_limit_key_bound = True
+        unbounded, telemetry = _run(query.format(d=vortex_dir))
+    finally:
+        config.features.disable_group_limit_key_bound = original
+    assert set(telemetry["scan_sources"].values()) == {"NativeVortexScanSource"}
+    assert unbounded == got
 
 
 CLUSTERED_ROWS = 200_000
@@ -261,12 +287,15 @@ def _run_on_two_workers(sql):
     # only with fewer workers than units.
     from opteryx import config
 
-    saved = config.MAX_EXECUTION_WORKERS
+    # The plan-time top-N key bound would prune these units before the scan starts;
+    # off, so what is measured is the runtime boundary alone.
+    saved = config.MAX_EXECUTION_WORKERS, config.features.disable_group_limit_key_bound
     config.MAX_EXECUTION_WORKERS = 2
+    config.features.disable_group_limit_key_bound = True
     try:
         rows, telemetry = _run(sql)
     finally:
-        config.MAX_EXECUTION_WORKERS = saved
+        config.MAX_EXECUTION_WORKERS, config.features.disable_group_limit_key_bound = saved
     scan = next(op for op in telemetry["operations"].values() if op["operator"] == "VORTEX SCAN")
     return rows, telemetry, scan
 

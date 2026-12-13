@@ -17,7 +17,8 @@
 //      step 3 tries its one position.
 // Linear in the subject length for a given program, no backtracking, and it
 // gives RE2's answer (leftmost match, first alternative wins, greedy unless
-// written lazy).
+// written lazy). In a loop whose body can match empty it gives Perl's: an
+// iteration that matches empty ends the loop (compile.cpp, empty_ending_loop).
 //
 // A Matcher owns its scratch memory, so use one per worker thread. It borrows
 // the Program, which must outlive it.

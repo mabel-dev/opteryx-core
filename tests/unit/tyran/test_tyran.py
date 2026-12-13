@@ -104,11 +104,17 @@ def test_match_only_agrees_with_re2(pattern):
     assert [regex.is_match(subject) for subject in SUBJECTS] == expected
 
 
+# The last iteration of these loops matches empty. tyran follows Perl, where that
+# iteration ends the loop and sets group 1 to it; RE2 keeps the one before
+# (docs/TYRAN_EMPTY_ITERATION_DESIGN.md, and test_empty_iteration_ends_the_loop).
+EMPTY_LAST_ITERATION = {"(a*)*", "(a*)+"}
+
+
 @pytest.mark.parametrize("pattern", PATTERNS)
 def test_replace_agrees_with_re2(pattern):
     groups = tyran.Regex(tyran.compile(pattern.encode())).group_count
     templates = ["", "-", r"[\0]", r"\\\0\\"]
-    if groups >= 1:
+    if groups >= 1 and pattern not in EMPTY_LAST_ITERATION:
         templates += [r"<\1>", r"\1\1"]
     if groups >= 2:
         templates += [r"\2-\1", r"\0:\2"]
@@ -230,6 +236,33 @@ def test_general_tier_match_end_is_leftmost_first():
         assert regex.tier == "general", pattern
         assert regex.extract(subject, 0) == first, pattern
         assert regex.count(subject) == count, pattern
+
+
+def test_empty_iteration_ends_the_loop():
+    # Perl's rule: an iteration that matches empty ends the loop, and its groups
+    # count. RE2 has no consistent rule here; Go keeps looping. Expected = Perl.
+    for pattern, subject, whole, group in (
+        (rb"(?:|.+?)+-", b"a-b-", b"a-", None),
+        (rb"(?:|.+?)*-", b"a-b-", b"a-", None),
+        (rb"x(?:|.+?)*-", b"xa-b-", b"xa-", None),
+        (rb"(?:|.+?){2,}-", b"a-b-", b"a-", None),
+        (rb"(|.+?)+-", b"a-b-", b"a-", b""),
+        (rb"(?:(?:|.+?)+|z)+-", b"a-b-", b"a-", None),
+        (rb"x(?:|a+)*", b"xa", b"x", None),
+        (rb"(?:|b)+", b"bb", b"", None),
+        (rb"(?:b|)+", b"bb", b"bb", None),
+        (rb"(a*)*", b"aa", b"aa", b""),
+        (rb"(a*)+", b"aa", b"aa", b""),
+        # unchanged: a body that cannot match empty, and bounded repeats
+        (rb"(?:.+?|){2,}-", b"a-b-", b"a-b-", None),
+        (rb"(?:|.+?){2}-", b"a-b-", b"a-", None),
+        (rb"(a+)*", b"aa", b"aa", b"aa"),
+    ):
+        regex = tyran.Regex(tyran.compile(pattern))
+        assert regex.tier == "general", pattern
+        assert regex.extract(subject, 0) == whole, pattern
+        if group is not None:
+            assert regex.extract(subject, 1) == group, pattern
 
 
 def test_general_tier_dfa_flushes_when_full():

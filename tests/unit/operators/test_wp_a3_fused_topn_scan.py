@@ -154,7 +154,12 @@ def test_topn_ties_on_sort_key(tmp_path):
     assert nat_src == ["NativeParquetScanSource"], nat_src
 
 
-def test_topn_nulls_in_sort_column(tmp_path):
+def test_topn_nulls_in_sort_column(tmp_path, monkeypatch):
+    # The top-N key bound would push a `sort_key >= T` predicate into the DESC query,
+    # which takes the late-read source; off, so this tests the fused single pass.
+    from opteryx import config
+
+    monkeypatch.setattr(config.features, "disable_group_limit_key_bound", True)
     # NULL is the lowest value (sorts FIRST for ASC, LAST for DESC). 75 of 300
     # rows are NULL here — more than the LIMIT — so:
     #   ASC  LIMIT 15 -> all 15 results are NULL (a 75-way tie; WHICH 15 of the

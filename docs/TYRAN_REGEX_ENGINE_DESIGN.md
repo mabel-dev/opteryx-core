@@ -23,7 +23,10 @@ repo, like draken and rugo, and depends on nothing in `opteryx/`.
 - ⚖ **RE2 may parse, never execute.** RE2's parser turns the pattern into a
   syntax tree at plan time. No RE2 matcher (`RE2`, `DFA`, `NFA`, `Prog`) runs.
 - ⚖ **RE2 answers.** Leftmost match, first alternative wins, greedy unless
-  written lazy. Every tier must give the answer RE2 would.
+  written lazy. Every tier must give the answer RE2 would. Where RE2 has no
+  consistent answer, a loop whose body can match empty, tyran gives Perl's: an
+  iteration that matches empty ends the loop (ruled 2026-12-13,
+  [TYRAN_EMPTY_ITERATION_DESIGN.md](TYRAN_EMPTY_ITERATION_DESIGN.md)).
 - ⚖ **Bytes.** `.` is one byte. A class member is one byte. Subjects are byte
   strings; VARCHAR is matched as its UTF-8 bytes.
 - ⚖ **Slow path.** A pattern that is valid but fits no fast tier runs on a

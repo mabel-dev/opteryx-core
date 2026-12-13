@@ -150,8 +150,8 @@ class BaseTable:
     supports_statistics = False  # Statistics gathering
     supports_async = False  # Asynchronous reads
     requires_variables = False  # the binder hands the reader the query's system variables (`.variables`)
-    # Serves `row_group_key_bounds`: per-row-group integer min/max (and proven distinct
-    # count) of one column, from footers it has already parsed (GroupLimitKeyBoundStrategy).
+    # Serves `row_group_key_bounds`: per-row-group integer min/max, proven distinct count
+    # and non-null row count of one column, from footers (GroupLimitKeyBoundStrategy).
     supports_row_group_key_bounds = False
 
     # This reader honours a SCAN-DECLARED DrakenType.TIMESTAMP64 on a column its

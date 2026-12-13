@@ -10,10 +10,10 @@ The statistics refresh memoises each scan's base statistics in the query's
 StatisticsStore, keyed by (the manifest's identity, the schemas, the consulted
 columns) - `scan_base_statistics` in src/cpp/planner/statistics_refresh.hpp -
 on the invariant that a Manifest attached to a plan node is immutable. The pruning operations
-(prune_files / prune_files_for_topn / subset) are therefore copy-on-write:
+(prune_files / subset) are therefore copy-on-write:
 they return a NEW Manifest which the strategy assigns to node.manifest, so
 the identity-keyed cache misses and recomputes over the pruned file set. Before
-that contract, ManifestPruning/TopNManifestPruning/LimitFilesPruning mutated
+that contract, ManifestPruning/LimitFilesPruning mutated
 the manifest in place (same id) and every later refresh with an unchanged
 `wanted` set re-served PRE-pruning record counts and bounds — feeding
 PredicateOrderingStrategy (which runs after the LIMIT pruners) stale costs.
@@ -126,18 +126,6 @@ def test_prune_files_is_copy_on_write():
     # churn, no cache invalidation, nothing changed.
     unpruned = manifest.prune_files([_comparison(plan_context, "Gt", -1)], plan_context=plan_context)
     assert unpruned is manifest
-
-
-def test_prune_files_for_topn_is_copy_on_write():
-    schema = _schema(PlanContext())
-    manifest = build_manifest(schema, [_file("low", 0, 100, 10), _file("high", 1000, 2000, 20)])
-
-    pruned = manifest.prune_files_for_topn("value", descending=True, limit=5)
-
-    assert pruned is not manifest
-    assert manifest.get_file_count() == 2
-    assert pruned.get_file_count() == 1
-    assert pruned.get_file_paths() == ["high"]
 
 
 def _vector_rows(manifest):

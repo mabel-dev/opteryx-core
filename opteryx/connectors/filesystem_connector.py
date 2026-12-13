@@ -120,6 +120,12 @@ def _skene_node_count(node) -> int:
     return 1 + sum(_skene_node_count(child) for child in node["children"])
 
 
+def parquet_key_unit(lo, hi, num_rows, null_count):
+    """A parquet row group as a key unit: (min, max, proven_distinct, non_null_rows).
+    Parquet footers prove no distinct count; -1 rows where the null count is unrecorded."""
+    return (lo, hi, 0, num_rows - null_count if null_count >= 0 and num_rows >= null_count else -1)
+
+
 class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable):
     """
     Transient table reader for filesystem-based datasets.
@@ -262,22 +268,23 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             self.dataset = self.dataset.replace(".", OS_SEP)
 
     def row_group_key_bounds(self, column: str, paths, sizes):
-        """Per-row-group ``(min, max, proven_distinct)`` of one top-level integer
-        column, for each of `paths` (parallel list).
+        """Per-row-group ``(min, max, proven_distinct, non_null_rows)`` of one top-level
+        integer column, for each of `paths` (parallel list).
 
         An entry is a list in row-group order, or ``None`` for a file whose row groups
         do not ALL carry integer statistics for the column - a partial list would let
         a caller reason about a subset of the file. ``proven_distinct`` is a count the
         footer PROVES (skene's exact row-group count), 0 where it only estimates or
         does not track one; parquet footers carry no such flag, so it is always 0
-        there.
+        there. ``non_null_rows`` is the footer's row count less its null count, -1
+        where either is unrecorded.
         """
         sized = {path: size for path, size in zip(paths, sizes, strict=True)}
         if self.dataset_file_format == PARQUET:
             from opteryx.connectors.parquet_io.pool_reader import row_group_int_bounds
 
             return [
-                None if groups is None else [(lo, hi, 0) for lo, hi in groups]
+                None if groups is None else [parquet_key_unit(*group) for group in groups]
                 for groups in row_group_int_bounds(self.filesystem, list(paths), column, sized)
             ]
         if self.dataset_file_format == SKENE:
@@ -306,7 +313,9 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             zones = read_vortex_zone_key_bounds(tail, column, size, segments)
         except RuntimeError as err:
             raise DataError(f"The Vortex file {md_code(path)} could not be read. {md_cause(err)}") from err
-        return None if zones is None else [(lo, hi, 0) for lo, hi in zones]
+        # shortcut: zone tables give no non-null count here, so zones claim no rows (-1);
+        # upgrade when rugo reads zone row/null counts and a Vortex top-N needs them.
+        return None if zones is None else [(lo, hi, 0, -1) for lo, hi in zones]
 
     def _skene_row_group_key_bounds(self, column: str, path: str):
         from skene import read_metadata as _skene_read_metadata
@@ -331,7 +340,9 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
             if stats is None or (stats["flags"] & _SKENE_STAT_MIN_MAX) != _SKENE_STAT_MIN_MAX:
                 return None
             proven = stats["ndv"] if stats["ndv_exact"] else 0
-            groups.append((stats["min_ordinal"], stats["max_ordinal"], proven))
+            # shortcut: no non-null count is read here, so skene row groups claim no
+            # rows (-1); upgrade when a skene ORDER BY ... LIMIT bound needs them.
+            groups.append((stats["min_ordinal"], stats["max_ordinal"], proven, -1))
         return groups
 
     def can_push_topn(self, order_by) -> bool:

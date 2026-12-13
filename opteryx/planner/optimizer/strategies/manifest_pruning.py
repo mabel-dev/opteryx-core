@@ -14,8 +14,7 @@ Order:
             predicates AND the declined Filters directly above it), CorrelatedFilters
             and the second PredicateCompaction (transported and compacted ranges
             prune too).
-    Before: TopNManifestPruning and LimitFilesPruning (both narrow the file list
-            further), ProjectionPushdown.
+    Before: LimitFilesPruning (narrows the file list further), ProjectionPushdown.
     Declares: requires predicates-pushed.
 
 Rewrite:

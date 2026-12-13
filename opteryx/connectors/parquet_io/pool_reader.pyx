@@ -3323,9 +3323,11 @@ cpdef list row_group_int_bounds(
     dict file_sizes = None,
     ParquetFooterBytesCache footer_bytes_cache = None,
 ):
-    """Per-row-group (min, max) Python ints of one top-level integer column, per file.
+    """Per-row-group (min, max, num_rows, null_count) of one top-level integer column,
+    per file: the bounds as Python ints, the footer's row count, and its null count
+    (-1 when the footer records none).
 
-    Returns a list parallel to `paths`; each entry is a list of (min, max) in row
+    Returns a list parallel to `paths`; each entry is a list of those in row
     group order, or None for a file whose row groups do not ALL carry integer
     statistics for the column (a partial list would let a caller reason about a
     subset of the file). Reads the same signed, concurrent, cached footers
@@ -3372,7 +3374,7 @@ cpdef list row_group_int_bounds(
                 if lo is None or hi is None:
                     bounds = None
                     break
-                bounds.append((lo, hi))
+                bounds.append((lo, hi, deref(rg).num_rows, deref(cs).null_count))
                 break
             if bounds is None or not found:
                 bounds = None

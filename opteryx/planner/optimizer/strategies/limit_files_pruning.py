@@ -12,8 +12,7 @@ Goal: Reduce file I/O for `SELECT ... FROM table LIMIT n` with no filters
 For a Scan carrying a pushed LIMIT and no predicate, sort its files by size (largest
 first), keep the fewest whose record counts cover the LIMIT, and narrow the scan's
 manifest to them. A scan with ANY predicate is left alone: the record-count
-accumulation is unsound the moment any row of a file may be filtered out (same
-guard, same reason, as TopNManifestPruning).
+accumulation is unsound the moment any row of a file may be filtered out.
 
 Order:
     After:  LimitPushdown (requires limits-pushed: it reads the LIMIT the pushdown
@@ -72,8 +71,7 @@ class LimitFilesPruningStrategy(OptimizationStrategy):
                 # file may be filtered out. A DECLINED predicate cannot reach here
                 # either: it stays as a Filter node, which LimitPushdownStrategy
                 # refuses to push a LIMIT past, so `node.limit` is None whenever
-                # one survives. Same "do not widen this guard" note as
-                # TopNManifestPruningStrategy.
+                # one survives. Do not widen this guard.
                 return context
 
             limit_value = node.limit

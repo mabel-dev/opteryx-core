@@ -372,8 +372,18 @@ cdef extern from "planner/manifest_prune.hpp" namespace "opteryx::planner":
                          const vector[int64_t]& predicates) except +
     vector[ZoneTerm] zone_terms(const CNativeManifest& m, const DeriveInputs& inputs, const PruneColumns& columns,
                                 const vector[int64_t]& predicates) except +
-    vector[size_t] prune_files_for_topn(const CNativeManifest& m, const PruneColumns& columns, const string& column,
-                                        cbool descending, int64_t limit) except +
+    cdef enum TopNBoundKind:
+        TOPN_BOUND_NONE
+        TOPN_BOUND_VALUE
+        TOPN_BOUND_FILE
+
+    cdef cppclass TopNBound:
+        TopNBoundKind kind
+        int64_t value
+        size_t row
+
+    TopNBound topn_row_bound(const CNativeManifest& m, const PruneColumns& columns, const string& column,
+                             cbool descending, int64_t limit) except +
     cbool file_key_range(const CNativeManifest& m, size_t row, size_t position, End& lo, End& hi) except +
 
 
@@ -1048,15 +1058,31 @@ cdef class NativeManifest:
             out.append((terms[k].column.decode("utf-8"), terms[k].op, ordinal))
         return out
 
-    def prune_files_for_topn(self, str column, bint descending, int64_t limit, dict live_types):
-        """The rows of the files that can hold a top-`limit` row of `column`."""
+    def topn_row_bound(self, str column, bint descending, int64_t limit, dict live_types):
+        """The proven bound of `ORDER BY column [DESC] LIMIT limit` (manifest_prune.hpp
+        topn_row_bound): ``("value", T)``, ``("file", row)`` - the file whose min
+        (descending) / max (ascending) is T - or None."""
         cdef unordered_map[string, uint32_t] live
         cdef PruneColumns cols
         _fill_live_types(live, live_types)
         cols.position = &self._manifest.positions()
         cols.live_types = &live
         cols.types = column_type_table()
-        return list(prune_files_for_topn(self._manifest[0], cols, column.encode("utf-8"), descending, limit))
+        cdef TopNBound bound = topn_row_bound(self._manifest[0], cols, column.encode("utf-8"), descending, limit)
+        if bound.kind == TOPN_BOUND_VALUE:
+            return ("value", bound.value)
+        if bound.kind == TOPN_BOUND_FILE:
+            return ("file", bound.row)
+        return None
+
+    def histogram(self, size_t row, size_t position):
+        """File `row`'s histogram counts for the column at load-time `position`, or
+        None when it has none."""
+        cdef const ManifestFile* f = &self._manifest.file(row)
+        cdef int64_t width = sketch_row_width(self._manifest.histogram, f.vector_row)
+        if width < 0 or <int64_t>position >= width:
+            return None
+        return histogram_slice(self._manifest.histogram, f.vector_row, position)
 
     def file_row(self, size_t row):
         """File `row` as a dict - for checking the rows against another reader."""
@@ -1300,6 +1326,21 @@ cdef extern from *:
     }
     """
     int64_t sketch_row_width(const NestedArrayView& v, uint32_t row)
+
+
+cdef extern from *:
+    """
+    // One file's slice of an INT64 sketch vector for column `field`; empty when absent.
+    static inline std::vector<int64_t> histogram_slice(const opteryx::planner::NestedArrayView& v, uint32_t row,
+                                                       size_t field) {
+        std::vector<int64_t> out;
+        v.with_field_slice(row, static_cast<int64_t>(field), [&](int32_t g0, int32_t g1) {
+            for (int32_t g = g0; g < g1; ++g) out.push_back(v.i64(g));
+        });
+        return out;
+    }
+    """
+    vector[int64_t] histogram_slice(const NestedArrayView& v, uint32_t row, size_t field)
 
 
 cdef _row_width(const NestedArrayView& v, uint32_t row):

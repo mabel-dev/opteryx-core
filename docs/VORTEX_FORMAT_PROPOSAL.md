@@ -1890,6 +1890,39 @@ Proposed, each for a ruling:
   path, which hadro (S3 only) cannot.
 - **Not done:** remote ClickBench over `throttle_server` (the purpose metric), fetch-ahead,
   and caches (R8).
+- **Merge-gap sweep, 2026-12-13** (answers a public comment on the Vortex blog post: does
+  "one request per block" hold, or does the link reward coalescing?).
+  - Rig: 8 remote-posture ClickBench files (15 GB) behind hadro on loopback, shaped two ways
+    (S3: 50 ms, 100 Mbps per response, 1 Gbps total; GCS-shaped: 30 ms, 220 MB/s per stream,
+    270 MB/s total, from the 2026-10-30 probe). Both links are SIMULATED; no real S3/GCS.
+    `waste_ratio` 0 so the gap alone merges; one GET capped at 8 MiB; "no merge" = cap 1.
+    Medians of 3 rounds after a warm round, arm order rotated. GETs and bytes counted by an
+    ASGI wrapper on the server. Harness was scratch (`sweep.py`), not kept.
+  - Single-column scans (group-by, LIKE): 1543 GETs at every gap. Each ~1.8 MiB block is
+    already one GET, so there is nothing to merge; "one request per block" holds there.
+  - Multi-column reads with gaps (4 and 8 columns, `CounterID = 62` filter):
+
+    | query | gap | GETs | requested MB | S3 s | GCS s |
+    |---|---|---|---|---|---|
+    | 4 col | no merge / 0 | 127 | 73.04 | 1.164 / 1.177 | 0.520 / 0.518 |
+    | 4 col | 16 KiB | 73 | 73.07 | 1.132 | 0.497 |
+    | 4 col | 64 KiB | 72 | 73.09 | 1.130 | 0.496 |
+    | 4 col | 256 KiB | 66 | 74.00 | 1.121 | 0.496 |
+    | 8 col | no merge / 0 | 223 | 126.61 | 1.630 / 1.605 | 0.735 / 0.736 |
+    | 8 col | 16 KiB | 126 | 126.63 | 1.567 | 0.705 |
+    | 8 col | 64 KiB | 123 | 126.69 | 1.593 | 0.712 |
+    | 8 col | 256 KiB | 92 | 132.65 | 1.625 | 0.722 |
+
+  - Payload bytes = the no-merge row. Waste at 256 KiB: 1.3% (4 col), 4.8% (8 col); at
+    16 KiB under 0.02%. Most GET reduction (about 40%) is in the first 16 KiB of gap.
+  - Time: the best gap is 3-4% under gap 0, about the noise floor; on these shaped links
+    the GET count is not the cost. 256 KiB on 8 col is no faster than no merge (S3) and ~2%
+    faster (GCS). Only an unshaped loopback run showed a clear gain (0.15 s to 0.08 s).
+  - The shipped default (`PARQUET_IO_COALESCE_GAP_BYTES` 512 KiB, which Vortex reuses) was
+    NOT compared against these; 16-64 KiB gets nearly all the GET saving at ~0 waste. Not
+    changed: the default is the architect's call.
+  - Not covered: 3 queries only (the 2.8 GB LIKE scan and a `SELECT *` point lookup were too
+    slow under shaping); no priced per-GET / per-GB cost model; no real object store.
 
 ### 9.18 Nested reads: D7 built (2026-12-12)
 

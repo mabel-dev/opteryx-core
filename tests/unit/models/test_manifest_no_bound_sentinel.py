@@ -228,91 +228,41 @@ def test_int64_min_plus_one_is_a_real_bound_and_still_prunes():
 
 
 # ---------------------------------------------------------------------------
-# prune_files_for_topn: its docstring already promises that files with no
-# bound are kept AND excluded from the ranking. The sentinel is that case.
+# topn_row_bound: a file with no bound proves nothing. The sentinel is that case.
 # These manifests carry REAL-value bounds, so the sentinel reaches the native
 # side as a plain INT64_MIN value and the native guard itself is exercised.
 # ---------------------------------------------------------------------------
 
 
-def test_topn_keeps_sentinel_file_and_still_prunes_the_others():
+def _counted(lower, upper, path):
+    # 10 non-null rows: the proof counts rows only where the null count is known
+    spec = _file(lower, upper, path=path, record_count=10)
+    spec.null_value_counts = {0: 0}
+    return spec
+
+
+def test_topn_bound_ignores_the_sentinel_file_descending():
     plan_context = PlanContext()
-    # keep: 10 rows at 900..1000 satisfies LIMIT 5 on its own, so `low` is
-    # provably outside the top-5 and must go. `no_stats` carries no evidence
-    # either way and must survive.
+    # `high` alone holds 10 rows >= 900, enough for LIMIT 5; `no_stats` proves nothing
     manifest = _manifest(
         plan_context,
         INT64,
-        [
-            _file(900, 1000, path="high", record_count=10),
-            _file(0, 100, path="low", record_count=10),
-            _file(NO_BOUND, NO_BOUND, path="no_stats", record_count=10),
-        ],
+        [_counted(900, 1000, "high"), _counted(0, 100, "low"), _counted(NO_BOUND, NO_BOUND, "no_stats")],
         ordinal=False,
     )
 
-    manifest = manifest.prune_files_for_topn("value", descending=True, limit=5)
-
-    assert sorted(manifest.get_file_paths()) == ["high", "no_stats"]
+    assert manifest.topn_row_bound("value", descending=True, limit=5) == ("value", 900)
 
 
-def test_topn_ascending_sentinel_does_not_delete_every_real_file():
+def test_topn_bound_ascending_sentinel_is_not_a_bound():
     plan_context = PlanContext()
-    # The worst case, and the reason this guard belongs in topn too: ascending,
-    # a sentinel file sorts FIRST (lo == INT64_MIN), so it is the first file
-    # accumulated and its own INT64_MIN `hi` becomes the threshold. Every real
-    # file then has lo > threshold and ALL of them are dropped - measured
-    # pre-fix, the 3-file manifest below came back holding only `no_stats`.
+    # The worst case: ascending, a sentinel max read as a value would claim the file's
+    # rows are all <= INT64_MIN, and `value <= INT64_MIN` would drop every real row.
     manifest = _manifest(
         plan_context,
         INT64,
-        [
-            _file(0, 100, path="low", record_count=10),
-            _file(900, 1000, path="high", record_count=10),
-            _file(NO_BOUND, NO_BOUND, path="no_stats", record_count=10),
-        ],
+        [_counted(0, 100, "low"), _counted(900, 1000, "high"), _counted(NO_BOUND, NO_BOUND, "no_stats")],
         ordinal=False,
     )
 
-    manifest = manifest.prune_files_for_topn("value", descending=False, limit=5)
-
-    assert "low" in manifest.get_file_paths()
-
-
-def test_topn_ascending_keeps_sentinel_file():
-    plan_context = PlanContext()
-    manifest = _manifest(
-        plan_context,
-        INT64,
-        [
-            _file(0, 100, path="low", record_count=10),
-            _file(900, 1000, path="high", record_count=10),
-            _file(NO_BOUND, NO_BOUND, path="no_stats", record_count=10),
-        ],
-        ordinal=False,
-    )
-
-    manifest = manifest.prune_files_for_topn("value", descending=False, limit=5)
-
-    assert sorted(manifest.get_file_paths()) == ["low", "no_stats"]
-
-
-def test_topn_vector_rows_stay_aligned_when_a_sentinel_file_survives():
-    plan_context = PlanContext()
-    # Each file indexes the native sketch vectors by its ORIGINAL file position
-    # (its vector row); a kept sentinel file must not shift that mapping.
-    manifest = _manifest(
-        plan_context,
-        INT64,
-        [
-            _file(0, 100, path="low", record_count=10),
-            _file(NO_BOUND, NO_BOUND, path="no_stats", record_count=10),
-            _file(900, 1000, path="high", record_count=10),
-        ],
-        ordinal=False,
-    )
-
-    manifest = manifest.prune_files_for_topn("value", descending=True, limit=5)
-
-    assert manifest.get_file_paths() == ["no_stats", "high"]
-    assert [manifest.native.file_row(row)["vector_row"] for row in range(2)] == [1, 2]
+    assert manifest.topn_row_bound("value", descending=False, limit=5) == ("value", 100)

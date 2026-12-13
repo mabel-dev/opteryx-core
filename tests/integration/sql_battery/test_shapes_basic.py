@@ -4037,7 +4037,7 @@ def test_window_topk_fusion_parity():
     and is covered by the shapes chosen.
 
     The A/B uses config.features (read live by the optimizer) with save/restore —
-    the same harness as test_topn_manifest_pruning. Without the telemetry
+    the same harness as test_topn_key_bound. Without the telemetry
     assertion this test proves nothing: a shape that silently fails to qualify
     "passes" while fusing never runs.
     """

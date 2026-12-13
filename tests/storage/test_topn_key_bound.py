@@ -4,26 +4,17 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
 """
-End-to-end: TopNManifestPruningStrategy (manifest min/max file pruning for
-`ORDER BY <col> [ASC|DESC] LIMIT n`).
+End-to-end: the top-N key bound (GroupLimitKeyBoundStrategy, the `ORDER BY k
+[ASC|DESC] LIMIT n` shape; docs/TOPN_KEY_BOUND_PREDICATE_DESIGN.md) - a proven
+`k >= T` / `k <= T` pushed into the scan.
 
 Each test writes several real Parquet files under a throwaway `testdata/`
-subdirectory, runs `ANALYZE TABLE` (needed for real lower_bounds/upper_bounds
-via this connector - see filesystem_connector.py), then runs the SAME
-`SELECT * ... ORDER BY ... LIMIT n` query with the optimization enabled and
-again force-disabled (FEATURE flag), asserting the two runs return IDENTICAL
-rows. That equality is the correctness invariant that matters; the telemetry
-checks exist only to prove the strategy actually fired (a passing equality
-check where the strategy silently never ran would be a false green - it very
-nearly WAS one, see the note on query shape below).
-
-Query shape note: TopNScanPushdownStrategy (which stamps the topn spec this
-strategy consumes) only fires when the HeapSort reads DIRECTLY from the Scan
-- `SELECT project, seq FROM t ORDER BY project LIMIT n` leaves a Project node
-between them and is out of its scope, `SELECT * FROM t ORDER BY ... LIMIT n`
-is not. These tests deliberately use `SELECT *` (the ask's own query shape)
-for that reason - a first draft of this file used an explicit column list and
-every test "passed" while the optimization silently never ran at all.
+subdirectory, runs `ANALYZE TABLE` (needed for real bounds, null counts and
+histograms via this connector - see filesystem_connector.py), then runs the SAME
+query with the rule enabled and force-disabled (FEATURE flag), asserting the two
+runs return IDENTICAL rows. That equality is the correctness invariant that
+matters; the telemetry checks exist only to prove the rule actually fired (or
+declined) - a passing equality check where it silently never ran is a false green.
 """
 
 import shutil
@@ -69,12 +60,12 @@ def _run_on_and_off(session, sql, columns):
     on_rows = _rows(session, sql, columns)
     on_telemetry = dict(session.telemetry)
 
-    original = config.features.disable_topn_manifest_pruning
+    original = config.features.disable_group_limit_key_bound
     try:
-        config.features.disable_topn_manifest_pruning = True
+        config.features.disable_group_limit_key_bound = True
         off_rows = _rows(session, sql, columns)
     finally:
-        config.features.disable_topn_manifest_pruning = original
+        config.features.disable_group_limit_key_bound = original
 
     return on_rows, on_telemetry, off_rows
 
@@ -106,12 +97,12 @@ def test_desc_pruning_matches_baseline_and_actually_prunes():
         # The top file (kiwi/lemon/melon) alone has 3 rows, short of LIMIT 5,
         # so this needs the top TWO files (6 rows) and prunes the bottom two.
         assert on_telemetry.get("files_pruned", 0) == 2, on_telemetry
-        assert on_telemetry.get("optimization_topn_manifest_pruning", 0) >= 1, on_telemetry
+        assert on_telemetry.get("optimization_topn_key_bound", 0) >= 1, on_telemetry
     finally:
         shutil.rmtree(ds_dir, ignore_errors=True)
 
 
-def test_asc_pruning_matches_baseline_and_actually_prunes():
+def test_asc_string_pruning_matches_baseline_and_actually_prunes():
     dataset, ds_dir = _write_dataset(
         "_tmp_topn_asc",
         [
@@ -135,8 +126,10 @@ def test_asc_pruning_matches_baseline_and_actually_prunes():
 
         assert on_rows == expected, on_rows
         assert on_rows == off_rows, (on_rows, off_rows)
+        # The bottom two files hold 6 rows; T = inc("eggplant") = "eggplanu", so
+        # `project <= T` keeps those two files and prunes the top two.
         assert on_telemetry.get("files_pruned", 0) == 2, on_telemetry
-        assert on_telemetry.get("optimization_topn_manifest_pruning", 0) >= 1, on_telemetry
+        assert on_telemetry.get("optimization_topn_key_bound", 0) == 1, on_telemetry
     finally:
         shutil.rmtree(ds_dir, ignore_errors=True)
 
@@ -213,16 +206,14 @@ def test_declined_predicate_disables_the_optimization():
         assert on_telemetry.get("files_pruned", 0) == 0, (
             "files were pruned under a residual Filter — the top-N threshold "
             "counted rows the filter removes: %s" % on_telemetry)
-        assert on_telemetry.get("optimization_topn_manifest_pruning", 0) == 0, on_telemetry
+        assert on_telemetry.get("optimization_topn_key_bound", 0) == 0, on_telemetry
     finally:
         shutil.rmtree(ds_dir, ignore_errors=True)
 
 
-def test_null_in_sort_column_disables_the_optimization_entirely():
-    # v1 scope gate: any NULL anywhere in the sort column and this strategy
-    # must not touch the file list at all (see module docstring on
-    # TopNManifestPruningStrategy for why - NULL/ASC top-n pruning is exactly
-    # the bug class apply_topn_null_asc_bug already burned once).
+def test_nulls_last_are_not_counted_toward_the_limit():
+    # NULLs sorting last are never in the answer while LIMIT non-null rows exist, and
+    # the proof counts non-null rows only; the bound must drop no non-null answer row.
     dataset, ds_dir = _write_dataset(
         "_tmp_topn_null",
         [
@@ -233,11 +224,53 @@ def test_null_in_sort_column_disables_the_optimization_entirely():
     try:
         session = opteryx.session()
         sql = f"SELECT * FROM {dataset} ORDER BY project DESC LIMIT 2"
-        rows = _rows(session, sql, ["project", "seq"])
-        telemetry = dict(session.telemetry)
+        on_rows, _on_telemetry, off_rows = _run_on_and_off(session, sql, ["project", "seq"])
+        assert on_rows == [("melon", 4), ("avocado", 2)], on_rows
+        assert on_rows == off_rows, (on_rows, off_rows)
+    finally:
+        shutil.rmtree(ds_dir, ignore_errors=True)
 
-        assert telemetry.get("optimization_topn_manifest_pruning", 0) == 0, telemetry
-        assert rows == [("melon", 4), ("avocado", 2)], rows
+
+def test_nulls_first_with_nulls_disables_the_optimization():
+    # NULLS FIRST puts the NULL rows in the answer; a `k >= T` filter would drop them.
+    dataset, ds_dir = _write_dataset(
+        "_tmp_topn_nulls_first",
+        [
+            "SELECT * FROM (VALUES (1,1),(2,2),(3,3)) AS t(k, seq)",
+            "SELECT * FROM (VALUES (100,4),(NULL,5),(101,6)) AS t(k, seq)",
+        ],
+    )
+    try:
+        session = opteryx.session()
+        sql = f"SELECT * FROM {dataset} ORDER BY k DESC NULLS FIRST LIMIT 2"
+        on_rows, on_telemetry, off_rows = _run_on_and_off(session, sql, ["k", "seq"])
+        assert on_telemetry.get("optimization_topn_key_bound", 0) == 0, on_telemetry
+        assert on_rows == [(None, 5), (101, 6)], on_rows
+        assert on_rows == off_rows, (on_rows, off_rows)
+    finally:
+        shutil.rmtree(ds_dir, ignore_errors=True)
+
+
+def test_histogram_proves_a_bound_the_file_bounds_cannot():
+    # Both files start at 0, so a proof from file bounds alone sits at 0 and drops
+    # nothing. The first file's histogram puts its top rows well above the second
+    # file's max (900), which only that proof can show.
+    dataset, ds_dir = _write_dataset(
+        "_tmp_topn_histogram",
+        [
+            "SELECT id AS k, id AS seq FROM generate_series(0, 999) AS id",
+            "SELECT id AS k, id + 1000 AS seq FROM generate_series(0, 900) AS id",
+        ],
+    )
+    try:
+        session = opteryx.session()
+        for direction, limit in (("DESC", 5), ("DESC", 30)):
+            sql = f"SELECT * FROM {dataset} ORDER BY k {direction} LIMIT {limit}"
+            on_rows, on_telemetry, off_rows = _run_on_and_off(session, sql, ["k", "seq"])
+            assert on_rows == off_rows, (on_rows, off_rows)
+            assert [r[0] for r in on_rows] == list(range(999, 999 - limit, -1)), on_rows
+            assert on_telemetry.get("optimization_topn_key_bound", 0) == 1, on_telemetry
+            assert on_telemetry.get("files_pruned", 0) == 1, on_telemetry
     finally:
         shutil.rmtree(ds_dir, ignore_errors=True)
 
@@ -256,7 +289,7 @@ def test_float_sort_column_disables_the_optimization():
         rows = _rows(session, sql, ["x", "seq"])
         telemetry = dict(session.telemetry)
 
-        assert telemetry.get("optimization_topn_manifest_pruning", 0) == 0, telemetry
+        assert telemetry.get("optimization_topn_key_bound", 0) == 0, telemetry
         assert rows == [(200.5, 4), (100.5, 3)], rows
     finally:
         shutil.rmtree(ds_dir, ignore_errors=True)

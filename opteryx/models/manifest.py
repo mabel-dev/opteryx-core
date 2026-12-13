@@ -23,8 +23,7 @@ from a column name to that position.
 Copy-on-write: a Manifest attached to a plan node is immutable for the life of
 the plan - the optimizer's scan-statistics cache keys its memoised base
 statistics by the manifest's identity, so an in-place change would re-serve
-pre-pruning numbers. Every narrowing (`prune_files`, `prune_files_for_topn`,
-`subset`) returns a NEW Manifest; `self` is never modified.
+pre-pruning numbers. Every narrowing (`prune_files`, `subset`) returns a NEW Manifest; `self` is never modified.
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -181,21 +180,15 @@ class Manifest:
             return self
         return self.subset(rows)
 
-    def prune_files_for_topn(self, column_name: str, descending: bool, limit: int) -> "Manifest":
-        """The files that can hold a top-`limit` row of `column_name` for
-        ``ORDER BY column_name [ASC|DESC] LIMIT limit``. SAFE ONLY when the
-        column has no NULLs across the manifest - the caller checks
-        `get_total_null_count(column_name) == 0` first. Returns `self` when
-        nothing was pruned."""
-        if limit is None:
-            return self
-        rows = self.native.prune_files_for_topn(column_name, descending, limit, self._live_types())
-        if len(rows) == len(self.native):
-            return self
-        return self.subset(rows)
+    def topn_row_bound(self, column_name: str, descending: bool, limit: int):
+        """The proven bound T of ``ORDER BY column_name [DESC] LIMIT limit``: at least
+        `limit` non-null rows lie at or beyond T, so the answer does too (native
+        manifest_prune.hpp topn_row_bound - file bounds, and the histogram under the
+        catalog's error-bound contract). ``("value", T)`` for an integer or temporal
+        key; ``("file", row)`` - T is that file's min (descending) / max (ascending)
+        bound - for any other non-float key; None when nothing is proven."""
+        return self.native.topn_row_bound(column_name, descending, limit, self._live_types())
 
-    # Op codes for `ordinal_zone_map_terms`, mirrored in
-    # src/cpp/engine/native_skene_scan_source.hpp's SkeneZoneTerm.
     ZONE_OP_EQ = 0
     ZONE_OP_GT = 1
     ZONE_OP_GTEQ = 2

@@ -58,8 +58,10 @@ def test_normal_in_group_key_is_not_reduced():
 
 def test_random_string_in_group_key_is_not_reduced():
     """RANDOM_STRING takes an argument, so it reaches the strategy as `f(g)` —
-    a shape the arithmetic case above does not cover — and was equally broken."""
-    got = _group_count(f"SELECT COUNT(*) FROM {SRC} GROUP BY g, RANDOM_STRING(g)")
+    a shape the arithmetic case above does not cover — and was equally broken.
+    The length is g + 31, not g: four one-character strings for g = 1 collide often
+    enough to merge two groups by chance."""
+    got = _group_count(f"SELECT COUNT(*) FROM {SRC} GROUP BY g, RANDOM_STRING(g + 31)")
     assert got == 12, got
 
 

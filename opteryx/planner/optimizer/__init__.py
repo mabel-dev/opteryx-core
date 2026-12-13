@@ -86,7 +86,6 @@ from opteryx.planner.optimizer.strategies import (
     SplitConjunctivePredicatesStrategy,
     StatisticsOnlyResponseStrategy,
     TimestampCastSinkStrategy,
-    TopNManifestPruningStrategy,
     TopNScanPushdownStrategy,
     WindowTopKFusionStrategy,
 )
@@ -155,7 +154,6 @@ _STRATEGY_DISABLE_FLAGS = {
     "SplitConjunctivePredicatesStrategy": lambda: config.features.disable_split_conjunctive_predicates,
     "StatisticsOnlyResponseStrategy": lambda: config.features.disable_statistics_only_response,
     "TimestampCastSinkStrategy": lambda: config.features.disable_timestamp_cast_sink,
-    "TopNManifestPruningStrategy": lambda: config.features.disable_topn_manifest_pruning,
     "TopNScanPushdownStrategy": lambda: config.features.disable_topn_scan_pushdown,
     "WindowTopKFusionStrategy": lambda: config.features.disable_window_topk_fusion,
 }
@@ -183,7 +181,6 @@ _STRATEGIES_SKIPPED_ON_COMPACTION = frozenset(
         "LimitFilesPruningStrategy",
         "LimitPushdownStrategy",
         "TopNScanPushdownStrategy",
-        "TopNManifestPruningStrategy",
         "AggregateScanPushdownStrategy",
         "DistinctScanPushdownStrategy",
         "DistinctPushdownStrategy",
@@ -394,7 +391,6 @@ class OptimizerVisitor:
             # above — before that point the HeapSort is adjacent to a Scan only for
             # `SELECT *`, and the top-N spec was never stamped on a real query.
             TopNScanPushdownStrategy(telemetry),  # WP-2: top-N spec onto scan feeding HeapSort
-            TopNManifestPruningStrategy(telemetry),  # prune files using topn spec + manifest min/max
             AggregateScanPushdownStrategy(telemetry),  # remote GROUP BY / aggregate, node removed
             DistinctScanPushdownStrategy(telemetry),  # remote DISTINCT, node removed
             # After RedundantOperationsStrategy/ProjectFusionStrategy so the chain

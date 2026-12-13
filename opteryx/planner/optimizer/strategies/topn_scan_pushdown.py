@@ -15,8 +15,8 @@ Order:
             Project a SELECT list leaves between HeapSort and Scan is gone — before
             them the HeapSort is adjacent to a Scan only for `SELECT *`),
             PredicatePushdown (a Filter left between them blocks the stamp).
-    Before: TopNManifestPruning (requires topn-scan-pushdown).
-    Declares: requires heapsort-fused, project-fused; provides topn-scan-pushdown.
+    Before: nothing depends on it.
+    Declares: requires heapsort-fused, project-fused.
 
 Rewrite:
     SELECT * FROM t ORDER BY ts DESC LIMIT 10
@@ -67,7 +67,6 @@ class TopNScanPushdownStrategy(OptimizationStrategy):
     # the HeapSort it targets is created by OperatorFusionStrategy; the Project
     # between it and the Scan is removed by ProjectFusion (and RedundantOperations)
     requires = ("heapsort-fused", "project-fused")
-    provides = ("topn-scan-pushdown",)
 
     def visit(self, node: PlanStep, context: OptimizerContext) -> OptimizerContext:
         if node.node_type != LogicalPlanStepType.HeapSort:
@@ -137,8 +136,8 @@ class TopNScanPushdownStrategy(OptimizationStrategy):
         ]
         source_node.topn_limit = int(limit)
         if len(order_by) == 1 and order_by[0][0].node_type == NodeType.IDENTIFIER:
-            # The physical-name form the parquet reader and TopNManifestPruning
-            # consume. Stamped only for the single-key shape they understand.
+            # The physical-name form the parquet reader consumes. Stamped only
+            # for the single-key shape it understands.
             schema_column = order_by[0][0].schema_column
             source_node.topn_sort_name = schema_column.name
             source_node.topn_sort_identity = schema_column.identity
