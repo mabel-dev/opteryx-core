@@ -9,12 +9,14 @@
 //      backwards from there finds where it begins. Every assertion is settled
 //      in the DFA: a state carries the class of the byte behind it and takes
 //      its closure when the byte ahead arrives;
-//   3. captures, over the match the DFAs found: a depth-first search in
-//      priority order that records every (instruction, position) it has tried,
-//      so it never tries one twice (RE2's BitState), when insts x span fits its
-//      bitmap; otherwise a thread-list simulation in priority order. Skipped
-//      when the caller wants no group. An anchored pattern skips the DFAs:
-//      step 3 tries its one position.
+//   3. captures, over the match the DFAs found: for a one-pass program (every
+//      byte is taken by at most one instruction, reached by one path) one walk
+//      of the match that reads them off (RE2's OnePass); otherwise a depth-first
+//      search in priority order that records every (instruction, position) it
+//      has tried, so it never tries one twice (RE2's BitState), when insts x
+//      span fits its bitmap; otherwise a thread-list simulation in priority
+//      order. Skipped when the caller wants no group. An anchored pattern skips
+//      the DFAs: step 3 (BitState or the simulation) tries its one position.
 // Linear in the subject length for a given program, no backtracking, and it
 // gives RE2's answer (leftmost match, first alternative wins, greedy unless
 // written lazy). In a loop whose body can match empty it gives Perl's: an
@@ -66,6 +68,14 @@ public:
     // not use the group, returns true with `begin` == kNoPosition.
     bool extract(const uint8_t* subject, size_t length, uint32_t group, size_t& begin,
                  size_t& size);
+
+    // First match with every group: fills `caps` with 2 * (group_count + 1) slots,
+    // laid out as find's. False when there is no match.
+    bool search(const uint8_t* subject, size_t length, std::vector<size_t>& caps);
+
+    // Every non-overlapping match, the ones count counts: appends each match's
+    // 2 * (group_count + 1) slots to `spans`. Returns the number of matches.
+    size_t find_all(const uint8_t* subject, size_t length, std::vector<size_t>& spans);
 
 private:
     struct ThreadList {
@@ -136,8 +146,9 @@ private:
     // does.
     bool dfa_may_match(const uint8_t* subject, size_t length, size_t start);
     // Where the leftmost-first match found from `start` ends; kNoPosition when
-    // there is none.
-    size_t dfa_match_end(const uint8_t* subject, size_t length, size_t start);
+    // there is none. `floor`: a position the match begins at or after (the last
+    // one where only a fresh start was alive), so the reverse scan stops there.
+    size_t dfa_match_end(const uint8_t* subject, size_t length, size_t start, size_t& floor);
     // Where the match ending at `end` begins: the first position >= `start` a
     // match can begin at and run to `end`, which is the leftmost-first match's
     // beginning.
@@ -160,6 +171,15 @@ private:
     // Step 3 run only from `begin`, over a match known to end at `limit`.
     bool find_anchored(const uint8_t* subject, size_t length, size_t begin, size_t limit,
                        size_t* caps, uint32_t slot_count);
+    // find's step 3 for a match the DFAs found ending at `end`, beginning at or
+    // after `floor`.
+    bool find_groups(const uint8_t* subject, size_t length, size_t floor, size_t end, size_t* caps,
+                     uint32_t slot_count);
+    // Builds onepass_; false when the program is not one-pass (or too large).
+    bool build_onepass();
+    // find_anchored for a one-pass program: one step per byte of [begin, limit).
+    bool find_onepass(const uint8_t* subject, size_t length, size_t begin, size_t limit,
+                      size_t* caps, uint32_t slot_count) const;
 
     // The step tier's find: only at offset 0, and every match spans the subject.
     bool find_steps(const uint8_t* subject, size_t length, size_t start, size_t* caps,
@@ -168,8 +188,12 @@ private:
     bool find_fast(const uint8_t* subject, size_t length, size_t start, size_t* caps,
                    uint32_t slot_count);
     void clear(ThreadList& list);
-    // The loop count and replace_all share; `out` is null when only counting.
-    size_t sweep(const uint8_t* subject, size_t length, std::string* out);
+    // The loop count, replace_all and find_all share; `out` and `spans` are null
+    // when only counting, and at most one is set.
+    size_t sweep(const uint8_t* subject, size_t length, std::string* out,
+                 std::vector<size_t>* spans);
+    // check_span on every group of the match in caps[0 .. slots).
+    void check_groups(const size_t* caps, uint32_t slots, size_t length) const;
     void add(ThreadList& list, uint32_t pc, const uint8_t* subject, size_t length, size_t pos,
              size_t* caps);
 
@@ -208,6 +232,25 @@ private:
     std::vector<uint32_t> dfa_stack_;
     std::vector<uint32_t> dfa_kernel_;
     std::string dfa_key_;
+
+    // One-pass step 3. A node is a pc a match reaches after consuming a byte
+    // (node 0: pc 0); from each, the path that takes a byte is unique, so it is
+    // one action: the captures it saves, the assertions it needs, the next node.
+    // Built on the first find_anchored that wants groups.
+    struct OnePassAction {
+        uint32_t next;       // the node after the byte (a match action: unused)
+        uint32_t save_begin; // into onepass_saves_
+        uint32_t save_count;
+        uint32_t asserts;    // bit k: Assert kind k must hold where the action is taken
+    };
+    enum class OnePass : uint8_t { kUnbuilt, kYes, kNo };
+    OnePass onepass_ = OnePass::kUnbuilt;
+    uint8_t onepass_class_[256] = {}; // bytes no instruction tells apart share a class
+    uint32_t onepass_classes_ = 0;
+    std::vector<int32_t> onepass_table_; // node * classes + class -> action; -1: no match
+    std::vector<int32_t> onepass_match_; // per node: the action that reaches kMatch, or -1
+    std::vector<OnePassAction> onepass_actions_;
+    std::vector<uint32_t> onepass_saves_; // capture slots, in the order the path saves them
 
     // find_backtrack: one bit per (instruction, position), and its job stack.
     std::vector<uint64_t> visited_;

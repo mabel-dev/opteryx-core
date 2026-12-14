@@ -161,6 +161,63 @@ def test_extract_agrees_with_re2(pattern):
             assert (actual or b"") == row["g"], subject
 
 
+def _re2_match_bounds(marked, subject):
+    # Each match was replaced by \x01 match \x02; walk the output to recover its
+    # (begin, end) in the subject. No subject holds \x01 or \x02.
+    bounds, offset, i = [], 0, 0
+    while i < len(marked):
+        if marked[i] == 1:
+            close = marked.index(2, i)
+            bounds.append((offset, offset + close - i - 1))
+            offset += close - i - 1
+            i = close + 1
+        else:
+            offset += 1
+            i += 1
+    assert offset == len(subject)
+    return bounds
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_findall_bounds_agree_with_re2(pattern):
+    regex = tyran.Regex(tyran.compile(pattern.encode()))
+    expected = pyarrow.compute.replace_substring_regex(
+        ARRAY, pattern=pattern, replacement="\x01\\0\x02"
+    ).to_pylist()
+    for subject, marked in zip(SUBJECTS, expected):
+        matches = regex.findall(subject)
+        assert [m[0] for m in matches] == _re2_match_bounds(marked, subject), subject
+        assert len(matches) == regex.count(subject)
+        assert regex.search(subject) == (matches[0] if matches else None), subject
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_search_groups_agree_with_extract(pattern):
+    regex = tyran.Regex(tyran.compile(pattern.encode()))
+    for subject in SUBJECTS:
+        found = regex.search(subject)
+        if found is None:
+            assert regex.extract(subject, 0) is None, subject
+            continue
+        assert len(found) == regex.group_count + 1
+        for group, span in enumerate(found):
+            text = regex.extract(subject, group)
+            assert (None if span is None else subject[span[0] : span[1]]) == text, (subject, group)
+
+
+def test_search_and_findall_hand_cases():
+    regex = tyran.Regex(tyran.compile(rb"(\w+)=(\d+)?"))
+    assert regex.search(b"zzz") is None
+    assert regex.findall(b"zzz") == []
+    assert regex.search(b"a=1 b=") == ((0, 3), (0, 1), (2, 3))
+    assert regex.findall(b"a=1 b=") == [((0, 3), (0, 1), (2, 3)), ((4, 6), (4, 5), None)]
+    # RE2's empty-match rule, as count and replace: no empty match right after a match.
+    assert tyran.Regex(tyran.compile(b"x*")).findall(b"x") == [((0, 1),)]
+    assert tyran.Regex(tyran.compile(b"b*")).findall(b"ab") == [((0, 0),), ((1, 2),)]
+    with pytest.raises(ValueError, match="matching only"):
+        tyran.Regex(tyran.compile(b"abc", match_only=True)).findall(b"abc")
+
+
 def test_replace_hand_cases():
     def replace(pattern, template, subject):
         return tyran.Regex(tyran.compile(pattern, template)).replace(subject)

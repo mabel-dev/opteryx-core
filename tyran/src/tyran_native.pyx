@@ -61,6 +61,8 @@ cdef extern from "tyran/matcher.h" namespace "tyran" nogil:
         cbool replace_all(const uint8_t* subject, size_t length, string& out) except +
         cbool extract(const uint8_t* subject, size_t length, uint32_t group, size_t& begin,
                       size_t& size) except +
+        cbool search(const uint8_t* subject, size_t length, vector[size_t]& caps) except +
+        size_t find_all(const uint8_t* subject, size_t length, vector[size_t]& spans) except +
 
 
 def compile(bytes pattern not None, bytes replacement=None, *, cbool match_only=False):
@@ -148,6 +150,33 @@ cdef class Regex:
         if begin == kNoPosition:
             return None
         return subject[begin:begin + size]
+
+    cdef tuple _spans(self, const size_t* caps):
+        cdef uint32_t g
+        cdef list out = []
+        for g in range(self._program.group_count + 1):
+            out.append(None if caps[2 * g] == kNoPosition else (caps[2 * g], caps[2 * g + 1]))
+        return tuple(out)
+
+    def search(self, bytes subject not None):
+        """The first match as a tuple of (begin, end) per group, group 0 being the
+        whole match and None for a group the match did not use; None when there
+        is no match."""
+        cdef vector[size_t] caps
+        self._require_positions()
+        if not self._matcher.search(<const uint8_t*><const char*>subject, len(subject), caps):
+            return None
+        return self._spans(caps.data())
+
+    def findall(self, bytes subject not None):
+        """Every non-overlapping match, the ones `count` counts, each as `search`
+        gives it."""
+        cdef vector[size_t] spans
+        cdef size_t slots = 2 * (self._program.group_count + 1)
+        cdef size_t i
+        self._require_positions()
+        self._matcher.find_all(<const uint8_t*><const char*>subject, len(subject), spans)
+        return [self._spans(spans.data() + i) for i in range(0, spans.size(), slots)]
 
 
 def compile_set(patterns):

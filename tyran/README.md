@@ -54,6 +54,11 @@ swap.replace(b"on 2026-12-08.")    # b"on 08/12/2026."
 host = tyran.Regex(tyran.compile(rb"^https?://(?:www\.)?([^/]+)/"))
 host.extract(b"https://example.com/", 1)   # b"example.com"
 host.group_count                           # 1
+
+# positions of the first match and of every match, per group
+pair = tyran.Regex(tyran.compile(rb"(\w+)=(\d+)?"))
+pair.search(b"a=1 b=")    # ((0, 3), (0, 1), (2, 3))
+pair.findall(b"a=1 b=")   # [((0, 3), (0, 1), (2, 3)), ((4, 6), (4, 5), None)]
 ```
 
 - `compile(pattern, replacement=None)` returns the program. `replace` needs a
@@ -66,6 +71,11 @@ host.group_count                           # 1
   are replaced as RE2 does: `x*` with `-` turns `abc` into `-a-b-c-`.
 - `extract(subject, group=0)` returns `None` when there is no match or the match
   did not use that group.
+- `search` and `findall` give `(begin, end)` per group, group 0 being the whole
+  match and `None` for a group the match did not use; slice the subject for the
+  text. `search` returns `None` when nothing matches. `findall` returns the
+  matches `count` counts, so empty matches follow RE2 as `replace` does: `x*`
+  on `x` is one match, where Python's `re.findall` gives two.
 - Flags are written inline: `(?i)`, `(?s)`, `(?m)`, `(?U)`.
 - A `Regex` is not thread-safe; use one per thread. The program blob is plain
   `bytes` and can be shared.
