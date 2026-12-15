@@ -7,7 +7,9 @@
 #
 # Authenticates as this workflow over GitHub OIDC - no stored secret. The repository
 # must be registered against an opteryx.app client pinned to this file on main; see
-# authenticate.opteryx/scripts/register_federated_credential.py.
+# authenticate.opteryx/scripts/register_federated_credential.py. The mabel-dev org binding
+# (another client) also matches this job, so the job names its client: the repository
+# variable TARCHIA_OPTERYX_CLIENT, sent as client_id in the token exchange.
 #
 
 name: tarchia code index
@@ -60,4 +62,5 @@ jobs:
         env:
           REF: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
+          OPTERYX_CLIENT_ID: ${{ vars.TARCHIA_OPTERYX_CLIENT }}
         run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc --quality opteryx.ops.code_quality
