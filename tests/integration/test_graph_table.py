@@ -219,6 +219,9 @@ def test_analyze_query_names_the_graph():
     assert info["query_type"] == "Query" and info["is_read"] is True
     assert sorted(info["tables"]) == ["gt.org.g", "gt.org.teams"]
 
+    info = opteryx.analyze_query(f"SELECT * FROM {MANAGES.replace('gt.org.g', 'gt.$me.g')}", user="org")
+    assert info["tables"] == ["gt.org.g"]
+
 
 def _deny(monkeypatch, *denied):
     import opteryx.planner.binder.dataset as dataset_binder
@@ -363,6 +366,24 @@ def test_a_graph_that_only_includes_reads_as_the_graph_it_includes(estate):
     assert sorted(_rows(f"SELECT * FROM {MANAGES.replace('gt.org.g', 'gt.mine.same')}")) == sorted(
         _rows(f"SELECT * FROM {MANAGES}")
     )
+
+
+def test_the_pronoun_names_the_graph_end_to_end(estate, monkeypatch):
+    """`$me` in every graph-name position: the GRAPH_TABLE graph reaches the READ
+    check and the catalog resolved, as does a graph it INCLUDES. Run as the user
+    `org`, so `gt.$me` is `gt.org`."""
+    by_hand = sorted(_rows(f"SELECT * FROM {MANAGES}"))
+    as_org = MANAGES.replace("gt.org.g", "gt.$me.g")
+    assert sorted(_rows(f"SELECT * FROM {as_org}", user="org")) == by_hand
+
+    _rows("CREATE PROPERTY GRAPH gt.mine.via_me INCLUDES gt.$me.g", user="org")
+    assert sorted(_rows(f"SELECT * FROM {MANAGES.replace('gt.org.g', 'gt.mine.via_me')}")) == by_hand
+    (row,) = _rows("SHOW CREATE PROPERTY GRAPH gt.$me.g", user="org")
+    assert row[1].startswith("CREATE PROPERTY GRAPH gt.org.g")
+
+    _deny(monkeypatch, "gt.org.g")
+    with pytest.raises(PermissionError, match="permission to read gt.org.g"):
+        _rows(f"SELECT * FROM {as_org}", user="org")
 
 
 def test_including_a_graph_needs_read_on_it_to_create_and_to_query(estate, monkeypatch):
