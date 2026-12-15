@@ -1,4 +1,4 @@
-make clickbench-rugo                       3554ms    (04-DEC) [0.35x] [0.9.175 @ 4137ms last clickbench]
+make clickbench-rugo                       3544ms    (15-DEC) [0.35x] [0.9.175 @ 4137ms last clickbench]
 make clickbench-vortex                     7773ms    (14-DEC) [2.17x]
 make clickbench-skene                      4893ms    (14-DEC) [0.48x]
 make clickbench-canon                      4811ms    (14-DEC) [0.47x] [0.9.175 @ 5485ms last clickbench]
@@ -38,15 +38,15 @@ make clickbench-aistor-rugo-split-10       1424ms    (07-NOV) [0.64x] [10M rows]
 make h2o-small-aistor                       928ms    (07-NOV) [0.33x]
 
 make clickbench-odata                     99112ms    (25-OCT) [3-runs only, 8 fails]
-make tpch-sf001-odata                      6353ms    (04-DEC) [3 fails]
+make tpch-sf001-odata                      6182ms    (14-DEC) [3 fails]
 make tpch-sf01-odata                       5721ms    (15-NOV) [5 fails]
 make tpch-sf1-odata                        6629ms    (15-NOV) [6 fails]
 make tpch-sf10-odata                      13905ms    (15-NOV) [5 fails]
 make tpch-sf100-odata                     37975ms    (15-NOV) [19 fails]
 
 make clickbench-sqlalchemy                52717ms    (04-DEC)
-make tpch-sf001-sqlalchemy                 1574ms    (04-DEC) [2.51x snowflake] [8.51x motherduck]
-make tpch-sf01-sqlalchemy                  1713ms    (16-NOV) [1.68x snowflake] [5.27x motherduck]
+make tpch-sf001-sqlalchemy                 1420ms    (14-DEC) [2.26x snowflake] [7.68x motherduck]
+make tpch-sf01-sqlalchemy                  1514ms    (14-DEC) [1.49x snowflake] [4.66x motherduck]
 make tpch-sf1-sqlalchemy                   2755ms    (16-NOV) [1.13x snowflake] [4.22x motherduck]
 make tpch-sf10-sqlalchemy                 11604ms    (04-DEC) [1.35x snowflake] [4.23x motherduck]
 make tpch-sf100-sqlalchemy               214128ms    (16-NOV)
