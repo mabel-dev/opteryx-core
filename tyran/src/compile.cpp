@@ -1,6 +1,7 @@
 #include "tyran/compile.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -793,6 +794,80 @@ bool build_fragment(Nfa& nfa, Regexp* re, Nfa::Fragment& out) {
     }
 }
 
+// The NFA from `start` as a byte-DFA: `sets` gets each DFA state's NFA states
+// in the order they are found, `next` its row (-1: dead). False when it needs
+// more than max_states. Bytes that no edge tells apart share a class, so a row
+// takes one closure per class, at the class's first byte: the states are found
+// in the same order as byte by byte, and the table is the same.
+bool subset_construct(const Nfa& nfa, uint32_t start, size_t max_states,
+                      std::vector<std::vector<uint32_t>>& sets, std::vector<std::vector<int32_t>>& next) {
+    std::array<uint16_t, 256> cls{};
+    for (const Nfa::State& st : nfa.states) {
+        if (st.target == 0xFFFFFFFFu) continue;
+        std::array<int16_t, 512> split; // (class, in this edge's set) -> new class
+        split.fill(-1);
+        int16_t classes = 0;
+        for (int b = 0; b < 256; ++b) {
+            const int key = 2 * cls[b] + st.bytes.has(static_cast<uint8_t>(b));
+            if (split[key] < 0) split[key] = classes++;
+            cls[b] = static_cast<uint16_t>(split[key]);
+        }
+    }
+
+    std::vector<uint32_t> mark(nfa.states.size(), 0), stack;
+    uint32_t generation = 0;
+    const auto closure = [&](std::vector<uint32_t>& seed) { // in place, sorted
+        ++generation;
+        stack = seed;
+        for (uint32_t s : seed) mark[s] = generation;
+        while (!stack.empty()) {
+            const uint32_t s = stack.back();
+            stack.pop_back();
+            for (uint32_t t : nfa.states[s].eps)
+                if (mark[t] != generation) {
+                    mark[t] = generation;
+                    seed.push_back(t);
+                    stack.push_back(t);
+                }
+        }
+        std::sort(seed.begin(), seed.end());
+    };
+
+    std::map<std::vector<uint32_t>, uint32_t> index;
+    sets.assign(1, {start});
+    closure(sets[0]);
+    index.emplace(sets[0], 0);
+    next.clear();
+    std::array<int32_t, 256> by_class;
+    for (size_t d = 0; d < sets.size(); ++d) {
+        std::vector<int32_t> row(256, -1);
+        by_class.fill(-2); // -2: class not seen in this row yet
+        for (int b = 0; b < 256; ++b) {
+            int32_t& to = by_class[cls[b]];
+            if (to == -2) {
+                to = -1;
+                std::vector<uint32_t> set;
+                for (uint32_t s : sets[d])
+                    if (nfa.states[s].target != 0xFFFFFFFFu && nfa.states[s].bytes.has(static_cast<uint8_t>(b)))
+                        set.push_back(nfa.states[s].target);
+                if (!set.empty()) {
+                    closure(set);
+                    auto found = index.find(set);
+                    if (found == index.end()) {
+                        if (sets.size() >= max_states) return false;
+                        found = index.emplace(set, static_cast<uint32_t>(sets.size())).first;
+                        sets.push_back(std::move(set));
+                    }
+                    to = static_cast<int32_t>(found->second);
+                }
+            }
+            row[b] = to;
+        }
+        next.push_back(std::move(row));
+    }
+    return true;
+}
+
 constexpr size_t kMaxTableStates = 512;
 
 // The pattern as a byte-DFA transition table (table_walk.h, blob version 3).
@@ -822,47 +897,9 @@ bool build_table(Regexp* re, std::string& out) {
     std::vector<uint8_t> accepting(nfa.states.size(), 0);
     for (uint32_t s : pattern.accepts) accepting[s] = 1;
 
-    const auto closure = [&nfa](std::vector<uint32_t> seed) {
-        std::vector<uint8_t> in(nfa.states.size(), 0);
-        std::vector<uint32_t> stack = seed;
-        for (uint32_t s : seed) in[s] = 1;
-        while (!stack.empty()) {
-            const uint32_t s = stack.back();
-            stack.pop_back();
-            for (uint32_t t : nfa.states[s].eps)
-                if (!in[t]) {
-                    in[t] = 1;
-                    seed.push_back(t);
-                    stack.push_back(t);
-                }
-        }
-        std::sort(seed.begin(), seed.end());
-        return seed;
-    };
-
-    std::map<std::vector<uint32_t>, uint32_t> index;
-    std::vector<std::vector<uint32_t>> sets{closure({start})};
-    index.emplace(sets[0], 0);
+    std::vector<std::vector<uint32_t>> sets;
     std::vector<std::vector<int32_t>> next; // -1: dead
-    for (size_t d = 0; d < sets.size(); ++d) {
-        std::vector<int32_t> row(256, -1);
-        for (int b = 0; b < 256; ++b) {
-            std::vector<uint32_t> targets;
-            for (uint32_t s : sets[d])
-                if (nfa.states[s].target != 0xFFFFFFFFu && nfa.states[s].bytes.has(static_cast<uint8_t>(b)))
-                    targets.push_back(nfa.states[s].target);
-            if (targets.empty()) continue;
-            std::vector<uint32_t> set = closure(std::move(targets));
-            auto found = index.find(set);
-            if (found == index.end()) {
-                if (sets.size() >= kMaxTableStates) return false;
-                found = index.emplace(set, static_cast<uint32_t>(sets.size())).first;
-                sets.push_back(std::move(set));
-            }
-            row[b] = static_cast<int32_t>(found->second);
-        }
-        next.push_back(std::move(row));
-    }
+    if (!subset_construct(nfa, start, kMaxTableStates, sets, next)) return false;
     const size_t count = sets.size();
     std::vector<uint8_t> accepts(count, 0);
     for (size_t d = 0; d < count; ++d)
@@ -953,50 +990,11 @@ bool build_set(const std::vector<Regexp*>& patterns, std::string& out, std::stri
     std::vector<uint32_t> accepting(nfa.states.size(), 0);
     for (const auto& [state, bit] : tagged) accepting[state] |= bit;
 
-    const auto closure = [&nfa](std::vector<uint32_t> seed) {
-        std::vector<uint8_t> in(nfa.states.size(), 0);
-        std::vector<uint32_t> stack = seed;
-        for (uint32_t s : seed) in[s] = 1;
-        while (!stack.empty()) {
-            const uint32_t s = stack.back();
-            stack.pop_back();
-            for (uint32_t t : nfa.states[s].eps)
-                if (!in[t]) {
-                    in[t] = 1;
-                    seed.push_back(t);
-                    stack.push_back(t);
-                }
-        }
-        std::sort(seed.begin(), seed.end());
-        return seed;
-    };
-
-    std::map<std::vector<uint32_t>, uint32_t> index;
-    std::vector<std::vector<uint32_t>> sets{closure({start})};
-    index.emplace(sets[0], 0);
+    std::vector<std::vector<uint32_t>> sets;
     std::vector<std::vector<int32_t>> next; // -1: dead
-    for (size_t d = 0; d < sets.size(); ++d) {
-        std::vector<int32_t> row(256, -1);
-        for (int b = 0; b < 256; ++b) {
-            std::vector<uint32_t> targets;
-            for (uint32_t s : sets[d])
-                if (nfa.states[s].target != 0xFFFFFFFFu && nfa.states[s].bytes.has(static_cast<uint8_t>(b)))
-                    targets.push_back(nfa.states[s].target);
-            if (targets.empty()) continue;
-            std::vector<uint32_t> set = closure(std::move(targets));
-            auto found = index.find(set);
-            if (found == index.end()) {
-                if (sets.size() >= set::kMaxSetStates) {
-                    error = "the pattern set needs more than " + std::to_string(set::kMaxSetStates) +
-                            " states";
-                    return false;
-                }
-                found = index.emplace(set, static_cast<uint32_t>(sets.size())).first;
-                sets.push_back(std::move(set));
-            }
-            row[b] = static_cast<int32_t>(found->second);
-        }
-        next.push_back(std::move(row));
+    if (!subset_construct(nfa, start, set::kMaxSetStates, sets, next)) {
+        error = "the pattern set needs more than " + std::to_string(set::kMaxSetStates) + " states";
+        return false;
     }
 
     const size_t count = sets.size();
