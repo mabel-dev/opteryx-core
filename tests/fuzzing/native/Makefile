@@ -25,7 +25,13 @@
 # skene/build/libskene.a would leave the very code being fuzzed uninstrumented.
 
 ROOT     ?= $(CURDIR)/../../..
-CXX      ?= clang++
+# `?=` cannot override make's built-in CXX=g++ / CC=cc; only replace those built-ins, never a user's choice.
+ifeq ($(origin CXX),default)
+CXX      := clang++
+endif
+ifeq ($(origin CC),default)
+CC       := clang
+endif
 CXXSTD   ?= -std=c++20
 OPT      ?= -O1
 SAN      ?= -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -170,7 +176,6 @@ AVRO_CSRCS := $(ROOT)/third_party/yyjson/src/yyjson.c \
               $(ROOT)/rugo/src/avro/_bzip2_lib.c \
               $(wildcard $(ROOT)/third_party/mabel/base64/*.c) \
               $(ROOT)/third_party/ulfjack/ryu/d2fixed.c
-CC ?= clang
 
 # --- tyran --------------------------------------------------------------------
 # Two harnesses. fuzz_tyran.cpp is DIFFERENTIAL: its oracle is RE2, whose answers
