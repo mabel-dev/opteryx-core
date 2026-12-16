@@ -1,7 +1,8 @@
 # DISTINCT: copy kept rows at sink time instead of retaining input morsels
 
-Status: **RULED 2026-12-16 — D1 (a), D2 yes, D3 as written; store AMENDED 2026-12-16 to
-partition-ordered compact morsels (§6, D1 amendment). Built; A/B per D3 pending.**
+Status: **KILLED 2026-12-16 by the D3 bar** (built as amended, measured, deleted; see
+§8). Rulings: D1 (a), D2 yes, D3 as written; store amended to partition-ordered compact
+morsels.
 
 ## 1. Problem
 
@@ -158,3 +159,32 @@ pair; otherwise deleted.
    compact morsels.
 3. Timers stay (`apply_ns` now includes the copy).
 4. `make q`, A/B per D3, then `make slt` + `make ci`.
+
+## 8. Result (2026-12-16) — failed D3, deleted
+
+Interleaved A/B, 5 rounds, fresh process per run, both arms isolated scratch copies of
+the same tree differing only in `_operators` (Mac, idle, AC). Row counts identical.
+
+| query | base median | new median | new/base | peak RSS base → new |
+|---|---|---|---|---|
+| `DISTINCT UserID, SearchPhrase` | 0.289 s | 0.256 s | 0.88 | 6.69 → 6.51 GB |
+| `DISTINCT UserID` | 0.128 s | 0.122 s | 0.95 | 2.67 → 2.32 GB |
+| `DISTINCT RegionID` | 0.024 s | 0.024 s | 1.00 | |
+| `DISTINCT SearchEngineID, AdvEngineID` | 0.032 s | 0.032 s | 0.99 | |
+| `DISTINCT WindowClientWidth, WindowClientHeight` (776K) | 0.067 s | 0.071 s | **1.06** | |
+| `DISTINCT ON (RegionID) …` | 0.047 s | 0.046 s | 0.97 | |
+| TPC-H SF100 `DISTINCT o_custkey` (10M of 150M) | 0.528 s | 0.601 s | **1.14** | 7.41 → 7.23 GB |
+
+CPU timers (ms, summed over threads): the copy moved cost from `fin_gather` into
+`apply` as intended. Two-column: gather 1848 → 559, apply 207 → 1076 (net −420). q22
+(one INT64 key): gather was already cheap, 81 → 42, while apply rose 753 → 1793 — the
+sink-time copy costs more than the gather it removes when the kept row is one 8-byte
+cell and nearly every row survives locally.
+
+Findings:
+- Slower on the q22 shape (+14%) and the mid-NDV shape (+6%) → deleted per D3.
+- **The memory premise was wrong.** Peak RSS barely moved on the high-NDV queries
+  (−3% two-column, −13% one-column). Retained morsels are not what makes the 6.5 GB;
+  `ru_maxrss` here is dominated by something else (scan-side buffers and/or the
+  file-backed pages of the 9.3 GB dataset). The DuckDB RSS gap needs its own
+  measurement before any DISTINCT change is justified on memory.
