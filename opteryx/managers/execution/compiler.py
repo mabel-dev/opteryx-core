@@ -8035,7 +8035,7 @@ class _Compiler:
         return self._names.get(identity, identity)
 
 
-def compile_to_native(plan, pool=None, warnings=None):
+def compile_to_native(plan, pool=None, warnings=None, write_spec=None):
     """Compile ``plan`` into a runnable ``(NativePlan, PyMorselQueue, scan_sources)``.
     ``scan_sources`` maps each parquet scan node identity to the Source it was wired
     to ("NativeParquetScanSource" or "LatmatScanSource") — WP-INSTR instrument 2.
@@ -8045,7 +8045,12 @@ def compile_to_native(plan, pool=None, warnings=None):
     ``pool``: the query's exec CppThreadPool (Gap #3 Phase 2b), if the caller
     constructed it before compiling — see execute_native. None (the default) is
     fully supported: every scan falls back to its own self-constructed decode pool,
-    identical to pre-Phase-2b behaviour."""
+    identical to pre-Phase-2b behaviour.
+
+    ``write_spec``: a ResultWriteSpec (opteryx/models/result_write.py) makes the
+    terminal sink the parquet result writer, and the queue returned a PyChunkQueue
+    of its events, in place of the PyMorselQueue of result morsels."""
+    from opteryx.compiled.morsel_queue import PyChunkQueue
     from opteryx.compiled.morsel_queue import PyMorselQueue
     from opteryx.operators._operators import NativePlan
 
@@ -8167,9 +8172,6 @@ def compile_to_native(plan, pool=None, warnings=None):
         indices.append(layout.index(identity))
     nplan.add_select(p, indices, final_names)
 
-    out_q = PyMorselQueue(_QUEUE_DEPTH)
-    nplan.set_queue_sink(p, out_q)
-
     final_types = []
     final_logical = []
     for col in exit_node.columns:
@@ -8178,12 +8180,23 @@ def compile_to_native(plan, pool=None, warnings=None):
         final_types.append(pt.value if pt is not None else DrakenType.VARCHAR.value)
         final_logical.append(_logical_tuple(ct))
     nplan.set_final_schema(final_names, final_types, final_logical)
+
+    if write_spec is None:
+        out_q = PyMorselQueue(_QUEUE_DEPTH)
+        nplan.set_queue_sink(p, out_q)
+    else:
+        out_q = PyChunkQueue(_QUEUE_DEPTH)
+        nplan.set_parquet_sink(
+            p, out_q, write_spec.path_prefix, write_spec.path_suffix, write_spec.id_width,
+            write_spec.row_group_rows, write_spec.row_group_bytes, write_spec.file_bytes,
+            write_spec.chunk_bytes,
+        )
     return (nplan, out_q, compiler.scan_sources, compiler.scan_facts,
             compiler.footer_fetch_ns, compiler.runtime_bounds_wired)
 
 
 def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=True,
-                   measure_operator_cpu=False, *, cancel):
+                   measure_operator_cpu=False, *, cancel, write_spec=None):
     """THE data executor: compile to the native pipeline graph and run it. Returns the
     ``(generator, ResultType)`` contract the cursor consumes. The generator drains the
     engine's output queue; the engine runs on its own native driver + worker pool.
@@ -8205,7 +8218,10 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
 
     ``cancel``: the session's CancelToken. Raised before this starts, the statement
     never compiles; raised during the run, the engine stops at its next morsel and
-    the generator raises QueryCancelledError."""
+    the generator raises QueryCancelledError.
+
+    ``write_spec``: write the result as parquet (compile_to_native); the generator
+    then yields PyChunkQueue items instead of morsels."""
     from opteryx import config
     from opteryx.exceptions import QueryCancelledError
 
@@ -8215,6 +8231,7 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
     from opteryx.operators._operators import NativeErrorSlot
     from opteryx.operators._operators import build_terminal_exc
     from opteryx.operators._operators import native_plan_execute
+    from opteryx.operators._operators import native_plan_execute_chunks
     from opteryx.compiled.structures.memory_pool import process_memory_charged
     from opteryx.compiled.structures.memory_pool import process_memory_peak
     from opteryx.compiled.structures.memory_pool import reset_process_memory_peak
@@ -8281,7 +8298,7 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
     with cancellable(cancel):
         (nplan, out_q, scan_sources, scan_facts,
          _footer_fetch_ns, _runtime_bounds_wired) = compile_to_native(
-            plan, pool=pool, warnings=_compile_warnings)
+            plan, pool=pool, warnings=_compile_warnings, write_spec=write_spec)
     if telemetry is not None:
         for _warning in _compile_warnings:
             telemetry.add_message(_warning)
@@ -8373,7 +8390,10 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
         reset_io_budget_peak()
         reset_io_request_peak()
         _t0 = _t.perf_counter_ns()
-        handle = native_plan_execute(pool, nplan, dop, out_q, errslot)
+        if write_spec is None:
+            handle = native_plan_execute(pool, nplan, dop, out_q, errslot)
+        else:
+            handle = native_plan_execute_chunks(pool, nplan, dop, out_q, errslot)
         _submit_ns = _t.perf_counter_ns() - _t0
         try:
             while True:

@@ -415,6 +415,36 @@ def try_parse_column_type(s: str) -> Optional[ColumnType]:
     return None
 
 
+def array_cast_element_type(element: str) -> ColumnType:
+    """The element type of `CAST(x AS ARRAY<element>)`, from the element name the cast's
+    parameters carry - the INNER AST key only, so `ARRAY<DECIMAL(10,2)>` arrives as
+    `DECIMAL`, `ARRAY<ARRAY<VARCHAR>>` as `ARRAY` and an unknown name as `CUSTOM`.
+
+    A parameterised or nested element is not supported (architect ruling 2026-08-03:
+    two-dimension casts are not built), and is refused as SQL here rather than reaching
+    `parse_column_type`'s fail-loud ValueError, which is for malformed persisted types.
+    """
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    name = element.upper()
+    if name == "ARRAY":
+        raise UnsupportedSyntaxError(
+            "**CAST** to a nested array (ARRAY<ARRAY<...>>) is not supported."
+        )
+    if name in ("DECIMAL", "NUMERIC"):
+        raise UnsupportedSyntaxError(
+            "**CAST** to ARRAY<DECIMAL(p, s)> is not supported. Cast the elements with "
+            "**TRANSFORM**(arr, LAMBDA x : **CAST**(x AS DECIMAL(p, s))) instead."
+        )
+    parsed = try_parse_column_type(name)
+    if parsed is None:
+        raise UnsupportedSyntaxError(
+            "**CAST** to ARRAY needs a scalar element type CAST can produce, "
+            "e.g. ARRAY<VARCHAR> or ARRAY<INTEGER>."
+        )
+    return parsed
+
+
 def parse_column_type(s: Optional[str]) -> Optional[ColumnType]:
     """Inverse of `serialize_column_type` / `str(ColumnType)`.
 

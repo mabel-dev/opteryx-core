@@ -1,7 +1,9 @@
 #pragma once
-// MorselQueue — bounded, blocking, multi-producer / single-consumer hand-off of
-// `shared_ptr<CxxMorsel>` between scheduler worker threads (producers) and the
-// result consumer. Slice 1 of the native execution scheduler rewrite (see
+// HandoffQueue<T> — bounded, blocking, multi-producer / single-consumer hand-off of
+// `T` between scheduler worker threads (producers) and the result consumer.
+// MorselQueue (T = shared_ptr<CxxMorsel>) is the engine's result edge; ChunkQueue
+// (T = shared_ptr<ChunkEvent>, chunk_event.hpp) is the parquet result writer's. The
+// notes below say "morsel" for the item; they hold for either. Slice 1 of the native execution scheduler rewrite (see
 // docs/NATIVE_SCHEDULER_REWRITE_DESIGN.md §4).
 //
 // Ownership: the queue holds `std::shared_ptr<CxxMorsel>` BY VALUE — C++ shared
@@ -56,15 +58,19 @@
 #include "lightweightsemaphore.h"
 #include "morsels/cxx_morsel.h"
 
-class MorselQueue {
+// One status type for every HandoffQueue<T>, so a consumer of either queue reads the same.
+enum class HandoffStatus { DATA, FINISHED, ABANDONED };
+
+template <typename T>
+class HandoffQueue {
   public:
-    explicit MorselQueue(std::size_t capacity)
+    explicit HandoffQueue(std::size_t capacity)
         : slots_(static_cast<ssize_t>(capacity)), capacity_(capacity) {}
 
     // Producer. Blocks while the queue is full; returns false if the queue is (or
     // becomes) closed — the caller's `shared_ptr` then drops the morsel. The
     // morsel is moved in only once a slot is genuinely held and the queue is open.
-    bool put(std::shared_ptr<CxxMorsel> m) noexcept {
+    bool put(T m) noexcept {
         while (!slots_.wait(kWaitUs)) {
             if (closed_.load(std::memory_order_acquire)) return false;
         }
@@ -76,13 +82,13 @@ class MorselQueue {
         return true;
     }
 
-    enum class Status { DATA, FINISHED, ABANDONED };
+    using Status = HandoffStatus;
 
     // Consumer. Blocks until a morsel is available, a finish() event is reported
     // (queue genuinely data-empty, see the finish()/Status doc above), or the queue
     // is closed-and-drained (ABANDONED). On DATA, releases the producer slot the
     // morsel held.
-    Status get(std::shared_ptr<CxxMorsel>& out) noexcept {
+    Status get(T& out) noexcept {
         for (;;) {
             if (q_.wait_dequeue_timed(out, kWaitUs)) {
                 slots_.signal();
@@ -136,7 +142,7 @@ class MorselQueue {
     // shared_ptr) and releases the slots they held so blocked producers wake.
     void close() noexcept {
         closed_.store(true, std::memory_order_release);
-        std::shared_ptr<CxxMorsel> tmp;
+        T tmp;
         while (q_.try_dequeue(tmp)) {
             slots_.signal();
             tmp.reset();
@@ -165,7 +171,7 @@ class MorselQueue {
     // finish() has zero poll latency) is tracked separately.
     static constexpr std::int64_t kWaitUs = 50;
 
-    moodycamel::BlockingConcurrentQueue<std::shared_ptr<CxxMorsel>> q_;
+    moodycamel::BlockingConcurrentQueue<T> q_;
     moodycamel::LightweightSemaphore slots_;
     moodycamel::LightweightSemaphore finish_sem_;
     std::atomic<bool> closed_{false};
@@ -173,3 +179,5 @@ class MorselQueue {
     std::atomic<bool> finished_ever_{false};
     std::size_t capacity_;
 };
+
+using MorselQueue = HandoffQueue<std::shared_ptr<CxxMorsel>>;

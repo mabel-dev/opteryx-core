@@ -3,7 +3,7 @@
 Status: **step 1 done** (the fp32 artifact passes both gates). **Step 2 built**: the tokenizer
 matches the reference on every case tested (§3.3). **Step 3 built on the CPU** (2026-12-16, §7):
 the capability, both entry points and the query side of the `*_INDEX` kernels; the CUDA backend
-is written but has never run, and no speed has been measured yet. Rulings marked ⚖ are the architect's
+is written but has never run. CPU speed is measured on the dev Mac only. Rulings marked ⚖ are the architect's
 (2026-12-15/16).
 Items marked ◻ are recommendations awaiting a ruling.
 
@@ -302,7 +302,26 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
      here. It uses `CUDAProviderOptionsV2` with `use_tf32=0`. A CUDA provider that fails to load
      fails the install. Nodes ONNX Runtime places on the CPU itself (shape ops) are not refused;
      see §8.
-   - ⏳ CPU speed on ARM (dev, waiting until the machine is free) and on x86.
+   - ✅ CPU speed on the dev Mac (M5 Pro: 6 performance + 12 efficiency cores, mains power,
+     machine idle), 2026-12-16. The corpus was 1,000 tarchia opteryx_core texts (seed 0): mean
+     184 tokens, median 160, 67 truncated at 512. Each run was one process through
+     `embed_to_fp16_bytes`, the kernel's code path. Latencies are the median of 5.
+
+     | threads | 1,000 texts | rows/s | 1 row (193 tok) | 8 rows (one of 512 tok) | 32 rows | query prompt (27 tok) | install |
+     |---|---|---|---|---|---|---|---|
+     | 4 | 95.9 s | 10.4 | 0.111 s | 2.27 s | 5.90 s | 0.021 s | 1.9 s |
+     | 6 | 99.4 s | 10.1 | 0.114 s | 2.37 s | 5.86 s | 0.021 s | 1.7 s |
+     | 18 (all) | 112.4 s | 8.9 | 0.115 s | 2.48 s | 6.57 s | 0.027 s | 1.8 s |
+
+     - Throughput does not grow past 4 threads, and the efficiency cores make it worse (see the
+       P/E-core trap).
+     - ~2.3 TFLOP/s of fp32 on 4 threads is more than 4 NEON cores can give. This Mac's matrix
+       units most likely do the work, which would explain why threads don't help.
+     - So these numbers say nothing about Axion (Neoverse V2, no such units) or x86. Both must be
+       measured there.
+     - A batch pads to its longest row: one 512-token text makes 8 rows cost 2.3 s.
+     - A query prompt (instruction + a short query, 27 tokens) takes ~0.02 s.
+   - ⏳ CPU speed on Axion and x86.
 4. **Images:** worker and OData Dockerfiles and install calls. The L4 refresh image (§4).
 5. **Cutover (D5):** deploy worker and OData together. Rebuild tarchia's scopes on the L4
    with `chunked`, then NVD if it has an index. Recalibrate thresholds (§6). Re-run the
@@ -337,7 +356,8 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
 - ◻ Batch size 16 on both CPU and CUDA (the gate's). The L4 likely wants larger batches; tune it
   on the first L4 run.
 - Not measured:
-  - fp32 speed on Axion, x86, the dev ARM machine (waiting until it is free) and the L4;
+  - fp32 speed on Axion, x86 and the L4. The dev Mac is measured (§7, step 3): ~10 rows/s for
+    tarchia texts at 4 threads, a query prompt in ~0.02 s. It does not stand in for Axion;
   - the tolerance between L4 and CPU vectors, and whether the CUDA path runs at all;
   - OData's cold start and memory with 2.4 GB of weights. Install on the M5 Pro takes 2.3 s,
     including hashing the weights.

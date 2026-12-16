@@ -2282,6 +2282,35 @@ def _scanned_relations(visitor, context) -> list:
     return scanned_relations(visitor.graph)
 
 
+def _bound_scans(graph):
+    """Every Scan node of a bound plan, main graph first: the one walk behind
+    `scanned_relations`, `read_sources` and `read_commits`.
+
+    Two places hold Scans outside the graph's own nodes. A subquery in an
+    expression carries its plan as a SUBQUERY node's `value` until decorrelation
+    splices it in. A CTE referenced more than once, and every recursive CTE's
+    anchor and term, is a body in `plan_context.shared_ctes`, run off to the
+    side (relation_resolver `_finalize_cte_sharing`). Missing those bodies left
+    a materialized view with no refresh trigger, and no workspace or egress
+    check, on any table read only through such a CTE.
+    """
+    from opteryx.planner.logical_planner import LogicalPlanStepType
+    from opteryx.planner.relation_resolver import _expression_subqueries
+
+    def _walk(plan):
+        if plan is None:
+            return
+        for _, plan_node in plan.nodes(True):
+            if plan_node.node_type == LogicalPlanStepType.Scan:
+                yield plan_node
+            for subquery in _expression_subqueries(plan_node):
+                yield from _walk(subquery.value)
+
+    yield from _walk(graph)
+    for body in graph.plan_context.shared_ctes.values():
+        yield from _walk(body)
+
+
 def scanned_relations(graph) -> list:
     """`_scanned_relations` over a bound plan graph rather than a visitor.
 
@@ -2291,32 +2320,11 @@ def scanned_relations(graph) -> list:
     has to be judged against the relations THIS walk sees - the bound plan,
     before the optimizer can replace a scan with a statistics-only `$one_row`
     and hide the relation it answered from.
-
-    The bodies in `plan_context.shared_ctes` are walked too: a CTE referenced
-    more than once, and every recursive CTE's anchor and term, runs off to the
-    side and is not in this graph (relation_resolver `_finalize_cte_sharing`).
-    Missing them left a materialized view with no refresh trigger, and no
-    workspace or egress check, on any table read only through such a CTE.
     """
-    from opteryx.planner.logical_planner import LogicalPlanStepType
-    from opteryx.planner.relation_resolver import _expression_subqueries
-
     relations: list = []
-
-    def _collect(graph) -> None:
-        if graph is None:
-            return
-        for _, plan_node in graph.nodes(True):
-            if plan_node.node_type == LogicalPlanStepType.Scan:
-                relation = plan_node.relation
-                if relation not in relations:
-                    relations.append(relation)
-            for subquery in _expression_subqueries(plan_node):
-                _collect(subquery.value)
-
-    _collect(graph)
-    for body in graph.plan_context.shared_ctes.values():
-        _collect(body)
+    for scan in _bound_scans(graph):
+        if scan.relation not in relations:
+            relations.append(scan.relation)
     return relations
 
 
@@ -2368,34 +2376,23 @@ def read_sources(graph) -> list:
     later carries the same provenance a CTAS of that SELECT would have.
     """
     from opteryx.connectors.opteryx_connector import OpteryxTable
-    from opteryx.planner.logical_planner import LogicalPlanStepType
-    from opteryx.planner.relation_resolver import _expression_subqueries
 
     entries: list = []
     seen: set = set()
-
-    def _collect(graph) -> None:
-        if graph is None:
-            return
-        for _, plan_node in graph.nodes(True):
-            if plan_node.node_type == LogicalPlanStepType.Scan:
-                table = plan_node.connector
-                if isinstance(table, OpteryxTable):
-                    name = f"{table.workspace}.{table.dataset}"
-                    key = (name, table.snapshot_id)
-                    if key not in seen:
-                        seen.add(key)
-                        entries.append(
-                            {
-                                "dataset": name,
-                                "snapshot-id": table.snapshot_id,
-                                "resolved-by": _resolved_by(table),
-                            }
-                        )
-            for subquery in _expression_subqueries(plan_node):
-                _collect(subquery.value)
-
-    _collect(graph)
+    for scan in _bound_scans(graph):
+        table = scan.connector
+        if isinstance(table, OpteryxTable):
+            name = f"{table.workspace}.{table.dataset}"
+            key = (name, table.snapshot_id)
+            if key not in seen:
+                seen.add(key)
+                entries.append(
+                    {
+                        "dataset": name,
+                        "snapshot-id": table.snapshot_id,
+                        "resolved-by": _resolved_by(table),
+                    }
+                )
     return entries
 
 
@@ -2412,24 +2409,13 @@ def read_commits(graph) -> dict:
     two versions reports the newer.
     """
     from opteryx.connectors.opteryx_connector import OpteryxTable
-    from opteryx.planner.logical_planner import LogicalPlanStepType
-    from opteryx.planner.relation_resolver import _expression_subqueries
 
     commits: dict = {}
-
-    def _collect(graph) -> None:
-        if graph is None:
-            return
-        for _, plan_node in graph.nodes(True):
-            if plan_node.node_type == LogicalPlanStepType.Scan:
-                table = plan_node.connector
-                if isinstance(table, OpteryxTable) and table.dataset_committed_at is not None:
-                    name = f"{table.workspace}.{table.dataset}"
-                    commits[name] = max(commits.get(name, 0), table.dataset_committed_at)
-            for subquery in _expression_subqueries(plan_node):
-                _collect(subquery.value)
-
-    _collect(graph)
+    for scan in _bound_scans(graph):
+        table = scan.connector
+        if isinstance(table, OpteryxTable) and table.dataset_committed_at is not None:
+            name = f"{table.workspace}.{table.dataset}"
+            commits[name] = max(commits.get(name, 0), table.dataset_committed_at)
     return commits
 
 

@@ -360,6 +360,25 @@ class Writable:
         """
         return False
 
+    def validate_materialized_view(
+        self, relation_name: str, source_tables: "List[str]"
+    ) -> None:
+        """Refuse a materialized view this store could never register, BEFORE its
+        backing table is written.
+
+        CREATE MATERIALIZED VIEW writes the backing table and then registers it, so
+        a rule that registration enforces fires after the table exists. Every rule
+        that can be judged from the names alone belongs here instead: the insert
+        operator calls this before it commits the CTAS, and a refusal leaves
+        nothing behind. `register_materialized_view` should still enforce the same
+        rules (call this from it), because it is the store's contract and not every
+        caller validates first.
+
+        Raises:
+            ValueError: the view can never be registered.
+        """
+        return None
+
     def register_materialized_view(
         self,
         relation_name: str,

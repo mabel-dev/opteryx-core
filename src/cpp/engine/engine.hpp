@@ -55,6 +55,7 @@
 #include "runtime_bound.hpp"        // RuntimeKeyBound — runtime min/max join filter
 #include "native_scalar_guard.hpp"  // ScalarGuardSource — scalar-subquery cardinality
 #include "native_queue_sink.hpp"    // QueueSink/Global — the terminal output edge
+#include "native_parquet_chunk_sink.hpp"  // ParquetChunkSink — the parquet result writer's edge
 #include "trace.hpp"                 // TraceSpan/trace_begin/trace_drain — execution tracing
 
 namespace opteryx::engine {
@@ -325,6 +326,8 @@ public:
     // still holding its PyMorselQueue wrapper at that moment. See the ownership note
     // in native_queue_sink.hpp.
     std::shared_ptr<MorselQueue> out_q;
+    // The parquet result writer's edge (set_parquet_sink), in place of out_q.
+    std::shared_ptr<ChunkQueue> chunk_q;
     std::vector<std::string> final_names;   // terminal schema, for the empty-result morsel
     std::vector<DrakenType>  final_types;
     std::vector<const LogicalType*> final_logical;  // parallel to final_types; nullptr = none
@@ -1799,6 +1802,12 @@ public:
         set_sink_(p, std::make_unique<QueueSink>(q));
         out_q = std::move(q);
     }
+    // After set_final_schema: the files' columns are the query's output columns.
+    void set_parquet_sink(size_t p, std::shared_ptr<ChunkQueue> q, ParquetWriteSpec spec) {
+        if (final_names.empty()) throw std::logic_error("set_parquet_sink before set_final_schema");
+        set_sink_(p, std::make_unique<ParquetChunkSink>(q, std::move(spec), final_names, final_types));
+        chunk_q = std::move(q);
+    }
     // `seed`: empty, or one AggSeed per spec - the planner's statistics seed (P3).
     // `zero_key_group`: a GROUP BY whose keys were all constants - zero input rows
     // emit zero rows (see UngroupedAggSink).
@@ -1909,7 +1918,8 @@ public:
     }
 
     // ---- execution (native; called once from the detached driver task) ------------
-    // Invariant (compiler-enforced): the LAST pipeline's sink is the QueueSink.
+    // Invariant (compiler-enforced): the LAST pipeline's sink is a terminal sink - the
+    // QueueSink (out_q) or the ParquetChunkSink (chunk_q).
     // The fixpoint control step (docs/RECURSIVE_CTE_DESIGN.md §2). Driver thread,
     // between pipelines — no concurrency. Promotes this pass's DELTA: rows are
     // appended to RESULT (shared_ptr splice, no copy; RESULT may spill) and the
@@ -2043,6 +2053,7 @@ public:
         // Consumer abandoned: stop between pipelines. Not an error; matches QueueSink's
         // dropped-put contract.
         if (out_q != nullptr && out_q->closed()) return Step::STOP;
+        if (chunk_q != nullptr && chunk_q->closed()) return Step::STOP;
         if (cancel_ != nullptr && cancel_flag_is_set(cancel_.get())) {
             err.code = kErrCodeCancelled;
             err.msg = "query cancelled";

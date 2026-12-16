@@ -207,6 +207,14 @@ class InsertNode(BasePlanNode):
             # completely untouched, whether this is a fresh create or a replace.
             # A commit the store refuses removes the outputs before it raises.
             try:
+                if self.is_materialized_view:
+                    # A view the store can never register is refused HERE,
+                    # before the commit, so nothing is published. Found only at
+                    # registration, the refusal came after the backing table
+                    # existed and left it behind as a plain table.
+                    self.connector.validate_materialized_view(
+                        self.relation_name, self.source_tables
+                    )
                 if self.is_replace:
                     self.connector.replace_relation(
                         self.relation_name, self.target_schema, rows,
@@ -243,18 +251,38 @@ class InsertNode(BasePlanNode):
                 raise
             if self.is_materialized_view:
                 # Registration happens after the data commit, in the same
-                # statement. If it fails the statement fails visibly: the
-                # backing table exists but is not registered as an MV -
-                # re-running CREATE OR REPLACE MATERIALIZED VIEW repairs it.
+                # statement. A refusal the store could only make here (the
+                # names-only rules were checked before the commit) fails the
+                # statement, and a table this statement CREATED goes with it:
+                # left behind it was a plain BASE TABLE under the view's name,
+                # with no registration, that the next CREATE MATERIALIZED VIEW
+                # then refused as an existing relation. A replace is not undone
+                # - its previous contents are gone - and re-running CREATE OR
+                # REPLACE MATERIALIZED VIEW repairs it.
                 from opteryx.third_party import sqloxide
 
                 defining_sql = sqloxide.ast_to_sql([{"Query": self.defining_query}])[0]
-                self.connector.register_materialized_view(
-                    self.relation_name,
-                    defining_sql,
-                    self.source_tables,
-                    author=self._author,
-                )
+                try:
+                    self.connector.register_materialized_view(
+                        self.relation_name,
+                        defining_sql,
+                        self.source_tables,
+                        author=self._author,
+                    )
+                except Exception as refusal:
+                    if self.create_target and not self.is_replace:
+                        try:
+                            self.connector.drop_relation(
+                                self.relation_name, if_exists=True, author=self._author
+                            )
+                        except Exception as cleanup:
+                            # The refusal is the error the caller must see; the
+                            # leftover is named beside it rather than hiding it.
+                            refusal.add_note(
+                                f"The backing table {self.relation_name} could not be "
+                                f"removed and is left as a plain table: {cleanup}"
+                            )
+                    raise
             if self.is_refresh:
                 # The refresh landed. Stamping here rather than in the worker
                 # covers manual refreshes too - the worker only sees the

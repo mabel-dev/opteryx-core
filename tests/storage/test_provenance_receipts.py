@@ -329,6 +329,25 @@ def test_a_relation_read_only_inside_a_subquery_is_in_the_receipt(workspace):
     assert [e["dataset"] for e in _receipt()[2]] == ["cat.ops.src"]
 
 
+@pytest.mark.parametrize(
+    "select",
+    [
+        # shared: a CTE read twice runs once, beside the main plan
+        "WITH c AS (SELECT id FROM cat.ops.src) "
+        "SELECT c1.id FROM c AS c1 JOIN c AS c2 ON c1.id = c2.id",
+        # recursive: anchor and term are shared bodies too
+        "WITH RECURSIVE w (id) AS (SELECT id FROM cat.ops.src "
+        "UNION ALL SELECT id + 1 FROM w WHERE id < 0) SELECT id FROM w",
+    ],
+)
+def test_a_relation_read_only_inside_a_shared_cte_is_in_the_receipt(workspace, select):
+    _run(f"INSERT INTO cat.ops.sink {select}")
+
+    assert _receipt()[2] == [
+        {"dataset": "cat.ops.src", "snapshot-id": _HEAD, "resolved-by": "current"}
+    ]
+
+
 def test_a_replace_carries_the_receipt_too(workspace):
     _run("CREATE OR REPLACE TABLE cat.ops.sink AS SELECT id FROM cat.ops.src")
 
@@ -466,6 +485,13 @@ def test_the_commit_time_is_of_the_version_read(workspace):
 def test_a_relation_read_at_two_versions_reports_the_newer(workspace):
     assert _commits(
         f"SELECT a.id FROM cat.ops.src a JOIN cat.ops.src VERSION AS OF {_OLDER} b ON a.id = b.id"
+    ) == {"cat.ops.src": _T_HEAD}
+
+
+def test_a_relation_read_only_inside_a_shared_cte_has_its_commit_time(workspace):
+    assert _commits(
+        "WITH c AS (SELECT id FROM cat.ops.src) "
+        "SELECT c1.id FROM c AS c1 JOIN c AS c2 ON c1.id = c2.id"
     ) == {"cat.ops.src": _T_HEAD}
 
 

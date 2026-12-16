@@ -38,6 +38,7 @@ from opteryx.exceptions import (
     ExecutionError,
     InconsistentSchemaError,
     InvalidCursorStateError,
+    InvalidInternalStateError,
     MissingSqlStatement,
     ProgrammingError,
     ResultTooLargeError,
@@ -214,6 +215,7 @@ class Session(DataFrame):
         visibility_filters: Optional[Dict[str, Any]] = None,
         source: Optional[str] = None,
         source_offset: int = 0,
+        write_spec=None,
     ) -> Any:
         from opteryx.managers.execution import execute
         from opteryx.planner import query_planner
@@ -266,6 +268,7 @@ class Session(DataFrame):
             telemetry=self._telemetry,
             trace_sink=self._trace if self._trace_armed else None,
             cancel=self._cancel,
+            write_spec=write_spec,
         )
 
         write_billing_event(
@@ -345,6 +348,7 @@ class Session(DataFrame):
         operation: str,
         params: Optional[Iterable] = None,
         visibility_filters: Optional[Dict[str, Any]] = None,
+        write_spec=None,
     ):
         self._telemetry.reset()
         self._telemetry.start_time = time.time_ns()
@@ -361,6 +365,9 @@ class Session(DataFrame):
         if len(statements) == 0:
             raise MissingSqlStatement("No statement found. Provide a statement to run.")
 
+        if write_spec is not None and len(statements) > 1:
+            raise UnsupportedSyntaxError("query_to_parquet runs one statement; this is a batch.")
+
         if len(statements) > 1 and params is not None and not isinstance(params, dict) and params:
             raise UnsupportedSyntaxError(
                 "Batched queries cannot be parameterized with parameter lists, use named parameters."
@@ -374,6 +381,7 @@ class Session(DataFrame):
                 visibility_filters,
                 source=operation,
                 source_offset=statement.offset,
+                write_spec=write_spec,
             )
             if index < len(statements) - 1:
                 for _ in results:
@@ -881,6 +889,84 @@ class Session(DataFrame):
         self._executed = True
         elapsed = time.time_ns() - start
         self._telemetry.time_executing += elapsed - self._telemetry.time_planning
+
+    def query_to_parquet(
+        self,
+        operation: str,
+        path_template: str,
+        params: Optional[Iterable] = None,
+        visibility_filters: Optional[Dict[str, Any]] = None,
+        *,
+        row_group_rows: int = 65_536,
+        row_group_bytes: int = 64 << 20,
+        file_bytes: int = 256 << 20,
+        chunk_bytes: int = 16 << 20,
+    ):
+        """Execute one query and write its result as parquet natively: yields
+        FileStart / Chunk / FileEnd events and, last, Done with manifest.parquet
+        (opteryx/models/result_write.py). Everything but the IO is native - the
+        caller uploads each chunk unchanged. File `i` goes to `path_template` with
+        `{file_id}` (optionally `{file_id:04d}`) set to `i`; the manifest lists those
+        paths. Lazy, as execute_to_morsels: nothing runs until iterated. An engine
+        error raises from the iteration; files already closed are the caller's to
+        remove."""
+        from opteryx.models.result_write import ResultWriteSpec
+
+        self._ensure_open()
+        spec = ResultWriteSpec.from_template(
+            path_template, row_group_rows, row_group_bytes, file_bytes, chunk_bytes
+        )
+        self._executed = False
+        self._rowcount = None
+        self._schema = RelationDescriptor(name="table", columns=[])
+        self._description = None
+        self._query_status = QueryStatus._UNDEFINED
+        self._result_type = ResultType._UNDEFINED
+        return self._stream_parquet(operation, params, visibility_filters, spec)
+
+    def _stream_parquet(self, operation, params, visibility_filters, spec):
+        """The generator behind `query_to_parquet` - see it for the contract."""
+        from opteryx.models.result_write import Chunk
+        from opteryx.models.result_write import Done
+        from opteryx.models.result_write import FileEnd
+        from opteryx.models.result_write import FileStart
+
+        start = time.time_ns()
+        results = self._execute_statements(operation, params, visibility_filters, spec)
+        result_data, self._result_type = results
+        self._emit_processed_bytes_billing(operation)
+
+        paths = {}
+        files = []
+        done = None
+        for item in result_data:
+            kind = item[0]
+            if kind == 1:
+                yield Chunk(item[1], memoryview(item[2]))
+            elif kind == 0:
+                paths[item[1]] = item[2]
+                yield FileStart(item[1], item[2])
+            elif kind == 2:
+                end = FileEnd(item[1], paths[item[1]], item[2], item[3], item[4])
+                files.append(end)
+                yield end
+            else:
+                done = item
+        if done is None:
+            raise InvalidInternalStateError("query_to_parquet: the engine finished without a manifest")
+
+        exit_node = self._plan[self._plan.exit_point()]
+        schema = [(column.alias, column.schema_column.column_type) for column in exit_node.columns]
+        self._rowcount = done[2]
+        self._executed = True
+        self._query_status = QueryStatus.SQL_SUCCESS
+        elapsed = time.time_ns() - start
+        self._telemetry.time_executing += elapsed - self._telemetry.time_planning
+        # FileEnds of different workers arrive interleaved; Done lists the files
+        # in the manifest's order (close order, R8)
+        order = {file_id: k for k, file_id in enumerate(done[3])}
+        files.sort(key=lambda f: order[f.file_id])
+        yield Done(memoryview(done[1]), files, schema, done[2], self.telemetry)
 
     @property
     def messages(self) -> List[str]:

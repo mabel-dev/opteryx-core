@@ -3114,6 +3114,25 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog = self._get_catalog(workspace)
         catalog.mark_materialized_view_refreshed(relative_id, status=status, author=author)
 
+    def validate_materialized_view(self, relation_name: str, source_tables) -> None:
+        """Refuse, before the backing table is written, a view whose sources lie
+        in another workspace: refresh triggers only exist within the view's own.
+
+        Checked here as well as in `register_materialized_view` because the CTAS
+        commits first. A refusal found only at registration left a plain table
+        behind, a BASE TABLE with no view registration (personal.ginny.fix_first,
+        2026-12-16).
+        """
+        workspace, _ = self._parse_identifier(relation_name)
+        for source in source_tables:
+            source_workspace, _ = self._parse_identifier(source)
+            if source_workspace != workspace:
+                raise ValueError(
+                    f"materialized view {relation_name} cannot read across workspaces "
+                    f"(source {source} is in workspace {source_workspace}); refresh "
+                    "triggers only exist within the MV's own workspace"
+                )
+
     def register_materialized_view(
         self,
         relation_name: str,
@@ -3137,17 +3156,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """
         from opteryx_catalog.exceptions import MaterializedViewError
 
+        self.validate_materialized_view(relation_name, source_tables)
         workspace, _ = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
-
-        for source in source_tables:
-            source_workspace, _ = self._parse_identifier(source)
-            if source_workspace != workspace:
-                raise ValueError(
-                    f"materialized view {relation_name} cannot read across workspaces "
-                    f"(source {source} is in workspace {source_workspace}); refresh "
-                    "triggers only exist within the MV's own workspace"
-                )
 
         try:
             catalog.create_materialized_view(

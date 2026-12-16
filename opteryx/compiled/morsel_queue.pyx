@@ -20,6 +20,7 @@ from libcpp.memory cimport shared_ptr
 from libcpp.memory cimport make_shared
 from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
+from cpython.buffer cimport PyBuffer_FillInfo
 
 from draken.morsels.cxx_morsel cimport CxxMorsel
 from draken.morsels.morsel cimport Morsel, morsel_to_cxx, cxx_to_morsel
@@ -117,3 +118,73 @@ cdef class PyMorselQueue:
 
     def __len__(self):
         return deref(self._q).size_approx()
+
+
+
+cdef class ChunkBuffer:
+    """Bytes the parquet result writer produced (a chunk of a file, or the
+    manifest), owned natively and exposed through the buffer protocol - read with
+    memoryview(buffer), no copy. Valid while any view of it is alive."""
+
+    cdef shared_ptr[ChunkEvent] _event
+
+    def __getbuffer__(self, Py_buffer* view, int flags):
+        cdef vector[uint8_t]* data = &deref(self._event).bytes
+        PyBuffer_FillInfo(view, self, <void*>data.data(), <Py_ssize_t>data.size(), 1, flags)
+
+    def __releasebuffer__(self, Py_buffer* view):
+        pass
+
+    def __len__(self):
+        return deref(self._event).bytes.size()
+
+
+cdef ChunkBuffer _chunk_buffer(shared_ptr[ChunkEvent] event):
+    cdef ChunkBuffer out = ChunkBuffer.__new__(ChunkBuffer)
+    out._event = event
+    return out
+
+
+cdef class PyChunkQueue:
+    """The parquet result writer's output edge (src/cpp/chunk_event.hpp): the
+    consumer's side of the ChunkQueue the engine's ParquetChunkSink fills. The
+    same contract as PyMorselQueue: get() returns an item, MQ_FINISHED, or None
+    once the consumer closed it. An item is a tuple:
+        (0, file_id, path)                         FILE_START
+        (1, file_id, ChunkBuffer)                  CHUNK
+        (2, file_id, rows, size, row_groups)       FILE_END
+        (3, ChunkBuffer manifest, rows, [file_id, ...])   DONE (files in the manifest's order)"""
+
+    def __cinit__(self, size_t capacity=8):
+        self._q = make_shared[ChunkQueue](capacity)
+
+    def __dealloc__(self):
+        if self._q.get() != NULL:   # shared_ptr::get, as PyMorselQueue
+            deref(self._q).close()
+            self._q.reset()
+
+    def get(self):
+        cdef shared_ptr[ChunkEvent] out
+        cdef MorselQueueStatus status
+        with nogil:
+            status = deref(self._q).get(out)
+        if status == MorselQueueStatus.ABANDONED:
+            return None
+        if status == MorselQueueStatus.FINISHED:
+            return MQ_FINISHED
+        cdef ChunkEvent* e = out.get()
+        if e.kind == CE_CHUNK:
+            return (1, e.file_id, _chunk_buffer(out))
+        if e.kind == CE_FILE_START:
+            return (0, e.file_id, e.path.decode("utf-8"))
+        if e.kind == CE_FILE_END:
+            return (2, e.file_id, e.rows, e.size, e.row_groups)
+        return (3, _chunk_buffer(out), e.rows, list(e.files))
+
+    def wait_finished(self):
+        with nogil:
+            deref(self._q).wait_finished()
+
+    def close(self):
+        with nogil:
+            deref(self._q).close()

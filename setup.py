@@ -1293,6 +1293,9 @@ extensions = [
             ("ZSTD_STATIC_LINKING_ONLY", "1"),
             # libdeflate arm/cpu_features.c needs O_CLOEXEC under -std=c11 on glibc.
             ("_GNU_SOURCE", "1"),
+            # the parquet result writer (native_parquet_chunk_sink.hpp) compiles rugo's
+            # writer in: its files carry the same footer identity as rugo_native's
+            ("RUGO_PARQUET_CREATED_BY", '"%s"' % RUGO_PARQUET_CREATED_BY),
         ]
         + _curl_define_macros,
         language="c++",

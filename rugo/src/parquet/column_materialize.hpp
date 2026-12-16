@@ -61,8 +61,10 @@ MaterializedColumn materialize_bool(const DecodedColumn& col, int32_t num_rows);
 // in step (tests/rugo/test_parquet_parallel_read.py checks they agree). Inline so the
 // IPC serializer (ipc_serialize.hpp, built into another extension) uses the same verdict.
 inline bool logical_is_string(const std::string& lt) {
-    return lt == "varchar" || lt == "UTF8" || lt == "JSON" || lt == "BSON" || lt == "ENUM" ||
-           lt.rfind("array<string", 0) == 0 || lt.rfind("array<varchar", 0) == 0;
+    if (lt == "varchar" || lt == "UTF8" || lt == "JSON" || lt == "BSON" || lt == "ENUM") return true;
+    size_t leaf = 0;  // a list of lists names its leaf innermost: array<array<varchar>>
+    while (lt.compare(leaf, 6, "array<") == 0) leaf += 6;
+    return leaf > 0 && (lt.compare(leaf, 6, "string") == 0 || lt.compare(leaf, 7, "varchar") == 0);
 }
 
 // The scalar materializer the Python edge would pick for this column: the same type

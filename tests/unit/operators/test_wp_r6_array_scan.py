@@ -352,5 +352,47 @@ def test_deeply_nested_array(tmp_path):
                            [[[[1, 2], [3]], [[4]]], None, [], [[None, []], None]])})
 
 
+@pytest.mark.parametrize("use_dictionary", [False, True])
+def test_nested_string_and_binary_leaves(tmp_path, use_dictionary):
+    """A list of lists names its leaf innermost (`array<array<varchar>>`), so the
+    string/binary verdict has to look through every level: text comes back as str,
+    unannotated bytes as bytes."""
+    _assert_written(str(tmp_path / "nestedtext"),
+                    {"n": (pa.int64(), [1, 2, 3, 4]),
+                     "s": (pa.list_(pa.list_(pa.string())),
+                           [[["a", "x" * 40], ["ccc"]], None, [[], None, [""]], [[None]]]),
+                     "b": (pa.list_(pa.list_(pa.binary())),
+                           [[[b"\xff"], [b""]], None, [], [[None, b"\x80" * 20]]])},
+                    use_dictionary=use_dictionary)
+
+
+def test_nested_array_type_keeps_every_level(tmp_path):
+    """rugo's footer type used to stop at the first scalar under any number of list
+    levels, so `list<list<int64>>` was declared ARRAY<INT64> while the scan built an
+    ARRAY of ARRAY - and the planner's element-type checks were blind to it."""
+    ds = _write(str(tmp_path / "levels"),
+                {"s": (pa.list_(pa.list_(pa.string())), [[["a"]]]),
+                 "d": (pa.list_(pa.list_(pa.list_(pa.int64()))), [[[[1]]]])})
+    footer = rugo.parquet.read_metadata(os.path.join(ds, "part.parquet"))
+    assert [(c.name, c.logical_type) for c in footer.schema_columns] == [
+        ("s", "array<array<varchar>>"), ("d", "array<array<array<int64>>>")]
+    with pytest.raises(opteryx.exceptions.NotSupportedError, match="an ARRAY of ARRAY"):
+        _drain("SELECT FILTER(nested, LAMBDA x : TRUE) FROM '%s'" % _ARRAY_TYPES)
+
+
+@pytest.mark.parametrize("sql, message", [
+    ("SELECT nested[0] FROM '%s'" % _ARRAY_TYPES, "subscripts an ARRAY of ARRAY"),
+    ("SELECT id FROM '%s' WHERE nested[1] IS NULL" % _ARRAY_TYPES, "subscripts an ARRAY of ARRAY"),
+    # in the body x is one ARRAY<INT64> element: the lambda compiler's own refusal
+    ("SELECT ANY_MATCH(nested, LAMBDA x : x[0] = 1) FROM '%s'" % _ARRAY_TYPES,
+     "an array operation inside a LAMBDA body"),
+])
+def test_subscript_of_nested_array_is_refused_when_planned(sql, message):
+    """The subscript kernel has no ARRAY-element case: refused before execution, not
+    an internal error from the kernel at run time."""
+    with pytest.raises(opteryx.exceptions.NotSupportedError, match=message):
+        _drain(sql)
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-v"]))

@@ -268,22 +268,24 @@ def test_array_literal_cannot_be_projected_bare(sql):
 
 
 @pytest.mark.parametrize(
-    "target",
+    "target, message",
     [
-        "ARRAY<ARRAY<VARCHAR>>",  # two dimensions — ruled out of scope, not supported
-        "ARRAY<DECIMAL(10,2)>",  # parameterized element — same flattening, one level deeper
+        # two dimensions — ruled out of scope (2026-08-03), not supported
+        ("ARRAY<ARRAY<VARCHAR>>", "nested array"),
+        # parameterized element — same flattening, one level deeper
+        ("ARRAY<DECIMAL(10,2)>", r"ARRAY<DECIMAL\(p, s\)> is not supported"),
+        ("ARRAY<NUMERIC(4,1)>", r"ARRAY<DECIMAL\(p, s\)> is not supported"),
+        ("ARRAY<FOO>", "needs a scalar element type"),
     ],
 )
-def test_unsupported_element_types_fail_loud(target):
+@pytest.mark.parametrize("source", ["name", "NULL"])
+def test_unsupported_element_types_are_refused_as_sql(target, message, source):
     """`_extract_data_type` keeps only the element's top-level AST key, so a nested or
-    parameterized element arrives as a bare name and no type can be built.
-
-    Pinned as "raises", deliberately NOT as a message: these currently surface the raw
-    `parse_column_type: unknown type` internals, and improving that text must not have to
-    fight a test.
-    """
-    with pytest.raises(Exception):
-        _rows(f"SELECT CAST(name AS {target}) AS v FROM $planets LIMIT 1")
+    parameterized element arrives as a bare name and no type can be built. Both routes
+    (a column: the binder's runtime CAST; NULL: the fold) refuse it as SQL, never with
+    `parse_column_type`'s ValueError, which is for malformed persisted types."""
+    with pytest.raises(UnsupportedSyntaxError, match=message):
+        _rows(f"SELECT CAST({source} AS {target}) AS v FROM $planets LIMIT 1")
 
 
 def test_scalar_source_is_still_refused():

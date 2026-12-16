@@ -623,6 +623,9 @@ def fold_constants(root: Expression, telemetry: QueryTelemetry, *, plan_context)
     identifiers = get_all_nodes_of_type(root, (NodeType.IDENTIFIER, NodeType.WILDCARD))
     functions = get_all_nodes_of_type(root, (NodeType.FUNCTION,))
     aggregators = get_all_nodes_of_type(root, (NodeType.AGGREGATOR,))
+    # A higher-order call's array is hoisted to a column after this pass, and the
+    # compiler needs that column: a body that reads no parameter still runs per row.
+    lambdas = get_all_nodes_of_type(root, (NodeType.LAMBDA,))
 
     if any(func.value in ("RANDOM", "RAND", "NORMAL", "RANDOM_STRING") for func in functions):
         # Although they have no params, these are evaluated per row
@@ -644,6 +647,7 @@ def fold_constants(root: Expression, telemetry: QueryTelemetry, *, plan_context)
     if (
         len(identifiers) == 0
         and len(aggregators) == 0
+        and len(lambdas) == 0
         and _root_cat != LC.INTERVAL
         # NVARCHAR / VARIANT cannot be represented as a folded scalar literal yet
         # (literal materialisation produces a VARCHAR constant), so folding would

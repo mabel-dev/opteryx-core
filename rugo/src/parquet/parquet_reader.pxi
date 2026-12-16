@@ -152,10 +152,12 @@ cdef inline bint _logical_is_string(str logical_str):
     to be valid UTF-8 (a truncated string bound carries a 0xff sentinel
     precisely so the prefix sorts above everything sharing it).
     """
+    leaf = logical_str
+    while leaf.startswith("array<"):  # a list of lists names its leaf innermost
+        leaf = leaf[6:]
     return (
         logical_str in ("varchar", "UTF8", "JSON", "BSON", "ENUM")
-        or logical_str.startswith("array<string")
-        or logical_str.startswith("array<varchar")
+        or (len(leaf) < len(logical_str) and leaf.startswith(("string", "varchar")))
     )
 
 

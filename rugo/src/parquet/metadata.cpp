@@ -1011,8 +1011,10 @@ static std::string ResolveArrayLogicalType(const SchemaElement &elem) {
   if (!elem.children.empty()) {
     const SchemaElement *cur = &elem.children[0];
     while (cur) {
-      if (!cur->logical_type.empty() && cur->logical_type != "struct" &&
-          cur->logical_type != "array") {
+      // A list of lists keeps every level: `array<array<int64>>`, not the leaf's `array<int64>`.
+      if (cur->logical_type == "array")
+        return "array<" + ResolveArrayLogicalType(*cur) + ">";
+      if (!cur->logical_type.empty() && cur->logical_type != "struct") {
         child_type = cur->logical_type;
         break;
       }

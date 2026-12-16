@@ -27,12 +27,14 @@ def _with_optional_gc_disabled(
             gc.enable()
 
 
-def execute(plan, telemetry, trace_sink=None, *, cancel):
+def execute(plan, telemetry, trace_sink=None, *, cancel, write_spec=None):
     # trace_sink: an optional opteryx.models.trace_bundle.TraceBundle the native
     # engine populates as a side effect of teardown, when tracing is armed — see
     # docs/EXECUTION_TRACING_DESIGN.md. Deliberately NOT part of telemetry (see
     # TraceBundle's docstring for why); only execute_native's data pipeline path
     # produces spans, so it is the only branch below that receives it.
+    # write_spec: a ResultWriteSpec (opteryx/models/result_write.py) - write the
+    # result as parquet natively (Session.query_to_parquet); a data pipeline only.
 
     # Check if this plan has a statistics-only result (no execution needed)
     stats_result = getattr(plan, "_statistics_only_result", None)
@@ -61,12 +63,20 @@ def execute(plan, telemetry, trace_sink=None, *, cancel):
     # no operator for raises NotSupportedError at compile time (hard-cutover posture;
     # see the engine_cutover_decisions memory).
     if is_special_op(plan[plan.exit_point()]):
+        if write_spec is not None:
+            from opteryx.exceptions import UnsupportedSyntaxError
+
+            raise UnsupportedSyntaxError(
+                "query_to_parquet writes the result of a query; EXPLAIN, SHOW, SET, "
+                "INSERT and DDL statements cannot be written."
+            )
         results, result_type = serial_execute(plan, telemetry=telemetry, cancel=cancel)
     else:
         from .compiler import execute_native
 
         results, result_type = execute_native(
-            plan, telemetry=telemetry, trace_sink=trace_sink, cancel=cancel
+            plan, telemetry=telemetry, trace_sink=trace_sink, cancel=cancel,
+            write_spec=write_spec,
         )
 
     if result_type == ResultType.TABULAR:

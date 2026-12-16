@@ -1037,7 +1037,7 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
             # CAST(expr AS ARRAY(element_type)) - extract the element type
             element_param = node.parameters[0]
             if element_param.node_type == NodeType.LITERAL and element_param.value is not None:
-                element_type = parse_column_type(element_param.text().upper())
+                element_type = _lt.array_cast_element_type(element_param.text())
             else:
                 element_type = _lt.VARIANT
 

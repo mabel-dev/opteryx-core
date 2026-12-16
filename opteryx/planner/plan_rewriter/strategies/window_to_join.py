@@ -268,9 +268,34 @@ def _build_window_cte(
     # INSIDE the copy (a filter's predicate, say) onto the new alias, which is why the
     # copy can carry arbitrary nodes and not just a Scan.
     inner_plan = copy_sub_plan(source_subplan)
+    cte_root_nid = inner_plan.exit_point()
+
+    # The aggregate step goes into the copy BEFORE the rename, so the rename remaps the
+    # aggregates' arguments along with everything else in the copy. They are written
+    # against the window's source relation (`MAX(fl.score) OVER (...) FROM v AS fl`),
+    # and that relation is exactly what the rename re-aliases: left out of it, `fl.score`
+    # named a relation no longer in scope and binding died with "Dataset `fl` is
+    # referenced in the query, but it does not appear in a FROM or JOIN clause". An
+    # unqualified argument and COUNT(*) never noticed. The rename is copy-on-write, so
+    # the Window node's own aggregate objects are left as they were.
+    if partition_by:
+        agg_step = AggregateAndGroupStep()
+    else:
+        # OVER () — one partition holding every row. An UNGROUPED aggregate, which is
+        # the node type that yields exactly one row for any input including an empty
+        # one; `AggregateAndGroup` with an empty group list is not the same statement
+        # and has no such guarantee. That one row is what makes the cross join below a
+        # broadcast rather than a multiplication of the outer rows.
+        agg_step = AggregateStep()
+    agg_step.groups = []
+    agg_step.aggregates = list(agg_nodes)
+    agg_nid = inner_plan.add_node(agg_step)
+    inner_plan.add_edge(cte_root_nid, agg_nid)
+
     rename_relations(inner_plan, prefix=WINDOW_SOURCE_ALIAS_PREFIX, plan_context=plan_context)
     cte_src_alias = _source_relation(inner_plan).alias
-    cte_root_nid = inner_plan.exit_point()
+    agg_step = inner_plan[agg_nid]
+    cte_aggregates = list(agg_step.aggregates)
 
     # --- Build partition column refs for the CTE inner plan ---
     # These carry cte_src_alias so the binder resolves them within the CTE scope.
@@ -291,28 +316,15 @@ def _build_window_cte(
     if inner_partition_by:
         # AggregateAndGroup: GROUP BY partition columns, compute window aggregates.
         # projection exposes both partition cols and aggregate results for the join.
-        agg_step = AggregateAndGroupStep()
         agg_step.groups = inner_partition_by
-        agg_step.aggregates = list(agg_nodes)
-        agg_step.projection = inner_partition_by + list(agg_nodes)
-    else:
-        # OVER () — one partition holding every row. An UNGROUPED aggregate, which is
-        # the node type that yields exactly one row for any input including an empty
-        # one; `AggregateAndGroup` with an empty group list is not the same statement
-        # and has no such guarantee. That one row is what makes the cross join below a
-        # broadcast rather than a multiplication of the outer rows.
-        agg_step = AggregateStep()
-        agg_step.groups = []
-        agg_step.aggregates = list(agg_nodes)
-    agg_nid = inner_plan.add_node(agg_step)
-    inner_plan.add_edge(cte_root_nid, agg_nid)
+        agg_step.projection = inner_partition_by + cte_aggregates
 
     # Project node above the AggAndGroup — required so the binder renames $derived to
     # $project before the Subquery wrapper's visit_exit runs. Without it, aggregate
     # columns added to $derived by the AggAndGroup binder are popped by visit_exit and
     # never appear in the subquery's output schema.
     project_step = ProjectStep()
-    project_step.columns = list(inner_partition_by) + list(agg_nodes)
+    project_step.columns = list(inner_partition_by) + cte_aggregates
     project_step.passthrough_columns = []
     project_step.except_columns = None
     project_nid = inner_plan.add_node(project_step)

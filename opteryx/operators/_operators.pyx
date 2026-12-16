@@ -61,7 +61,7 @@ from opteryx.expression.evaluator._impl cimport (
     _dv_eval_span_cxx,
     VecResult,
 )
-from opteryx.compiled.morsel_queue cimport PyMorselQueue, MorselQueue
+from opteryx.compiled.morsel_queue cimport PyMorselQueue, MorselQueue, PyChunkQueue, ChunkQueue
 from libcpp.vector cimport vector as cppvector
 from libcpp.pair cimport pair
 from libcpp.string cimport string
@@ -607,6 +607,14 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         bint distinct
         uint64_t visited_rows
         uint32_t max_iterations
+    cdef cppclass ParquetWriteSpec "opteryx::engine::ParquetWriteSpec":
+        string path_prefix
+        string path_suffix
+        uint32_t id_width
+        uint32_t row_group_rows
+        uint64_t row_group_bytes
+        uint64_t file_bytes
+        uint64_t chunk_bytes
     cdef cppclass Engine:
         Engine() except +
         void set_current_identity(string s)
@@ -805,6 +813,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_pipeline_dop(size_t p, int dop)
         void add_select(size_t p, cppvector[size_t] indices, cppvector[string] names)
         void set_queue_sink(size_t p, shared_ptr[MorselQueue] q)
+        void set_parquet_sink(size_t p, shared_ptr[ChunkQueue] q, ParquetWriteSpec spec) except +
         void set_agg_sink(size_t p, cppvector[AggSpec2] specs, size_t buf, cppvector[AggSeed] seed,
                           bint zero_key_group)
         void set_groupby_sink(size_t p, cppvector[size_t] key_idx,
@@ -3135,6 +3144,22 @@ cdef class NativePlan:
     def set_queue_sink(self, size_t p, PyMorselQueue q):
         self._e.set_queue_sink(p, q._q)
 
+    def set_parquet_sink(self, size_t p, PyChunkQueue q, str path_prefix, str path_suffix,
+                         uint32_t id_width, uint32_t row_group_rows, uint64_t row_group_bytes,
+                         uint64_t file_bytes, uint64_t chunk_bytes):
+        """The parquet result writer as the terminal sink (native_parquet_chunk_sink.hpp),
+        streaming into ``q``. File ``i`` is ``path_prefix + i (zero-padded to id_width) +
+        path_suffix``. After set_final_schema."""
+        cdef ParquetWriteSpec spec
+        spec.path_prefix = path_prefix.encode("utf-8")
+        spec.path_suffix = path_suffix.encode("utf-8")
+        spec.id_width = id_width
+        spec.row_group_rows = row_group_rows
+        spec.row_group_bytes = row_group_bytes
+        spec.file_bytes = file_bytes
+        spec.chunk_bytes = chunk_bytes
+        self._e.set_parquet_sink(p, q._q, spec)
+
     def set_agg_sink(self, size_t p, list specs, size_t buf, list seed, bint zero_key_group):
         """``specs`` = [(identity, fn:'CountStar'|'Count'|'Sum'|'Avg'|'Min'|'Max',
         operand col_idx | -1), ...] in output-column order.
@@ -4377,8 +4402,10 @@ cdef struct _EnginePlanArg:
     void* pool          # opaque BSThreadPoolBridge* — see executor.hpp for why void*
     # The driver's OWN reference to the output queue (heap shared_ptr, released by the
     # driver right after finish()): the consumer may drop its PyMorselQueue the moment
-    # it observes finish, while finish() is still returning on this thread.
+    # it observes finish, while finish() is still returning on this thread. Exactly
+    # one of out_q / chunk_q is set: the plan's terminal sink's queue.
     shared_ptr[MorselQueue]* out_q
+    shared_ptr[ChunkQueue]* chunk_q
     int* err_code       # &NativeErrorSlot.code - written BEFORE finish(); the consumer
     string* err_msg     # &NativeErrorSlot.msg  - holds the slot until it sees finish
 
@@ -4404,6 +4431,7 @@ cdef void _engine_plan_task(void* arg) noexcept nogil:
     cdef _EnginePlanArg* a = <_EnginePlanArg*>arg
     cdef ErrCtx err
     cdef shared_ptr[MorselQueue]* out_q = a.out_q
+    cdef shared_ptr[ChunkQueue]* chunk_q = a.chunk_q
     err.code = 0
     err.msg = NULL
     (<Engine*>a.engine).run(a.dop, a.pool, err)
@@ -4411,8 +4439,13 @@ cdef void _engine_plan_task(void* arg) noexcept nogil:
     a.err_code[0] = err.code
     if err.code != 0 and err.msg != NULL:
         a.err_msg[0] = string(err.msg)
-    out_q[0].get().finish()   # `a` may be freed by the consumer from here on
-    del out_q
+    # `a` may be freed by the consumer from here on
+    if out_q != NULL:
+        out_q[0].get().finish()
+        del out_q
+    else:
+        chunk_q[0].get().finish()
+        del chunk_q
 
 
 def native_plan_execute(CppThreadPool pool, NativePlan nplan, int dop,
@@ -4441,6 +4474,28 @@ def native_plan_execute(CppThreadPool pool, NativePlan nplan, int dop,
     a.err_code = &errslot.code
     a.err_msg = &errslot.msg
     a.out_q = new shared_ptr[MorselQueue](out_q._q)
+    a.chunk_q = NULL
+    spawn_detached_native_task(_engine_plan_task, a)
+    return handle
+
+
+def native_plan_execute_chunks(CppThreadPool pool, NativePlan nplan, int dop,
+                               PyChunkQueue out_q, NativeErrorSlot errslot):
+    """native_plan_execute for a plan whose terminal sink is the parquet result
+    writer (set_parquet_sink): the same driver and the same contract, finishing
+    ``out_q``."""
+    cdef _EnginePlanArg* a = <_EnginePlanArg*>malloc(sizeof(_EnginePlanArg))
+    if a == NULL:
+        raise MemoryError()
+    cdef NativeFanoutHandle handle = NativeFanoutHandle.__new__(NativeFanoutHandle)
+    handle._args = <void*>a
+    a.engine = <void*>nplan._e
+    a.dop = dop
+    a.pool = <void*>pool._pool
+    a.err_code = &errslot.code
+    a.err_msg = &errslot.msg
+    a.out_q = NULL
+    a.chunk_q = new shared_ptr[ChunkQueue](out_q._q)
     spawn_detached_native_task(_engine_plan_task, a)
     return handle
 

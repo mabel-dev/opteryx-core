@@ -37,6 +37,8 @@ def _refuse_inner_arrays(func: str, body) -> None:
         column = node.schema_column
         if (
             node.node_type != NodeType.IDENTIFIER
+            # an IN-list's values are one array literal, not an array per element
+            and node.node_type != NodeType.LITERAL
             and column is not None
             and column.column_type is not None
             and column.column_type.physical == DrakenType.ARRAY

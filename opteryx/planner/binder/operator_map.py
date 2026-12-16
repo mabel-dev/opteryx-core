@@ -3,6 +3,7 @@ from typing import Callable, Dict, NamedTuple, Optional, Tuple
 from opteryx.exceptions import (
     IncorrectTypeError,
     InvalidInternalStateError,
+    NotSupportedError,
     UnsupportedSyntaxError,
     compose,
     md_code,
@@ -711,6 +712,14 @@ def determine_type(node):
     ):
         sc = node.left.schema_column
         if sc is not None and sc.column_type is not None and sc.column_type.element is not None:
+            if sc.column_type.element.category == OT.ARRAY:
+                # the subscript kernel has no ARRAY-element case (draken extraction.cpp)
+                from opteryx.expression import format_expression
+
+                raise NotSupportedError(
+                    f"`{format_expression(node)}` subscripts an ARRAY of ARRAY, which is not "
+                    "supported yet."
+                )
             return sc.column_type.element  # already ColumnType
         if left_lc == OT.VECTOR:
             return FLOAT64

@@ -1294,13 +1294,13 @@ def _array_element_type(params):
     DECIMAL's precision/scale use. This is the single place the fold path reads it back;
     the binder reads the same parameters for the runtime-CAST path.
     """
-    from opteryx.types.logical_type import parse_column_type
+    from opteryx.types.logical_type import array_cast_element_type
 
     if not params or params[0].node_type != NodeType.LITERAL or params[0].value is None:
         raise UnsupportedSyntaxError(
             "**CAST** to ARRAY requires an element type, e.g. **CAST**(['a'] AS ARRAY<VARCHAR>)."
         )
-    return parse_column_type(params[0].text().upper())
+    return array_cast_element_type(params[0].text())
 
 
 def _cast_literal_value(literal_node, target_type: str, kind: str, alias, params=()):

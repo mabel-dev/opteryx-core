@@ -1,6 +1,6 @@
 # Native result write: `query_to_parquet()` for worker results and the odata read
 
-Status: DESIGN RULED (R1-R10). Built so far: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`); the engine sink and the read side are not built. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
+Status: DESIGN RULED (R1-R11). Built: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`) and the engine's parquet result writer, `Session.query_to_parquet()` (§2.1-§2.2, `src/cpp/engine/native_parquet_chunk_sink.hpp`). Not built: the read side (R7 planner flag, positional reads), the worker/odata/jobs switch (R9), and the §2.5 sizing sweep. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
 
 ## 0. Purpose and rulings so far
 
@@ -59,16 +59,18 @@ What does **not** exist natively: the conversion from DrakenVector to the writer
 ### 2.1 What it looks like from Python
 
 ```python
-for event in session.query_to_parquet(sql, params=..., visibility_filters=..., **write_spec):
+for event in session.query_to_parquet(sql, path_template, params=..., visibility_filters=..., **sizes):
     match event:
-        FileStart(file_id)              → open a resumable upload at data_path(file_id)
+        FileStart(file_id, path)        → open a resumable upload at path
         Chunk(file_id, memoryview)      → upload.write(view)        # the only per-item work
-        FileEnd(file_id)                → upload.close()
-        Done(manifest: memoryview, files: [(file_id, rows, bytes, row_groups)], schema, rows, telemetry)
+        FileEnd(file_id, path, rows, bytes, row_groups)
+                                        → upload.close()
+        Done(manifest: memoryview, files: [FileEnd, ...], schema, rows, telemetry)
                                         → upload manifest.parquet, write catalog.json
 ```
 
-- **Python names the files** when it sees `FileStart`, using `job_results.data_path`. The engine never knows where its bytes go. This settles the naming and location question, and there is no native GCS code or credentials question.
+- **The engine names the files from a path template (R11)**, e.g. `"gs://{results}/{job_id}/data/part-{file_id:04d}.parquet"` — `job_results.data_path`'s layout with `{file_id}` (optionally zero-padded) left open. The manifest the engine encodes lists those paths. The engine still does no IO: there is no native GCS code or credentials question.
+- **Built (2026-12-16):** `opteryx/models/result_write.py` holds the spec and the events; `Done.files` is in the manifest's order (close order, R8), since FileEnds of different workers arrive interleaved. A statement that is not a native data pipeline (EXPLAIN, SHOW, SET, INSERT, DDL) and a batch of statements are refused.
 - **Chunks have a fixed size** (e.g. 16 MiB) and only the last chunk of a file is short. GCS resumable uploads accept only multiples of 256 KiB except for the final chunk, so the worker forwards each view unchanged with no buffering in Python. The native side cuts rugo's variable-sized blocks into chunks; that is a few lines of `vector<uint8_t>` bookkeeping.
 - **Each memoryview has its own owner.** A small native object holds the buffer and exposes it through the buffer protocol, so there is no copy and the view stays valid until Python drops it. This object is the only new Cython.
 - **Backpressure comes from a bounded queue.** If uploads are slow, the engine slows down, and memory held is capped at the chunks in flight. Uploads now **overlap execution**, where today they run after it.
@@ -84,6 +86,8 @@ A terminal sink, `ParquetChunkSink : Sink`, chosen at the Exit by `compile_to_na
 - `finalize()`: order the file rows (§2.4), encode them with `manifest_encode` into `manifest.parquet` bytes, and emit `Done`.
 
 The output queue carries `{kind, file_id, owned buffer}` items instead of `CxxMorsel`. `engine.hpp`'s invariant "the last sink is the QueueSink" (~1912, and the empty-result morsel at ~2278) becomes "the last sink is a terminal sink". For a zero-row result, `Done` carries the schema and the manifest lists no files.
+
+**Built (2026-12-16):** `MorselQueue` became `HandoffQueue<T>`; the writer's queue is `ChunkQueue` (`src/cpp/chunk_event.hpp`), drained by `PyChunkQueue`, whose `ChunkBuffer` owns each chunk and exposes it through the buffer protocol. The driver finishes whichever queue the plan's terminal sink uses (`native_plan_execute_chunks`). The manifest is encoded natively (`encode_manifest` → rugo's writer with `write_parquet`'s defaults) and is byte-identical to `NativeManifest.to_parquet()` of the same rows; `_operators` now compiles with the same `RUGO_PARQUET_CREATED_BY` as `rugo_native` so the footers agree. Statistics are `FileStatsAccumulator`'s, fed once per row range (a range that is part of a morsel is sliced for it). Known limits, each a code comment: a file rolls on bytes the writer has released, which lag by up to one block (4 row groups); the statistics pass spawns its own threads per worker. `_operators` carries its own copy of rugo's writer pool.
 
 ### 2.3 Writer topology (R2: fastest)
 
@@ -158,6 +162,8 @@ Later reuse, not in this scope: INSERT, CTAS, MERGE and OPTIMIZE could use the s
 - **R8.** For results with no ORDER BY, the order files closed **is** the job's order. Two runs of one job may differ; each stored result is stable.
 - **R9.** **Breaking change is acceptable.** No dual-layout reader: the worker, odata and the jobs API switch together. Results stored with `__opteryx_row_number` are not supported after the switch. `_result_order`'s legacy branch is deleted rather than kept.
 - **R10.** `query_to_parquet()` is **parquet only**. Other formats are not designed for now.
+
+- **R11.** (Asked while building: Python naming files at `FileStart` contradicted the engine encoding the manifest, which lists paths.) `query_to_parquet` takes a **path template**; the engine names every file and encodes `manifest.parquet` itself.
 
 No design decisions are open. What remains is implementation sequencing and the measurements below.
 
