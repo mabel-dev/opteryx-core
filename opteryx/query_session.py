@@ -95,6 +95,7 @@ class Session(DataFrame):
         query_id: Optional[str] = None,
         origin: Optional[str] = None,
         unbilled_workspaces: Optional[Iterable[str]] = None,
+        row_id: bool = False,
         **kwargs,
     ):
         # reject removed parameters explicitly
@@ -128,6 +129,8 @@ class Session(DataFrame):
             isinstance(v, str) and v for v in unbilled_workspaces
         ):
             raise ProgrammingError("Session unbilled_workspaces must all be non-empty strings.")
+        if type(row_id) is not bool:
+            raise ProgrammingError("Session row_id must be True or False.")
         from opteryx.planner.data_processed import normalise_workspaces
         if memberships is None:
             # `public` — the group every caller is in by virtue of being a caller.
@@ -165,6 +168,7 @@ class Session(DataFrame):
             # NOT defaulted, for the same reason: absent means caller SQL.
             origin=origin or None,
             unbilled_workspaces=normalise_workspaces(unbilled_workspaces),
+            row_id=row_id,
         )
 
         # Initialize cursor-like state (merged from previous Cursor implementation)
@@ -947,7 +951,7 @@ class Session(DataFrame):
                 paths[item[1]] = item[2]
                 yield FileStart(item[1], item[2])
             elif kind == 2:
-                end = FileEnd(item[1], paths[item[1]], item[2], item[3], item[4])
+                end = FileEnd(item[1], paths[item[1]], item[2], item[3], item[4], item[5])
                 files.append(end)
                 yield end
             else:

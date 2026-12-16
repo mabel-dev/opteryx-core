@@ -61,6 +61,10 @@ class ExecutionContext:
             execution: a scan of one bills zero (planner/data_processed.py).
             Supplied by the service that opens the session; empty means every
             scan is billed. Not a variable, so SQL cannot change it.
+        row_id: bool
+            Offer `$row_id` (constants/row_identity) on manifest-backed scans: a row's
+            position in the relation's stored order, which a page of a job's result
+            is ordered and paged on. Not a variable, so SQL cannot change it.
     """
 
     query_id: str = None
@@ -77,6 +81,7 @@ class ExecutionContext:
     workspace: str = None
     origin: str = None
     unbilled_workspaces: frozenset = frozenset()
+    row_id: bool = False
 
     def __post_init__(self):
         """

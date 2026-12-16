@@ -22,6 +22,7 @@ struct ChunkEvent {
     int64_t rows = 0;              // FILE_END: the file's rows; DONE: every file's
     int64_t size = 0;              // FILE_END: the file's encoded bytes
     int64_t row_groups = 0;        // FILE_END
+    int64_t uncompressed = 0;      // FILE_END: the file's rows' in-memory bytes (its manifest entry's)
     std::vector<uint32_t> files;   // DONE: the file ids in the manifest's order
 };
 

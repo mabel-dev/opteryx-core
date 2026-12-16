@@ -57,6 +57,7 @@ cdef extern from "chunk_event.hpp" nogil:
         int64_t rows
         int64_t size
         int64_t row_groups
+        int64_t uncompressed
         vector[uint32_t] files
 
     cdef cppclass ChunkQueue:

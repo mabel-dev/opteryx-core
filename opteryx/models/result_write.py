@@ -85,6 +85,7 @@ class FileEnd:
     rows: int
     bytes: int
     row_groups: int
+    uncompressed_bytes: int       # the rows' in-memory size, as the manifest records it
 
 
 @dataclass(frozen=True)

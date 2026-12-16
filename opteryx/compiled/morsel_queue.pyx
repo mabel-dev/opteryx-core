@@ -152,7 +152,7 @@ cdef class PyChunkQueue:
     once the consumer closed it. An item is a tuple:
         (0, file_id, path)                         FILE_START
         (1, file_id, ChunkBuffer)                  CHUNK
-        (2, file_id, rows, size, row_groups)       FILE_END
+        (2, file_id, rows, size, row_groups, uncompressed)   FILE_END
         (3, ChunkBuffer manifest, rows, [file_id, ...])   DONE (files in the manifest's order)"""
 
     def __cinit__(self, size_t capacity=8):
@@ -178,7 +178,7 @@ cdef class PyChunkQueue:
         if e.kind == CE_FILE_START:
             return (0, e.file_id, e.path.decode("utf-8"))
         if e.kind == CE_FILE_END:
-            return (2, e.file_id, e.rows, e.size, e.row_groups)
+            return (2, e.file_id, e.rows, e.size, e.row_groups, e.uncompressed)
         return (3, _chunk_buffer(out), e.rows, list(e.files))
 
     def wait_finished(self):

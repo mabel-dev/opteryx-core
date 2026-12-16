@@ -30,7 +30,7 @@ class VersionStatus(Enum):
 
 __major_version__ = 0
 __minor_version__ = 10
-__revision_version__ = 19
+__revision_version__ = 20
 __author__ = "@joocer"
 __status__ = VersionStatus.RELEASE
 

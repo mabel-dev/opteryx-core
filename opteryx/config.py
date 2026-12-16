@@ -992,6 +992,7 @@ class Features:
     disable_limit_elimination = get_bool("FEATURE_DISABLE_LIMIT_ELIMINATION", False)
     disable_group_limit_key_bound = get_bool("FEATURE_DISABLE_GROUP_LIMIT_KEY_BOUND", False)
     disable_limit_files_pruning = get_bool("FEATURE_DISABLE_LIMIT_FILES_PRUNING", False)
+    disable_row_id_paging = get_bool("FEATURE_DISABLE_ROW_ID_PAGING", False)
     disable_limit_pushdown = get_bool("FEATURE_DISABLE_LIMIT_PUSHDOWN", False)
     disable_operator_fusion = get_bool("FEATURE_DISABLE_OPERATOR_FUSION", False)
     disable_predicate_compaction = get_bool("FEATURE_DISABLE_PREDICATE_COMPACTION", False)

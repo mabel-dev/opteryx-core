@@ -120,6 +120,7 @@ cdef size_t _vector_nbytes_with_array_children(Vector v):
 # draken_hash lives in the global namespace (static inline in ops/hash.h).
 cdef extern from "ops/hash.h" nogil:
     void draken_hash(const DrakenVector& v, uint64_t* out, uint32_t n)
+    void draken_fold_null_mask(const DrakenVector* const* cols, uint32_t n_cols, uint64_t* last, uint32_t n)
 
 cdef extern from "simd_hash.h" nogil:
     void simd_mix_hash(uint64_t* dest, const uint64_t* values, size_t count)
@@ -576,7 +577,9 @@ cdef class Morsel:
         Multiple columns: the per-column hashes are mixed into a dense hash
         vector (a composite key has no shared dict structure).
 
-        Null keys are baked to NULL_HASH so they collide; per-row null semantics
+        Null keys are baked to NULL_HASH so they collide; a multi-column key also
+        folds its null mask into the mix (draken_fold_null_mask), so keys that
+        differ only in which columns are NULL hash apart. Per-row null semantics
         are read from the source key columns by consumers that need them.
         """
         cdef Py_ssize_t n = self.num_rows
@@ -919,6 +922,8 @@ cdef class Morsel:
                 needs_gil = 1
                 break
             draken_hash(dv[0], tmp, <uint32_t>n)
+            if c + 1 == n_cols:
+                draken_fold_null_mask(dvs, <uint32_t>n_cols, tmp, <uint32_t>n)
             simd_mix_hash(hashes_ptr, tmp, <size_t>n)
 
         draken_free(tmp)

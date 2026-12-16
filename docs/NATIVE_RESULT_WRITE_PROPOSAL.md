@@ -1,6 +1,6 @@
 # Native result write: `query_to_parquet()` for worker results and the odata read
 
-Status: DESIGN RULED (R1-R11). Built: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`) and the engine's parquet result writer, `Session.query_to_parquet()` (§2.1-§2.2, `src/cpp/engine/native_parquet_chunk_sink.hpp`). Not built: the read side (R7 planner flag, positional reads), the worker/odata/jobs switch (R9), and the §2.5 sizing sweep. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
+Status: DESIGN RULED (R1-R11). Built: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`) and the engine's parquet result writer, `Session.query_to_parquet()` (§2.1-§2.2, `src/cpp/engine/native_parquet_chunk_sink.hpp`). And the read side (§2.4: `$row_id` behind the session flag `row_id=True`, and `RowIdPagingStrategy`). Not built: the worker/odata/jobs switch (R9) and the §2.5 sizing sweep. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
 
 ## 0. Purpose and rulings so far
 
@@ -63,7 +63,7 @@ for event in session.query_to_parquet(sql, path_template, params=..., visibility
     match event:
         FileStart(file_id, path)        → open a resumable upload at path
         Chunk(file_id, memoryview)      → upload.write(view)        # the only per-item work
-        FileEnd(file_id, path, rows, bytes, row_groups)
+        FileEnd(file_id, path, rows, bytes, row_groups, uncompressed_bytes)
                                         → upload.close()
         Done(manifest: memoryview, files: [FileEnd, ...], schema, rows, telemetry)
                                         → upload manifest.parquet, write catalog.json
@@ -105,6 +105,11 @@ The stored `__opteryx_row_number` column is dropped. The job's order becomes pos
 - **`$filter` / `$apply`:** no change. These are queries over the result.
 
 This adds work on the read side, and those decisions are listed in §4.
+
+**Built (2026-12-16), as one virtual column instead of the pair.** The architect ruled `$row_id`: a row's position in the stored order, the running sum of the manifest's physical `record_count`s before its file plus its `$ordinal` (constants/row_identity.py).
+- **The flag (R7):** `opteryx.session(row_id=True)`. On such a session every manifest-backed Scan offers `$row_id`, invisible to `*`; without it the name does not resolve. odata sets it for job reads, and `_result_order` names `$row_id` where it named the stored column.
+- **The scan:** the native parquet scan appends it like `$file`/`$ordinal` (identity kind 2, the file's base passed with its index). A predicate on a row address is no longer offered to the scan, so it stays a Filter above it.
+- **Paging:** `RowIdPagingStrategy` (before operator fusion) matches `Limit → Order($row_id ASC first) → Project* → Scan` with no scan predicate, no pushed limit and no deletes. It narrows the manifest to the files holding `[k, k+n)`, gives the scan that range (a `RowRangeAdmission`, the row-admission hook deletes use, so row groups outside are never submitted and the edges are masked) and drops the OFFSET. Tests: `tests/storage/test_row_id_paging.py` (a 4-file result written by `query_to_parquet`, pages read 0-2 of 64 row groups).
 
 ### 2.5 Sizing (R3: re-derive)
 

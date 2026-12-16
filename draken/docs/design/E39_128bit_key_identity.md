@@ -1,0 +1,245 @@
+# E39 — 128-bit key identity
+
+Status: **PROPOSED**, not implemented and not measured. 2026-12-16: the architect
+chose 128-bit identity as the leading solution for the §1.1 bug (§8.1); the other
+§8 decisions are open. It depends on E38 (the AES
+string seed) and reopens the 2026-10-11 ruling that accepted 64-bit hash identity
+"at the moment". Decisions for the architect are in §8.
+
+## 1. Why
+
+Every keyed operator decides equality from a 64-bit hash and never compares key
+bytes (`src/cpp/engine/native_key_hash.hpp`: "Equality is 64-bit hash identity,
+so no key bytes are stored or compared"). Two different keys with the same hash
+are one key: one group, one DISTINCT row, a join match, an IN hit.
+
+### 1.1 Constructible collisions, today
+
+The inline seed for strings of 12 bytes or fewer is `raw.lo + raw.hi * C`
+(`draken/ops/string_hash.h:48`). `raw.lo` is the length and bytes 0–3, and
+`raw.hi` is bytes 4–11. `C` is odd, so for any change to bytes 0–3 there is
+exactly one change to bytes 8–11 that gives the same seed, with bytes 4–7
+unchanged. A short random search finds lowercase pairs:
+
+| a | b | seed |
+|---|---|---|
+| `nrttrpzcynnk` | `fhuarpzcajms` | equal |
+| `olvrjeakbawg` | `wexqjeakzrhx` | equal |
+| `gckftqemtwbp` | `xivutqemgbap` | equal |
+
+Run through the engine on 2026-12-16 (main, `UNNEST` literals):
+
+| query | result | correct |
+|---|---|---|
+| `SELECT DISTINCT x FROM UNNEST([a, b]) AS x` | 1 row | 2 rows |
+| `SELECT x, COUNT(*) … GROUP BY x` | `(a, 2)` | `(a, 1), (b, 1)` |
+| `SELECT COUNT(DISTINCT x) …` | 1 | 2 |
+| `… (SELECT x FROM UNNEST([a])) l INNER JOIN (SELECT y FROM UNNEST([b])) r ON l.x = r.y` | 1 row | 0 rows |
+| `… WHERE x IN (SELECT y FROM UNNEST([b]) AS y)` | 1 row | 0 rows |
+| `… WHERE x IN ('b', 'zzzzzzzzzzzzz')` (literal list) | 0 rows | 0 rows |
+
+These are not chance. Anyone can construct them, and they hold at any scale. No
+64-bit seed can fix them: a 12-byte string plus its length is more than 64 bits.
+
+### 1.2 Chance collisions at platform scale
+
+For random collisions among N distinct keys, P(at least one) ≈ N² / 2⁶⁵:
+
+| distinct keys in one operator | P(any 64-bit collision) | at 128 bits |
+|---|---|---|
+| 100M | ~0.03% | ~10⁻²³ |
+| 1B | ~3% | ~10⁻²¹ |
+| 5B | ~50% | ~4·10⁻²⁰ |
+
+Platform datasets reach 14B rows. How many distinct keys real queries reach has
+not been measured.
+
+### 1.3 Which keys are exact today
+
+- **Exact (cannot collide):** a single key of a fixed-width type of at most 8 bytes
+  whose seed is the value. The final mix (`v·C + 1; v ^ v>>32`) is a bijection.
+  This covers the integer, date, time, timestamp and DECIMAL(≤18) types. Phase 0
+  confirms it type by type (§7).
+- **Lossy:**
+  - strings of every length (VARCHAR, NVARCHAR, VARBINARY, VARIANT);
+  - DECIMAL128 and UUID ("wider values mix both 64-bit halves", `draken/ops/hash.h:231`);
+  - every multi-column key (a 64-bit chain through `simd_mix_hash`);
+  - COUNT(DISTINCT)'s `gb_mix2(group id, value hash)` pair;
+  - UNION's whole-row hash.
+
+## 2. Design
+
+### 2.1 The identity
+
+A key's identity is `KeyId128 { lo, hi }`, two u64 words. `lo` is the routing word.
+Buckets take its low bits and GROUP BY partitions its top 6 bits, as today, so `lo`
+must meet today's spread requirements. Equality compares both words.
+
+### 2.2 Width per key set, chosen at plan time
+
+The planner knows every key's type. A key set that is exact in 64 bits (§1.3) stays
+`K64`, the current code and storage. Every other key set is `K128`. Operators are
+templated on the width, and an operator instance picks one width when it is
+built. There is no runtime dispatch inside loops (§2 of the contract).
+
+### 2.3 Building a 128-bit identity
+
+`P(x)` is a fixed 128-bit permutation built from AES rounds with constant keys,
+for example `aesenc(aesenc(x ^ K0, K1), K2)`. Each AES round with a fixed key is a
+bijection, so `P` is too: a value of 16 bytes or less, encoded uniquely, gets an
+**exact** identity.
+
+| key | identity | exact? |
+|---|---|---|
+| string ≤ 12 B | `P(slot)`; the 16-byte slot is the length plus 12 zero-padded bytes | yes |
+| string > 12 B | the full 128-bit state of gxS (13–63 B) or gxB (≥ 64 B). E38 currently keeps only lane 0 | 2⁻¹²⁸ class |
+| UUID, DECIMAL128 | `P(value)` | yes |
+| fixed-width ≤ 8 B, as part of a multi-column key | the value zero-extended to 128 bits | yes, before combining |
+| two fixed-width ≤ 8 B columns | `P(a ‖ b)`, packed | yes |
+| any other multi-column key | `acc = P_k(acc ^ id_k)`, with a different whitening key per column position | 2⁻¹²⁸ class |
+| COUNT(DISTINCT) pair | `(group id, value id)` stored as 4 + 16 bytes, or `P(gid ‖ id.lo) ^ id.hi`-style mix | to choose in phase 1 |
+
+Position keys must differ, so that `(a, b)` and `(b, a)` differ. The symmetric
+`gb_mix2` defect fixed on 2026-08-08 was exactly this.
+
+The AES rounds are the same primitives as E38, so the platform mapping and the
+RISC-V gap (E38 §9.1) are the same.
+
+### 2.4 NULL
+
+Today NULL rows hash to the `NULL_HASH` sentinel. Under exact identities a sentinel
+must be outside the value domain, or it equals some real value's identity:
+- **Strings:** an impossible slot (length 0 with non-zero padding) gives a NULL
+  identity no value can have.
+- **UUID and DECIMAL128:** every 128-bit pattern is a value, so there is no spare
+  encoding, and NULL needs its own flag. See §8.4.
+
+**The NULL-sentinel collision is folded into E39 (architect, 2026-12-16).** Today
+`NULL_HASH` is also the hash of a real value, so a NULL key can merge with that
+value. Two cases:
+- **Multi-column keys: fixed outside E39.** `draken_fold_null_mask` (`draken/ops/hash.h`)
+  mixes each row's null mask into the hash in `cxx_hash` and `Morsel.hash`. Rows
+  with no NULL hash as before. The tests are in `tests/sql/test_null_key_sentinel_collisions.py`.
+- **Single-column keys: E39 fixes these.** A single 64-bit key column has no spare
+  hash value. The fix outside E39 would be a NULL group kept separately from the
+  hash table in about 12 paths:
+  - GROUP BY's six modes, its cross-worker merge, the COUNT(DISTINCT) repartition,
+    and a NULL-flag column in the spill format;
+  - DISTINCT, the recursive UNION visited set and UNNEST's DISTINCT;
+  - INTERSECT and EXCEPT;
+  - window top-K and `COUNT(DISTINCT *)`.
+
+  That was not built. Under E39:
+  - **K128 key sets:** a NULL identity outside the value domain (above) removes
+    the collision.
+  - **Exact K64 key sets** (single integer-like keys): still need a decision.
+    Their every 64-bit value is a real value, so they need the separate NULL
+    group or a move to K128 when the key column is nullable. See §8.4.
+  - **Acceptance:** the 5 single-key tests in `tests/sql/test_null_key_sentinel_collisions.py`
+    join E39's acceptance tests (§7).
+
+## 3. Where it changes
+
+| site | file | today | at K128 |
+|---|---|---|---|
+| key hash | `draken/morsels/cxx_morsel_ops.cpp` (`cxx_hash_c`), `cxx_hash.h` | one `DRAKEN_INT64` hash vector, shape-preserving for a single key | 128-bit ids, shape-preserving; representation in §8.3 |
+| row hashes | `src/cpp/engine/native_key_hash.hpp` (`compute_row_hashes`, `_shaped`) | `uint64_t` per row or per distinct value | `KeyId128` |
+| join tables | `native_join2.hpp` (`JoinCsr`, `RadixJoinTable`) | entry = 8 B hash + 4 B row | 16 + 4 B (+67%); probe compares 2 words |
+| group-join | `native_groupjoin.hpp` | 64-bit identity | 128 |
+| GROUP BY | `native_group_sinks.hpp`: group tables, radix scatter (hash + ref), merge, hash-only keys | 64-bit identity | 128 |
+| COUNT(DISTINCT) | `native_group_sinks.hpp` (`GBDedup`, `gb_mix2`) | `[gid ‖ value hash]` | §2.3 |
+| DISTINCT, UNNEST distinct | `CarcharSet` (`third_party/mabel/carchar`, Mabel-owned) | `uint64_t` keys, `kNoHash = 0` | a 128-bit key variant |
+| hash index, join index | `carchar_index.hpp`, `carchar_join_index.hpp` | `uint64_t` | 128 |
+| UNION visited set | `src/cpp/engine/engine.hpp:272` | one 64-bit row hash | 128 |
+| string IN (subquery / hash set) | `draken/ops/string_predicates.h` | 64-bit hash-only membership | 128 |
+| E37 carried seed | `VectorOwner::keyhash_buf`, `rugo/src/parquet/io_pipeline.hpp` | `uint64_t` seed per value | 16 B per value |
+| spill | `spill_store.hpp`, wherever hashes are spilled | 8 B | 16 B (phase 0 confirms which paths spill hashes) |
+
+**Unchanged:**
+- KMV sketch family 2 keeps 64 bits, taken from `lo`, so E39 adds no sketch drift beyond E38's.
+- Approximate filters stay 64-bit, because a false positive only costs work: the
+  runtime key filter (`runtime_key_filter.hpp`, to be confirmed in phase 0) and
+  the parquet bloom probe.
+- The planner's MCV lookups and the SQL hash functions stay as they are.
+
+## 4. Costs and risks
+
+- **Memory and bandwidth.** Each stored identity doubles from 8 to 16 bytes. The
+  join build is the most sensitive, because it is bandwidth-bound. The GROUP BY
+  review (2026-10-12) found storage and copying, not hashing, are the measured
+  cost, and this adds to them.
+- **Hashing.**
+  - Strings over 12 B: free, because the 128-bit state already exists.
+  - Strings of 12 B or less: `P` adds two AES rounds per distinct value.
+  - Multi-column keys: one AES round per column per row replaces one 64-bit multiply.
+- **Two code paths per operator.** `K64` and `K128` must give the same answers.
+  Tests run both widths, forced, on the same inputs.
+- **CarcharSet lives in `third_party/mabel`.** We own it, but it ships separately,
+  so a 128-bit variant is a change there.
+
+## 5. Alternatives considered
+
+1. **Compare the keys after a hash match** (what most engines do). This is exact
+   for every type at any width. But hash-only GROUP BY keys and CarcharSet store
+   no key bytes, and joins store only build row ids, so this means keeping key
+   columns alive and gathering them at random on every match.
+2. **Fix the inline seed within 64 bits.** Impossible for 5–12 B strings, which
+   carry more than 64 bits. A better 64-bit mix makes the §1.1 pairs hard to find
+   but not impossible, and leaves §1.2 untouched.
+3. **96 bits.** With 16-byte alignment it saves nothing.
+4. **The status quo.** Wrong answers that anyone can construct (§1.1), plus
+   chance collisions that grow with N².
+
+## 6. Phases
+
+0. **Measure first.**
+   - Microbenchmarks of the `RadixJoinTable` build and probe and the GROUP BY
+     table with 8-byte vs 16-byte identities, at 1M–1B keys.
+   - The A/B on TPC-H SF10 and ClickBench, on ARM and x86.
+   - The `scratch/hashbench` collision battery extended to `P`, the 128-bit gxS
+     and gxB outputs, and the multi-column combine, checking spread on `lo`.
+   - Confirm the exact type list (§1.3), the spill and runtime-filter paths, and NULL (§2.4).
+1. **Build it.** `KeyId128`; the width chosen at plan time; every site in §3.
+2. **Sign-off.**
+   - The §1.1 queries return the correct results in the engine's own tests.
+   - Property tests (no pinned values): `(a, b)` ≠ `(b, a)`; exact types never
+     merge; `K64` and `K128` agree wherever `K64` is exact.
+   - `make q`, `slt`, `ci`, `dt`, `st`, `rt`.
+
+## 7. Acceptance criteria
+
+1. The 5 single-key NULL tests in `tests/sql/test_null_key_sentinel_collisions.py` pass.
+2. The §1.1 queries return the correct results (2 rows, `(a,1),(b,1)`, 2, 0 rows,
+   0 rows) under the new identity.
+3. `scratch/hashbench ./bench resist` shows 0 failing rows for every identity
+   construction in §2.3, measured on `lo` (routing) and on the full 128 bits
+   (collisions).
+4. The slowdown on TPC-H SF10 and ClickBench, ARM and x86, stays within the budget
+   set in §8.5. Key sets that stay `K64` show no change.
+5. Every test suite listed in phase 2 passes.
+
+## 8. Decisions for the architect
+
+1. **DECIDED 2026-12-16: 128-bit identity is the leading solution.** Phase 0
+   (§6) measures it before phase 1 is built. Was: **reopen the hash-identity ruling?** Choose 128-bit identity (this spec), key
+   verification (§5.1), or the status quo. §1.1 shows the status quo gives wrong
+   answers today, at any scale.
+2. **Width per key set or always 128?** Per key set keeps integer keys as they
+   are, at the cost of two code paths per operator.
+3. **How a 128-bit hash vector is represented.** Two options:
+   - (a) two `DRAKEN_INT64` vectors (`lo`, `hi`) sharing one selection, which
+     needs no ABI change;
+   - (b) a 16-byte typed vector. Reusing the UUID or DECIMAL128 physical layout
+     still changes what `cxx_hash_c` returns.
+   Either way, the `DrakenVector` layout itself is untouched.
+4. **NULL where there is no spare encoding:** UUID and DECIMAL128 keys, and
+   nullable single-column K64 keys (§2.4). Options: a separate null flag in the
+   identity, a NULL group outside the hash path, or promoting nullable K64 key
+   sets to K128.
+5. **Performance budget.** What slowdown is acceptable in exchange for exact
+   answers? This is the gate for phase 1.
+6. **Ordering with E38.** Landing them together means one seed rewrite and one
+   sketch drift. E38 alone (64-bit, lane 0) still leaves §1.1 broken.
+7. **The §1.1 bug before E39.** Should it be fixed on its own first, for example by
+   routing strings of 5–12 B through `P` and storing 128 bits only for strings,
+   or wait for E39?

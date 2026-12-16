@@ -150,6 +150,7 @@ def session(
     query_id: Optional[str] = None,
     origin: Optional[str] = None,
     unbilled_workspaces: Optional[Iterable[str]] = None,
+    row_id: bool = False,
 ) -> "Session":
     """
     Create and return a new `Session` object (the canonical execution object).
@@ -177,6 +178,10 @@ def session(
     zero. Which workspaces is the calling service's decision; leave it unset
     to bill every scan.
 
+    `row_id` offers `$row_id` on catalog scans: each row's position in the
+    relation's stored order, invisible to `*`. For a reader paging a job's
+    result in the order the job wrote it.
+
     Example:
         session = opteryx.session(user="alice", memberships=["finance"])
         for morsel in session.execute_to_morsels("SELECT 1"):
@@ -195,6 +200,7 @@ def session(
         query_id=query_id,
         origin=origin,
         unbilled_workspaces=unbilled_workspaces,
+        row_id=row_id,
     )
 
 

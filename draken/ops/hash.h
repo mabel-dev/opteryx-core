@@ -753,6 +753,35 @@ static inline void draken_hash(const DrakenVector& v, uint64_t* out, uint32_t n)
 }
 
 // ---------------------------------------------------------------------------
+// draken_fold_null_mask — multi-column keys only. A NULL column hashes to the
+// NULL_HASH seed, which a value can share (INT64 5494274599518006474), so
+// (2, NULL) and (2, that value) had identical per-column hashes. XOR column c's
+// null bit as (MIX_HASH_CONSTANT << (c & 63)) into `last`, the LAST column's
+// hashes, before its simd_mix_hash: C is odd, so bit c of that term is the
+// lowest set one and distinct masks give distinct terms. Keys that differ only
+// in which columns are NULL then enter the final mix with different inputs, and
+// the mix is a bijection, so they never share a hash. A row with no NULL key
+// gets 0, so a morsel whose key columns carry no validity needs no pass.
+// shortcut: column c uses bit c & 63, so keys wider than 64 columns can alias
+// masks; upgrade if keys that wide appear.
+// ---------------------------------------------------------------------------
+static inline void draken_fold_null_mask(const DrakenVector* const* cols, uint32_t n_cols,
+                                         uint64_t* last, uint32_t n) {
+    for (uint32_t c = 0u; c < n_cols; ++c) {
+        const DrakenVector& v = *cols[c];
+        const uint64_t k = MIX_HASH_CONSTANT << (c & 63u);
+        if (v.type == DRAKEN_NULL) {
+            for (uint32_t i = 0u; i < n; ++i) last[i] ^= k;
+        } else if (v.validity != nullptr) {
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint64_t is_null = ((v.validity[i >> 3] >> (i & 7u)) & 1u) ^ 1u;
+                last[i] ^= k & (0ull - is_null);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // draken_ordinalize: the ordinal-key twin of draken_hash. One table lookup +
 // one indirect call; unsupported types throw.
 // ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ from .jsonl_nested_extraction import JsonlNestedExtractionStrategy
 from .parquet_variant_extraction import ParquetVariantExtractionStrategy
 from .limit_files_pruning import LimitFilesPruningStrategy
 from .limit_pushdown import LimitPushdownStrategy
+from .row_id_paging import RowIdPagingStrategy
 from .manifest_pruning import ManifestPruningStrategy
 from .operator_fusion import OperatorFusionStrategy
 from .predicate_compaction import PredicateCompactionStrategy
@@ -78,6 +79,7 @@ __all__ = [
     "ParquetVariantExtractionStrategy",
     "LimitFilesPruningStrategy",
     "LimitPushdownStrategy",
+    "RowIdPagingStrategy",
     "ManifestPruningStrategy",
     "OperatorFusionStrategy",
     "PredicateCompactionStrategy",

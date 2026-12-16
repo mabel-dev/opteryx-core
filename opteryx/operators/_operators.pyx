@@ -691,6 +691,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_native_scan_admission(size_t p, RowAdmission* admission) except +
         void set_native_scan_row_identity(size_t p, cppvector[string] files,
                                           cppvector[int64_t] file_index,
+                                          cppvector[int64_t] file_base,
                                           cppvector[uint8_t] kinds,
                                           cppvector[string] names) except +
         void set_native_scan_absent_columns(size_t p, cppvector[string] files,
@@ -3721,25 +3722,29 @@ cdef class NativePlan:
                                 _expr_filter_tramp, c_const_col_idx, c_const_scalar_dv)
 
     def set_native_scan_row_identity(self, size_t p, list files, list file_index,
-                                     list kinds, list names):
+                                     list file_base, list kinds, list names):
         """Make pipeline `p`'s native parquet scan append row identity after its read
         set (opteryx/constants/row_identity.py): `files` every file the scan reads, as
         fetch paths; `file_index` each one's index in the target's unpruned file list
-        (what `$file` carries); `kinds` 0 ($file) or 1 ($ordinal) per appended column,
-        `names` their column names."""
+        (what `$file` carries); `file_base` each one's first `$row_id`; `kinds` 0
+        ($file), 1 ($ordinal) or 2 ($row_id) per appended column, `names` their
+        column names."""
         cdef cppvector[string] c_files
         cdef cppvector[int64_t] c_index
+        cdef cppvector[int64_t] c_base
         cdef cppvector[uint8_t] c_kinds
         cdef cppvector[string] c_names
         for f in files:
             c_files.push_back((<str>f).encode("utf-8"))
         for i in file_index:
             c_index.push_back(<int64_t>i)
+        for i in file_base:
+            c_base.push_back(<int64_t>i)
         for k in kinds:
             c_kinds.push_back(<uint8_t>k)
         for n in names:
             c_names.push_back((<str>n).encode("utf-8"))
-        self._e.set_native_scan_row_identity(p, c_files, c_index, c_kinds, c_names)
+        self._e.set_native_scan_row_identity(p, c_files, c_index, c_base, c_kinds, c_names)
 
     def set_native_scan_absent_columns(self, size_t p, list files, list absent, list types,
                                        list logical, list elem_chains):
@@ -3777,10 +3782,10 @@ cdef class NativePlan:
             c_elem.push_back(c_one)
         self._e.set_native_scan_absent_columns(p, c_files, c_absent, c_types, lk, lu, lp, ls, ld, c_elem)
 
-    def set_native_scan_deletes(self, size_t p, size_t admission, object holder):
-        """Give pipeline `p`'s native parquet scan its merge-on-read deletes (a
-        DeleteAdmission's address): the rows it may decode, decided natively at
-        execution start. `holder` owns it and is held here for the run."""
+    def set_native_scan_admission(self, size_t p, size_t admission, object holder):
+        """Give pipeline `p`'s native parquet scan its row admission (the address of
+        a DeleteAdmission or a RowRangeAdmission): the rows it may decode, decided
+        natively at execution start. `holder` owns it and is held here for the run."""
         self.held.append(holder)
         self._e.set_native_scan_admission(p, <RowAdmission*><void*>admission)
 
@@ -4600,6 +4605,7 @@ include "postgres_read/postgres_read.pyx"
 include "null_reader/null_reader.pyx"
 include "parquet_read/parquet_read.pyx"
 include "parquet_read/delete_admission.pyx"
+include "parquet_read/row_range_admission.pyx"
 include "set_variable/set_variable.pyx"
 include "show_columns/show_columns.pyx"
 include "show_grants/show_grants.pyx"

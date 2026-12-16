@@ -95,6 +95,15 @@ inline bool join_mode_null_equal(JoinMode m) {
         || m == JoinMode::InnerNotDistinct;
 }
 
+// IS NOT DISTINCT FROM over a SINGLE key: the key column whose NULL rows form their
+// own group (Join2BuildGlobal::eqnull_*), or nullptr when that cannot arise.
+inline const DrakenVector* eqnull_probe_key(bool null_equal, const MorselPtr& in,
+                                            const std::vector<size_t>& key_idx) {
+    if (!null_equal || key_idx.size() != 1) return nullptr;
+    const DrakenVector& v = in->columns[key_idx[0]].view;
+    return key_may_be_null(v) ? &v : nullptr;
+}
+
 // Is this an ARRAY column that cannot have NULL rows gathered against it?
 //
 // gather_rows materializes an ARRAY row by recursing on the column's CHILD vector
@@ -146,6 +155,10 @@ struct Join2BuildLocal : LocalSinkState {
     // emit them in the unmatched-build tail — so their addresses are retained
     // here, OUTSIDE the keyed row space the CSR is built over.
     std::vector<uint32_t> null_row_m, null_row_r;
+    // IS NOT DISTINCT FROM over a SINGLE key (null_equal): the NULL-keyed build
+    // rows. Their hash is also a value's hash (key_may_be_null), so they stay out
+    // of the table; finalize() puts them after the keyed row space.
+    std::vector<uint32_t> eqnull_m, eqnull_r;
     uint32_t next_row = 0;
     bool saw_null_key = false;
     // Runtime min/max join filter: per BOUNDED key column (parallel to the
@@ -444,6 +457,18 @@ struct Join2BuildGlobal : GlobalSinkState {
     // indices); moved onto the end of row_m/row_r by finalize() once the keyed
     // row space is sealed.
     std::vector<uint32_t> null_row_m, null_row_r;
+    // IS NOT DISTINCT FROM over a single key: the NULL-keyed build rows, staged by
+    // combine() and moved by finalize() to build rows [eqnull_first, eqnull_first +
+    // eqnull_rows), outside the table. A NULL probe key matches exactly these.
+    std::vector<uint32_t> eqnull_m, eqnull_r;
+    uint32_t eqnull_first = 0, eqnull_rows = 0;
+    void eqnull_append(uint32_t probe_row, std::vector<uint32_t>& build_out,
+                       std::vector<uint32_t>& probe_out) const {
+        for (uint32_t r = 0; r < eqnull_rows; ++r) {
+            build_out.push_back(eqnull_first + r);
+            probe_out.push_back(probe_row);
+        }
+    }
 
     // Runtime min/max join filter — parallel to the sink's `bound_slots`, the
     // merged ordinal range over every worker's non-null key values. Read ONCE,
@@ -986,11 +1011,11 @@ struct Join2BuildSink : Sink {
     // that equals itself, i.e. SQL's IS NOT DISTINCT FROM, which is how INTERSECT and
     // EXCEPT compare rows. This is a THIRD key rule, not a variant of the ANTI
     // `null_aware` flag on the probe — that one is NOT IN's UNKNOWN propagation and
-    // makes a single NULL annihilate the whole result. Here NULL-keyed rows go into
-    // the table like any other row and hash identity does the rest: draken hashes
-    // NULL per column to the NULL_HASH sentinel before combining, so (2, NULL)
-    // already hashes alike on both sides. The rule is therefore the ABSENCE of the
-    // exclusion below, never a second comparison path.
+    // makes a single NULL annihilate the whole result. Multi-column: NULL-keyed rows go
+    // into the table like any other row and hash identity does the rest — draken folds
+    // the null mask into the combined hash, so (2, NULL) hashes alike on both sides and
+    // apart from (2, v). Single column: a NULL key's hash is also a value's, so those
+    // rows are the build's eqnull range instead (Join2BuildGlobal::eqnull_*).
     bool null_equal = false;
     // RUNTIME MIN/MAX JOIN FILTER (docs/RUNTIME_MINMAX_FILTER_DESIGN.md).
     // Parallel to `key_idx`: the engine-owned RuntimeKeyBound slot this key
@@ -1104,6 +1129,7 @@ struct Join2BuildSink : Sink {
         const uint32_t mi = static_cast<uint32_t>(l.morsels.size());
         const uint32_t rows_before = l.next_row;
         const size_t nulls_before = l.null_row_m.size();
+        const size_t eqnulls_before = l.eqnull_m.size();
         l.morsels.push_back(std::move(view));
 
         // Draken owns the key hash for the whole morsel; per-row nullness is read from
@@ -1146,7 +1172,13 @@ struct Join2BuildSink : Sink {
             }
         }
 
+        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, key_idx);
         for (uint32_t i = 0; i < rows; ++i) {
+            if (eqk != nullptr && key_row_null(*eqk, i)) {   // single key's NULL group
+                l.eqnull_m.push_back(mi);
+                l.eqnull_r.push_back(i);
+                continue;
+            }
             // NULL in ANY key column: the row can never equi-match; record for the
             // null-aware ANTI contract and skip the table insert. Under `null_equal`
             // (set operations) there is nothing to exclude — NULL is a value that
@@ -1191,7 +1223,8 @@ struct Join2BuildSink : Sink {
         // Nothing addresses this morsel (no keyed row and — under FULL OUTER —
         // no retained NULL-keyed row either): don't pin its buffers for the
         // lifetime of the build table.
-        if (l.next_row == rows_before && l.null_row_m.size() == nulls_before) {
+        if (l.next_row == rows_before && l.null_row_m.size() == nulls_before
+                && l.eqnull_m.size() == eqnulls_before) {
             l.morsels.pop_back();
         } else {
             int64_t small = 0;
@@ -1262,6 +1295,10 @@ struct Join2BuildSink : Sink {
         for (size_t r = 0; r < l.null_row_m.size(); ++r) {
             g.null_row_m.push_back(morsel_off + l.null_row_m[r]);
             g.null_row_r.push_back(l.null_row_r[r]);
+        }
+        for (size_t r = 0; r < l.eqnull_m.size(); ++r) {
+            g.eqnull_m.push_back(morsel_off + l.eqnull_m[r]);
+            g.eqnull_r.push_back(l.eqnull_r[r]);
         }
         // Queue this worker's key hashes — an O(1) move, NOT O(rows) inserts under the
         // lock — and build the CSR once, in parallel, in finalize(). row_hashes[r] is
@@ -1405,6 +1442,21 @@ struct Join2BuildSink : Sink {
             } else {
                 build_join_csr(g);
             }
+        }
+        if (!g.eqnull_m.empty()) {
+            // The tail below assumes its rows start at total_rows; no mode sets both.
+            if (track_matches) {
+                err.code = 1;
+                err.msg = "join build: IS NOT DISTINCT FROM keys with FULL OUTER tracking "
+                          "is not a supported combination";
+                return;
+            }
+            g.eqnull_first = static_cast<uint32_t>(g.row_m.size());
+            g.eqnull_rows = static_cast<uint32_t>(g.eqnull_m.size());
+            g.row_m.insert(g.row_m.end(), g.eqnull_m.begin(), g.eqnull_m.end());
+            g.row_r.insert(g.row_r.end(), g.eqnull_r.begin(), g.eqnull_r.end());
+            g.eqnull_m.clear();
+            g.eqnull_r.clear();
         }
         if (track_matches) {
             // The keyed row space [0, total_rows) is sealed (the CSR above was
@@ -1718,6 +1770,7 @@ struct Join2ProbeOperator : Operator {
         // onto the same path a non-nullable key already takes.
         const bool keys_nullable =
             !null_equal && probe_keys_nullable(in, probe_key_idx);
+        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, probe_key_idx);
 
         while (st.row < n) {
             uint32_t row = st.row;
@@ -1736,7 +1789,10 @@ struct Join2ProbeOperator : Operator {
                 size_t before = build_rows.size();
                 // const + thread-safe fan-out: appends (build_row, probe_row) for every
                 // build row whose key hash matches. Equality is 64-bit hash identity.
-                g.probe_append(st.rowh[row], row, build_rows, probe_rows);
+                if (eqk != nullptr && key_row_null(*eqk, row))
+                    g.eqnull_append(row, build_rows, probe_rows);
+                else
+                    g.probe_append(st.rowh[row], row, build_rows, probe_rows);
                 if (track_matches) {
                     std::atomic<uint8_t>* m = g.matched.get();
                     for (size_t bi = before; bi < build_rows.size(); ++bi)
@@ -2364,7 +2420,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
         // reproduces the same rule per row below.
         if (anti && null_aware && g.saw_null_key && !emit_existence)
             return OpResult::NEED_INPUT;
-        bool build_empty = (g.total_rows == 0 && !g.saw_null_key);
+        bool build_empty = (g.total_rows == 0 && !g.saw_null_key && g.eqnull_rows == 0);
 
         std::vector<uint64_t> rowh;
         if (!build_empty && !compute_row_hashes(in, probe_key_idx, rowh, err))
@@ -2374,6 +2430,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
         // onto the same path a non-nullable key already takes.
         const bool keys_nullable =
             !null_equal && probe_keys_nullable(in, probe_key_idx);
+        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, probe_key_idx);
 
         // With a residual, existence has to be decided per candidate pair, so the
         // key-matching pairs are materialized and the predicate evaluated over them
@@ -2397,7 +2454,10 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
                         }
                     }
                     if (any_null) continue;   // NULL key never equi-matches
-                    g.probe_append(rowh[i], i, build_rows, probe_rows);
+                    if (eqk != nullptr && key_row_null(*eqk, i))
+                        g.eqnull_append(i, build_rows, probe_rows);
+                    else
+                        g.probe_append(rowh[i], i, build_rows, probe_rows);
                     // Bound the pair batch: fan-out is probe_rows x rows-per-key, which
                     // is unbounded in general. Flushing after a COMPLETE probe row keeps
                     // every row's pairs contiguous (a single high-fan-out row may push
@@ -2416,7 +2476,9 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
         auto found_of = [&](uint32_t i) {
             return residual_fn != nullptr
                        ? (matched[i] != 0)
-                       : (!build_empty && g.probe_row_count(rowh[i]) > 0);
+                       : (eqk != nullptr && key_row_null(*eqk, i))
+                             ? g.eqnull_rows > 0
+                             : (!build_empty && g.probe_row_count(rowh[i]) > 0);
         };
         if (emit_existence) return emit_flag(in, g, found_of, keys_nullable,
                                              build_empty, n, out, err);
@@ -2470,6 +2532,10 @@ struct RadixMorselRuns {
     std::vector<uint64_t> h;             // per row: the key hash
     std::vector<uint8_t> live;           // per row: 1 = key not NULL (nullable keys only)
     std::vector<uint32_t> start, count;  // per row: its run in radix.rows (count 0 = none)
+    // Single-key IS NOT DISTINCT FROM: 1 = NULL key, matched by the build's eqnull
+    // rows rather than a run (any_eqnull false = no such row in this morsel).
+    std::vector<uint8_t> eqnull;
+    bool any_eqnull = false;
 
     bool compute(const MorselPtr& in, const std::vector<size_t>& key_idx, bool null_equal,
                  const RadixJoinTable& t, ErrCtx& err) {
@@ -2486,8 +2552,12 @@ struct RadixMorselRuns {
         }
         start.resize(n);
         count.assign(n, 0);
+        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, key_idx);
+        any_eqnull = eqk != nullptr;
+        if (any_eqnull) eqnull.assign(n, 0);
         for (uint32_t i = 0; i < n; ++i) {
             if (nullable && !live[i]) continue;
+            if (any_eqnull && key_row_null(*eqk, i)) { eqnull[i] = 1; continue; }
             uint32_t s = 0, c = 0;
             t.find(h[i], t.part_of(h[i]), s, c);
             start[i] = s;
@@ -2541,7 +2611,9 @@ struct RadixJoin2ProbeOperator : Join2ProbeOperator {
         while (st.row < n) {
             const uint32_t row = st.row;
             const uint32_t c = r.count[row];
-            if (c != 0) {
+            if (r.any_eqnull && r.eqnull[row]) {
+                g.eqnull_append(row, build_rows, probe_rows);
+            } else if (c != 0) {
                 const uint32_t s = r.start[row];
                 for (uint32_t k = 0; k < c; ++k) {
                     build_rows.push_back(trows[s + k]);
@@ -2602,6 +2674,7 @@ struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator {
             probe_rows.reserve(kBatch);
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t s = r.start[i], c = r.count[i];
+                if (r.any_eqnull && r.eqnull[i]) g.eqnull_append(i, build_rows, probe_rows);
                 for (uint32_t k = 0; k < c; ++k) {
                     build_rows.push_back(trows[s + k]);
                     probe_rows.push_back(i);
@@ -2614,7 +2687,9 @@ struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator {
             if (!resolve_pairs(in, build_rows, probe_rows, matched, err))
                 return OpResult::NEED_INPUT;
         } else {
-            for (uint32_t i = 0; i < n; ++i) matched[i] = r.count[i] != 0;
+            for (uint32_t i = 0; i < n; ++i)
+                matched[i] = (r.any_eqnull && r.eqnull[i]) ? g.eqnull_rows != 0
+                                                           : r.count[i] != 0;
         }
         const bool keys_nullable = !null_equal && probe_keys_nullable(in, probe_key_idx);
         auto found_of = [&](uint32_t i) { return matched[i] != 0; };

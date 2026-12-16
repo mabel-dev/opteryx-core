@@ -69,6 +69,7 @@ from opteryx.planner.optimizer.strategies import (
     LengthOnlyColumnStrategy,
     LimitEliminationStrategy,
     LimitFilesPruningStrategy,
+    RowIdPagingStrategy,
     LimitPushdownStrategy,
     ManifestPruningStrategy,
     OperatorFusionStrategy,
@@ -137,6 +138,7 @@ _STRATEGY_DISABLE_FLAGS = {
     "LengthOnlyColumnStrategy": lambda: config.features.disable_length_only_column,
     "LimitEliminationStrategy": lambda: config.features.disable_limit_elimination,
     "LimitFilesPruningStrategy": lambda: config.features.disable_limit_files_pruning,
+    "RowIdPagingStrategy": lambda: config.features.disable_row_id_paging,
     "LimitPushdownStrategy": lambda: config.features.disable_limit_pushdown,
     "ManifestPruningStrategy": lambda: config.features.disable_manifest_pruning,
     "OperatorFusionStrategy": lambda: config.features.disable_operator_fusion,
@@ -353,6 +355,7 @@ class OptimizerVisitor:
             RedundantSortEliminationStrategy(telemetry),
             LimitPushdownStrategy(telemetry),
             LimitFilesPruningStrategy(telemetry),  # Prune files for LIMIT queries (after pushdown)
+            RowIdPagingStrategy(telemetry),  # ORDER BY $row_id LIMIT/OFFSET reads one page; before fusion
             #            EmptyTableStrategy(telemetry),
             # LIKE compiled to tyran once every pushdown has offered the LIKE itself to
             # its connector (a SQL connector renders it); before ordering, which costs it.

@@ -341,6 +341,7 @@ struct ParquetChunkSink : Sink {
         e->rows = l.rows;
         e->size = l.size;
         e->row_groups = l.row_groups;
+        e->uncompressed = l.stats->uncompressed_size();
         emit_(l, std::move(e));
         std::lock_guard<std::mutex> lk(g.mtx);
         g.closed.push_back({l.file_id, l.path, l.rows, l.size, l.row_groups, std::move(l.stats)});

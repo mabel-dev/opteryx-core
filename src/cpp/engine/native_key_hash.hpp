@@ -45,6 +45,19 @@ namespace opteryx::engine {
 //
 // The caller owns the returned morsel and MUST free it with cxx_morsel_delete
 // AFTER it has finished with `hashes`/`codes` — both point into it.
+// SINGLE-column keys only. A NULL row hashes to the NULL_HASH seed, which is also
+// the seed of one value (INT64 5494274599518006474), and a 64-bit hash of a full
+// 64-bit domain has no spare value for NULL. So a keyed operator keeps NULL-key
+// rows out of its hash structures, in a NULL group of its own. key_may_be_null
+// says whether the column can hold NULL at all; only then call key_row_null.
+// (Multi-column keys need none of this: draken_fold_null_mask separates them.)
+inline bool key_may_be_null(const DrakenVector& v) noexcept {
+    return v.type == DRAKEN_NULL || v.validity != nullptr;
+}
+inline bool key_row_null(const DrakenVector& v, uint32_t i) noexcept {
+    return v.type == DRAKEN_NULL || ((v.validity[i >> 3] >> (i & 7u)) & 1u) == 0u;
+}
+
 struct ShapedKeyHash {
     CxxMorsel*      owner = nullptr;   // free with cxx_morsel_delete
     const uint64_t* hashes = nullptr;  // data_length distinct hashes

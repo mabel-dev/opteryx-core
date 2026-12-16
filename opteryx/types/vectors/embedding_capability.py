@@ -286,7 +286,7 @@ QWEN3_QUERY_INSTRUCTION = (
 )
 
 
-def install_qwen3_capability(
+def load_qwen3_capability(
     max_tokens: int = 512, accelerator: str = "cpu", threads: int = None
 ) -> EmbeddingCapability:
     """Make embeddings mean Qwen3-Embedding-0.6B (fp32, 1024 dimensions) for the rest of
@@ -352,7 +352,7 @@ def install_qwen3_capability(
                 digest.update(chunk)
     instruction_digest = hashlib.sha256(QWEN3_QUERY_INSTRUCTION.encode("utf-8")).hexdigest()
 
-    kernel_ptr, query_kernel_ptr, dimensions = qwen3_native.install_embed_capability(
+    kernel_ptr, query_kernel_ptr, dimensions = qwen3_native.load_embed_capability(
         str(library), str(files[0]), str(files[2]), max_tokens, accelerator, threads or 0,
         QWEN3_QUERY_INSTRUCTION,
     )

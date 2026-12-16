@@ -16,7 +16,9 @@
 //                       compressed hash vector: data_length distinct hashes
 //                       addressed by the selection codes — the "hash each
 //                       distinct value once" fast path).
-//     * multi  key  -> dense per-row mix (draken_hash per column + simd_mix_hash).
+//     * multi  key  -> dense per-row mix (draken_hash per column + simd_mix_hash),
+//                       with the row's null mask folded into the last column's
+//                       mix input (draken_fold_null_mask, ops/hash.h).
 //   NULL rows are baked to the NULL_HASH sentinel; the hash vector itself is
 //   always fully valid (a hash is never "absent"). Unsupported column types throw
 //   at draken_hash's single choke point.

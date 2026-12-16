@@ -1634,6 +1634,8 @@ CxxMorsel cxx_hash(const CxxMorsel& m, const int32_t* col_idxs, uint32_t n_cols)
             uint64_t* tmp = static_cast<uint64_t*>(draken_malloc(n * sizeof(uint64_t)));
             if (!tmp) throw std::bad_alloc();
             OwnedBuffer<uint64_t> tmp_owned(tmp);
+            std::vector<const DrakenVector*> views(n_cols);
+            for (uint32_t c = 0u; c < n_cols; ++c) views[c] = &m.columns[col_idxs[c]].view;
             for (uint32_t c = 0u; c < n_cols; ++c) {
                 const CxxColumn& kc = m.columns[col_idxs[c]];
                 // E37: reuse the scan-carried seed for this key column if present.
@@ -1641,6 +1643,7 @@ CxxMorsel cxx_hash(const CxxMorsel& m, const int32_t* col_idxs, uint32_t n_cols)
                     draken_hash_carried_dense(kc.view, kc.own->keyhash_buf.get(), tmp, n);
                 else
                     draken_hash(kc.view, tmp, n);
+                if (c + 1u == n_cols) draken_fold_null_mask(views.data(), n_cols, tmp, n);
                 simd_mix_hash(buf, tmp, static_cast<size_t>(n));
             }
         }

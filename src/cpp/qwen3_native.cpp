@@ -94,7 +94,7 @@ void load_onnxruntime(const std::string& library_path) {
 
 // The cores this process may run on: the fewest of the CPUs online, the affinity mask and a
 // cgroup CPU quota (Linux; v2, else v1). Same rule as minilm_native.cpp's cpu_embed_threads,
-// which goes with MiniLM (D7); the count comes in as an install argument instead of an env var.
+// which goes with MiniLM (D7); the count comes in as a load argument instead of an env var.
 int available_cores() {
     long cores = static_cast<long>(std::thread::hardware_concurrency());
     if (cores <= 0) cores = 1;
@@ -161,7 +161,7 @@ class Qwen3Embedder {
     //   cpu:  ONNX Runtime's CPU provider, `threads` intra-op threads.
     //   cuda: the CUDA provider (the L4 bulk refresh, D6), TF32 OFF: TF32 rounds fp32 matmul
     //         inputs to a 10-bit mantissa, a silent change of precision (§3.4). A CUDA
-    //         provider that cannot load fails the install; there is no CPU fallback.
+    //         provider that cannot start fails the load; there is no CPU fallback.
     enum class Accelerator { cpu, cuda };
     // Rows per forward pass, in token-length order, each batch padded only to its own longest
     // row (§3.1; the gate's batch). Bounds activations whatever one call hands in.
@@ -357,7 +357,7 @@ inline VecResult kernel_error(const char* msg) {
 // path: it runs without the GIL.
 VecResult embed_kernel(void* ctx, const DrakenVector* const* args, uint32_t nargs, bool query) {
     if (nargs != 1u) return kernel_error("draken_embed: expected 1 argument");
-    if (g_embedder == nullptr) return kernel_error("draken_embed: qwen3 capability is not installed");
+    if (g_embedder == nullptr) return kernel_error("draken_embed: qwen3 capability is not loaded");
     const DrakenVector* v = args[0];
     if (v->type != DRAKEN_VARCHAR && v->type != DRAKEN_NVARCHAR && v->type != DRAKEN_VARBINARY)
         return kernel_error("draken_embed: string operand required");
@@ -434,10 +434,10 @@ extern "C" VecResult draken_embed_query_qwen3(void* ctx, const DrakenVector* con
 NB_MODULE(qwen3_native, m) {
     // Load onnxruntime, build the process-lifetime embedder, and hand back
     // (document_kernel_ptr, query_kernel_ptr, dimensions) for
-    // opteryx.types.vectors.embedding_capability.install_qwen3_capability, which registers
+    // opteryx.types.vectors.embedding_capability.load_qwen3_capability, which registers
     // them: what EMBED means is decided in Python at registration, not by an import side effect.
     m.def(
-        "install_embed_capability",
+        "load_embed_capability",
         [](const std::string& library_path, const std::string& model_path,
            const std::string& tokenizer_path, std::size_t max_tokens, const std::string& accelerator,
            int threads, const std::string& instruction) {
@@ -452,7 +452,7 @@ NB_MODULE(qwen3_native, m) {
                 g_model = model_path;
             } else {
                 // The kernels are process-lifetime; a second configuration would be ignored.
-                throw std::runtime_error("the qwen3 embedding capability is already installed from " +
+                throw std::runtime_error("the qwen3 embedding capability is already loaded from " +
                                          g_model + "; one per process");
             }
             return nb::make_tuple(reinterpret_cast<std::uintptr_t>(&draken_embed_qwen3),
@@ -462,12 +462,12 @@ NB_MODULE(qwen3_native, m) {
         nb::arg("library_path"), nb::arg("model_path"), nb::arg("tokenizer_path"),
         nb::arg("max_tokens"), nb::arg("accelerator"), nb::arg("threads"), nb::arg("instruction"));
 
-    // Dev / test surface: the installed capability's fp16 rows for `texts` as raw bytes,
+    // Dev / test surface: the loaded capability's fp16 rows for `texts` as raw bytes,
     // row-major, len(texts) * 1024 * 2 — exactly what the kernels produce. GIL released.
     m.def(
         "embed_to_fp16_bytes",
         [](const std::vector<std::string>& texts, bool query) {
-            if (g_embedder == nullptr) throw std::runtime_error("the qwen3 capability is not installed");
+            if (g_embedder == nullptr) throw std::runtime_error("the qwen3 capability is not loaded");
             std::vector<uint16_t> out(texts.size() * kDimensions);
             {
                 nb::gil_scoped_release release;

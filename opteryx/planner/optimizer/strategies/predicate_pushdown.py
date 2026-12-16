@@ -70,6 +70,10 @@ from opteryx.planner.logical_planner import LogicalPlan, PlanStep, LogicalPlanSt
 from opteryx.types.logical_type import LogicalCategory, BOOLEAN as _CT_BOOLEAN
 
 from .optimization_strategy import OptimizationStrategy, OptimizerContext
+from opteryx.constants.row_identity import ROW_ID
+from opteryx.constants.row_identity import ROW_IDENTITY_COLUMNS
+
+_ROW_ADDRESS_COLUMNS = frozenset(ROW_IDENTITY_COLUMNS + (ROW_ID,))
 from .predicate_rewriter import rewrite_date_trunc_to_range
 from opteryx.compiled.structures.expressions import And
 from opteryx.compiled.structures.expressions import Not
@@ -622,6 +626,13 @@ def scan_path_ids(node):
 def connector_accepts(node, predicate, path_ids) -> bool:
     """Whether scan `node`'s connector takes Filter step `predicate` into the scan: the
     pushdown gate, also asked by LikeToTyranStrategy of a pushed predicate's compiled form."""
+    # A row address ($file, $ordinal, $row_id) is made by the scan, not read from the
+    # file: no reader can test it, so the predicate stays a Filter above the scan.
+    if any(
+        ident.schema_column is not None and ident.schema_column.name in _ROW_ADDRESS_COLUMNS
+        for ident in get_all_nodes_of_type(predicate.condition, (NodeType.IDENTIFIER,))
+    ):
+        return False
     types = set()
     if predicate.condition.node_type == NodeType.UNARY_OPERATOR:
         if predicate.condition.centre and predicate.condition.centre.schema_column:

@@ -1,6 +1,6 @@
 # Qwen3-Embedding-0.6B — replacing MiniLM as the embedding capability (design, 2026-12-16)
 
-Status: **step 1 done** (the fp32 artifact passes both gates). **Step 2 built**: the tokenizer
+Status: **step 4 built for the worker and OData, not deployed** (§7). **Step 1 done** (the fp32 artifact passes both gates). **Step 2 built**: the tokenizer
 matches the reference on every case tested (§3.3). **Step 3 built on the CPU** (2026-12-16, §7):
 the capability, both entry points and the query side of the `*_INDEX` kernels; the CUDA backend
 is written but has never run. CPU speed is measured on the dev Mac only. Rulings marked ⚖ are the architect's
@@ -91,7 +91,7 @@ with the same structure as `minilm_native.cpp`:
 - C-ABI kernels returning `VecResult` of `DRAKEN_VECTOR_FP16`, width 1024. They embed the K
   physical values, then gather through `selection` (the uniform `data[selection[i]]` read).
   Null in, null out. No Python on the path, GIL released.
-- `install_qwen3_capability()` in `opteryx/types/vectors/embedding_capability.py` registers it.
+- `load_qwen3_capability()` in `opteryx/types/vectors/embedding_capability.py` registers it.
   It is explicit, never automatic. An absent runtime or model fails loudly. There is no fallback
   to static-hash.
 
@@ -223,7 +223,7 @@ is truncated, and the identity records the limit, as MiniLM's does.
 
 | process | where | role | change |
 |---|---|---|---|
-| worker | n4a-standard-4, ARM (Axion), spot | fills embedding columns on write, a few rows at a time (~0.3 s per row) | Dockerfile: model stage, `install_qwen3_capability()` in `app/worker.py` |
+| worker | n4a-standard-4, ARM (Axion), spot | fills embedding columns on write, a few rows at a time (~0.3 s per row) | Dockerfile: model stage, `load_qwen3_capability()` in `app/worker.py` |
 | bulk refresh | spot `g2-standard-4` (1 × L4; ~$0.28/h spot, 2026-12-15) | full rebuilds: cutover, new scopes, NVD | an x86 + CUDA build of the worker image: onnxruntime-gpu and the CUDA backend in the capability (`accelerator="cuda"`). ◻ How the refresh job is routed to it is open (§8) |
 | OData | Cloud Run, x86 | embeds the prompt at plan time (~0.1–0.3 s per prompt, estimated) | Dockerfile stage, `app/main.py`, memory sized for 2.4 GB of weights plus the runtime |
 
@@ -276,7 +276,7 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
      token-length order. Kernels `draken_embed_qwen3` (documents) and `draken_embed_query_qwen3`
      (instruction + text). The width 1024 is a constant (D4): a model with another hidden size,
      other inputs or a non-fp32 output is refused at install.
-   - ✅ `install_qwen3_capability(max_tokens=512, accelerator="cpu", threads=None)` in
+   - ✅ `load_qwen3_capability(max_tokens=512, accelerator="cpu", threads=None)` in
      `embedding_capability.py`. The identity hashes `model.onnx`, `model.onnx.data` and
      `tokenizer.json` (the files the engine reads; `vocab.json`/`merges.txt` are not read).
      Installing takes 2.3 s on the M5 Pro, most of it hashing 2.4 GB. The thread count is an
@@ -288,11 +288,14 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
      binder. `COSINE_SIMILARITY`/`COSINE_DISTANCE` `_INDEX` overloads and `_MATCH_AGAINST` take
      `draken_embed_query`. The `_TEXT` overloads and the embedding-column fill (INSERT, MERGE)
      keep `draken_embed`.
-   - ✅ Tests: `tests/embeddings/test_qwen3_capability.py`, 8 tests, all pass locally. Parity is
+   - ✅ Tests: `tests/embeddings/test_qwen3_capability.py`, 10 tests, all pass locally. Parity is
      against `tests/embeddings/qwen3_reference.json`, written by `dev/qwen3_embedding_reference.py`
      with the gate's ONNX reference (11 texts as documents and as queries: empty, short, CJK,
      mixed scripts, an added token, a 700-word text truncated at 512). The test reads it in plain
-     Python, so it needs no numpy.
+     Python, so it needs no numpy. A missing model, a missing onnxruntime and an onnxruntime
+     without its runtime library each fail the install. A constant operand embeds once: a
+     400-word constant against 256 rows takes 4x one embedding of it, where per-row would be
+     ~270x (the test's bound is 20x).
    - ✅ Measured: engine fp16 against the fp32 ONNX reference, minimum cosine 1.000000 (22 vectors).
      fp16 bytes identical at 1, 4 and 8 threads. A query differs from its document (cosine
      < 0.95). It equals, byte for byte, the document embedding of instruction + text. Query
@@ -350,9 +353,38 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
      - each machine against the fp32 reference: 0.99999998.
      A table filled on ARM (worker) and queried on x86 (OData) is therefore within tolerance.
      §3.4's "byte-identical across thread counts" holds on one machine, not across
-     architectures. The x86 box passes all 8 tests in `test_qwen3_capability.py`.
+     architectures. The x86 box passed all 8 tests in `test_qwen3_capability.py` (before the two above were added).
    - ⏳ CPU speed on Axion (the worker) and on Cloud Run's x86.
 4. **Images:** worker and OData Dockerfiles and install calls. The L4 refresh image (§4).
+   - ✅ Built 2026-12-16, not deployed. Core 0.10.19 (published 2026-12-16 18:54) names the
+     function `install_qwen3_capability`; it was renamed `load_qwen3_capability` after that
+     release, so both apps need the next core release and their pins bumped to it before they
+     can be committed. ⛔ Both repos release on every push to `main`
+     (worker: release.yaml canary then promote; OData: deploy.yaml canary then gate), so
+     committing these edits IS the cutover of step 5: commit both together, and only when the
+     tarchia rebuild can follow.
+   - worker.opteryx: a `qwen3` Dockerfile stage (the mirror at
+     `gs://opteryx/models/Qwen3-Embedding-0.6B/97b0c614`, SHA-256-checked: model.onnx,
+     model.onnx.data, tokenizer.json, plus README.md for the licence), `OPTERYX_QWEN3_MODEL_DIR`,
+     `load_qwen3_capability()` in `app/worker.py`. `app/release_check.py` pins
+     `QWEN3_IDENTITY` (`qwen3-embedding-0.6b:512:1024:instr-sha256:9fab7feb…:sha256:f78f768f…`).
+     Its similarity bound changed: Qwen scores `dog`~`puppy` 0.866 and `dog`~`spreadsheet` 0.489
+     (both as documents), so the old `unrelated < 0.4` would fail. It is now `related > 0.75` and
+     `related − unrelated > 0.25`. CI (`tests.yaml`) fetches the model once and caches it
+     (`actions/cache`, key names the commit), checking the SHA-256s every run. Tests: 416 pass
+     against the core tree (the local site-packages engine is 0.10.13, and 0.10.19 has no macOS
+     wheel); the engine-contract probe installs the real model and matches `QWEN3_IDENTITY`.
+   - odata.opteryx: the same `qwen3` stage, `OPTERYX_QWEN3_MODEL_DIR`, and
+     `load_qwen3_capability()` in the lifespan (`app/main.py`).
+     `tests/test_search_execution.py` passes the new `query_kernel_ptr`. Suite: 2020 pass;
+     2 fail on the `demo` workspace's anonymous read policy, unrelated to embeddings.
+   - Kept for step 7: the MiniLM stages and `OPTERYX_MINILM_MODEL_DIR` stay in both images,
+     unused. `MATCH_THRESHOLD` stays 0.3 until §6 recalibrates it.
+   - Sizing, not measured in an image: both run with 16 GiB (fleet n4a-standard-4; OData Cloud
+     Run, 6 CPU, minScale 0). onnxruntime holds 2.4 GB of weights for the life of the process,
+     and the engine sizes its memory budgets (chunk cache, slab pool) from the whole container,
+     not knowing about them. OData cold-starts, so it hashes 2.4 GB on every start (§8).
+   - ⏳ The L4 refresh image: not built. It depends on how a refresh reaches the L4 (§8, open).
 5. **Cutover (D5):** deploy worker and OData together. Rebuild tarchia's scopes on the L4
    with `chunked`, then NVD if it has an index. Recalibrate thresholds (§6). Re-run the
    recall gate against the live engine.

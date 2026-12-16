@@ -56,7 +56,7 @@ def test_binder_sets_diachronic_dates():
     context = BindingContext(
         schemas={},
         query_id="query_id",
-        execution_context=SimpleNamespace(memberships=["opteryx"]),
+        execution_context=SimpleNamespace(memberships=["opteryx"], row_id=False),
         relations={},
         telemetry=None,
         plan_context=PlanContext(),

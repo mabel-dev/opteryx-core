@@ -275,6 +275,7 @@ struct LoopSpan {
     // DistinctSink, native_group_sinks.hpp). Convergence on a cyclic input is
     // exactly this set refusing the rows it has already seen.
     ankerl::unordered_dense::set<uint64_t> visited;
+    bool visited_null = false;   // single-column rows: the NULL row (key_row_null), never in `visited`
 };
 
 class Engine {
@@ -878,16 +879,18 @@ public:
     // Make pipeline `p`'s native parquet scan append row identity ($file / $ordinal,
     // opteryx/constants/row_identity.py) after its read set: `files` is every file the
     // scan reads as fetch paths, `file_index` each one's index in the target's unpruned
-    // file list, `kinds` 0 = file index, 1 = ordinal, one per name.
+    // file list, `file_base` its first row's `$row_id`, `kinds` 0 = file index,
+    // 1 = ordinal, 2 = `$row_id`, one per name.
     void set_native_scan_row_identity(size_t p, std::vector<std::string> files,
                                       std::vector<int64_t> file_index,
+                                      std::vector<int64_t> file_base,
                                       std::vector<uint8_t> kinds,
                                       std::vector<std::string> names) {
         auto* src = dynamic_cast<NativeParquetScanSource*>(pipelines[p]->source.get());
         if (src == nullptr)
             throw std::runtime_error(
                 "set_native_scan_row_identity: pipeline source is not a native parquet scan");
-        src->set_row_identity(files, file_index, std::move(kinds), std::move(names));
+        src->set_row_identity(files, file_index, file_base, std::move(kinds), std::move(names));
     }
     // Schema evolution: give pipeline `p`'s native parquet scan the projected columns
     // each file lacks (fetch paths; `absent` flat, one flag per projected column per
@@ -1960,8 +1963,15 @@ public:
                 const uint32_t* codes = hv.selection;   // never NULL (draken invariant)
                 std::vector<uint32_t> keep;
                 keep.reserve(m_rows);
-                for (uint32_t i = 0; i < m_rows; ++i)
+                const DrakenVector* nk = (ncols == 1 && key_may_be_null(m->columns[0].view))
+                                             ? &m->columns[0].view : nullptr;
+                for (uint32_t i = 0; i < m_rows; ++i) {
+                    if (nk != nullptr && key_row_null(*nk, i)) {
+                        if (!L.visited_null) { L.visited_null = true; keep.push_back(i); }
+                        continue;
+                    }
                     if (L.visited.insert(row_hashes[codes[i]]).second) keep.push_back(i);
+                }
                 cxx_morsel_delete(hashm);
                 if (keep.size() == m_rows) {
                     survivors.push_back(m);   // all novel — pass through, zero copy

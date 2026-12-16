@@ -32,10 +32,10 @@ PRELUDE = (
 )
 
 
-def _run(body: str, install: str = "install_qwen3_capability()", env: dict = None) -> str:
+def _run(body: str, install: str = "load_qwen3_capability()", env: dict = None) -> str:
     code = (
         f"import sys; sys.path.insert(1, {ROOT!r})\n"
-        "from opteryx.types.vectors.embedding_capability import install_qwen3_capability, QWEN3_QUERY_INSTRUCTION\n"
+        "from opteryx.types.vectors.embedding_capability import load_qwen3_capability, QWEN3_QUERY_INSTRUCTION\n"
         f"cap = {install}\n" + PRELUDE + body
     )
     done = subprocess.run(
@@ -114,7 +114,7 @@ def test_vectors_identical_across_thread_counts():
         "print(hashlib.sha256(qwen3_native.embed_to_fp16_bytes(texts, False)"
         " + qwen3_native.embed_to_fp16_bytes(texts, True)).hexdigest())\n"
     )
-    digests = {t: _run(body, install=f"install_qwen3_capability(threads={t})").strip() for t in (1, 4, 8)}
+    digests = {t: _run(body, install=f"load_qwen3_capability(threads={t})").strip() for t in (1, 4, 8)}
     assert len(set(digests.values())) == 1, digests
 
 
@@ -169,8 +169,8 @@ def test_match_searches_an_embedding_index(tmp_path):
 def test_missing_model_fails_loudly(tmp_path):
     code = (
         f"import sys; sys.path.insert(1, {ROOT!r})\n"
-        "from opteryx.types.vectors.embedding_capability import install_qwen3_capability\n"
-        "install_qwen3_capability()\n"
+        "from opteryx.types.vectors.embedding_capability import load_qwen3_capability\n"
+        "load_qwen3_capability()\n"
     )
     (tmp_path / "model.onnx").write_bytes(b"")
     for model_dir in ("", str(tmp_path)):  # unset; set but without model.onnx.data / tokenizer.json
@@ -179,3 +179,44 @@ def test_missing_model_fails_loudly(tmp_path):
             env={**os.environ, "OPTERYX_QWEN3_MODEL_DIR": model_dir},
         )
         assert done.returncode != 0 and "MissingDependencyError" in done.stderr, (model_dir, done.stderr)
+
+
+def test_missing_onnxruntime_fails_loudly(tmp_path):
+    """The model is present; onnxruntime is not installed, or is installed without its runtime
+    library. Either way the install raises - it never falls back to the static hash."""
+    broken = tmp_path / "broken"
+    (broken / "onnxruntime" / "capi").mkdir(parents=True)
+    (broken / "onnxruntime" / "__init__.py").write_bytes(b"")
+    hide = (  # drop the site-packages that holds onnxruntime; opteryx needs nothing from it
+        "import importlib.util, os\n"
+        "site = os.path.dirname(next(iter(importlib.util.find_spec('onnxruntime').submodule_search_locations)))\n"
+        "sys.path = [p for p in sys.path if p != site]\n"
+    )
+    for setup in (hide, hide + f"sys.path.insert(0, {str(broken)!r})\n"):
+        code = (
+            f"import sys; sys.path.insert(1, {ROOT!r})\n" + setup +
+            "from opteryx.types.vectors.embedding_capability import load_qwen3_capability\n"
+            "load_qwen3_capability()\n"
+        )
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        assert done.returncode != 0, done.stdout
+        assert "MissingDependencyError" in done.stderr and "onnxruntime" in done.stderr, done.stderr
+
+
+def test_constant_operand_embeds_once():
+    """A constant operand reaches the kernel as one physical value, so a long constant prompt
+    costs one embedding however many rows it is compared with. Measured 2026-12-16: 4x one
+    embedding; per row it would be about 270x. The column side is 256 short texts."""
+    out = _run(
+        "import time\n"
+        "long = ' '.join(f'word{i}' for i in range(400))\n"
+        "embed([long], False)\n"  # warm
+        "t = time.perf_counter(); embed([long], False); once = time.perf_counter() - t\n"
+        "sql = f\"SELECT COSINE_SIMILARITY(CAST(g AS VARCHAR), '{long}') AS s FROM generate_series(1, 256) AS g\"\n"
+        "t = time.perf_counter(); r = one(sql).column('s').to_pylist(); spent = time.perf_counter() - t\n"
+        "want = cos(embed(['7'], False)[0], embed([long], False)[0])\n"
+        "print(len(r), abs(r[6] - want), spent / once)\n"
+    )
+    rows, drift, ratio = out.split()
+    assert rows == "256" and float(drift) < 1e-3, out
+    assert float(ratio) < 20, out

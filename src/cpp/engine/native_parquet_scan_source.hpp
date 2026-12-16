@@ -1079,23 +1079,32 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // number in that file (counted before deletes, page pruning and filtering). Numbered
     // from the footer's row-group row counts and the rows each result kept
     // (MorselRef::kept_rows), so every path that drops rows keeps the address exact.
+    // kIdentityRowId is `$row_id`: the file's base (its first row's position in the
+    // relation's stored order) plus the ordinal.
     static constexpr uint8_t kIdentityFile = 0;
     static constexpr uint8_t kIdentityOrdinal = 1;
+    static constexpr uint8_t kIdentityRowId = 2;
     std::vector<uint8_t> identity_kinds_;
     std::vector<std::string> identity_names_;
-    // Fetch path -> (its file index, the first row of each of its row groups).
-    std::unordered_map<std::string, std::pair<int64_t, std::vector<int64_t>>> identity_files_;
+    struct IdentityFile {
+        int64_t index;                  // in the target's unpruned file list
+        int64_t base;                   // its first row's `$row_id`
+        std::vector<int64_t> first_rows; // the first ordinal of each row group
+    };
+    std::unordered_map<std::string, IdentityFile> identity_files_;
 
     // Plan-time only, on the compiler's thread, before run() is entered. `files` is
     // every file this scan reads, as fetch paths (the work items' keys); `file_index[f]`
-    // is files[f]'s index in the target's unpruned file list.
+    // is files[f]'s index in the target's unpruned file list, `file_base[f]` its
+    // first row's `$row_id`.
     void set_row_identity(const std::vector<std::string>& files,
-                          const std::vector<int64_t>& file_index, std::vector<uint8_t> kinds,
+                          const std::vector<int64_t>& file_index,
+                          const std::vector<int64_t>& file_base, std::vector<uint8_t> kinds,
                           std::vector<std::string> names) {
         if (kinds.empty() || kinds.size() != names.size())
             throw std::runtime_error("set_row_identity: one name per identity column");
-        if (file_index.size() != files.size())
-            throw std::runtime_error("set_row_identity: one file index per scanned file");
+        if (file_index.size() != files.size() || file_base.size() != files.size())
+            throw std::runtime_error("set_row_identity: one file index and base per scanned file");
         if (footer_map == nullptr)
             throw std::runtime_error("set_row_identity: row identity needs the scan's footers");
         for (size_t f = 0; f < files.size(); ++f) {
@@ -1109,8 +1118,8 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 first_rows.push_back(at);
                 at += rg.num_rows;
             }
-            if (!identity_files_.emplace(files[f], std::make_pair(file_index[f],
-                                                                  std::move(first_rows))).second)
+            if (!identity_files_.emplace(files[f], IdentityFile{file_index[f], file_base[f],
+                                                                std::move(first_rows)}).second)
                 throw std::runtime_error("set_row_identity: a file is listed twice: " + files[f]);
         }
         identity_kinds_ = std::move(kinds);
@@ -1254,7 +1263,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
         auto fail = [&](const char* msg) { err.code = 1; err.msg = msg; return false; };
         if (fit == identity_files_.end())
             return fail("NativeParquetScanSource: row identity has no file index for a work item");
-        const std::vector<int64_t>& first_rows = fit->second.second;
+        const std::vector<int64_t>& first_rows = fit->second.first_rows;
         if (rg < 0 || static_cast<size_t>(rg) >= first_rows.size())
             return fail("NativeParquetScanSource: row identity row group is outside its footer");
         const int64_t first = first_rows[static_cast<size_t>(rg)];
@@ -1276,7 +1285,9 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 return fail("NativeParquetScanSource: row identity counts more rows than the morsel holds");
             for (size_t i = 0; i < k; ++i)
                 static_cast<int64_t*>(bufs[i].get())[w] =
-                    identity_kinds_[i] == kIdentityFile ? fit->second.first : first + r;
+                    identity_kinds_[i] == kIdentityFile    ? fit->second.index
+                    : identity_kinds_[i] == kIdentityRowId ? fit->second.base + first + r
+                                                           : first + r;
             ++w;
         }
         if (w != n)

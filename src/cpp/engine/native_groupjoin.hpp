@@ -197,10 +197,11 @@ struct GroupJoinAccumSink : Sink {
         const uint32_t n = in->num_rows();
         if (n == 0) return SinkResult::CONTINUE;
         ls.streamed += n;
-        if (g.total_rows == 0) return SinkResult::CONTINUE;   // nothing can match
+        if (g.total_rows == 0 && g.eqnull_rows == 0) return SinkResult::CONTINUE;   // nothing can match
         if (!ls.lanes) {
+            // Slot total_rows is the single key's NULL group (Join2BuildGlobal::eqnull_*).
             ls.lanes = std::make_unique<GJLanes>();
-            ls.lanes->allocate(g.total_rows, st->kinds);
+            ls.lanes->allocate(g.total_rows + (g.eqnull_rows != 0 ? 1u : 0u), st->kinds);
         }
         GJLanes& L = *ls.lanes;
         if (!compute_row_hashes(in, key_idx, ls.h, err)) return SinkResult::CONTINUE;
@@ -209,13 +210,25 @@ struct GroupJoinAccumSink : Sink {
         // Pass 1: each streamed row's slot (or none). The table is chosen per morsel.
         ls.mrow.clear();
         ls.mslot.clear();
+        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, key_idx);
+        // The single key's NULL rows take the NULL group's slot (if the build has one)
+        // and never reach a table lookup.
         auto live = [&](uint32_t i) {
+            if (eqk != nullptr && key_row_null(*eqk, i)) {
+                if (g.eqnull_rows != 0) {
+                    ls.mrow.push_back(i);
+                    ls.mslot.push_back(g.total_rows);
+                }
+                return false;
+            }
             if (!nullable) return true;
             for (size_t k : key_idx)
                 if (!sort_row_valid(in->columns[k].view, i)) return false;
             return true;
         };
-        if (g.radix_active) {
+        if (g.total_rows == 0) {   // only the NULL group can match
+            for (uint32_t i = 0; i < n; ++i) (void)live(i);
+        } else if (g.radix_active) {
             const RadixJoinTable& t = g.radix;
             for (uint32_t i = 0; i < n; ++i) {
                 if (!live(i)) continue;
@@ -474,6 +487,15 @@ struct GroupJoinSource : Source {
     // single key column only, where every NULL key is the same group); per_row emits
     // each.
     void collect_tail(const Join2BuildGlobal& g, std::vector<Out>& out) const {
+        // IS NOT DISTINCT FROM over a single key: the NULL group, slot total_rows.
+        if (g.eqnull_rows != 0) {
+            if (per_key) {
+                offer(out, g.eqnull_first, g.total_rows, multiply_d ? g.eqnull_rows : 1u);
+            } else {
+                for (uint32_t r = 0; r < g.eqnull_rows; ++r)
+                    offer(out, g.eqnull_first + r, g.total_rows, 1);
+            }
+        }
         if (unmatched == GJUnmatched::kDrop || g.tail_null_rows == 0) return;
         const uint32_t first = g.total_rows;
         if (per_key) {

@@ -51,3 +51,10 @@ ROW_IDENTITY_FILE = "$file"
 ROW_IDENTITY_ORDINAL = "$ordinal"
 
 ROW_IDENTITY_COLUMNS = (ROW_IDENTITY_FILE, ROW_IDENTITY_ORDINAL)
+
+# A row's position in the relation's stored order: the running sum of the manifest's
+# physical record counts before its file, plus its `$ordinal`. Offered on every
+# manifest-backed Scan of a session opened with `row_id=True` (odata reading a job's
+# result, whose stored order IS the result's order), invisible to `*`. Merge-on-read
+# deletes leave gaps; it is unique and increasing either way.
+ROW_ID = "$row_id"

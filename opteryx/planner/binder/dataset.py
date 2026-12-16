@@ -2019,6 +2019,35 @@ def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                 node.row_identity_files = tuple(node.manifest.get_file_paths())
             node.schema = extended
 
+        # `$row_id` (constants/row_identity): offered, invisible to `*`, on a session
+        # opened with row_id=True. Projection pushdown drops it when nothing reads it.
+        if context.execution_context.row_id and node.manifest is not None:
+            from opteryx.constants.row_identity import ROW_ID
+
+            row_id_column = context.plan_context.columns.relation_column(
+                node.alias,
+                ROW_ID,
+                column_type=ColumnType(physical=DrakenType.INT64),
+                nullable=False,
+                origin=[node.alias],
+            )
+            node.schema = node.schema.with_columns(node.schema.columns + (row_id_column,))
+            from opteryx.models.manifest import Manifest
+
+            node.manifest = Manifest(node.manifest.native, node.schema)
+            context.invisible_identities.add(row_id_column.identity)
+            if node.row_identity_files is None:
+                node.row_identity_files = tuple(node.manifest.get_file_paths())
+            counts = node.manifest.record_counts()
+            if any(count is None for count in counts):
+                node.row_id_bases = None
+            else:
+                bases, at = [], 0
+                for count in counts:
+                    bases.append(at)
+                    at += count
+                node.row_id_bases = tuple(bases)
+
         context.schemas[node.alias] = node.schema
 
         if context.schema_only:

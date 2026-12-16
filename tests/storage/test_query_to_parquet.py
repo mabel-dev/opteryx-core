@@ -117,6 +117,7 @@ def test_manifest_lists_the_files(sql):
     assert manifest.record_counts() == [end.rows for end in done.files]
     assert manifest.file_sizes() == [end.bytes for end in done.files]
     assert manifest.row_group_counts() == [end.row_groups for end in done.files]
+    assert manifest.uncompressed_sizes() == [end.uncompressed_bytes for end in done.files]
     # the native encoder writes what the manifest's own encoder writes
     assert manifest.to_parquet() == bytes(done.manifest)
 

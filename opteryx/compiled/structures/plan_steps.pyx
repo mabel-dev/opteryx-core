@@ -9474,6 +9474,8 @@ cdef class ScanStep(PlanStep):
     cdef tuple _pushed_groups
     cdef str _relation
     cdef object _resolved_dataset
+    cdef tuple _row_id_bases
+    cdef tuple _row_id_range
     cdef tuple _row_identity_files
     cdef str _row_identity_statement
     cdef object _schema
@@ -9504,7 +9506,7 @@ cdef class ScanStep(PlanStep):
         self._row.pushed_distinct = self._pushed_distinct is True
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, at_date=None, connector=None, dataset_committed_at=None, emit_row_identity=None, end_date=None, for_manifest_only=None, for_snapshots_only=None, hint_settings=None, hints=None, history_view=None, internal_relation=None, length_only_columns=None, limit=None, manifest=None, parquet_physical_by_identity=None, parquet_typed_paths=None, pending_cte_key=None, predicates=None, pushed_aggregates=None, pushed_distinct=None, pushed_groups=None, relation=None, resolved_dataset=None, row_identity_files=None, row_identity_statement=None, schema=None, source=None, start_date=None, topn_boundary_key=None, topn_descending=None, topn_limit=None, topn_nulls_first=None, topn_order_by=None, topn_sort_identity=None, topn_sort_name=None, unpruned_columns=None, version=None, version_tag=None, via_view=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, at_date=None, connector=None, dataset_committed_at=None, emit_row_identity=None, end_date=None, for_manifest_only=None, for_snapshots_only=None, hint_settings=None, hints=None, history_view=None, internal_relation=None, length_only_columns=None, limit=None, manifest=None, parquet_physical_by_identity=None, parquet_typed_paths=None, pending_cte_key=None, predicates=None, pushed_aggregates=None, pushed_distinct=None, pushed_groups=None, relation=None, resolved_dataset=None, row_id_bases=None, row_id_range=None, row_identity_files=None, row_identity_statement=None, schema=None, source=None, start_date=None, topn_boundary_key=None, topn_descending=None, topn_limit=None, topn_nulls_first=None, topn_order_by=None, topn_sort_identity=None, topn_sort_name=None, unpruned_columns=None, version=None, version_tag=None, via_view=None):
         self.node_type = _step_types().Scan
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -9531,6 +9533,8 @@ cdef class ScanStep(PlanStep):
         self.pushed_groups = pushed_groups
         self.relation = relation
         self.resolved_dataset = resolved_dataset
+        self.row_id_bases = row_id_bases
+        self.row_id_range = row_id_range
         self.row_identity_files = row_identity_files
         self.row_identity_statement = row_identity_statement
         self.schema = schema
@@ -9784,6 +9788,29 @@ cdef class ScanStep(PlanStep):
         self._resolved_dataset = value
 
     @property
+    def row_id_bases(self):
+        """For a Scan exposing `$row_id`: each file's first row id, parallel to
+        `row_identity_files` - the running sum of the unpruned manifest's physical
+        record counts, in manifest order. None when any file's count is unknown."""
+        return self._row_id_bases
+
+    @row_id_bases.setter
+    def row_id_bases(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._row_id_bases = _frozen_list("ScanStep.row_id_bases", value)
+
+    @property
+    def row_id_range(self):
+        """`(lo, hi)`: the scan admits only rows whose `$row_id` is in [lo, hi), set by
+        RowIdPagingStrategy. None = every row."""
+        return self._row_id_range
+
+    @row_id_range.setter
+    def row_id_range(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._row_id_range = _frozen_list("ScanStep.row_id_range", value)
+
+    @property
     def row_identity_files(self):
         """The target's unpruned data-file list, in order, for a Scan asked for row
         identity: `$file` is an index into it, and the write sink maps the index back
@@ -9988,6 +10015,8 @@ cdef class ScanStep(PlanStep):
         out["pushed_groups"] = self._pushed_groups
         out["relation"] = self._relation
         out["resolved_dataset"] = self._resolved_dataset
+        out["row_id_bases"] = self._row_id_bases
+        out["row_id_range"] = self._row_id_range
         out["row_identity_files"] = self._row_identity_files
         out["row_identity_statement"] = self._row_identity_statement
         out["schema"] = self._schema
@@ -10040,6 +10069,8 @@ cdef class ScanStep(PlanStep):
         new._pushed_groups = _copy_field(self._pushed_groups, memo)
         new._relation = _copy_field(self._relation, memo)
         new._resolved_dataset = _copy_field(self._resolved_dataset, memo)
+        new._row_id_bases = _copy_field(self._row_id_bases, memo)
+        new._row_id_range = _copy_field(self._row_id_range, memo)
         new._row_identity_files = _copy_field(self._row_identity_files, memo)
         new._row_identity_statement = _copy_field(self._row_identity_statement, memo)
         new._schema = _copy_field(self._schema, memo)
@@ -10087,6 +10118,8 @@ cdef class ScanStep(PlanStep):
         new._pushed_groups = self._pushed_groups
         new._relation = self._relation
         new._resolved_dataset = self._resolved_dataset
+        new._row_id_bases = self._row_id_bases
+        new._row_id_range = self._row_id_range
         new._row_identity_files = self._row_identity_files
         new._row_identity_statement = self._row_identity_statement
         new._schema = self._schema
@@ -11990,6 +12023,8 @@ cpdef frozenset steps_with(str field):
             "right_readers": frozenset({T.Join}),
             "right_relation_names": frozenset({T.Except, T.Intersect, T.Join, T.Union}),
             "role": frozenset({T.GrantAccess, T.RevokeAccess}),
+            "row_id_bases": frozenset({T.Scan}),
+            "row_id_range": frozenset({T.Scan}),
             "row_identity_files": frozenset({T.Scan}),
             "row_identity_statement": frozenset({T.Scan}),
             "schedule": frozenset({T.CreateTrigger}),

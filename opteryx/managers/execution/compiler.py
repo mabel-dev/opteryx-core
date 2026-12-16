@@ -34,6 +34,7 @@ from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import MissingDependencyError
 from opteryx.exceptions import NativeScanRefusedError
+from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.exceptions import NotSupportedError
 from opteryx.exceptions import VariantKeyError
 from opteryx.exceptions import compose
@@ -603,6 +604,13 @@ def _scan_path_names(scan):
     if step.node_type not in (LogicalPlanStepType.FunctionDataset, LogicalPlanStepType.Scan):
         return {}
     return step.parquet_physical_by_identity or {}
+
+
+def _reads_row_id(scan):
+    """True when the scan reads `$row_id` (constants/row_identity)."""
+    from opteryx.constants.row_identity import ROW_ID
+
+    return any(c.schema_column is not None and c.schema_column.name == ROW_ID for c in scan.columns)
 
 
 def _null_fill_type(sc):
@@ -4412,13 +4420,16 @@ class _Compiler:
         # Row identity is not read from the file: the Source appends it after the read
         # set (set_native_scan_row_identity), so it leaves the columns rugo decodes.
         identity_scs = []
-        if scan.step.node_type == LogicalPlanStepType.Scan and scan.step.emit_row_identity:
-            from opteryx.constants.row_identity import ROW_IDENTITY_COLUMNS
+        if scan.step.node_type == LogicalPlanStepType.Scan and scan.step.row_identity_files is not None:
+            from opteryx.constants.row_identity import ROW_ID
             from opteryx.constants.row_identity import ROW_IDENTITY_FILE
+            from opteryx.constants.row_identity import ROW_IDENTITY_ORDINAL
 
-            identity_scs = [sc for sc in read_scs if sc.name in ROW_IDENTITY_COLUMNS]
+            # kind: 0 $file, 1 $ordinal, 2 $row_id (set_native_scan_row_identity).
+            identity_kind = {ROW_IDENTITY_FILE: 0, ROW_IDENTITY_ORDINAL: 1, ROW_ID: 2}
+            identity_scs = [sc for sc in read_scs if sc.name in identity_kind]
             if identity_scs:
-                read_scs = [sc for sc in read_scs if sc.name not in ROW_IDENTITY_COLUMNS]
+                read_scs = [sc for sc in read_scs if sc.name not in identity_kind]
                 identity_ids = {sc.identity for sc in identity_scs}
                 if predicates and any(
                     ident.schema_column is not None and ident.schema_column.identity in identity_ids
@@ -4429,7 +4440,7 @@ class _Compiler:
                     self.scan_residual_reasons[scan.identity] = "row_identity_predicate"
                     return None
                 self._native_scan_row_identity[scan.identity] = [
-                    (sc, 0 if sc.name == ROW_IDENTITY_FILE else 1) for sc in identity_scs
+                    (sc, identity_kind[sc.name]) for sc in identity_scs
                 ]
         kinds, string_types, decimal_columns, logical_coerce, widen_types, bad_type = (
             self._classify_scan_columns(read_scs))
@@ -5240,7 +5251,8 @@ class _Compiler:
         # Row identity runs single-pass (constants/row_identity.py): the two-pass latmat
         # Source renumbers rows between its passes.
         _row_identity = (
-            scan.step.emit_row_identity if scan.step.node_type == LogicalPlanStepType.Scan else None
+            scan.step.node_type == LogicalPlanStepType.Scan
+            and (scan.step.emit_row_identity or _reads_row_id(scan))
         )
         # A pushed VARIANT path reads through the single-pass Source: the two-pass split
         # is made by chunk name, and a path is not one.
@@ -5322,6 +5334,11 @@ class _Compiler:
                         f"the row-identity scan of {scan.relation} carries no target file list")
                 index_of = {path: i for i, path in enumerate(target_files)}
                 scanned = manifest.get_file_paths()
+                bases = scan.step.row_id_bases
+                if any(kind == 2 for _sc, kind in row_identity) and bases is None:
+                    raise UnsupportedSyntaxError(
+                        f"`$row_id` cannot be read from {scan.relation}: its manifest does "
+                        "not record every file's row count, so a row's position is unknown")
                 unlisted = [path for path in scanned if path not in index_of]
                 if unlisted:
                     raise InvalidInternalStateError(
@@ -5331,11 +5348,14 @@ class _Compiler:
                     p,
                     [splan.fetch_paths.get(path, path) for path in scanned],
                     [index_of[path] for path in scanned],
+                    [bases[index_of[path]] if bases is not None else 0 for path in scanned],
                     [kind for _sc, kind in row_identity],
                     [sc.name for sc, _kind in row_identity],
                 )
             if _scan_has_deletes:
                 self._arm_delete_admission(p, splan, manifest)
+            if scan.step.node_type == LogicalPlanStepType.Scan and scan.step.row_id_range is not None:
+                self._arm_row_range_admission(p, splan, scan, manifest, _scan_has_deletes)
             # RUNTIME MIN/MAX JOIN FILTER (parquet): same record, same purpose and
             # same refusal semantics as skene_scan_pipelines above. The projection
             # is the right key set: a probe-side join key must be emitted by the
@@ -5394,7 +5414,26 @@ class _Compiler:
             for path, deleted in manifest.delete_positions().items()
         ]
         handle = DeleteAdmissionHandle(files)
-        self.nplan.set_native_scan_deletes(p, handle.address(), handle)
+        self.nplan.set_native_scan_admission(p, handle.address(), handle)
+
+    def _arm_row_range_admission(self, p, splan, scan, manifest, has_deletes):
+        """Admit only the rows whose `$row_id` is in the scan's `row_id_range`
+        (RowIdPagingStrategy) as a row admission (row_range_admission.hpp)."""
+        from opteryx.operators._operators import RowRangeAdmissionHandle
+
+        if has_deletes:
+            raise InvalidInternalStateError(
+                f"the scan of {scan.relation} has a $row_id range and merge-on-read deletes; "
+                "RowIdPagingStrategy pages only a relation with no deletes")
+        bases = scan.step.row_id_bases
+        index_of = {path: i for i, path in enumerate(scan.step.row_identity_files)}
+        files = [
+            (splan.fetch_paths.get(path, path), bases[index_of[path]])
+            for path in manifest.get_file_paths()
+        ]
+        lo, hi = scan.step.row_id_range
+        handle = RowRangeAdmissionHandle(files, lo, hi)
+        self.nplan.set_native_scan_admission(p, handle.address(), handle)
 
     def _compile_join(self, nid, node):
         """Hash joins via the generalized native join (serialized multi-column keys
