@@ -2128,8 +2128,9 @@ class _Compiler:
     )
 
     def _key_id_wide(self, key_types):
-        return len(key_types) != 1 or key_types[0] is None or (
-            key_types[0] in self._KEY_ID_STRING_TYPES)
+        # No key (an unkeyed band join) is one group: the 64-bit path, as before.
+        return len(key_types) > 1 or (len(key_types) == 1 and (
+            key_types[0] is None or key_types[0] in self._KEY_ID_STRING_TYPES))
 
     # WindowTopKSink's ORDER BY key: sort_num_key()'s fixed-width numeric path
     # (native_group_sinks.hpp) — _KEY_COLUMN_TYPES minus the string family and
@@ -2318,7 +2319,9 @@ class _Compiler:
                         self._check_key_type(
                             "COUNT(DISTINCT *)", self._layout_name(identity),
                             self._layout_type(None, identity))
-                    specs.append((sc.identity, "CountDistinct", self._AGG_WHOLE_ROW))
+                    wide = self._key_id_wide([self._layout_type(None, i) for i in layout])
+                    specs.append((sc.identity, "CountDistinct", self._AGG_WHOLE_ROW,
+                                  {"value_wide": wide}))
                     continue
                 specs.append((sc.identity, "CountStar", self._AGG_NO_OPERAND))
                 continue
@@ -2408,7 +2411,12 @@ class _Compiler:
             if func == "COUNT":
                 # COUNT(DISTINCT col) dedups on serialized VALUE bytes in the
                 # sinks — silently lowering it as plain COUNT was a wrong answer.
-                specs.append((sc.identity, "CountDistinct" if distinct else "Count", idx))
+                if distinct:
+                    # E39: a string operand dedups on 128-bit value ids.
+                    specs.append((sc.identity, "CountDistinct", idx,
+                                  {"value_wide": self._key_id_wide([pt])}))
+                else:
+                    specs.append((sc.identity, "Count", idx))
                 continue
             if func == "APPROX_COUNT_DISTINCT":
                 # Same as COUNT(DISTINCT col): hashes the operand (draken's own
@@ -2842,7 +2850,8 @@ class _Compiler:
             buf = self.nplan.new_buffer()
             self.nplan.set_groupby_sink(
                 p, key_idx, group_cols, key_emit, specs, buf,
-                _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"))
+                _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
+                self._key_id_wide([self._layout_type(None, layout[i]) for i in key_idx]))
             if node.group_key_ranges is not None and not set_masks:
                 # Manifest bounds per key: the sink's direct-array layout hint (it
                 # range-checks every morsel, so a bound is never trusted for results).
@@ -3094,8 +3103,9 @@ class _Compiler:
             if use_topk_sink:
                 part_idx = [idx for idx, _asc, _nf in sort_spec[: len(part_cols)]]
                 order_idx, order_asc0, _order_nf0 = sort_spec[len(part_cols)]
+                wide = self._key_id_wide([self._layout_type(None, c) for c in part_cols])
                 self.nplan.set_window_topk_sink(
-                    p, part_idx, order_idx, bool(order_asc0), top_k, fn_names[0], buf)
+                    p, part_idx, order_idx, bool(order_asc0), top_k, fn_names[0], buf, wide)
                 p2 = self.nplan.new_pipeline()
                 self.nplan.set_buffer_source(p2, buf)
                 # No dop=1 pin: WindowTopKSink never produces a globally sorted
@@ -5699,7 +5709,7 @@ class _Compiler:
             if identity not in bkeyout:
                 _unsupported("a build-side join key the engine could not resolve here")
             build_key_idx.append(bkeyout.index(identity))
-        ref = self.nplan.new_join2_ref()
+        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in build_keys]))
         # A join KEY column's purpose is spent the moment it is hashed. The build sink
         # reads its keys off the input morsel at sink time and retains only
         # `payload_col_idx` (equality downstream is 64-bit hash identity, never a value
@@ -5944,7 +5954,7 @@ class _Compiler:
                 _unsupported("a groupjoin build column the engine could not resolve here")
         build_payload = [blayout.index(identity) for identity in payload_ids]
         types, logical, element = self._payload_types(build_id, list(payload_ids))
-        ref = self.nplan.new_join2_ref()
+        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in bkeys]))
         # track_matches retains the NULL-keyed build rows a LEFT form must still emit.
         # `null_equal`: an "inner not-distinct" join (an aggregate window's partition
         # join) — NULL keys enter the table and match; the stream sink and the SEMI
@@ -6056,7 +6066,8 @@ class _Compiler:
         buf = self.nplan.new_buffer()
         self.nplan.set_groupby_sink(
             ep, key_idx, group_ids, [True] * len(group_ids), specs, buf,
-            _estimate_to_int64(node.group_count_estimate, "group-count estimate for GROUP BY"))
+            _estimate_to_int64(node.group_count_estimate, "group-count estimate for GROUP BY"),
+            self._key_id_wide([self._layout_type(None, gid) for gid in group_ids]))
         p2 = self.nplan.new_pipeline()
         self.nplan.set_buffer_source(p2, buf)
         out_layout = list(group_ids) + [spec[0] for spec in specs]
@@ -6147,7 +6158,7 @@ class _Compiler:
             if identity not in bkeyout:
                 _unsupported("a build-side join key the engine could not resolve here")
             build_key_idx.append(bkeyout.index(identity))
-        ref = self.nplan.new_join2_ref()
+        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in build_keys]))
 
         # Both payloads stay FULL WIDTH, the same call the LEFT form makes whenever a
         # correlated residual exists and for the same reason: the residual is lowered
@@ -6752,7 +6763,7 @@ class _Compiler:
         pmatchout, (asof_left,) = self._coerce_join_keys(
             pp, playout, [asof_left], [coercions.get(asof_left)])
 
-        ref = self.nplan.new_join2_ref()
+        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in left_cols]))
         self.nplan.set_current_identity(node.identity)  # own the asof build sink + probe
         self.nplan.set_current_display_name(node.kind)
         # `blayout` is the leg's REAL output; `bmatchout` may carry a synthetic cast
@@ -6856,7 +6867,7 @@ class _Compiler:
         if band_type is None:
             _unsupported("a band column whose type the compiler cannot resolve")
 
-        ref = self.nplan.new_join2_ref()
+        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in left_cols]))
         self.nplan.set_current_identity(node.identity)  # own the build sink + probe
         self.nplan.set_current_display_name(node.kind)
         build_types, build_logical, build_element = self._payload_types(
@@ -8193,6 +8204,8 @@ def compile_to_native(plan, pool=None, warnings=None, write_spec=None):
                 bool(meta.get("distinct")),
                 int(_config.MAX_RECURSION_ITERATIONS),
                 meta.get("name") or rkey,
+                body_compiler._key_id_wide(
+                    [body_compiler._layout_type(None, i) for i in body_layout]),
             )
             compiler.cte_buffers[rkey] = (state["result"], state["layout"])
         # fold the body's plan-time facts into the facts this compile returns

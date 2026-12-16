@@ -44,3 +44,6 @@ extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs
                                      uint32_t n_cols, draken::ops::KeyId128* out);
 extern "C" int draken_key_id128_shaped(const CxxMorsel* m, int32_t col,
                                        draken::ops::KeyId128* ids, uint32_t* codes);
+//   draken_key_id128_view_lo: out[i] = the `lo` of row i's string id (a K128 join's
+//     runtime key filter). 1 = not a string column, or elided payloads.
+extern "C" int draken_key_id128_view_lo(const DrakenVector* v, uint64_t* out);

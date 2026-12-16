@@ -12,9 +12,11 @@ namespace opteryx::carchar {
 // A key hash -> the build rows that carry it. What remains of the old join index is
 // what the ASOF join still reads its build through (native_join2.hpp): insert rows,
 // then walk every key (items) and take its rows (rows_from_payload).
-class CarcharJoinIndex {
+// K: a 64-bit hash, or the E39 128-bit identity (see BasicCarcharIndex).
+template <class K = std::uint64_t>
+class BasicCarcharJoinIndex {
    public:
-    explicit CarcharJoinIndex(std::size_t initial_capacity = kMinCapacity, double load_factor = 0.80)
+    explicit BasicCarcharJoinIndex(std::size_t initial_capacity = kMinCapacity, double load_factor = 0.80)
         : index_(initial_capacity, load_factor) {}
 
     void reserve(std::size_t expected_entries) {
@@ -23,7 +25,7 @@ class CarcharJoinIndex {
         row_counts_.reserve(expected_entries);
     }
 
-    std::pair<std::int64_t, bool> insert_row(std::uint64_t key, std::int64_t row_id) {
+    std::pair<std::int64_t, bool> insert_row(const K& key, std::int64_t row_id) {
         auto result = index_.find_or_insert(key, [this, row_id]() { return allocate_row_list(row_id); });
         if (!result.second) {
             append_join_row(result.first, row_id);
@@ -31,7 +33,7 @@ class CarcharJoinIndex {
         return result;
     }
 
-    std::vector<std::pair<std::uint64_t, std::int64_t>> items() const { return index_.items(); }
+    std::vector<std::pair<K, std::int64_t>> items() const { return index_.items(); }
 
     std::vector<std::int64_t> rows_from_payload(std::int64_t payload_ref) const {
         const auto payload_index = static_cast<std::size_t>(payload_ref);
@@ -78,9 +80,11 @@ class CarcharJoinIndex {
         return payload_ref;
     }
 
-    CarcharIndex index_;
+    BasicCarcharIndex<K> index_;
     std::vector<RowListEntry> row_lists_;
     std::vector<std::uint32_t> row_counts_;
 };
+
+using CarcharJoinIndex = BasicCarcharJoinIndex<std::uint64_t>;
 
 }  // namespace opteryx::carchar

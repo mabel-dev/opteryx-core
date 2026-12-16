@@ -1972,6 +1972,17 @@ extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs
     return 0;
 }
 
+// The routing word (KeyId128::lo) of each row's string id: what a K128 join's runtime
+// key filter holds (runtime_key_filter.hpp). 1 = not a string column, or elided.
+extern "C" int draken_key_id128_view_lo(const DrakenVector* v, uint64_t* out) {
+    if (!draken_is_string_family(v->type)) return 1;
+    const KeyId128Ctx ctx;
+    std::vector<KeyId128> ids(v->length);
+    if (!key_string_ids(ctx, *v, ctx.null_string, ids.data(), v->length)) return 1;
+    for (uint32_t i = 0; i < v->length; ++i) out[i] = ids[i].lo;
+    return 0;
+}
+
 // A single string key, shape-preserving: ids[d] for each of the column's
 // data_length values, ids[data_length] = the NULL string id, and codes[i] per row
 // (data_length for a NULL row). `ids` holds data_length + 1 entries, `codes` num_rows.

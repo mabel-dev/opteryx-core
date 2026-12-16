@@ -190,6 +190,7 @@ cdef extern from "engine/native_group_sinks.hpp" namespace "opteryx::engine" nog
         int quantile_owner
         int minmax_partner
         bint distinct_operand
+        bint value_wide
 
 cdef extern from "core/alloc.h" nogil:
     void draken_free(void* ptr)
@@ -636,7 +637,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         size_t new_scratch_buffer()
         void add_loop_span(size_t first, size_t last, size_t working, size_t delta,
                            size_t result, bint distinct, uint32_t max_iterations,
-                           string name) except +
+                           string name, bint wide) except +
         void set_spill_root(string root)
         void set_sort_run_bytes(size_t bytes)
         void set_groupby_spill_bytes(size_t bytes)
@@ -821,7 +822,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                               cppvector[string] key_names,
                               cppvector[uint8_t] key_emit,
                               cppvector[AggSpec2] specs, size_t buf,
-                              int64_t ndv_estimate)
+                              int64_t ndv_estimate, bint wide)
         void set_groupby_topk(size_t p, cppvector[SortKeySpec] keys, size_t k,
                               bint ties) except +
         void set_groupby_having(size_t p, void* instrs, int count, cppvector[int] col_idx,
@@ -834,7 +835,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_distinct_sink(size_t p, cppvector[size_t] on_idx, size_t buf,
                                int64_t ndv_estimate, bint wide)
         void set_buffer_append_sink(size_t p, size_t buf)
-        size_t new_join2_ref()
+        size_t new_join2_ref(bint wide)
         void set_join2_build_sink(size_t p, cppvector[size_t] key_idx,
                                   cppvector[size_t] payload_idx, size_t ref,
                                   cppvector[DrakenType] payload_types,
@@ -906,7 +907,8 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                              long long top_k, size_t buf,
                              bint emit_prune, cppvector[uint32_t] emit_cols)
         void set_window_topk_sink(size_t p, cppvector[size_t] part_idx, size_t order_idx,
-                                  bint ascending, size_t k, string out_name, size_t buf)
+                                  bint ascending, size_t k, string out_name, size_t buf,
+                                  bint wide)
         void set_framed_window_sink(size_t p, cppvector[SortKeySpec] sort_spec, size_t n_part,
                                     cppvector[int] fn_kinds, cppvector[string] fn_names,
                                     cppvector[int] fn_args,
@@ -2713,16 +2715,18 @@ cdef class NativePlan:
         return self._e.new_scratch_buffer()
 
     def add_loop_span(self, size_t first, size_t last, size_t working, size_t delta,
-                      size_t result, bint distinct, uint32_t max_iterations, name):
+                      size_t result, bint distinct, uint32_t max_iterations, name,
+                      bint wide):
         """Fixpoint over pipelines [first, last]: the recursive-CTE loop
         (docs/RECURSIVE_CTE_DESIGN.md). Anchor pipelines before `first` append
         into `delta`; the span reads `working` and appends into `delta`; the
         control step accumulates into `result`, which consumers read. `name` is
         the CTE's declared name — it appears in the ceiling error and in
-        collect_loop_stats."""
+        collect_loop_stats. `wide` = UNION's row identity is 128-bit (E39: a string
+        or multi-column row)."""
         cdef string nm = <string>((<str>name).encode("utf-8") if isinstance(name, str) else name)
         self._e.add_loop_span(first, last, working, delta, result, distinct,
-                              max_iterations, nm)
+                              max_iterations, nm, wide)
 
     def collect_loop_stats(self):
         """Per-LoopSpan fixpoint readings: recursive passes run, the UNION
@@ -3192,10 +3196,11 @@ cdef class NativePlan:
         self._e.set_agg_sink(p, _agg_spec_from_list(specs), buf, seeds, zero_key_group)
 
     def set_groupby_sink(self, size_t p, list key_idx, list key_names, list key_emit,
-                         list specs, size_t buf, int64_t ndv_estimate):
+                         list specs, size_t buf, int64_t ndv_estimate, bint wide):
         """``key_emit`` is one flag per key: False means hash the key to separate the
         groups but never store or emit its values (the sink's group identity is the
-        64-bit key hash, so a key nothing above reads costs only its hash).
+        key id, so a key nothing above reads costs only its id). ``wide`` = the
+        128-bit key identity (E39: a string key or a multi-column key).
 
         ``ndv_estimate`` is the planner's distinct-group-count estimate for the
         GROUP BY keys (-1 = unknown). At or below the native gate the sink fronts
@@ -3217,7 +3222,7 @@ cdef class NativePlan:
         for e in key_emit:
             kemit.push_back(<uint8_t>(1 if e else 0))
         self._e.set_groupby_sink(p, keys, knames, kemit, _agg_spec_from_list(specs), buf,
-                                 ndv_estimate)
+                                 ndv_estimate, wide)
 
     def set_groupby_seed(self, size_t p, list key_types, list groups, list operand_types):
         """The planner's GROUP BY statistics seed (P4, docs/MANIFEST_SUM_STATISTIC_DESIGN.md
@@ -3315,8 +3320,10 @@ cdef class NativePlan:
         """Stream this pipeline into a (possibly shared) buffer — UNION ALL legs."""
         self._e.set_buffer_append_sink(p, buf)
 
-    def new_join2_ref(self):
-        return self._e.new_join2_ref()
+    def new_join2_ref(self, bint wide):
+        """``wide`` = the join's 128-bit key identity (E39: a string key or a
+        multi-column key); every build, probe and mark operator on the ref uses it."""
+        return self._e.new_join2_ref(wide)
 
     def set_join2_build_sink(self, size_t p, list key_idx, list payload_idx, size_t ref,
                              list payload_types, list payload_logical=None,
@@ -4107,18 +4114,19 @@ cdef class NativePlan:
                                 emit is not None, _emit_cols_from_list(emit))
 
     def set_window_topk_sink(self, size_t p, list part_idx, size_t order_idx,
-                             bint ascending, size_t k, out_name, size_t buf):
+                             bint ascending, size_t k, out_name, size_t buf, bint wide):
         """Streaming ROW_NUMBER top-K per partition (WindowTopKFusionStrategy) — no
         full sort. ``part_idx`` = partition-key column indices (hashed); ``order_idx``/
         ``ascending`` = the single ORDER BY column and its direction; ``k`` = the
-        fused `rank <= K`. The compiler only routes here when eligible — see
-        native_group_sinks.hpp's WindowTopKSink docstring for the exact scope."""
+        fused `rank <= K`; ``wide`` = the partition key's 128-bit identity (E39). The
+        compiler only routes here when eligible — see native_group_sinks.hpp's
+        WindowTopKSink docstring for the exact scope."""
         cdef cppvector[size_t] idx
         for i in part_idx:
             idx.push_back(<size_t>i)
         cdef string nm = <string>(out_name if isinstance(out_name, bytes)
                                   else (<str>out_name).encode("utf-8"))
-        self._e.set_window_topk_sink(p, idx, order_idx, ascending, k, nm, buf)
+        self._e.set_window_topk_sink(p, idx, order_idx, ascending, k, nm, buf, wide)
 
     def set_framed_window_sink(self, size_t p, list sort_spec, size_t n_part,
                                list funcs, size_t buf, list emit=None):
@@ -4228,8 +4236,9 @@ cdef cppvector[AggSpec2] _agg_spec_from_list(list spec) except *:
     extras: ARRAY_AGG's modifiers, APPROX_PERCENTILE's ``percentile``, the exact
     quantile's (MEDIAN / PERCENTILE_CONT) ``percentile``, ``quantile_descending``
     and ``quantile_owner`` (all three required), CORR's second operand column
-    index (``col_idx2``), and ``distinct_operand`` for SUM/AVG/STDDEV
-    family/MEDIAN(DISTINCT ...); every other function ignores it.
+    index (``col_idx2``), ``distinct_operand`` for SUM/AVG/STDDEV
+    family/MEDIAN(DISTINCT ...), and CountDistinct's ``value_wide`` (E39: dedup on
+    128-bit value ids); every other function ignores them.
     """
     cdef cppvector[AggSpec2] out
     cdef AggSpec2 s
@@ -4289,6 +4298,7 @@ cdef cppvector[AggSpec2] _agg_spec_from_list(list spec) except *:
             s.aa_limit = -1
             s.percentile = 0.5
             s.distinct_operand = False
+            s.value_wide = False
         else:
             s.col_idx2 = <int>opts.get("col_idx2", -1)
             s.aa_distinct = <bint>bool(opts.get("distinct", False))
@@ -4297,6 +4307,7 @@ cdef cppvector[AggSpec2] _agg_spec_from_list(list spec) except *:
             s.aa_limit = <int64_t>(-1 if opts.get("limit") is None else opts["limit"])
             s.percentile = <double>opts.get("percentile", 0.5)
             s.distinct_operand = <bint>bool(opts.get("distinct_operand", False))
+            s.value_wide = <bint>bool(opts.get("value_wide", False))
         if fn == "Quantile":
             # The exact quantile's p, direction and shared-buffer owner are always
             # stated by the compiler — never defaulted here, so MEDIAN's 0.5 is a

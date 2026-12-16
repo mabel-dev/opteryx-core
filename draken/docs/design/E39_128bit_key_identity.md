@@ -92,7 +92,9 @@ bijection, so `P` is too: a value of 16 bytes or less, encoded uniquely, gets an
 | key | identity | exact? |
 |---|---|---|
 | string ≤ 12 B | `P(slot)`; the 16-byte slot is the length plus 12 zero-padded bytes | yes |
-| string > 12 B | the full 128-bit state of gxS (13–63 B) or gxB (≥ 64 B). E38 currently keeps only lane 0 | 2⁻¹²⁸ class |
+| string 13–15 B | `P` of a second slot encoding: byte 0 = length (13–15), bytes 1–15 the string zero-padded. A ≤12 B slot has byte 0 ≤ 12 and bytes 1–3 zero, so the two encodings never meet | yes |
+| string 16 B | `Q`, the 16 bytes through 4 rounds on a key schedule of its own. Exact among 16 B strings; 16 B strings alone fill all 2¹²⁸ ids, so no 128-bit id is exact over all strings ≤16 B | 2⁻¹²⁸ class vs shorter |
+| string > 16 B | the full 128-bit state of gxS (17–63 B) or gxB (≥ 64 B). E38 currently keeps only lane 0 | 2⁻¹²⁸ class |
 | UUID, DECIMAL128 | `P(value)` | yes |
 | fixed-width ≤ 8 B, as part of a multi-column key | the value zero-extended to 128 bits | yes, before combining |
 | two fixed-width ≤ 8 B columns | `P(a ‖ b)`, packed | yes |
@@ -245,7 +247,7 @@ value. Two cases:
 5. **Performance budget.** What slowdown is acceptable in exchange for exact
    answers? This is the gate for phase 1.
 6. **DECIDED 2026-12-16: E38 lands with E39**, as phase 0's 128-bit string set
-   (P4 ≤12 B, gxM 13–16 B, gxS4 17–63 B, gxB ≥64 B). Was: **ordering with E38.** Landing them together means one seed rewrite and one
+   (P4 ≤12 B, gxM 13–16 B, gxS4 17–63 B, gxB ≥64 B). gxM as first proposed (one block XOR `K3 + len`, one permutation for all four lengths) gave every 13–15 B string a 16 B string with the same 128 bits (SMHasher TwoBytes, 2026-12-16); it is now P4 on a second slot encoding for 13–15 B and its own permutation `Q` for 16 B (§2.3). Was: **ordering with E38.** Landing them together means one seed rewrite and one
    sketch drift. E38 alone (64-bit, lane 0) still leaves §1.1 broken.
 7. **The §1.1 bug before E39.** Should it be fixed on its own first, for example by
    routing strings of 5–12 B through `P` and storing 128 bits only for strings,
@@ -253,11 +255,11 @@ value. Two cases:
 
 9. **DECIDED 2026-12-16: the AES keys are secret, drawn at random once per
    process.** With fixed public keys the rounds invert, so anyone can solve for a
-   collision on a string over 16 B or a multi-column key (for example gxS4's
+   collision on a string of 16 B or more or a multi-column key (for example gxS4's
    `R(R(c0) ^ c1)`: any `c0'` with `c1' = c1 ^ R(c0) ^ R(c0')`). With secret keys,
    building a collision needs keys that never leave the process. The ids are
    engine-only, so nothing needs them stable across runs; `OPTERYX_KEY_SEED` pins
-   the keys for tests and debugging. Keys of 16 B or less stay exact either way.
+   the keys for tests and debugging. Strings of 15 B or less, and fixed 16 B values (UUID, DECIMAL128), stay exact either way.
 
 ## 9. Phase 1 build plan (2026-12-16)
 
@@ -266,7 +268,7 @@ gives right answers on its own.
 
 - **A. Draken.** `draken/simd/aes128.h`: one AES round, x86 `aesenc` semantics,
   on NEON+AES, AES-NI and portable scalar (byte-identical). `draken/ops/key_id128.h`:
-  `KeyId128 {lo, hi}`; the string id (P4 ≤12 B on the slot, gxM 13–16 B, gxS4
+  `KeyId128 {lo, hi}`; the string id (P4 ≤12 B on the slot, gxM 13–16 B (P4 on the 13–15 B slot, `Q` for 16 B), gxS4
   17–63 B, gxB ≥64 B); the string NULL id (the impossible slot: length 0, non-zero
   padding); per-column components for a multi-column key (a ≤8 B value is today's
   64-bit seed zero-extended and NULL is `{0, 1}`, outside that domain; a 16 B

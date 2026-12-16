@@ -81,7 +81,7 @@ def _build(nplan, out_q, anchor_values, max_iterations, cumulative_limit=None):
     nplan.add_select(p1, [0], ["n"])
     nplan.set_queue_sink(p1, out_q)
 
-    nplan.add_loop_span(p0, p0, working, delta, result, False, max_iterations, "loop")
+    nplan.add_loop_span(p0, p0, working, delta, result, False, max_iterations, "loop", False)
     nplan.set_final_schema(["n"], [DrakenType.INT64.value], [None])
 
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <type_traits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -10,9 +11,26 @@
 
 namespace opteryx::carchar {
 
-class CarcharIndex {
+// K: a 64-bit hash, or the E39 128-bit identity (draken::ops::KeyId128, routing word
+// `lo`); see BasicCarcharSet.
+namespace detail {
+template <class K>
+struct IndexSlot {
+    K             hash;
+    std::int64_t  payload;
+    std::int64_t  pad;
+};
+template <>
+struct IndexSlot<std::uint64_t> {
+    std::uint64_t hash;
+    std::int64_t  payload;
+};
+}  // namespace detail
+
+template <class K = std::uint64_t>
+class BasicCarcharIndex {
    public:
-    explicit CarcharIndex(std::size_t initial_capacity = kMinCapacity, double load_factor = 0.80)
+    explicit BasicCarcharIndex(std::size_t initial_capacity = kMinCapacity, double load_factor = 0.80)
         : load_factor_(load_factor) {
         if (!(load_factor > 0.0 && load_factor < 1.0)) {
             throw std::invalid_argument("load_factor must be between 0 and 1");
@@ -44,7 +62,7 @@ class CarcharIndex {
         size_ = 0;
     }
 
-    bool lookup_fast(std::uint64_t key, std::int64_t& payload_ref_out) const {
+    bool lookup_fast(const K& key, std::int64_t& payload_ref_out) const {
         const auto result = find_slot(key);
         if (!result.found) {
             return false;
@@ -53,7 +71,7 @@ class CarcharIndex {
         return true;
     }
 
-    std::size_t insert_new(std::uint64_t key, std::int64_t payload_ref) {
+    std::size_t insert_new(const K& key, std::int64_t payload_ref) {
         ensure_insert_capacity();
         const auto result = find_slot(key);
         if (result.found) {
@@ -64,7 +82,7 @@ class CarcharIndex {
     }
 
     template <typename PayloadFactory>
-    std::pair<std::int64_t, bool> find_or_insert(std::uint64_t key, PayloadFactory&& payload_factory) {
+    std::pair<std::int64_t, bool> find_or_insert(const K& key, PayloadFactory&& payload_factory) {
         ensure_insert_capacity();
         const auto result = find_slot(key);
         if (result.found) {
@@ -84,7 +102,7 @@ class CarcharIndex {
     //
     // Hit-path is hot: no capacity check.
     // Miss path runs the capacity check and re-probes if a resize fired.
-    bool find_or_insert_id(std::uint64_t key, std::int64_t new_id, std::int64_t& payload_out) {
+    bool find_or_insert_id(const K& key, std::int64_t new_id, std::int64_t& payload_out) {
         auto result = find_slot(key);
         if (result.found) {
             payload_out = slots_[result.slot].payload;
@@ -100,8 +118,8 @@ class CarcharIndex {
         return true;
     }
 
-    std::vector<std::pair<std::uint64_t, std::int64_t>> items() const {
-        std::vector<std::pair<std::uint64_t, std::int64_t>> out;
+    std::vector<std::pair<K, std::int64_t>> items() const {
+        std::vector<std::pair<K, std::int64_t>> out;
         out.reserve(size_);
         for (std::size_t i = 0; i < capacity_; ++i) {
             if (control_[i] != kEmpty) {
@@ -148,7 +166,7 @@ class CarcharIndex {
         }
     }
 
-    void insert_at(std::size_t slot, std::uint64_t key, std::int64_t payload_ref) {
+    void insert_at(std::size_t slot, const K& key, std::int64_t payload_ref) {
         const std::uint8_t tag = key_tag(key);
         control_[slot] = tag;
         if (slot < (kGroupWidth - 1U)) {
@@ -159,9 +177,9 @@ class CarcharIndex {
         ++size_;
     }
 
-    std::size_t find_empty_slot_for_resize(std::uint64_t key) const noexcept {
+    std::size_t find_empty_slot_for_resize(const K& key) const noexcept {
         const std::size_t mask = capacity_ - 1U;
-        std::size_t slot = static_cast<std::size_t>(key & mask);
+        std::size_t slot = static_cast<std::size_t>(detail::route(key) & mask);
         while (control_[slot] != kEmpty) {
             slot = (slot + 1U) & mask;
         }
@@ -171,15 +189,15 @@ class CarcharIndex {
     // noexcept: exhaustion is REPORTED (probes > capacity_), not thrown, so the
     // hot probe path carries no unwind state. The throw moves to find_slot()
     // below, which every existing caller already used — behaviour unchanged.
-    FindResult find_slot_nothrow(std::uint64_t key) const noexcept {
+    FindResult find_slot_nothrow(const K& key) const noexcept {
         const std::uint8_t tag = key_tag(key);
         const auto result = detail::probe_find_slot_direct<2>(
-            control_.data(), reinterpret_cast<const std::uint64_t*>(slots_.data()),
+            control_.data(), reinterpret_cast<const K*>(slots_.data()),
             capacity_, key, tag);
         return {result.slot, result.found, result.probes};
     }
 
-    FindResult find_slot(std::uint64_t key) const {
+    FindResult find_slot(const K& key) const {
         const FindResult r = find_slot_nothrow(key);
         if (r.probes <= capacity_) {
             return r;
@@ -222,16 +240,17 @@ class CarcharIndex {
     // the SAME cache line: one random access instead of two. This is what DuckDB
     // (salt packed into the pointer word) and ClickHouse (key+mapped in one cell)
     // both do. The SIMD probe reads it as a uint64 array with HStride = 2.
-    struct Slot {
-        std::uint64_t hash;
-        std::int64_t  payload;
-    };
-    static_assert(sizeof(Slot) == 16, "Slot must be exactly two 64-bit words");
+    // The probe reads slot i's key at keys[2 * i] (HStride 2, in units of K): a K64
+    // slot is {hash, payload}, a K128 slot {hash, payload, pad}.
+    using Slot = detail::IndexSlot<K>;
+    static_assert(sizeof(Slot) == 2 * sizeof(K), "Slot must be exactly two keys wide");
     static_assert(alignof(Slot) >= 8, "Slot must be 8-byte aligned for the probe");
     std::vector<Slot, draken::TrackedUninitAllocator<Slot>> slots_;
     std::size_t size_ = 0;
     std::size_t resize_threshold_ = 0;
     double load_factor_ = 0.80;
 };
+
+using CarcharIndex = BasicCarcharIndex<std::uint64_t>;
 
 }  // namespace opteryx::carchar

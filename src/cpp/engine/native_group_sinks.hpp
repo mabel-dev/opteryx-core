@@ -447,6 +447,9 @@ struct AggSpec2 {
     // sets are merged: a worker's partial sum over ITS distinct values would count
     // a value twice if two workers both saw it.
     bool    distinct_operand = false;
+    // E39: COUNT(DISTINCT) over a string operand or several columns (COUNT(DISTINCT *)
+    // over more than one) dedups on 128-bit value ids (KeyId128), decided at plan time.
+    bool    value_wide = false;
 };
 
 struct AggCell {
@@ -2445,9 +2448,11 @@ static_assert(kGBParts == (size_t(1) << kGBPartBits), "kGBParts must be 2^kGBPar
 // THE partition of a hash. Every partitioned structure (GroupBySink tables, the
 // dict path, ungrouped COUNT(DISTINCT), DistinctSink, WindowTopK) must use this and
 // nothing else — they share kGBParts and must agree on the layout.
+inline size_t gb_part(const draken::ops::KeyId128& h);
 inline size_t gb_part(uint64_t h) {
     return static_cast<size_t>((h >> kGBPartShift) & (kGBParts - 1));
 }
+inline size_t gb_part(const draken::ops::KeyId128& h) { return gb_part(h.lo); }
 // Low-cardinality GROUP BY: when the planner's NDV estimate for the grouped
 // key product is <= this, each partition fronts its CarcharIndex with a
 // 64-slot ParviMap (4 group-selected groups of 16 — still a single SIMD-group
@@ -2516,7 +2521,7 @@ constexpr int64_t kGBMidSkipNDV = 65536;
 using GBKmv = draken::KmvSketch1024<draken::KmvHashFamily::kDrakenVectorHash>;
 // Feed a locally-new group's hash to the worker's sketch: one compare against a
 // register threshold once warm. Probe paths only — never per row in raw mode.
-#define GB_R4_FEED(l, h) ((l).kmv.add(h))
+#define GB_R4_FEED(l, h) ((l).kmv.add(key_route(h)))
 // RADIX-PARTITIONED MERGE (2026-09-25). A partition whose queued tables hold more
 // than kGBMergeLeaf entries is merged in 2^k buckets of <= ~kGBMergeLeaf entries,
 // chosen by hash bits [kGBMergeBucketShift, +k): pass 1 scatters every queued entry
@@ -2730,10 +2735,17 @@ constexpr size_t kCDChunk = 2048;
 // the (group_id, value_hash) pair is deduped by 64-bit hash identity in a
 // CarcharSet. pair_gid/pair_vhash keep the DISTINCT pairs so the merge can
 // RE-KEY each against the merged partition's renumbered group ids.
+//
+// E39: a COUNT(DISTINCT) spec over a string or several columns
+// (AggSpec2::value_wide) identifies each value by a 128-bit KeyId128 instead:
+// those pairs go to `seen_w` under key_w, and the value's hi word is kept in
+// pair_vhi, parallel to pair_vhash (its lo word). A spec uses one width only.
 struct GBCountDistinct {
     opteryx::carchar::CarcharSet seen;   // dedup on key(gid, value_hash)
+    opteryx::carchar::BasicCarcharSet<draken::ops::KeyId128> seen_w;   // value_wide: key_w
     std::vector<uint32_t> pair_gid;      // group id per distinct pair (pre-merge)
-    std::vector<uint64_t> pair_vhash;    // value hash per distinct pair
+    std::vector<uint64_t> pair_vhash;    // value hash per distinct pair (value_wide: lo)
+    std::vector<uint64_t> pair_vhi;      // value_wide only: the value id's hi word
     // AggSpec2::distinct_operand only: the operand VALUE of each distinct pair,
     // parallel to pair_gid. Exactly one is filled — pair_raw128 for a DECIMAL128
     // operand, pair_raw (agg2_read_raw's container) for everything else. Both stay
@@ -2745,6 +2757,21 @@ struct GBCountDistinct {
     // THE dedup key of a (group id, value hash) pair — every set probe, single or
     // batched, derives it here.
     static uint64_t key(uint32_t gid, uint64_t vhash) { return gb_mix2(gid, vhash); }
+    // The 128-bit pair key. gb_mix2 is a bijection of lo for a fixed gid, and the
+    // hi word is XORed with an injective function of gid, so neither two values in
+    // one group nor one value in two groups can share a key.
+    static draken::ops::KeyId128 key_w(uint32_t gid, uint64_t lo, uint64_t hi) {
+        return {gb_mix2(gid, lo), hi ^ (static_cast<uint64_t>(gid) * 0x9E3779B97F4A7C15ULL)};
+    }
+    bool insert(uint32_t gid, const draken::ops::KeyId128& v) {
+        if (seen_w.insert_or_ignore(key_w(gid, v.lo, v.hi))) {
+            pair_gid.push_back(gid);
+            pair_vhash.push_back(v.lo);
+            pair_vhi.push_back(v.hi);
+            return true;
+        }
+        return false;
+    }
     // Record (gid, vhash); returns true iff this pair is NEW to the set.
     bool insert(uint32_t gid, uint64_t vhash) {
         if (seen.insert_or_ignore(key(gid, vhash))) {
@@ -2794,7 +2821,11 @@ inline CxxColumn gb_spill_i64_column(uint32_t n, int64_t*& data) {
 // for that merge. Ungrouped has no group id, so this is a plain value-hash set.
 struct UCDPartition {
     opteryx::carchar::CarcharSet seen;
+    // E39, AggSpec2::value_wide: the set of 128-bit value ids; `distinct` keeps
+    // each one's lo word and distinct_hi its hi word. A spec uses one width only.
+    opteryx::carchar::BasicCarcharSet<draken::ops::KeyId128> seen_w;
     std::vector<uint64_t> distinct;
+    std::vector<uint64_t> distinct_hi;
     // AggSpec2::distinct_operand only — parallel to `distinct`, one filled (see
     // GBCountDistinct::pair_raw).
     std::vector<int64_t>  raw;
@@ -2803,11 +2834,23 @@ struct UCDPartition {
     // Bytes this set holds: the CarcharSet's control byte + hash per slot, and the
     // distinct list's capacity. What the COUNT(DISTINCT) spill budget counts.
     int64_t bytes() const {
-        return static_cast<int64_t>(seen.capacity() * 9 + distinct.capacity() * 8);
+        return static_cast<int64_t>(seen.capacity() * 9 + seen_w.capacity() * 17
+                                    + (distinct.capacity() + distinct_hi.capacity()) * 8);
     }
     bool insert(uint64_t h) {
         if (seen.insert_or_ignore(h)) { distinct.push_back(h); return true; }
         return false;
+    }
+    bool insert(const draken::ops::KeyId128& h) {
+        if (!seen_w.insert_or_ignore(h)) return false;
+        distinct.push_back(h.lo);
+        distinct_hi.push_back(h.hi);
+        return true;
+    }
+    void insert_run(const draken::ops::KeyId128* keys, uint8_t* nb, size_t n) {
+        seen_w.mark_new(keys, nb, n);
+        for (size_t k = 0; k < n; ++k)
+            if (nb[k]) { distinct.push_back(keys[k].lo); distinct_hi.push_back(keys[k].hi); }
     }
     // Batched insert of a key run (CarcharSet::mark_new); verdicts in nb[0, n).
     void insert_run(const uint64_t* keys, uint8_t* nb, size_t n) {
@@ -2830,6 +2873,11 @@ struct UCDPartition {
         int64_t added = 0;
         const bool has128 = !src.raw128.empty();
         const bool has64 = !src.raw.empty();
+        if (!src.distinct_hi.empty()) {   // value_wide: COUNT(DISTINCT) only, no values
+            for (size_t k = 0; k < src.distinct.size(); ++k)
+                if (insert(draken::ops::KeyId128{src.distinct[k], src.distinct_hi[k]})) added += 1;
+            return added;
+        }
         for (size_t k = 0; k < src.distinct.size(); ++k) {
             uint64_t h = src.distinct[k];
             bool fresh = has128 ? insert_raw128(h, src.raw128[k])
@@ -2893,9 +2941,6 @@ struct UngroupedAggLocal : LocalSinkState {
     // COUNT(DISTINCT): per-spec, hash-partitioned CarcharSet dedup on draken value
     // hashes (partitioned for the parallel union at finalize).
     std::vector<std::array<UCDPartition, kGBParts>> dparts;
-    // COUNT(DISTINCT *) over ONE column: saw a NULL row. Its hash is also a value's
-    // hash (key_may_be_null), so it is counted here, never in dparts.
-    std::vector<uint8_t> dnull;
     int64_t dbytes_reported = 0;   // this worker's share of UngroupedAggGlobal::dbytes
     std::vector<AggColMeta> meta;
     uint64_t rows_seen = 0;   // every input row, read only by a zero-key GROUP BY
@@ -2918,7 +2963,6 @@ struct UngroupedAggGlobal : GlobalSinkState {
     // per spec, per partition: queued worker tables (disjoint by hash — merged
     // AND counted in parallel at finalize, mirroring GroupBySink).
     std::vector<std::array<std::vector<UCDPartition>, kGBParts>> dpending;
-    std::vector<uint8_t> dnull;   // per spec: any worker's dnull
     // COUNT(DISTINCT) spill: bytes the workers' sets hold (each worker publishes its
     // own), the spilled runs (one claim per (spec, partition) run), and each claim's
     // (spec, partition), parallel to the claims. dspill_tag under mtx.
@@ -3170,6 +3214,7 @@ struct UngroupedAggSink : Sink {
         std::vector<MorselPtr> pile;
         std::vector<std::pair<uint32_t, uint8_t>> tags;
         size_t pile_bytes = 0;
+        bool pile_wide = false;   // a unit is one file, one schema: 1 column, or 2 (value_wide)
         auto write_unit = [&]() -> bool {
             if (pile.empty()) return true;
             MorselBuffer::SpillUnit unit;
@@ -3198,16 +3243,23 @@ struct UngroupedAggSink : Sink {
                     err.msg = "COUNT(DISTINCT) spill: one partition passes 2^32 values";
                     return;
                 }
+                if (!pile.empty() && pile_wide != specs[s].value_wide && !write_unit()) return;
+                pile_wide = specs[s].value_wide;
                 int64_t* dst;
                 auto m = std::make_shared<CxxMorsel>();
                 m->zero_col_rows = static_cast<uint32_t>(n);
                 m->columns.push_back(gb_spill_i64_column(static_cast<uint32_t>(n), dst));
                 m->names.emplace_back();
                 std::memcpy(dst, d.distinct.data(), n * 8u);
+                if (specs[s].value_wide) {   // the ids' hi words, a second column
+                    m->columns.push_back(gb_spill_i64_column(static_cast<uint32_t>(n), dst));
+                    m->names.emplace_back();
+                    std::memcpy(dst, d.distinct_hi.data(), n * 8u);
+                }
                 d = UCDPartition();
                 pile.push_back(std::move(m));
                 tags.emplace_back(static_cast<uint32_t>(s), static_cast<uint8_t>(p));
-                pile_bytes += n * 8u;
+                pile_bytes += n * (specs[s].value_wide ? 16u : 8u);
                 if (pile_bytes >= kUCDSpillUnitBytes && !write_unit()) return;
             }
         }
@@ -3232,7 +3284,6 @@ struct UngroupedAggSink : Sink {
             l.hlls.resize(specs.size());
             l.tds.resize(specs.size());
             l.dparts.resize(specs.size());
-            l.dnull.assign(specs.size(), 0);
             l.init = true;
         }
         uint32_t rows = in->num_rows();
@@ -3248,13 +3299,17 @@ struct UngroupedAggSink : Sink {
                 size_t ncols = in->columns.size();
                 std::vector<size_t> allcols(ncols);
                 for (size_t col = 0; col < ncols; ++col) allcols[col] = col;
-                std::vector<uint64_t> vh;
-                if (!compute_row_hashes(in, allcols, vh, err)) return SinkResult::CONTINUE;
-                const DrakenVector* nk = (ncols == 1 && key_may_be_null(in->columns[0].view))
-                                             ? &in->columns[0].view : nullptr;
-                for (uint32_t i = 0; i < rows; ++i) {
-                    if (nk != nullptr && key_row_null(*nk, i)) { l.dnull[s] = 1; continue; }
-                    DP[gb_part(vh[i])].insert(vh[i]);
+                auto dedup = [&](auto& vh) -> bool {
+                    if (!compute_key_ids(in, allcols, vh, err)) return false;
+                    for (uint32_t i = 0; i < rows; ++i) DP[gb_part(vh[i])].insert(vh[i]);
+                    return true;
+                };
+                if (specs[s].value_wide) {
+                    std::vector<draken::ops::KeyId128> vh;
+                    if (!dedup(vh)) return SinkResult::CONTINUE;
+                } else {
+                    std::vector<uint64_t> vh;
+                    if (!dedup(vh)) return SinkResult::CONTINUE;
                 }
                 continue;
             }
@@ -3291,42 +3346,53 @@ struct UngroupedAggSink : Sink {
                 // union of the partitioned sets).
                 std::array<UCDPartition, kGBParts>& DP = l.dparts[s];
                 std::vector<size_t> vcol{static_cast<size_t>(specs[s].col_idx)};
-                ShapedKeyHash skh;
-                if (!compute_row_hashes_shaped(in, vcol, skh, err)) return SinkResult::CONTINUE;
-                if (skh.compressed()) {
-                    // draken hashed each distinct value once: mark the hashes some
-                    // VALID row references, then dedup once per marked hash, not
-                    // once per row.
-                    std::vector<uint8_t> ref(skh.data_length, 0);
-                    for (uint32_t i = 0; i < v.length; ++i) {
-                        if (sort_row_valid(v, i)) ref[skh.codes[i]] = 1;
+                // Id: the spec's value identity — 64-bit, or KeyId128 (value_wide).
+                auto dedup = [&](auto& skh) -> bool {
+                    using Id = std::remove_const_t<std::remove_pointer_t<decltype(skh.hashes)>>;
+                    if (!compute_key_ids_shaped(in, vcol, skh, err)) return false;
+                    if (skh.compressed()) {
+                        // draken hashed each distinct value once: mark the hashes some
+                        // VALID row references, then dedup once per marked hash, not
+                        // once per row.
+                        std::vector<uint8_t> ref(skh.data_length, 0);
+                        for (uint32_t i = 0; i < v.length; ++i) {
+                            if (sort_row_valid(v, i)) ref[skh.codes[i]] = 1;
+                        }
+                        std::array<uint32_t, kGBParts + 1> off{};
+                        for (uint32_t j = 0; j < skh.data_length; ++j) {
+                            if (ref[j] != 0) off[gb_part(skh.hashes[j]) + 1] += 1;
+                        }
+                        for (size_t p = 0; p < kGBParts; ++p) off[p + 1] += off[p];
+                        const uint32_t nm = off[kGBParts];
+                        std::vector<Id> sc(nm);
+                        std::vector<uint8_t> nb(nm);
+                        std::array<uint32_t, kGBParts> pos;
+                        for (size_t p = 0; p < kGBParts; ++p) pos[p] = off[p];
+                        for (uint32_t j = 0; j < skh.data_length; ++j) {
+                            if (ref[j] == 0) continue;
+                            sc[pos[gb_part(skh.hashes[j])]++] = skh.hashes[j];
+                        }
+                        for (size_t p = 0; p < kGBParts; ++p) {
+                            const uint32_t n = off[p + 1] - off[p];
+                            if (n != 0) DP[p].insert_run(sc.data() + off[p], nb.data() + off[p], n);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < v.length; ++i) {
+                            if (!sort_row_valid(v, i)) continue;
+                            const Id h = skh.hashes[skh.codes[i]];
+                            DP[gb_part(h)].insert(h);
+                        }
                     }
-                    std::array<uint32_t, kGBParts + 1> off{};
-                    for (uint32_t j = 0; j < skh.data_length; ++j) {
-                        if (ref[j] != 0) off[gb_part(skh.hashes[j]) + 1] += 1;
-                    }
-                    for (size_t p = 0; p < kGBParts; ++p) off[p + 1] += off[p];
-                    const uint32_t nm = off[kGBParts];
-                    std::vector<uint64_t> sc(nm);
-                    std::vector<uint8_t> nb(nm);
-                    std::array<uint32_t, kGBParts> pos;
-                    for (size_t p = 0; p < kGBParts; ++p) pos[p] = off[p];
-                    for (uint32_t j = 0; j < skh.data_length; ++j) {
-                        if (ref[j] == 0) continue;
-                        sc[pos[gb_part(skh.hashes[j])]++] = skh.hashes[j];
-                    }
-                    for (size_t p = 0; p < kGBParts; ++p) {
-                        const uint32_t n = off[p + 1] - off[p];
-                        if (n != 0) DP[p].insert_run(sc.data() + off[p], nb.data() + off[p], n);
-                    }
+                    cxx_morsel_delete(skh.owner);
+                    return true;
+                };
+                if (specs[s].value_wide) {
+                    ShapedKeyId128 skh;
+                    if (!dedup(skh)) return SinkResult::CONTINUE;
                 } else {
-                    for (uint32_t i = 0; i < v.length; ++i) {
-                        if (!sort_row_valid(v, i)) continue;
-                        const uint64_t h = skh.hashes[skh.codes[i]];
-                        DP[gb_part(h)].insert(h);
-                    }
+                    ShapedKeyHash skh;
+                    if (!dedup(skh)) return SinkResult::CONTINUE;
                 }
-                cxx_morsel_delete(skh.owner);
             } else if (l.meta[s].is_string) {
                 bool want_max = specs[s].fn == AggFn::Max;
                 if (draken_is_compressed(&v)) {
@@ -3452,7 +3518,6 @@ struct UngroupedAggSink : Sink {
             g.hlls.resize(specs.size());
             g.tds.resize(specs.size());
             g.dpending.resize(specs.size());
-            g.dnull.assign(specs.size(), 0);
             g.meta.resize(specs.size());
             g.init = true;
         }
@@ -3486,7 +3551,6 @@ struct UngroupedAggSink : Sink {
                     td_merge(g.tds[s].h, l.tds[s].h);
                 }
                 if (specs[s].fn == AggFn::CountDistinct || specs[s].distinct_operand) {
-                    g.dnull[s] |= l.dnull[s];
                     for (size_t part = 0; part < kGBParts; ++part) {
                         if (l.dparts[s][part].size() > 0)
                             g.dpending[s][part].push_back(
@@ -3520,7 +3584,6 @@ struct UngroupedAggSink : Sink {
             g.hlls.resize(specs.size());
             g.tds.resize(specs.size());
             g.dpending.resize(specs.size());
-            g.dnull.resize(specs.size(), 0);
             g.meta.resize(specs.size());
         }
         // Exact quantiles: merge the workers' parked buffers into ONE, reserved at the
@@ -3650,7 +3713,12 @@ struct UngroupedAggSink : Sink {
                             // rehashes. Q04 0.94x Mac / 0.94x x86 (2026-10-30 A/B); a largest-set
                             // base on top measured nothing (0.999-1.011) and was dropped. Not with
                             // spilled runs: their sum counts every repeat across spills.
-                            merged.seen.reserve(total);
+                            if (specs[sp].value_wide) {
+                                merged.seen_w.reserve(total);
+                                merged.distinct_hi.reserve(total);
+                            } else {
+                                merged.seen.reserve(total);
+                            }
                             merged.distinct.reserve(total);
                         }
                         int64_t cnt = static_cast<int64_t>(merged.size());
@@ -3661,14 +3729,24 @@ struct UngroupedAggSink : Sink {
                         if (has_runs) {
                             for (size_t idx : *cl) {
                                 MorselPtr m;
-                                if (!g.dspill.get(idx, m) || m->columns.size() != 1) {
+                                const size_t ncol = specs[sp].value_wide ? 2 : 1;
+                                if (!g.dspill.get(idx, m) || m->columns.size() != ncol) {
                                     read_failed.store(true, std::memory_order_relaxed);
                                     return;
                                 }
                                 const DrakenVector& v = m->columns[0].view;
                                 const uint64_t* h = static_cast<const uint64_t*>(v.data);
-                                for (uint32_t r = 0; r < v.length; ++r)
-                                    if (merged.insert(h[v.selection[r]])) cnt += 1;
+                                if (ncol == 2) {
+                                    const DrakenVector& vh = m->columns[1].view;
+                                    const uint64_t* hi = static_cast<const uint64_t*>(vh.data);
+                                    for (uint32_t r = 0; r < v.length; ++r)
+                                        if (merged.insert(draken::ops::KeyId128{
+                                                h[v.selection[r]], hi[vh.selection[r]]}))
+                                            cnt += 1;
+                                } else {
+                                    for (uint32_t r = 0; r < v.length; ++r)
+                                        if (merged.insert(h[v.selection[r]])) cnt += 1;
+                                }
                             }
                         }
                         dcounts[sp].fetch_add(cnt);
@@ -3679,7 +3757,7 @@ struct UngroupedAggSink : Sink {
                 if (read_failed.load()) {
                     err.code = 1;
                     err.msg = g.dspill.failed() ? g.dspill.error().c_str()
-                                                : "COUNT(DISTINCT) spill: a read-back run is not one hash column";
+                                                : "COUNT(DISTINCT) spill: a read-back run is not its spec's hash columns";
                     return;
                 }
             }
@@ -3707,7 +3785,7 @@ struct UngroupedAggSink : Sink {
             GBKind kind = gb_kind_of(specs[s], g.meta[s]);
             int64_t rows1 = c.rows, valid1 = c.valid, i641 = 0;
             if (kind == GBKind::CountDistinct)
-                valid1 = dcounts[s].load() + g.dnull[s];
+                valid1 = dcounts[s].load();
             double f641 = c.fsum;
             double f64sq1 = c.fsumsq;
             double f64y1 = c.fsumy, f64yy1 = c.fsumyy, f64xy1 = c.fsumxy;
@@ -4427,8 +4505,8 @@ inline uint64_t gb_prof_now() {
 
 // CORR's pass C loop with both operands' readers fixed (see gb_with_raw_reader). A free
 // function with explicit parameters, so nothing in the row loop is a lambda capture.
-template <class RX, class RY, class LanesOf>
-inline void gb_corr_rows(LanesOf lanes_of, uint32_t rows, const uint64_t* mkh,
+template <class RX, class RY, class LanesOf, class K>
+inline void gb_corr_rows(LanesOf lanes_of, uint32_t rows, const K* mkh,
                          const uint32_t* mke, const void* dx, const uint32_t* sx,
                          const uint8_t* vx, bool fx, bool ux, const void* dy,
                          const uint32_t* sy, const uint8_t* vy, bool fy, bool uy) {
@@ -4459,8 +4537,10 @@ inline void gb_corr_rows(LanesOf lanes_of, uint32_t rows, const uint64_t* mkh,
 // behind with the worker (GBPartition), cleared in place for the next window (R3,
 // docs/GROUPBY_REDESIGN_2026_10_12.md). The merge never probes a queued table: it
 // builds its own (merge_and_emit_partition).
-struct GBPartData {
-    GBSegVec<uint64_t> hashes;
+// K: the group key id — the 64-bit hash (K64) or the E39 KeyId128 (K128).
+template <class K>
+struct GBPartDataT {
+    GBSegVec<K> hashes;
     std::vector<GroupKeyColumn> keycols;
     GBSegVec<int64_t> grows;          // COUNT(*) rows lane (any Rows spec)
     std::vector<GBLanes> lanes;       // one per spec
@@ -4491,9 +4571,12 @@ struct GBPartData {
 // A worker's (or a merge's) partition: the data plus the table that maps a key hash to
 // its dense group id. The table is a CarcharIndex (hash identity), fronted by the
 // bounded parvi/medius tiers on the sink side.
-struct GBPartition : GBPartData {
-    opteryx::carchar::CarcharIndex index;
-    opteryx::parvi::ParviMap small;   // low-card front map (kGBParviGateNDV gate)
+template <class K>
+struct GBPartitionT : GBPartDataT<K> {
+    using GBPartDataT<K>::hashes;
+    using GBPartDataT<K>::lanes;
+    opteryx::carchar::BasicCarcharIndex<K> index;
+    opteryx::parvi::BasicParviMap<K> small;   // low-card front map (kGBParviGateNDV gate)
     // MEDIUS (2026-08-14, unratified): the ladder was 64 -> unbounded, so every
     // column above 64 distinct paid full CarcharIndex probe cost. duckdb and
     // clickhouse both special-case this band and size it 8k-20k (see
@@ -4501,7 +4584,7 @@ struct GBPartition : GBPartData {
     // partitions covers a ~26k-distinct column while each map stays 8 KB and
     // L1-resident. Armed unconditionally — no NDV estimate is trusted; a column
     // that outgrows it simply promotes, exactly as parvi does.
-    opteryx::medius::MediusMap<128> mid;   // FOOTPRINT TEST: 2KB/partition instead of 8KB
+    opteryx::medius::MediusMap<128, K> mid;   // FOOTPRINT TEST: 2KB/partition instead of 8KB
     bool use_mid = true;
     bool use_parvi = false;           // armed by GroupBySink when the NDV estimate is low
     // First-segment rows for this partition's next flush window: the size its last
@@ -4545,7 +4628,7 @@ struct GBPartition : GBPartData {
 
     // Group-id find-or-insert for the keying loop. next_id must be
     // static_cast<int64_t>(hashes.size()). Returns true iff the group is new.
-    inline bool find_or_insert_group(uint64_t h, int64_t next_id, int64_t& gid,
+    inline bool find_or_insert_group(const K& h, int64_t next_id, int64_t& gid,
                                      groupby_tel::GroupByStatsTotal& st) {
         if (use_parvi) {
             const auto r = small.find_or_insert_id(h, next_id, gid);
@@ -4634,10 +4717,12 @@ inline uint16_t gb_spill_lane_mask(GBKind k) {
 
 // One morsel holding every group of `wins` — one partition's windows, all of one sink
 // (same keys, same kinds). Column order is the read-back's contract (gb_spill_decode).
-inline MorselPtr gb_spill_encode(const std::vector<GBPartData>& wins,
+template <class K>
+inline MorselPtr gb_spill_encode(const std::vector<GBPartDataT<K>>& wins,
                                  const std::vector<uint16_t>& masks, bool has_rows,
                                  ErrCtx& err) {
     size_t total = 0;
+    using GBPartData = GBPartDataT<K>;
     for (const GBPartData& w : wins) total += w.size();
     auto fail = [&err](const char* msg) {
         err.code = 1;
@@ -4668,8 +4753,24 @@ inline MorselPtr gb_spill_encode(const std::vector<GBPartData>& wins,
         return true;
     };
     const char* const unsized = "GROUP BY spill: a queued window's lane is not sized to its groups";
-    if (!add_lane([](const GBPartData& w) -> const GBSegVec<uint64_t>& { return w.hashes; }))
-        return fail(unsized);
+    if constexpr (std::is_integral_v<K>) {
+        if (!add_lane([](const GBPartData& w) -> const GBSegVec<uint64_t>& { return w.hashes; }))
+            return fail(unsized);
+    } else {   // a KeyId128 travels as two INT64 columns, lo then hi
+        int64_t *lo, *hi;
+        CxxColumn clo = gb_spill_i64_column(n, lo);
+        CxxColumn chi = gb_spill_i64_column(n, hi);
+        for (const GBPartData& w : wins) {
+            w.hashes.for_each_run(0, w.size(), [&lo, &hi](const K* p, size_t rows) {
+                for (size_t r = 0; r < rows; ++r) {
+                    *lo++ = static_cast<int64_t>(p[r].lo);
+                    *hi++ = static_cast<int64_t>(p[r].hi);
+                }
+            });
+        }
+        add(std::move(clo));
+        add(std::move(chi));
+    }
     const size_t nkeys = wins.empty() ? 0 : wins[0].keycols.size();
     for (size_t k = 0; k < nkeys; ++k) {
         if (wins.size() == 1) {
@@ -4763,7 +4864,8 @@ inline MorselPtr gb_spill_encode(const std::vector<GBPartData>& wins,
 // The inverse of gb_spill_encode: fill `P` (typed and empty — ready_partition) from one
 // spilled morsel. Every column is checked for type and count: a morsel that is not
 // what this sink wrote fails loud, never a wrong group.
-inline bool gb_spill_decode(const CxxMorsel& m, GBPartData& P,
+template <class K>
+inline bool gb_spill_decode(const CxxMorsel& m, GBPartDataT<K>& P,
                             const std::vector<GBKind>& kinds,
                             const std::vector<uint16_t>& masks, bool has_rows,
                             ErrCtx& err) {
@@ -4797,7 +4899,21 @@ inline bool gb_spill_decode(const CxxMorsel& m, GBPartData& P,
     P.hint_rows(n);
     const DrakenVector* d = nullptr;
     if (!lane_data(d)) return fail(shape);
-    fill(P.hashes, d);
+    if constexpr (std::is_integral_v<K>) {
+        fill(P.hashes, d);
+    } else {
+        const DrakenVector* dh = nullptr;
+        if (!lane_data(dh)) return fail(shape);
+        const int64_t* lo = static_cast<const int64_t*>(d->data);
+        const int64_t* hi = static_cast<const int64_t*>(dh->data);
+        const uint32_t* slo = d->selection;
+        const uint32_t* shi = dh->selection;
+        P.hashes.resize_uninit(n);
+        P.hashes.for_each_run(0, n, [lo, hi, &slo, &shi](K* p, size_t rows) {
+            for (size_t r = 0; r < rows; ++r)
+                p[r] = K{static_cast<uint64_t>(lo[*slo++]), static_cast<uint64_t>(hi[*shi++])};
+        });
+    }
     for (GroupKeyColumn& k : P.keycols) {
         if (col >= m.columns.size()) return fail(shape);
         const DrakenVector& v = m.columns[col++].view;
@@ -4863,8 +4979,10 @@ inline bool gb_spill_decode(const CxxMorsel& m, GBPartData& P,
 }
 
 
-struct GroupByLocal : LocalSinkState {
-    std::array<GBPartition, kGBParts> parts;
+template <class K>
+struct GroupByLocalT : LocalSinkState {
+    using GBPartData = GBPartDataT<K>;
+    std::array<GBPartitionT<K>, kGBParts> parts;
     std::vector<AggColMeta> meta;
     std::vector<GBKind> kinds;
     std::vector<KeyColMeta> key_meta;
@@ -4902,7 +5020,7 @@ struct GroupByLocal : LocalSinkState {
     uint32_t tl_rows = 0;             // lanes sized to this many tickets
     std::vector<uint32_t> t_ent;      // per row: ticket (pass B scratch)
     // per-morsel ingest scratch
-    std::vector<uint64_t> mk_hash;    // per row: draken key hash
+    std::vector<K> mk_hash;           // per row: draken key id
     std::vector<uint32_t> mk_ent;     // per row: group id within its partition
     // Few-groups pass C (this morsel only, few_n == 0 when off): a dense id over the
     // worker's groups per row, the (partition, entry) behind each id, and the
@@ -4920,6 +5038,7 @@ struct GroupByLocal : LocalSinkState {
     std::vector<uint32_t> dict_gid;   // per code: group id within that partition
     std::vector<uint32_t> dict_cnt;   // per code x4 lanes: rows using it (COUNT(*) histogram)
     std::vector<uint64_t> cd_vhash;   // per row: value hash for a CountDistinct spec
+    std::vector<draken::ops::KeyId128> cd_vid;   // per row: the same, for a value_wide spec
     // Every spec is COUNT(*) or a row-kind (gb_kind_row_resolvable) without a
     // DISTINCT operand: the shapes the dict code pass and the direct array cover.
     bool row_kinds_only = false;
@@ -4941,10 +5060,10 @@ struct GroupByLocal : LocalSinkState {
     int8_t spillable = 0;             // 0 = undecided, 1 = every kind spills, -1 = no
     size_t spill_stride = 0;          // fixed bytes per group: hash + keys + lanes
     std::vector<uint16_t> spill_masks;   // per spec: gb_spill_lane_mask
-    // Single key: this worker's state for the colliding values (GroupByGlobal::collg).
-    std::unique_ptr<LocalSinkState> colll;
 };
-struct GroupByGlobal : GlobalSinkState {
+template <class K>
+struct GroupByGlobalT : GlobalSinkState {
+    using GBPartData = GBPartDataT<K>;
     std::mutex mtx;
     // Queued worker partition DATA (deque: queuing never moves what is already queued).
     std::array<std::deque<GBPartData>, kGBParts> pending;
@@ -4970,7 +5089,7 @@ struct GroupByGlobal : GlobalSinkState {
     // the distinct count of the group whose hash cd_dir maps to `id`.
     std::vector<uint8_t> cd_repart;
     std::vector<std::vector<int64_t>> cd_count;
-    opteryx::carchar::CarcharIndex cd_dir;
+    opteryx::carchar::BasicCarcharIndex<K> cd_dir;
     // Spill: `queued_bytes` is what `pending` holds (mtx). `spilling` latches when it
     // passes the sink's budget; `pending` stays as it is and from then workers write
     // their windows to `spill`. Each
@@ -4982,31 +5101,11 @@ struct GroupByGlobal : GlobalSinkState {
     std::array<uint64_t, kGBParts> spill_rows{};      // mtx
     size_t spill_stride = 0;                          // set at the latch
     std::string spill_err;                            // mtx; the first spill failure
-    // Single key: the values whose hash is the NULL key's (gb_null_key_hash) are
-    // grouped in a state of their own, so no mode, spill or merge ever sees them beside
-    // the NULL group. Real data essentially never holds one, so the NULL group itself
-    // stays on every fast path. coll_used: a worker sank one.
-    std::unique_ptr<GroupByGlobal> collg;
-    std::atomic<bool> coll_used{false};
-    // Which statistics-seed groups queue_seed takes: 0 all, 1 colliding values only,
-    // -1 all but those; seed_coll_skipped: a -1 seed skipped one.
-    int8_t seed_coll = 0;
-    bool seed_coll_skipped = false;
 };
 
-// The hash every NULL single-key row gets: the NULL_HASH seed through the INT64 mix
-// (hash.h's shaped null slot). A value whose seed is NULL_HASH hashes the same.
-inline uint64_t gb_null_key_hash() {
-    static const uint64_t h = [] {
-        const uint64_t seed = static_cast<uint64_t>(NULL_HASH);
-        uint64_t out;
-        simd_hash_i64(&seed, &out, 1u);
-        return out;
-    }();
-    return h;
-}
-
-struct GroupBySink : Sink {
+// The key-width-independent half of a GROUP BY: its plan-time configuration, what the
+// engine sets and reads. GroupBySink<K> is the operator.
+struct GroupBySinkBase : Sink {
     // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
     mutable groupby_tel::GroupByStatsTotal gb_stats;
     std::vector<size_t> key_idx;   // EVERY grouping key — all of them are hashed
@@ -5073,10 +5172,10 @@ struct GroupBySink : Sink {
 
     // `kemit` has one entry per key (invariant enforced at the binding, which is the
     // only construction site and can raise) — false = hash the key, never store it.
-    GroupBySink(std::vector<size_t> keys, std::vector<std::string> knames,
-                std::vector<uint8_t> kemit,
-                std::vector<AggSpec2> s, MorselBuffer* b, int64_t ndv_estimate,
-                size_t chunk = 131072)
+    GroupBySinkBase(std::vector<size_t> keys, std::vector<std::string> knames,
+                    std::vector<uint8_t> kemit,
+                    std::vector<AggSpec2> s, MorselBuffer* b, int64_t ndv_estimate,
+                    size_t chunk = 131072)
         : key_idx(std::move(keys)), specs(std::move(s)),
           out(b), chunk_rows(chunk),
           low_card(ndv_estimate >= 0 && ndv_estimate <= kGBParviGateNDV),
@@ -5138,15 +5237,21 @@ struct GroupBySink : Sink {
         da_known = std::move(known);
         da_rows = rows;
     }
+};
+
+// K = uint64_t (K64: a single non-string key, its 64-bit draken hash) or KeyId128
+// (K128: a single string key or any multi-column key, E39). The compiler picks.
+template <class K>
+struct GroupBySink : GroupBySinkBase {
+    static constexpr bool kWide = !std::is_integral_v<K>;
+    using GBPartData = GBPartDataT<K>;
+    using GBPartition = GBPartitionT<K>;
+    using GroupByLocal = GroupByLocalT<K>;
+    using GroupByGlobal = GroupByGlobalT<K>;
+    using GroupBySinkBase::GroupBySinkBase;
 
     std::unique_ptr<GlobalSinkState> make_global() override {
-        auto g = std::make_unique<GroupByGlobal>();
-        if (key_idx.size() == 1) {
-            g->collg = std::make_unique<GroupByGlobal>();
-            g->collg->seed_coll = 1;
-            g->seed_coll = -1;
-        }
-        return g;
+        return std::make_unique<GroupByGlobal>();
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
         auto l = std::make_unique<GroupByLocal>();
@@ -5351,20 +5456,20 @@ struct GroupBySink : Sink {
     // specs need. Leaves da_mode 1 (armed) or -1 (layout over the slot budget — this
     // worker hashes).
     void da_arm(GroupByLocal& l, const MorselPtr& in) {
-        const size_t K = key_idx.size();
+        const size_t NK = key_idx.size();
         uint64_t budget = kGBDAMinSlots;
         if (da_rows > 0 && static_cast<uint64_t>(da_rows) / 8 > budget)
             budget = static_cast<uint64_t>(da_rows) / 8;
         if (budget > kGBDAMaxSlots) budget = kGBDAMaxSlots;
-        bool from_stats = da_known.size() == K;
-        for (size_t k = 0; k < K && from_stats; ++k)
+        bool from_stats = da_known.size() == NK;
+        for (size_t k = 0; k < NK && from_stats; ++k)
             if (!da_known[k]) from_stats = false;
-        l.da_min.assign(K, 0);
-        l.da_dom.assign(K, 0);
-        l.da_stride.assign(K, 0);
+        l.da_min.assign(NK, 0);
+        l.da_dom.assign(NK, 0);
+        l.da_stride.assign(NK, 0);
         const uint32_t rows = in->num_rows();
         unsigned __int128 slots = 1;
-        for (size_t k = 0; k < K; ++k) {
+        for (size_t k = 0; k < NK; ++k) {
             int64_t mn = 0, mx = 0;
             if (from_stats) {
                 mn = da_lo[k];
@@ -5381,14 +5486,6 @@ struct GroupBySink : Sink {
                     gb_stats.da_rejects.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
-            }
-            // Its spill hashes the slots: a range holding the value that hashes like the
-            // NULL slot would merge the two (single key; see GroupByGlobal::collg).
-            const int64_t coll_v = static_cast<int64_t>(NULL_HASH);
-            if (K == 1 && mn <= coll_v && coll_v <= mx) {
-                l.da_mode = -1;
-                gb_stats.da_rejects.fetch_add(1, std::memory_order_relaxed);
-                return;
             }
             const unsigned __int128 dom =
                 static_cast<unsigned __int128>(static_cast<__int128>(mx) - mn + 2);
@@ -5470,7 +5567,7 @@ struct GroupBySink : Sink {
             std::lock_guard<std::mutex> lk(g.mtx);
             publish_meta(g, l);
         }
-        const size_t K = key_idx.size();
+        const size_t NK = key_idx.size();
         std::vector<uint32_t> occ;
         for (uint64_t s = 0; s < l.da_slots; ++s)
             if (l.da.grows[s] != 0) occ.push_back(static_cast<uint32_t>(s));
@@ -5479,8 +5576,8 @@ struct GroupBySink : Sink {
             auto km = std::make_shared<CxxMorsel>();
             std::vector<int64_t> raws(n);
             std::vector<uint8_t> valid(n);
-            std::vector<size_t> kidx(K);
-            for (size_t k = 0; k < K; ++k) {
+            std::vector<size_t> kidx(NK);
+            for (size_t k = 0; k < NK; ++k) {
                 const uint64_t nullslot = l.da_dom[k] - 1;
                 for (uint32_t j = 0; j < n; ++j) {
                     const uint64_t dg = (occ[j] / l.da_stride[k]) % l.da_dom[k];
@@ -5494,11 +5591,11 @@ struct GroupBySink : Sink {
                 km->names.push_back("k");
                 kidx[k] = k;
             }
-            if (!compute_row_hashes(km, kidx, l.mk_hash, err)) return;
+            if (!compute_key_ids(km, kidx, l.mk_hash, err)) return;
             std::vector<uint32_t> ge(l.da_slots);
             std::array<std::vector<uint32_t>, kGBParts> psel;
             for (uint32_t j = 0; j < n; ++j) {
-                const uint64_t h = l.mk_hash[j];
+                const K h = l.mk_hash[j];
                 const size_t pi = gb_part(h);
                 GBPartition& P = l.parts[pi];
                 int64_t gid = static_cast<int64_t>(P.hashes.size());
@@ -5540,13 +5637,18 @@ struct GroupBySink : Sink {
 
     // Size a local partition's COUNT(DISTINCT) stores, reserving each pair set to
     // what this partition's predecessor reached (cd_hint; empty before any flush).
-    static void init_cd(GroupByLocal& l, size_t p, size_t nspecs) {
+    void init_cd(GroupByLocal& l, size_t p, size_t nspecs) {
         GBPartition& P = l.parts[p];
         P.cd.resize(nspecs);
         const std::vector<uint32_t>& hint = l.cd_hint[p];
         for (size_t s = 0; s < nspecs && s < hint.size(); ++s) {
             if (hint[s] == 0) continue;
-            P.cd[s].seen.reserve(hint[s]);
+            if (specs[s].value_wide) {
+                P.cd[s].seen_w.reserve(hint[s]);
+                P.cd[s].pair_vhi.reserve(hint[s]);
+            } else {
+                P.cd[s].seen.reserve(hint[s]);
+            }
             P.cd[s].pair_gid.reserve(hint[s]);
             P.cd[s].pair_vhash.reserve(hint[s]);
         }
@@ -5913,7 +6015,7 @@ struct GroupBySink : Sink {
         const uint8_t*     vvalid = v.validity;   // nullptr ⟹ all rows valid
         const bool         is_f   = l.meta[s].is_float;
         const bool         is_u64 = vtype == DRAKEN_UINT64;
-        const uint64_t*    mkh    = l.mk_hash.data();
+        const K*           mkh    = l.mk_hash.data();
         const uint32_t*    mke    = l.mk_ent.data();
         auto row_ok = [vvalid](uint32_t i) -> bool {
             return vvalid == nullptr || ((vvalid[i >> 3] >> (i & 7)) & 1u);
@@ -6046,26 +6148,32 @@ struct GroupBySink : Sink {
                 // Draken hashes the operand value per row; dedup (group,
                 // value_hash) per group by 64-bit hash identity. COUNT(DISTINCT
                 // col) ignores NULLs (sort_row_valid skip), matching SQL.
+                // value_wide (E39): the value ids are 128-bit.
                 std::vector<size_t> vcol{static_cast<size_t>(specs[s].col_idx)};
-                if (!compute_row_hashes(in, vcol, l.cd_vhash, err))
+                auto dedup = [&](auto& vid) -> bool {
+                    using Id = typename std::remove_reference_t<decltype(vid)>::value_type;
+                    if (!compute_key_ids(in, vcol, vid, err)) return false;
+                    // A row repeating the previous valid row's (partition, group, value
+                    // hash) is already in the set: skip its probe (clustered data repeats).
+                    size_t prev_p = SIZE_MAX;
+                    uint32_t prev_e = 0;
+                    Id prev_h{};
+                    for (uint32_t i = 0; i < rows; ++i) {
+                        if (!row_ok(i)) continue;
+                        const size_t pi = gb_part(mkh[i]);
+                        const uint32_t e = mke[i];
+                        const Id h = vid[i];
+                        if (pi == prev_p && e == prev_e && h == prev_h) continue;
+                        prev_p = pi;
+                        prev_e = e;
+                        prev_h = h;
+                        if (l.parts[pi].cd[s].insert(e, h))
+                            lanes_of(pi).valid[e] += 1;
+                    }
+                    return true;
+                };
+                if (!(specs[s].value_wide ? dedup(l.cd_vid) : dedup(l.cd_vhash)))
                     return false;
-                // A row repeating the previous valid row's (partition, group, value
-                // hash) is already in the set: skip its probe (clustered data repeats).
-                size_t prev_p = SIZE_MAX;
-                uint32_t prev_e = 0;
-                uint64_t prev_h = 0;
-                for (uint32_t i = 0; i < rows; ++i) {
-                    if (!row_ok(i)) continue;
-                    const size_t pi = gb_part(mkh[i]);
-                    const uint32_t e = mke[i];
-                    const uint64_t h = l.cd_vhash[i];
-                    if (pi == prev_p && e == prev_e && h == prev_h) continue;
-                    prev_p = pi;
-                    prev_e = e;
-                    prev_h = h;
-                    if (l.parts[pi].cd[s].insert(e, h))
-                        lanes_of(pi).valid[e] += 1;
-                }
                 break;
             }
             case GBKind::MinMaxStr: {
@@ -6146,33 +6254,6 @@ struct GroupBySink : Sink {
         return true;
     }
 
-    // Single key: move the morsel's colliding values (see GroupByGlobal::collg) to the
-    // colliding state and sink the rest. `hash_of(i)` is row i's key hash. Rare: only a
-    // value whose seed is NULL_HASH gets here.
-    template <typename HashOf>
-    SinkResult divert_colliders(const MorselPtr& in, GroupByGlobal& g, GroupByLocal& l,
-                                HashOf&& hash_of, ErrCtx& err) {
-        const uint32_t n = in->num_rows();
-        const DrakenVector& kv = in->columns[key_idx[0]].view;
-        const uint64_t hn = gb_null_key_hash();
-        std::vector<uint32_t> coll, rest;
-        for (uint32_t i = 0; i < n; ++i)
-            (hash_of(i) == hn && !(key_may_be_null(kv) && key_row_null(kv, i)) ? coll : rest).push_back(i);
-        l.rows_since_flush -= n;   // counted again by the sinks below
-        l.rows_total -= n;
-        std::vector<MorselPtr> ms{in};
-        std::vector<uint32_t> row_m(n, 0), row_r(n);
-        for (uint32_t i = 0; i < n; ++i) row_r[i] = i;
-        if (!l.colll) l.colll = make_local(*g.collg);
-        MorselPtr cm = gather_rows(ms, coll, 0, coll.size(), row_m, row_r, in->names, err);
-        if (err.code != 0) return SinkResult::CONTINUE;
-        sink(cm, *g.collg, *l.colll, err);
-        if (err.code != 0 || rest.empty()) return SinkResult::CONTINUE;
-        MorselPtr rm = gather_rows(ms, rest, 0, rest.size(), row_m, row_r, in->names, err);
-        if (err.code != 0) return SinkResult::CONTINUE;
-        return sink(rm, g, l, err);
-    }
-
     SinkResult sink(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState& ls,
                     ErrCtx& err) override {
         auto& l = static_cast<GroupByLocal&>(ls);
@@ -6236,12 +6317,16 @@ struct GroupBySink : Sink {
         for (size_t s = 0; s < nspecs && gb_rows_only; ++s)
             if (l.kinds[s] != GBKind::Rows) gb_rows_only = false;
 
-        if (l.ticket_mode == 0) ticket_decide(g_, l);
-        ShapedKeyHash skh;
+        // R9 tickets CAS a 64-bit hash into a shared table; a KeyId128 has no such slot.
+        // shortcut: K128 GROUP BY never takes ticket mode; upgrade with a 16-byte CAS slot
+        // if a K128 workload shows tickets' win.
+        if constexpr (kWide) l.ticket_mode = -1;
+        else if (l.ticket_mode == 0) ticket_decide(g_, l);
+        ShapedKeyIdOf<K> skh;
         bool dict_path = false;
         if (gb_dict_on && key_idx.size() == 1 && l.ticket_mode != 1) {
             GROUPBY_TEL_START(_gbA_t0);
-            if (!compute_row_hashes_shaped(in, key_idx, skh, err))
+            if (!compute_key_ids_shaped(in, key_idx, skh, err))
                 return SinkResult::CONTINUE;
             GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _gbA_t0);
             dict_path = skh.compressed() && skh.data_length <= kGBDictMaxDistinct &&
@@ -6258,34 +6343,9 @@ struct GroupBySink : Sink {
             }
         } else {
             GROUPBY_TEL_START(_gbA_t0);
-            if (!compute_row_hashes(in, key_idx, l.mk_hash, err))
+            if (!compute_key_ids(in, key_idx, l.mk_hash, err))
                 return SinkResult::CONTINUE;
             GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _gbA_t0);
-        }
-
-        if (g_.collg != nullptr) {   // single key: any value hashing like NULL? (GroupByGlobal::collg)
-            const DrakenVector& kv = in->columns[key_idx[0]].view;
-            const bool nullable = key_may_be_null(kv);
-            const uint64_t hn = gb_null_key_hash();
-            bool hit = false;
-            if (dict_path) {
-                // Index kv.data_length is the shaped hash's NULL slot, never a value's.
-                for (uint32_t d = 0; d < skh.data_length && !hit; ++d)
-                    hit = skh.hashes[d] == hn && !(nullable && d == kv.data_length);
-            } else {
-                for (uint32_t i = 0; i < rows && !hit; ++i)
-                    hit = l.mk_hash[i] == hn && !(nullable && key_row_null(kv, i));
-            }
-            if (hit) {
-                if (dict_path) {
-                    std::vector<uint64_t> h(rows);
-                    for (uint32_t i = 0; i < rows; ++i) h[i] = skh.hashes[skh.codes[i]];
-                    cxx_morsel_delete(skh.owner);
-                    return divert_colliders(in, g_, l, [&h](uint32_t i) { return h[i]; }, err);
-                }
-                std::vector<uint64_t> h = l.mk_hash;
-                return divert_colliders(in, g_, l, [&h](uint32_t i) { return h[i]; }, err);
-            }
         }
 
         if (dict_path) {
@@ -6343,7 +6403,7 @@ struct GroupBySink : Sink {
             l.dict_gid.resize(D);
             for (uint32_t d = 0; d < D; ++d) {
                 if (l.dict_rep[d] == UINT32_MAX) continue;  // code never used
-                const uint64_t h = skh.hashes[d];
+                const K h = skh.hashes[d];
                 const uint8_t pi = static_cast<uint8_t>(gb_part(h));
                 GBPartition& P = l.parts[pi];
                 int64_t gid = static_cast<int64_t>(P.hashes.size());
@@ -6453,7 +6513,7 @@ struct GroupBySink : Sink {
             }
         }
 
-        if (l.ticket_mode == 1) {
+        if constexpr (!kWide) if (l.ticket_mode == 1) {
             // R9: tickets instead of partitions. Returns false (mode now -1) when the
             // shared table filled mid-morsel: nothing of this morsel was recorded, so
             // it continues on the partitioned path below with the same hashes.
@@ -6502,11 +6562,11 @@ struct GroupBySink : Sink {
             // partition (a row repeating the previous row's hash is that row's group, as in
             // the probing loop below). The finalize (radix) merge groups them; see
             // kGBRawSwitchRatio.
-            uint64_t prev_h = 0;
+            K prev_h{};
             uint32_t prev_gid = 0;
             bool have_prev = false;
             for (uint32_t i = 0; i < rows; ++i) {
-                uint64_t h = l.mk_hash[i];
+                const K h = l.mk_hash[i];
                 if (have_prev && h == prev_h) {
                     l.mk_ent[i] = prev_gid;
                     continue;
@@ -6527,12 +6587,12 @@ struct GroupBySink : Sink {
         } else {
         // A row whose hash equals the previous row's is that row's group (groups are
         // identified by hash): reuse its id and skip the probe (clustered data repeats).
-        uint64_t prev_h = 0;
+        K prev_h{};
         uint32_t prev_gid = 0;
         bool have_prev = false;
         size_t probes = 0;   // counted on the probe path, so the skip path stays bare
         for (uint32_t i = 0; i < rows; ++i) {
-            uint64_t h = l.mk_hash[i];
+            const K h = l.mk_hash[i];
             if (have_prev && h == prev_h) {
                 l.mk_ent[i] = prev_gid;
                 continue;
@@ -6624,7 +6684,7 @@ struct GroupBySink : Sink {
                 gp[p] = P.grows.empty() ? nullptr : P.grows.run_ptr(0, P.size());
                 gflat = P.grows.empty() || gp[p] != nullptr;
             }
-            const uint64_t* mkh = l.mk_hash.data();
+            const K* mkh = l.mk_hash.data();
             const uint32_t* mke = l.mk_ent.data();
             if (gflat) {
                 for (uint32_t i = 0; i < rows; ++i) gp[gb_part(mkh[i])][mke[i]] += 1;
@@ -6642,14 +6702,18 @@ struct GroupBySink : Sink {
                 size_t ncols = in->columns.size();
                 std::vector<size_t> allcols(ncols);
                 for (size_t c = 0; c < ncols; ++c) allcols[c] = c;
-                if (!compute_row_hashes(in, allcols, l.cd_vhash, err))
+                auto dedup = [&](auto& vid) -> bool {
+                    if (!compute_key_ids(in, allcols, vid, err)) return false;
+                    for (uint32_t i = 0; i < rows; ++i) {
+                        GBPartition& P = l.parts[gb_part(l.mk_hash[i])];
+                        uint32_t e = l.mk_ent[i];
+                        if (P.cd[s].insert(e, vid[i]))
+                            P.lanes[s].valid[e] += 1;
+                    }
+                    return true;
+                };
+                if (!(specs[s].value_wide ? dedup(l.cd_vid) : dedup(l.cd_vhash)))
                     return SinkResult::CONTINUE;
-                for (uint32_t i = 0; i < rows; ++i) {
-                    GBPartition& P = l.parts[gb_part(l.mk_hash[i])];
-                    uint32_t e = l.mk_ent[i];
-                    if (P.cd[s].insert(e, l.cd_vhash[i]))
-                        P.lanes[s].valid[e] += 1;
-                }
                 continue;
             }
             const DrakenVector& v =
@@ -6732,11 +6796,6 @@ struct GroupBySink : Sink {
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx& err) override {
         auto& l = static_cast<GroupByLocal&>(ls);
         auto& g = static_cast<GroupByGlobal&>(gs);
-        if (l.colll) {
-            g.coll_used.store(true, std::memory_order_relaxed);
-            combine(*g.collg, *l.colll, err);
-            if (err.code != 0) return;
-        }
         if (!l.init) return;
         if (l.da_mode == 1) {
             da_spill(g, l, err);
@@ -6748,7 +6807,7 @@ struct GroupBySink : Sink {
             spill_windows(g, l, l.spill_pile, err);
             if (err.code != 0) return;
         }
-        if (l.ticket_mode == 1 || l.tl_rows > 0) {
+        if (l.ticket_mode == 1 || l.tl_rows > 0) {   // never under K128 (no tickets)
             std::lock_guard<std::mutex> lk(g.mtx);
             g.ticket_lanes.push_back(std::move(l.tl));
             g.ticket_lane_rows.push_back(l.tl_rows);
@@ -7224,6 +7283,16 @@ struct GroupBySink : Sink {
                     GBCountDistinct& SC = src.cd[s];
                     GBCountDistinct& DC = dst.cd[s];
                     const size_t np = pair_count(s, SC);
+                    if (specs[s].value_wide) {   // E39: 128-bit value ids, per pair
+                        for (size_t pj = 0; pj < np; ++pj) {
+                            const size_t pi = pair_at(s, pj);
+                            const uint32_t m = ge[SC.pair_gid[pi]];
+                            if (DC.insert(m, draken::ops::KeyId128{SC.pair_vhash[pi],
+                                                                  SC.pair_vhi[pi]}))
+                                D.valid[m] += 1;
+                        }
+                        break;
+                    }
                     // Batched: a chunk of re-keyed pairs goes through mark_new as one
                     // run, then the misses are recorded under the merged group ids.
                     uint64_t kb[kCDChunk];
@@ -7328,7 +7397,7 @@ struct GroupBySink : Sink {
         sc.bucket.resize(sn);
         sc.start.assign(nb + 1, 0);
         for (uint32_t e = 0; e < sn; ++e) {
-            const uint32_t b = static_cast<uint32_t>((src.hashes[e] >> kGBMergeBucketShift) & bmask);
+            const uint32_t b = static_cast<uint32_t>((key_route(src.hashes[e]) >> kGBMergeBucketShift) & bmask);
             sc.bucket[e] = b;
             sc.start[b + 1] += 1;
         }
@@ -7441,7 +7510,7 @@ struct GroupBySink : Sink {
             const uint64_t bmask = static_cast<uint64_t>(nb - 1);
             for (const GBPartData& P : list)
                 for (size_t e = 0; e < P.size(); ++e)
-                    fill[(P.hashes[e] >> kGBMergeBucketShift) & bmask] += 1;
+                    fill[(key_route(P.hashes[e]) >> kGBMergeBucketShift) & bmask] += 1;
         }
         std::vector<GBPartData> frag(nb);
         for (size_t b = 0; b < nb; ++b) {
@@ -7744,7 +7813,7 @@ struct GroupBySink : Sink {
     // captured ones - a disagreement means plan and scan describe different
     // columns, which fails, never merges.
     bool queue_seed(GroupByGlobal& g, ErrCtx& err) {
-        const size_t K = key_idx.size();
+        const size_t NK = key_idx.size();
         const size_t S = specs.size();
         const size_t G = seed.groups;
         auto fail = [&err](const char* msg) {
@@ -7772,8 +7841,8 @@ struct GroupBySink : Sink {
             if (!minmax_pair_check(specs, s, meta[s], err)) return false;
         }
         if (!g.init) {
-            g.key_meta.assign(K, KeyColMeta{});
-            for (size_t k = 0; k < K; ++k) {
+            g.key_meta.assign(NK, KeyColMeta{});
+            for (size_t k = 0; k < NK; ++k) {
                 g.key_meta[k].type = seed.key_types[k];
                 g.key_meta[k].captured = true;
             }
@@ -7782,7 +7851,7 @@ struct GroupBySink : Sink {
             g.has_rows = has_rows;
             g.init = true;
         } else {
-            for (size_t k = 0; k < K; ++k) {
+            for (size_t k = 0; k < NK; ++k) {
                 if (g.key_meta[k].type != seed.key_types[k] || g.key_meta[k].logical != nullptr)
                     return fail("GROUP BY statistics seed was planned for a different key "
                                 "type than the scan decodes — fail loud");
@@ -7800,11 +7869,11 @@ struct GroupBySink : Sink {
         auto keys = std::make_shared<CxxMorsel>();
         std::vector<int64_t> vals(G);
         std::vector<uint8_t> ok(G);
-        std::vector<size_t> cols(K);
-        for (size_t k = 0; k < K; ++k) {
+        std::vector<size_t> cols(NK);
+        for (size_t k = 0; k < NK; ++k) {
             for (size_t i = 0; i < G; ++i) {
-                vals[i] = seed.key_vals[i * K + k];
-                ok[i] = seed.key_ok[i * K + k];
+                vals[i] = seed.key_vals[i * NK + k];
+                ok[i] = seed.key_ok[i * NK + k];
             }
             keys->columns.push_back(emit_fixed_column(vals.data(), ok.data(),
                                                       static_cast<uint32_t>(G),
@@ -7814,20 +7883,13 @@ struct GroupBySink : Sink {
             cols[k] = k;
         }
         keys->zero_col_rows = static_cast<uint32_t>(G);
-        std::vector<uint64_t> hashes;
-        if (!compute_row_hashes(keys, cols, hashes, err)) return false;
+        std::vector<K> hashes;
+        if (!compute_key_ids(keys, cols, hashes, err)) return false;
 
         std::array<GBPartition, kGBParts> parts;
         std::array<bool, kGBParts> touched{};
         for (size_t i = 0; i < G; ++i) {
-            const uint64_t h = hashes[i];
-            if (g.seed_coll != 0) {   // a colliding value seeds the colliding state
-                const bool coll = seed.key_ok[i] != 0 && h == gb_null_key_hash();
-                if (coll != (g.seed_coll == 1)) {
-                    g.seed_coll_skipped |= coll;
-                    continue;
-                }
-            }
+            const K h = hashes[i];
             const size_t p = gb_part(h);
             GBPartition& P = parts[p];
             if (!touched[p]) {
@@ -8012,11 +8074,11 @@ struct GroupBySink : Sink {
         GROUPBY_TEL_START(_tkB_t0);
         l.t_ent.resize(rows);
         uint32_t* te = l.t_ent.data();
-        const uint64_t* mkh = l.mk_hash.data();
+        const K* mkh = l.mk_hash.data();
         uint32_t maxt = l.tl_rows;
         // A row whose hash equals the previous row's is that row's group (groups are
         // identified by hash): reuse its ticket and skip the shared-table probe.
-        uint64_t prev_h = 0;
+        K prev_h{};
         uint32_t prev_t = 0;
         bool have_prev = false;
         for (uint32_t i = 0; i < rows; ++i) {
@@ -8347,8 +8409,8 @@ struct GroupBySink : Sink {
         // directories are then unioned serially into g.cd_dir (at most nt x ceiling
         // entries) and every source's local ids are remapped to the global ones.
         struct ThreadDir {
-            opteryx::carchar::CarcharIndex index;
-            std::vector<uint64_t> hashes;   // hash per local id
+            opteryx::carchar::BasicCarcharIndex<K> index;
+            std::vector<K> hashes;          // hash per local id
             std::vector<uint32_t> remap;    // local id -> global id (after the union)
         };
         std::vector<ThreadDir> dirs(nt);
@@ -8371,7 +8433,7 @@ struct GroupBySink : Sink {
             if (d.hashes.size() > kCDRepartMaxGroups) too_many.store(true, std::memory_order_relaxed);
         });
         if (too_many.load()) return;
-        g.cd_dir = opteryx::carchar::CarcharIndex();
+        g.cd_dir = opteryx::carchar::BasicCarcharIndex<K>();
         int64_t ng = 0;
         for (ThreadDir& d : dirs) {
             d.remap.resize(d.hashes.size());
@@ -8390,38 +8452,60 @@ struct GroupBySink : Sink {
 
         std::vector<std::vector<int64_t>> tc(nt);
         g.cd_count.assign(nspecs, {});
+        // key: a 64-bit spec's pair keys; keyw: a value_wide spec's (E39).
         struct Scat {
             std::vector<uint64_t> key;
+            std::vector<draken::ops::KeyId128> keyw;
             std::vector<uint32_t> gid;
             std::array<uint32_t, kGBParts + 1> off{};
         };
         std::vector<Scat> sc(srcs.size());
-        for (size_t s : rs) {
+        auto repart = [&](size_t s, auto id_tag) {
+            using Id = decltype(id_tag);
+            auto keys_of = [](auto& o) -> auto& {
+                if constexpr (std::is_integral_v<Id>) return o.key;
+                else return o.keyw;
+            };
+
             // Pass 1, per source: counting-sort its pairs by gb_part(pair key), then
-            // release them. pair_vhash is overwritten with the key in place.
+            // release them. A 64-bit spec overwrites pair_vhash with the key in place.
             par(srcs.size(), [&](unsigned, size_t i) {
                 Scat& o = sc[i];
                 o.off.fill(0);
-                o.key.clear();
+                std::vector<Id>& ko = keys_of(o);
+                ko.clear();
                 o.gid.clear();
                 if (s >= srcs[i]->cd.size()) return;
                 GBCountDistinct& SC = srcs[i]->cd[s];
                 const size_t np = SC.size();
                 const std::vector<uint32_t>& t = tr[i];
+                std::vector<Id> tmpw;
+                Id* tmp;
+                if constexpr (std::is_integral_v<Id>) {
+                    tmp = SC.pair_vhash.data();
+                } else {
+                    tmpw.resize(np);
+                    tmp = tmpw.data();
+                }
                 for (size_t k = 0; k < np; ++k) {
-                    const uint64_t key = gb_mix2(t[SC.pair_gid[k]], SC.pair_vhash[k]);
-                    SC.pair_vhash[k] = key;
+                    const uint32_t gid = t[SC.pair_gid[k]];
+                    Id key;
+                    if constexpr (std::is_integral_v<Id>)
+                        key = gb_mix2(gid, SC.pair_vhash[k]);
+                    else
+                        key = GBCountDistinct::key_w(gid, SC.pair_vhash[k], SC.pair_vhi[k]);
+                    tmp[k] = key;
                     o.off[gb_part(key) + 1] += 1;
                 }
                 for (size_t b = 0; b < kGBParts; ++b) o.off[b + 1] += o.off[b];
-                o.key.resize(np);
+                ko.resize(np);
                 o.gid.resize(np);
                 std::array<uint32_t, kGBParts> pos;
                 std::copy(o.off.begin(), o.off.end() - 1, pos.begin());
                 for (size_t k = 0; k < np; ++k) {
-                    const uint64_t key = SC.pair_vhash[k];
+                    const Id key = tmp[k];
                     const uint32_t at = pos[gb_part(key)]++;
-                    o.key[at] = key;
+                    ko[at] = key;
                     o.gid[at] = t[SC.pair_gid[k]];
                 }
                 SC = GBCountDistinct();
@@ -8432,14 +8516,14 @@ struct GroupBySink : Sink {
                 size_t tot = 0;
                 for (const Scat& o : sc) tot += o.off[b + 1] - o.off[b];
                 if (tot == 0) return;
-                opteryx::carchar::CarcharSet seen;
+                opteryx::carchar::BasicCarcharSet<Id> seen;
                 seen.reserve(tot);
                 int64_t* c = tc[t].data();
                 for (const Scat& o : sc) {
                     uint8_t nb[kCDChunk];
                     for (uint32_t k = o.off[b]; k < o.off[b + 1]; k += kCDChunk) {
                         const size_t cn = std::min<size_t>(kCDChunk, o.off[b + 1] - k);
-                        seen.mark_new(o.key.data() + k, nb, cn);
+                        seen.mark_new(keys_of(o).data() + k, nb, cn);
                         for (size_t j = 0; j < cn; ++j) c[o.gid[k + j]] += nb[j];
                     }
                 }
@@ -8449,6 +8533,10 @@ struct GroupBySink : Sink {
             for (const auto& c : tc)
                 for (size_t id = 0; id < c.size(); ++id) out[id] += c[id];
             g.cd_repart[s] = 1;
+        };
+        for (size_t s : rs) {
+            if (specs[s].value_wide) repart(s, draken::ops::KeyId128{});
+            else repart(s, uint64_t{});
         }
         if (prof) {
             size_t distinct = 0;
@@ -8464,15 +8552,6 @@ struct GroupBySink : Sink {
 
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
         auto& g = static_cast<GroupByGlobal&>(gs);
-        finalize_groups(g, err);
-        if (err.code != 0 || g.collg == nullptr) return;
-        if (!g.coll_used.load(std::memory_order_relaxed) && !g.seed_coll_skipped) return;
-        g.collg->exec_dop = g.exec_dop;
-        g.collg->query_dop = g.query_dop;
-        finalize_groups(*g.collg, err);
-    }
-
-    void finalize_groups(GroupByGlobal& g, ErrCtx& err) {
         if (seed.groups > 0 && !queue_seed(g, err)) return;
         // Spilled groups: each claim is one partition's row group of some unit.
         const bool spilled = g.spill.spilled();
@@ -8489,7 +8568,7 @@ struct GroupBySink : Sink {
                 spill_claims[g.spill_part[i]].push_back(i);
             for (GBKind k : g.kinds) spill_masks.push_back(gb_spill_lane_mask(k));
         }
-        if (g.ticket) {
+        if constexpr (!kWide) if (g.ticket) {
             bool pending = spilled;
             for (size_t p = 0; p < kGBParts && !pending; ++p) pending = !g.pending[p].empty();
             if (!pending) {
@@ -8640,11 +8719,6 @@ struct DistinctLocal : LocalSinkState {
     std::array<DistinctPart<K>, kGBParts> parts;   // locally-new rows, hash-partitioned
     std::vector<K> rowh;                  // per-morsel scratch: dense per-row key id
     std::vector<int32_t> newidx;          // per-morsel scratch: indices of locally-new rows
-    std::vector<uint32_t> rowmap;         // per-morsel scratch: probe position -> row (nullable single key)
-    // K64 single key: the first NULL-key row this worker saw (key_row_null), kept out
-    // of the hash sets because its hash is also a value's hash.
-    bool has_null = false;
-    uint32_t null_m = 0, null_r = 0;
 };
 template <class K>
 struct DistinctGlobal : GlobalSinkState {
@@ -8658,8 +8732,6 @@ struct DistinctGlobal : GlobalSinkState {
     // ~6M surviving rows PER WORKER through one lock: 3.4 cores busy at dop=16 and
     // wall time RISING past dop=4.
     std::array<std::vector<DistinctChunk<K>>, kGBParts> pending;
-    bool has_null = false;                // K64 single key: one NULL row survives, (null_m, null_r)
-    uint32_t null_m = 0, null_r = 0;
 };
 
 // The key-width-independent half: what the engine registry and stats read.
@@ -8719,9 +8791,6 @@ struct DistinctSink : DistinctSinkBase {
             for (size_t c = 0; c < nkey; ++c) col_idxs[c] = static_cast<int32_t>(on_idx[c]);
 
         const uint32_t mi = static_cast<uint32_t>(l.morsels.size());
-        const DrakenVector* nk = nullptr;
-        bool took_null = false;
-        uint32_t nprobe = rows;
         l.rowh.resize(rows);
         if constexpr (kWide) {
             // Draken owns the id (E39): one KeyId128 per row. A NULL string and a NULL
@@ -8733,11 +8802,9 @@ struct DistinctSink : DistinctSinkBase {
                 return SinkResult::CONTINUE;
             }
         } else {
-        if (nkey != 1 || draken_is_string_family(in->columns[col_idxs[0]].view.type)) {
-            err.code = 1;
-            err.msg = "native DISTINCT: the plan chose a 64-bit key identity for a string "
-                      "or multi-column key (E39: those are 128-bit)";
-            return SinkResult::CONTINUE;
+        {
+            const std::vector<size_t> keys(col_idxs.begin(), col_idxs.end());
+            if (!key_id64_admitted(in, keys, err)) return SinkResult::CONTINUE;
         }
         // Draken owns the hash: cxx_hash_c hashes the key column into one INT64 hash
         // column, bijective for a fixed-width value, so equality is exact.
@@ -8756,23 +8823,6 @@ struct DistinctSink : DistinctSinkBase {
         // once — is a deferred optimization; the uniform path is correct for all shapes.)
         for (uint32_t i = 0; i < rows; ++i) l.rowh[i] = khashes[codes[i]];
         cxx_morsel_delete(hashm);
-        // Nullable key: NULL rows leave the probe (key_may_be_null); the first one
-        // this worker sees is its NULL row. rowmap maps probe positions back.
-        if (key_may_be_null(in->columns[col_idxs[0]].view))
-            nk = &in->columns[col_idxs[0]].view;
-        if (nk != nullptr) {
-            l.rowmap.resize(rows);
-            uint32_t k = 0;
-            for (uint32_t i = 0; i < rows; ++i) {
-                if (key_row_null(*nk, i)) {
-                    if (!l.has_null) { l.has_null = true; l.null_m = mi; l.null_r = i; took_null = true; }
-                    continue;
-                }
-                l.rowh[k] = l.rowh[i];
-                l.rowmap[k++] = i;
-            }
-            nprobe = k;
-        }
         }
         GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _dA_t0);
         GROUPBY_TEL_START(_dB_t0);
@@ -8782,7 +8832,7 @@ struct DistinctSink : DistinctSinkBase {
         size_t nnew;
         if (l.use_parvi) {
             const auto [count, overflow] =
-                l.small.mark_new_indices(l.rowh.data(), l.newidx.data(), nprobe);
+                l.small.mark_new_indices(l.rowh.data(), l.newidx.data(), rows);
             nnew = count;
             if (overflow) {
                 // Estimate was wrong — drain into the CarcharSet and rescan the
@@ -8793,20 +8843,19 @@ struct DistinctSink : DistinctSinkBase {
                 l.small.drain_into(l.seen);
                 l.use_parvi = false;
                 nnew += l.seen.mark_new_indices_32(l.rowh.data(),
-                                                   l.newidx.data() + nnew, nprobe);
+                                                   l.newidx.data() + nnew, rows);
             }
         } else {
-            nnew = l.seen.mark_new_indices_32(l.rowh.data(), l.newidx.data(), nprobe);
+            nnew = l.seen.mark_new_indices_32(l.rowh.data(), l.newidx.data(), rows);
         }
         GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _dB_t0);
-        if (nnew == 0 && !took_null) return SinkResult::CONTINUE;
+        if (nnew == 0) return SinkResult::CONTINUE;
         GROUPBY_TEL_START(_dC_t0);
 
         l.morsels.push_back(in);   // retain: a kept row references it
         for (size_t j = 0; j < nnew; ++j) {
-            const uint32_t pos = static_cast<uint32_t>(l.newidx[j]);
-            const uint32_t row = nk != nullptr ? l.rowmap[pos] : pos;
-            const K& h = l.rowh[pos];
+            const uint32_t row = static_cast<uint32_t>(l.newidx[j]);
+            const K& h = l.rowh[row];
             DistinctPart<K>& P = l.parts[gb_part(opteryx::carchar::detail::route(h))];
             P.hashes.push_back(h);
             P.ref_m.push_back(mi);
@@ -8822,11 +8871,6 @@ struct DistinctSink : DistinctSinkBase {
         std::lock_guard<std::mutex> lk(g.mtx);
         uint32_t base = static_cast<uint32_t>(g.morsels.size());
         for (MorselPtr& m : l.morsels) g.morsels.push_back(std::move(m));
-        if (l.has_null && !g.has_null) {
-            g.has_null = true;
-            g.null_m = base + l.null_m;
-            g.null_r = l.null_r;
-        }
         // Queue, never merge, under the lock: O(kGBParts) moves per worker. The
         // per-row cross-worker dedup runs partition-parallel in finalize().
         for (size_t p = 0; p < kGBParts; ++p) {
@@ -8845,15 +8889,8 @@ struct DistinctSink : DistinctSinkBase {
             total += pe;
             if (pe > 0) ++nonempty_parts;
         }
-        if ((total == 0 && !g.has_null) || g.morsels.empty()) return;
+        if (total == 0 || g.morsels.empty()) return;
         const std::vector<std::string>& names = g.morsels.front()->names;
-        if (g.has_null) {   // the single key's NULL row: its own distinct row
-            std::vector<uint32_t> o{0u}, nm{g.null_m}, nr{g.null_r};
-            MorselPtr m = gather_rows(g.morsels, o, 0, 1, nm, nr, names, err);
-            if (err.code != 0) return;
-            if (!out->append(m)) { err.code = 1; err.msg = out->error().c_str(); return; }
-        }
-        if (total == 0) return;
         // Same adaptive one-shot pool-let as GroupBySink::finalize: partitions are
         // disjoint by hash, so they dedup AND emit in parallel; output order across
         // partitions is unspecified — exactly SQL's contract for DISTINCT / GROUP BY
@@ -8985,18 +9022,24 @@ inline void window_topk_offer(std::vector<WindowTopKCandidate>& heap,
     }
 }
 
-using WindowTopKHeapMap = ankerl::unordered_dense::map<uint64_t, std::vector<WindowTopKCandidate>>;
+// K: the PARTITION BY key identity (E39) — 64-bit, or KeyId128 for a string or
+// multi-column partition key.
+template <class K>
+using WindowTopKHeapMap = std::conditional_t<
+    std::is_integral_v<K>,
+    ankerl::unordered_dense::map<uint64_t, std::vector<WindowTopKCandidate>>,
+    ankerl::unordered_dense::map<draken::ops::KeyId128, std::vector<WindowTopKCandidate>,
+                                 KeyIdHash>>;
 
+template <class K>
 struct WindowTopKLocal : LocalSinkState {
     std::vector<MorselPtr> morsels;
     // Heaps bucketed by gb_part of the partition hash (the same
     // partitioning GroupBySink/DistinctSink use) so the cross-worker merge can run
     // per-bucket in parallel at finalize.
-    std::array<WindowTopKHeapMap, kGBParts> heaps;
-    // Single PARTITION BY column: the NULL partition's heap, kept out of `heaps`
-    // because its hash is also a value's hash (key_may_be_null).
-    std::vector<WindowTopKCandidate> null_heap;
+    std::array<WindowTopKHeapMap<K>, kGBParts> heaps;
 };
+template <class K>
 struct WindowTopKGlobal : GlobalSinkState {
     std::mutex mtx;
     std::vector<MorselPtr> morsels;
@@ -9006,10 +9049,10 @@ struct WindowTopKGlobal : GlobalSinkState {
     // worker candidate into one global map under this mutex — measured on h2o g8
     // (1M partitions × 16 workers) that serialized ~16M map probes through one lock:
     // 17.2s of combine wall against a 3.5s pipeline.
-    std::array<std::vector<std::pair<uint32_t, WindowTopKHeapMap>>, kGBParts> pending;
-    std::vector<std::pair<uint32_t, std::vector<WindowTopKCandidate>>> null_heaps;   // (morsel base, heap)
+    std::array<std::vector<std::pair<uint32_t, WindowTopKHeapMap<K>>>, kGBParts> pending;
 };
 
+template <class K>
 struct WindowTopKSink : Sink {
     std::vector<size_t> part_idx;   // partition-key column indices (hashed, not sorted)
     size_t order_idx;               // single ORDER BY column index
@@ -9025,28 +9068,26 @@ struct WindowTopKSink : Sink {
           out_name(std::move(name)), out(b), chunk_rows(chunk) {}
 
     std::unique_ptr<GlobalSinkState> make_global() override {
-        return std::make_unique<WindowTopKGlobal>();
+        return std::make_unique<WindowTopKGlobal<K>>();
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
-        return std::make_unique<WindowTopKLocal>();
+        return std::make_unique<WindowTopKLocal<K>>();
     }
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls,
                     ErrCtx& err) override {
         uint32_t rows = in->num_rows();
         if (rows == 0) return SinkResult::CONTINUE;
-        auto& l = static_cast<WindowTopKLocal&>(ls);
+        auto& l = static_cast<WindowTopKLocal<K>&>(ls);
 
-        std::vector<uint64_t> phashes;
-        if (!compute_row_hashes(in, part_idx, phashes, err)) return SinkResult::CONTINUE;
+        std::vector<K> phashes;
+        if (!compute_key_ids(in, part_idx, phashes, err)) return SinkResult::CONTINUE;
 
         const DrakenVector& ov = in->columns[order_idx].view;
         uint32_t mi = static_cast<uint32_t>(l.morsels.size());
         l.morsels.push_back(in);
 
         WindowTopKBetter better{ascending};
-        const DrakenVector* nk = (part_idx.size() == 1 && key_may_be_null(in->columns[part_idx[0]].view))
-                                     ? &in->columns[part_idx[0]].view : nullptr;
         for (uint32_t r = 0; r < rows; ++r) {
             bool ok = sort_row_valid(ov, r);
             uint64_t raw = ok ? sort_num_key(ov, r) : 0;
@@ -9055,19 +9096,15 @@ struct WindowTopKSink : Sink {
             c.valid = ok ? 1 : 0;
             c.morsel_idx = mi;
             c.row = r;
-            if (nk != nullptr && key_row_null(*nk, r)) {
-                window_topk_offer(l.null_heap, c, k, better);
-                continue;
-            }
-            uint64_t ph = phashes[r];
+            const K& ph = phashes[r];
             window_topk_offer(l.heaps[gb_part(ph)][ph], c, k, better);
         }
         return SinkResult::CONTINUE;
     }
 
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx&) override {
-        auto& g = static_cast<WindowTopKGlobal&>(gs);
-        auto& l = static_cast<WindowTopKLocal&>(ls);
+        auto& g = static_cast<WindowTopKGlobal<K>&>(gs);
+        auto& l = static_cast<WindowTopKLocal<K>&>(ls);
         std::lock_guard<std::mutex> lk(g.mtx);
         uint32_t base = static_cast<uint32_t>(g.morsels.size());
         for (MorselPtr& m : l.morsels) g.morsels.push_back(std::move(m));
@@ -9077,11 +9114,10 @@ struct WindowTopKSink : Sink {
             if (!l.heaps[p].empty())
                 g.pending[p].emplace_back(base, std::move(l.heaps[p]));
         }
-        if (!l.null_heap.empty()) g.null_heaps.emplace_back(base, std::move(l.null_heap));
     }
 
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
-        auto& g = static_cast<WindowTopKGlobal&>(gs);
+        auto& g = static_cast<WindowTopKGlobal<K>&>(gs);
         if (g.morsels.empty()) return;
         // Gate on queued PARTITION entries (map.size() is O(1)), not candidates —
         // candidates are at most k per entry, so this is the same scale and avoids
@@ -9094,7 +9130,7 @@ struct WindowTopKSink : Sink {
             entry_total += pe;
             if (pe > 0) ++nonempty_buckets;
         }
-        if (entry_total == 0 && g.null_heaps.empty()) return;
+        if (entry_total == 0) return;
 
         WindowTopKBetter better{ascending};
         // Merge phase: buckets are disjoint by partition-hash bits, so each bucket's
@@ -9118,7 +9154,7 @@ struct WindowTopKSink : Sink {
                     if (list.empty()) continue;
                     // Merge worker maps in queue order; rebase morsel refs here (not
                     // under the combine lock).
-                    WindowTopKHeapMap merged = std::move(list[0].second);
+                    WindowTopKHeapMap<K> merged = std::move(list[0].second);
                     uint32_t base0 = list[0].first;
                     if (base0 != 0) {
                         for (auto& [phash, heap] : merged)
@@ -9154,22 +9190,6 @@ struct WindowTopKSink : Sink {
                 }
             };
             fork_join(mnt, merge_worker);
-        }
-        if (!g.null_heaps.empty()) {   // the NULL partition, ranked like any other
-            std::vector<WindowTopKCandidate> heap;
-            for (auto& [base, local_heap] : g.null_heaps) {
-                for (WindowTopKCandidate c : local_heap) {
-                    c.morsel_idx += base;
-                    window_topk_offer(heap, c, k, better);
-                }
-            }
-            std::sort(heap.begin(), heap.end(), better);
-            int64_t pos = 1;
-            for (const WindowTopKCandidate& c : heap) {
-                b_row_m[0].push_back(c.morsel_idx);
-                b_row_r[0].push_back(c.row);
-                b_rn[0].push_back(pos++);
-            }
         }
         std::vector<uint32_t> row_m, row_r;
         std::vector<int64_t> rn;

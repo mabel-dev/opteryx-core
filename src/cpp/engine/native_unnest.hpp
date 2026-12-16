@@ -24,8 +24,8 @@
 
 #include "morsels/cxx_morsel.h"   // CxxMorsel, DRAKEN_ARRAY (via core/buffers.h)
 #include "carchar_set.hpp"        // CarcharSet — the SAME set DistinctSink dedups with
-#include "morsels/cxx_hash.h"     // cxx_hash_c — draken owns the key hash (see below)
-#include "native_key_hash.hpp"    // key_may_be_null / key_row_null — the single-key NULL group
+#include "morsels/cxx_hash.h"     // cxx_hash_c / draken_key_id128_rows — draken owns the key id
+#include "core/type_width.h"      // draken_is_string_family
 #include "native_expression.hpp"  // ExprProgram, ExprEvalFn, format_kernel_error
 #include "native_queue_sink.hpp"  // vec_row_is_valid (reused, not duplicated)
 #include "operator.hpp"
@@ -80,9 +80,10 @@ struct UnnestOperator : Operator {
     // DISTINCT's answer; dropping one before anything else can, which is why the
     // compiler only sets this when the target is the ONLY column leaving the unnest.
     //
-    // Equality is 64-bit hash identity via draken's cxx_hash_c — deliberately the
-    // SAME hash and the SAME CarcharSet the DistinctSink uses (native_group_sinks.hpp:
-    // "the CarcharSet stores no key bytes"). That identity is what makes the
+    // Equality is the SAME key identity, in the SAME kind of set, the DistinctSink
+    // uses for a one-column key (native_group_sinks.hpp: "the CarcharSet stores no
+    // key bytes"): a string element's 128-bit string id (E39), any other element's
+    // 64-bit draken hash. That identity is what makes the
     // pre-reduction safe rather than merely likely-safe: two values that collide here
     // would collide in the sink too, so this can only ever drop a row the sink was
     // going to collapse anyway. A DIFFERENT hash would be a new way to lose a
@@ -101,8 +102,8 @@ struct UnnestOperator : Operator {
     // `distinct_target` is false.
     struct UnnestState : OperatorState {
         opteryx::carchar::CarcharSet seen;
-        std::vector<uint64_t> hashes;   // per-morsel scratch: child element hashes
-        bool seen_null = false;         // NULL element: its own value (key_row_null), never in `seen`
+        opteryx::carchar::BasicCarcharSet<draken::ops::KeyId128> seen_w;   // string elements
+        std::vector<draken::ops::KeyId128> ids;   // per-morsel scratch: string element ids
     };
 
     std::unique_ptr<OperatorState> make_state() override {
@@ -130,6 +131,24 @@ struct UnnestOperator : Operator {
 
         // draken owns the hash. One key column, index 0 — the child vector itself.
         int32_t key_col = 0;
+        // `mask` is sized to the child length when a filter ran; size it here when
+        // DISTINCT is the only fold.
+        if (mask.empty()) mask.assign(n, 1u);
+        const DrakenVector& cv = child_morsel.columns[0].view;
+        if (draken_is_string_family(cv.type)) {
+            state.ids.resize(n);
+            if (draken_key_id128_rows(&child_morsel, &key_col, 1u, state.ids.data()) != 0) {
+                err.code = 1;
+                err.msg = "UnnestOperator: pushed DISTINCT over string elements whose "
+                          "bytes were not materialized";
+                return false;
+            }
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (mask[i] == 0u) continue;
+                if (!state.seen_w.insert_or_ignore(state.ids[i])) mask[i] = 0u;
+            }
+            return true;
+        }
         CxxMorsel* hashm = cxx_hash_c(&child_morsel, &key_col, 1u);
         if (hashm == nullptr) {
             err.code = 1;
@@ -140,20 +159,8 @@ struct UnnestOperator : Operator {
         std::shared_ptr<CxxMorsel> hash_guard(hashm, cxx_morsel_delete);
         const DrakenVector& hv = hash_guard->columns[0].view;
         const uint64_t* hdata = static_cast<const uint64_t*>(hv.data);
-
-        // `mask` is sized to the child length when a filter ran; size it here when
-        // DISTINCT is the only fold.
-        if (mask.empty()) mask.assign(n, 1u);
-
-        const DrakenVector& cv = child_morsel.columns[0].view;
-        const bool nullable = key_may_be_null(cv);
         for (uint32_t i = 0u; i < n; ++i) {
             if (mask[i] == 0u) continue;                  // already rejected by WHERE
-            if (nullable && key_row_null(cv, i)) {        // same NULL group as DistinctSink
-                if (state.seen_null) mask[i] = 0u;
-                state.seen_null = true;
-                continue;
-            }
             const uint64_t h = hdata[hv.selection[i]];
             // insert_or_ignore returns true when the key was NEW to this worker.
             if (!state.seen.insert_or_ignore(h)) mask[i] = 0u;

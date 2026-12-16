@@ -3,10 +3,10 @@ A NULL key must never be the same key as a value.
 
 A NULL row hashes to the NULL_HASH seed (draken/simd/simd_hash.h), and the INT64
 value 5494274599518006474 has the same seed, so the keyed operators (GROUP BY,
-DISTINCT, UNION, INTERSECT, EXCEPT) merged NULL with that value. Single-column
-keys keep NULL in its own group (GROUP BY instead sets the colliding value
-apart, so the NULL group keeps every fast path); multi-column keys fold the null mask into the
-combined hash, so (2, NULL) and (2, SENTINEL) differ.
+DISTINCT, UNION, INTERSECT, EXCEPT) merged NULL with that value. Multi-column
+keys fold the null mask into the combined hash, so (2, NULL) and (2, SENTINEL)
+differ. Single-column keys are fixed through E39's 128-bit key identity, whose
+NULL id no value has (E39 acceptance item 1; nullable single 64-bit keys: §8.4).
 """
 
 import os

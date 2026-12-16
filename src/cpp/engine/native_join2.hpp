@@ -95,15 +95,6 @@ inline bool join_mode_null_equal(JoinMode m) {
         || m == JoinMode::InnerNotDistinct;
 }
 
-// IS NOT DISTINCT FROM over a SINGLE key: the key column whose NULL rows form their
-// own group (Join2BuildGlobal::eqnull_*), or nullptr when that cannot arise.
-inline const DrakenVector* eqnull_probe_key(bool null_equal, const MorselPtr& in,
-                                            const std::vector<size_t>& key_idx) {
-    if (!null_equal || key_idx.size() != 1) return nullptr;
-    const DrakenVector& v = in->columns[key_idx[0]].view;
-    return key_may_be_null(v) ? &v : nullptr;
-}
-
 // Is this an ARRAY column that cannot have NULL rows gathered against it?
 //
 // gather_rows materializes an ARRAY row by recursing on the column's CHILD vector
@@ -131,11 +122,13 @@ inline bool array_child_missing(const CxxColumn& c) {
 // same thing SortSink does with its buffered input. That is what lets the emit path
 // be the engine's ONE row gather for both halves of the output row, instead of a
 // bespoke per-type materializer that has to be taught every new type.
+// K: the join key id — the 64-bit draken hash (K64) or the E39 KeyId128 (K128).
+template <class K>
 struct Join2BuildLocal : LocalSinkState {
     std::vector<MorselPtr> morsels;    // payload-column views, in arrival order
     std::vector<uint32_t> row_m;       // build row id -> index into `morsels`
     std::vector<uint32_t> row_r;       // build row id -> row within that morsel
-    std::vector<uint64_t> row_hashes;  // parallel to build rows: the 64-bit key hash
+    std::vector<K> row_hashes;         // parallel to build rows: the key id
     // row_m/row_r and row_hashes are std::vectors, which the account never sees;
     // these charge their capacity so the chunk cache's give-way does (see
     // draken::MemCharge). Handed to the global state with the vectors in combine().
@@ -155,10 +148,6 @@ struct Join2BuildLocal : LocalSinkState {
     // emit them in the unmatched-build tail — so their addresses are retained
     // here, OUTSIDE the keyed row space the CSR is built over.
     std::vector<uint32_t> null_row_m, null_row_r;
-    // IS NOT DISTINCT FROM over a SINGLE key (null_equal): the NULL-keyed build
-    // rows. Their hash is also a value's hash (key_may_be_null), so they stay out
-    // of the table; finalize() puts them after the keyed row space.
-    std::vector<uint32_t> eqnull_m, eqnull_r;
     uint32_t next_row = 0;
     bool saw_null_key = false;
     // Runtime min/max join filter: per BOUNDED key column (parallel to the
@@ -264,20 +253,21 @@ inline AsofKey asof_key_of(const DrakenVector& v, uint32_t row, AsofKeyKind kind
 //
 // `rows` is uint32: build row ids index row_m/row_r, which are uint32, and
 // kNoBuildRow is UINT32_MAX.
+template <class K>
 struct JoinCsr {
     size_t mask = 0;
     std::vector<uint32_t> off;      // bucket offsets, size N+1
     std::vector<uint32_t> rows;     // build row ids, grouped by bucket
-    std::vector<uint64_t> hashes;   // parallel to `rows`: the stored key hash
+    std::vector<K> hashes;          // parallel to `rows`: the stored key id
     bool built = false;
 
     // const and thread-safe: the data is read-only once built, so N probe workers
     // share one CSR with no scratch.
-    void append_probe_matches(uint64_t key, uint32_t probe_row,
+    void append_probe_matches(const K& key, uint32_t probe_row,
                               std::vector<uint32_t>& build_out,
                               std::vector<uint32_t>& probe_out) const {
         if (!built) return;
-        const size_t b = static_cast<size_t>(key) & mask;
+        const size_t b = static_cast<size_t>(key_route(key)) & mask;
         for (uint32_t i = off[b]; i < off[b + 1]; ++i) {
             if (hashes[i] == key) {
                 build_out.push_back(rows[i]);
@@ -286,9 +276,9 @@ struct JoinCsr {
         }
     }
 
-    size_t row_count_for(uint64_t key) const {
+    size_t row_count_for(const K& key) const {
         if (!built) return 0;
-        const size_t b = static_cast<size_t>(key) & mask;
+        const size_t b = static_cast<size_t>(key_route(key)) & mask;
         size_t n = 0;
         for (uint32_t i = off[b]; i < off[b + 1]; ++i)
             if (hashes[i] == key) ++n;
@@ -327,13 +317,14 @@ inline constexpr size_t kRadixPartBytes = 256u << 10;
 // `rows`, whatever the key's multiplicity. That is what makes skew a non-event — a
 // key with a million duplicates is one run, not a million probe steps for its
 // neighbours — and lets the probe read a whole key's rows as one range.
+template <class K>
 struct RadixJoinTable {
     unsigned shift = 64;               // partition = hash >> shift
     uint32_t nparts = 0;
     std::vector<uint32_t> part_off;    // size nparts+1: partition p's entry range
     // The three bulk arrays are allocated UNinitialised (every element is written by
     // the build) — a std::vector would zero-fill them serially inside finalize().
-    std::unique_ptr<uint64_t[]> hashes;   // entries: partition-major, bucket, then hash
+    std::unique_ptr<K[]> hashes;          // entries: partition-major, bucket, then hash
     std::unique_ptr<uint32_t[]> rows;     // parallel to `hashes`: build row ids
     std::vector<uint32_t> pmask;       // per partition: bucket mask
     std::vector<size_t> poff;          // per partition: base of its segment in `off`
@@ -341,15 +332,15 @@ struct RadixJoinTable {
     bool built = false;
     draken::MemCharge charge;          // hashes + rows + off (new[], uncharged otherwise)
 
-    uint32_t part_of(uint64_t h) const {
-        return static_cast<uint32_t>(h >> shift);
+    uint32_t part_of(const K& h) const {
+        return static_cast<uint32_t>(key_route(h) >> shift);
     }
 
     // The run of entries whose stored hash == h, inside partition p. count 0 = absent.
-    void find(uint64_t h, uint32_t p, uint32_t& start, uint32_t& count) const {
+    void find(const K& h, uint32_t p, uint32_t& start, uint32_t& count) const {
         count = 0;
         const uint32_t* o = off.get() + poff[p];
-        const uint32_t b = static_cast<uint32_t>(h) & pmask[p];
+        const uint32_t b = static_cast<uint32_t>(key_route(h)) & pmask[p];
         const uint32_t hi = o[b + 1];
         for (uint32_t i = o[b]; i < hi; ++i) {
             if (hashes[i] == h) {
@@ -365,7 +356,7 @@ struct RadixJoinTable {
                     count = 1;
                     return;
                 }
-                const uint64_t* run_end = std::upper_bound(hashes.get() + next, hashes.get() + hi, h);
+                const K* run_end = std::upper_bound(hashes.get() + next, hashes.get() + hi, h);
                 count = static_cast<uint32_t>(run_end - (hashes.get() + i));
                 return;
             }
@@ -373,12 +364,13 @@ struct RadixJoinTable {
     }
 };
 
-struct Join2BuildGlobal : GlobalSinkState {
+// The key-width-independent half of a hash join build: what Join2Ref and the
+// width-blind readers (engine stats, GroupJoin's lanes) see.
+struct Join2BuildGlobalBase : GlobalSinkState {
     std::mutex mtx;
     // Global build table, keyed on the 64-bit draken hash → build-row-list. Built in
     // combine() under the mutex (single-threaded index construction, exactly as the
     // old unordered_map merge did); probed read-only/concurrently via const methods.
-    opteryx::carchar::CarcharJoinIndex index;
     std::vector<MorselPtr> morsels;    // every worker's retained views, concatenated
     std::vector<uint32_t> row_m;       // global build row id -> index into `morsels`
     std::vector<uint32_t> row_r;       // global build row id -> row within that morsel
@@ -425,7 +417,6 @@ struct Join2BuildGlobal : GlobalSinkState {
     // ASOF only: draken hash → index into asof_sorted, materialized once at first
     // probe (ensure_sorted). CarcharJoinIndex stores each key's rows unsorted, so the
     // bisect needs this sorted view — keyed on the same 64-bit hash via a CarcharIndex.
-    opteryx::carchar::CarcharIndex asof_index;
     std::vector<std::vector<int64_t>> asof_sorted;
     uint32_t total_rows = 0;
     bool saw_null_key = false;
@@ -433,12 +424,9 @@ struct Join2BuildGlobal : GlobalSinkState {
     // `csr_active` is set in combine() and is the single discriminant every probe
     // reads. It is true for every join except ASOF, which keeps `index` above — see
     // the JoinCsr comment and combine().
-    JoinCsr csr;
-    std::vector<std::vector<uint64_t>> hash_chunks;   // per-worker hashes, queued O(1)
     bool csr_active = false;
     // Large builds (kRadixMinBuildRows) build `radix` INSTEAD of `csr`; finalize()
     // decides once, and every lookup below routes on this flag.
-    RadixJoinTable radix;
     bool radix_active = false;
 
 
@@ -457,18 +445,6 @@ struct Join2BuildGlobal : GlobalSinkState {
     // indices); moved onto the end of row_m/row_r by finalize() once the keyed
     // row space is sealed.
     std::vector<uint32_t> null_row_m, null_row_r;
-    // IS NOT DISTINCT FROM over a single key: the NULL-keyed build rows, staged by
-    // combine() and moved by finalize() to build rows [eqnull_first, eqnull_first +
-    // eqnull_rows), outside the table. A NULL probe key matches exactly these.
-    std::vector<uint32_t> eqnull_m, eqnull_r;
-    uint32_t eqnull_first = 0, eqnull_rows = 0;
-    void eqnull_append(uint32_t probe_row, std::vector<uint32_t>& build_out,
-                       std::vector<uint32_t>& probe_out) const {
-        for (uint32_t r = 0; r < eqnull_rows; ++r) {
-            build_out.push_back(eqnull_first + r);
-            probe_out.push_back(probe_row);
-        }
-    }
 
     // Runtime min/max join filter — parallel to the sink's `bound_slots`, the
     // merged ordinal range over every worker's non-null key values. Read ONCE,
@@ -493,25 +469,6 @@ struct Join2BuildGlobal : GlobalSinkState {
     // side. An empty build (combine() never ran, so csr.built is false) is handled
     // by the CSR itself, which returns no matches — identical to the empty index it
     // would have consulted.
-    void probe_append(uint64_t key, uint32_t probe_row,
-                      std::vector<uint32_t>& build_out,
-                      std::vector<uint32_t>& probe_out) const {
-        csr.append_probe_matches(key, probe_row, build_out, probe_out);
-    }
-    size_t probe_row_count(uint64_t key) const { return csr.row_count_for(key); }
-    // The same fan-out over the radix table. The per-row probes never choose between
-    // the two per row: the choice is made once per morsel (DeferredJoin2Probe,
-    // Join2MarkSink), because `radix_active` is fixed before any probe runs.
-    void radix_probe_append(uint64_t key, uint32_t probe_row,
-                            std::vector<uint32_t>& build_out,
-                            std::vector<uint32_t>& probe_out) const {
-        uint32_t s = 0, c = 0;
-        radix.find(key, radix.part_of(key), s, c);
-        for (uint32_t i = s, e = s + c; i < e; ++i) {
-            build_out.push_back(radix.rows[i]);
-            probe_out.push_back(probe_row);
-        }
-    }
 };
 
 // The width a Join2 finalize phase runs at: the QUERY's authorised width, not a
@@ -530,7 +487,36 @@ struct Join2BuildGlobal : GlobalSinkState {
 // pipeline's DOP (a partition merges indivisibly, so width is its only lever). The
 // CSR sweeps are flat data-parallel passes over one array with no such structure —
 // there is nothing here that wants to run wider than the query was authorised for.
-inline unsigned join_finalize_width(const Join2BuildGlobal& g, size_t work) {
+template <class K>
+struct Join2BuildGlobal : Join2BuildGlobalBase {
+    opteryx::carchar::BasicCarcharJoinIndex<K> index;
+    opteryx::carchar::BasicCarcharIndex<K> asof_index;   // ASOF: key id -> asof_sorted
+    JoinCsr<K> csr;
+    std::vector<std::vector<K>> hash_chunks;   // per-worker key ids, queued O(1)
+    RadixJoinTable<K> radix;
+
+    void probe_append(const K& key, uint32_t probe_row,
+                      std::vector<uint32_t>& build_out,
+                      std::vector<uint32_t>& probe_out) const {
+        csr.append_probe_matches(key, probe_row, build_out, probe_out);
+    }
+    size_t probe_row_count(const K& key) const { return csr.row_count_for(key); }
+    // The same fan-out over the radix table. The per-row probes never choose between
+    // the two per row: the choice is made once per morsel (DeferredJoin2Probe,
+    // Join2MarkSink), because `radix_active` is fixed before any probe runs.
+    void radix_probe_append(const K& key, uint32_t probe_row,
+                            std::vector<uint32_t>& build_out,
+                            std::vector<uint32_t>& probe_out) const {
+        uint32_t s = 0, c = 0;
+        radix.find(key, radix.part_of(key), s, c);
+        for (uint32_t i = s, e = s + c; i < e; ++i) {
+            build_out.push_back(radix.rows[i]);
+            probe_out.push_back(probe_row);
+        }
+    }
+};
+
+inline unsigned join_finalize_width(const Join2BuildGlobalBase& g, size_t work) {
     if (work < 65536) return 1;   // small build: the threads cost more than they save
     const int dop = g.exec_dop;
     return dop > 0 ? static_cast<unsigned>(dop) : 1u;
@@ -569,7 +555,7 @@ inline BucketBlocks bucket_blocks(size_t n, unsigned nt) {
 // claims whole chunks atomically and writes into its own slice. row_r is copied
 // verbatim (a row index WITHIN a morsel is unaffected by concatenation); only row_m
 // is rebased.
-inline void merge_build_rows(Join2BuildGlobal& g) {
+inline void merge_build_rows(Join2BuildGlobalBase& g) {
     const size_t nchunks = g.row_m_chunks.size();
     if (nchunks == 0) return;
 
@@ -627,13 +613,14 @@ inline void merge_build_rows(Join2BuildGlobal& g) {
 // bucket-sized array) was three single-threaded passes over 400MB inside a finalize
 // the whole query waits on. The cursor array is gone entirely: the counters ARE the
 // cursors, rewritten in place from "count" to "start of bucket" by the scan.
-inline void build_join_csr(Join2BuildGlobal& g) {
+template <class K>
+inline void build_join_csr(Join2BuildGlobal<K>& g) {
     const size_t total = g.total_rows;
     if (total == 0) return;
     size_t n = 1;
     while (n < total) n <<= 1;    // one bucket per row: ~0.36 distinct keys/bucket here
 
-    JoinCsr& c = g.csr;
+    JoinCsr<K>& c = g.csr;
     c.mask = n - 1;
     c.off.resize(n + 1);   // every element is written by the scan below
     c.rows.resize(total);
@@ -680,8 +667,8 @@ inline void build_join_csr(Join2BuildGlobal& g) {
             for (;;) {
                 size_t ci = next.fetch_add(1);
                 if (ci >= nchunks) break;
-                for (uint64_t h : g.hash_chunks[ci])
-                    __atomic_fetch_add(&slot[static_cast<size_t>(h) & c.mask], 1u,
+                for (const K& h : g.hash_chunks[ci])
+                    __atomic_fetch_add(&slot[static_cast<size_t>(key_route(h)) & c.mask], 1u,
                                        __ATOMIC_RELAXED);
             }
         });
@@ -739,11 +726,11 @@ inline void build_join_csr(Join2BuildGlobal& g) {
             for (;;) {
                 size_t ci = next.fetch_add(1);
                 if (ci >= nchunks) break;
-                const std::vector<uint64_t>& chunk = g.hash_chunks[ci];
+                const std::vector<K>& chunk = g.hash_chunks[ci];
                 const size_t b0 = base[ci];
                 for (size_t r = 0; r < chunk.size(); ++r) {
-                    const uint64_t h = chunk[r];
-                    const size_t b = static_cast<size_t>(h) & c.mask;
+                    const K h = chunk[r];
+                    const size_t b = static_cast<size_t>(key_route(h)) & c.mask;
                     const uint32_t p = __atomic_fetch_add(&slot[b], 1u, __ATOMIC_RELAXED);
                     c.rows[p] = static_cast<uint32_t>(b0 + r);
                     c.hashes[p] = h;
@@ -772,9 +759,10 @@ inline void build_join_csr(Join2BuildGlobal& g) {
 //   BUILD — partitions are claimed atomically; each is grouped by bucket and sorted by
 //   hash within a bucket (so a key's rows are one run). Every write lands in the
 //   partition's own range: no sharing, no atomics.
-inline void build_radix_table(Join2BuildGlobal& g) {
+template <class K>
+inline void build_radix_table(Join2BuildGlobal<K>& g) {
     const size_t total = g.total_rows;
-    RadixJoinTable& t = g.radix;
+    RadixJoinTable<K>& t = g.radix;
     // ~16 bytes per build row: 8 hash + 4 row id + ~4 of bucket offsets.
     const size_t rows_per_part = kRadixPartBytes / 16;
     unsigned bits = 2;
@@ -816,8 +804,8 @@ inline void build_radix_table(Join2BuildGlobal& g) {
                 uint32_t* hrow = hist.get() + bi * P;
                 std::memset(hrow, 0, P * sizeof(uint32_t));
                 const Blk& b = blocks[bi];
-                const uint64_t* h = g.hash_chunks[b.chunk].data();
-                for (uint32_t r = b.lo; r < b.hi; ++r) ++hrow[h[r] >> shift];
+                const K* h = g.hash_chunks[b.chunk].data();
+                for (uint32_t r = b.lo; r < b.hi; ++r) ++hrow[key_route(h[r]) >> shift];
             }
         });
     }
@@ -836,12 +824,12 @@ inline void build_radix_table(Join2BuildGlobal& g) {
         }
         t.part_off[P] = run;
     }
-    std::unique_ptr<uint64_t[]> stage_h(new uint64_t[total]);
+    std::unique_ptr<K[]> stage_h(new K[total]);
     std::unique_ptr<uint32_t[]> stage_r(new uint32_t[total]);
     // The histogram and staging arrays, for as long as this function holds them.
     draken::MemCharge stage_charge;
     stage_charge.set(static_cast<int64_t>(nblk * P * sizeof(uint32_t) +
-                                          total * (sizeof(uint64_t) + sizeof(uint32_t))));
+                                          total * (sizeof(K) + sizeof(uint32_t))));
     {   // Pass 2: scatter into partition order.
         std::atomic<size_t> next{0};
         fork_join(nt, [&](unsigned) {
@@ -850,9 +838,9 @@ inline void build_radix_table(Join2BuildGlobal& g) {
                 if (bi >= nblk) break;
                 uint32_t* cur = hist.get() + bi * P;
                 const Blk& b = blocks[bi];
-                const uint64_t* h = g.hash_chunks[b.chunk].data();
+                const K* h = g.hash_chunks[b.chunk].data();
                 for (uint32_t r = b.lo; r < b.hi; ++r) {
-                    const uint32_t i = cur[h[r] >> shift]++;
+                    const uint32_t i = cur[key_route(h[r]) >> shift]++;
                     stage_h[i] = h[r];
                     stage_r[i] = b.gbase + (r - b.lo);
                 }
@@ -878,15 +866,15 @@ inline void build_radix_table(Join2BuildGlobal& g) {
         off_total += static_cast<size_t>(nbk) + 1;
     }
     t.off.reset(new uint32_t[off_total]);
-    t.hashes.reset(new uint64_t[total]);
+    t.hashes.reset(new K[total]);
     t.rows.reset(new uint32_t[total]);
     t.charge.set(static_cast<int64_t>(off_total * sizeof(uint32_t) +
-                                      total * (sizeof(uint64_t) + sizeof(uint32_t))));
+                                      total * (sizeof(K) + sizeof(uint32_t))));
 
     std::atomic<uint32_t> next_p{0};
     fork_join(nt, [&](unsigned) {
         std::vector<uint32_t> cur;
-        std::vector<std::pair<uint64_t, uint32_t>> sortbuf;
+        std::vector<std::pair<K, uint32_t>> sortbuf;
         for (;;) {
             const uint32_t p = next_p.fetch_add(1);
             if (p >= P) break;
@@ -895,7 +883,7 @@ inline void build_radix_table(Join2BuildGlobal& g) {
             const uint32_t nbk = mask + 1;
             uint32_t* o = t.off.get() + t.poff[p];
             std::memset(o, 0, (static_cast<size_t>(nbk) + 1) * sizeof(uint32_t));
-            for (uint32_t i = ps; i < pe; ++i) ++o[static_cast<uint32_t>(stage_h[i]) & mask];
+            for (uint32_t i = ps; i < pe; ++i) ++o[static_cast<uint32_t>(key_route(stage_h[i])) & mask];
             uint32_t run = ps;
             for (uint32_t b = 0; b < nbk; ++b) {
                 const uint32_t cnt = o[b];
@@ -905,8 +893,8 @@ inline void build_radix_table(Join2BuildGlobal& g) {
             o[nbk] = run;
             cur.assign(o, o + nbk);
             for (uint32_t i = ps; i < pe; ++i) {
-                const uint64_t h = stage_h[i];
-                const uint32_t j = cur[static_cast<uint32_t>(h) & mask]++;
+                const K h = stage_h[i];
+                const uint32_t j = cur[static_cast<uint32_t>(key_route(h)) & mask]++;
                 t.hashes[j] = h;
                 t.rows[j] = stage_r[i];
             }
@@ -916,7 +904,7 @@ inline void build_radix_table(Join2BuildGlobal& g) {
                 if (hi - lo < 2) continue;
                 if (hi - lo <= 16) {
                     for (uint32_t i = lo + 1; i < hi; ++i) {
-                        const uint64_t hk = t.hashes[i];
+                        const K hk = t.hashes[i];
                         const uint32_t rk = t.rows[i];
                         uint32_t j = i;
                         while (j > lo && t.hashes[j - 1] > hk) {
@@ -987,7 +975,9 @@ inline const char* consolidate_outcome_name(ConsolidateOutcome o) {
     return "unknown";
 }
 
-struct Join2BuildSink : Sink {
+// The key-width-independent half of the join build sink: its plan-time configuration
+// and the consolidation readings the engine collects. Join2BuildSink<K> is the operator.
+struct Join2BuildSinkBase : Sink {
     std::vector<size_t> key_idx;
     std::vector<size_t> payload_col_idx;
     std::vector<DrakenType> payload_types;             // PLAN-known — see engine.hpp
@@ -1011,11 +1001,10 @@ struct Join2BuildSink : Sink {
     // that equals itself, i.e. SQL's IS NOT DISTINCT FROM, which is how INTERSECT and
     // EXCEPT compare rows. This is a THIRD key rule, not a variant of the ANTI
     // `null_aware` flag on the probe — that one is NOT IN's UNKNOWN propagation and
-    // makes a single NULL annihilate the whole result. Multi-column: NULL-keyed rows go
-    // into the table like any other row and hash identity does the rest — draken folds
-    // the null mask into the combined hash, so (2, NULL) hashes alike on both sides and
-    // apart from (2, v). Single column: a NULL key's hash is also a value's, so those
-    // rows are the build's eqnull range instead (Join2BuildGlobal::eqnull_*).
+    // makes a single NULL annihilate the whole result. NULL-keyed rows go into the
+    // table like any other row and key identity does the rest: a multi-column key
+    // folds its null mask into the id, so (2, NULL) is alike on both sides and apart
+    // from (2, v); a 128-bit key's NULL is an id no value has (E39).
     bool null_equal = false;
     // RUNTIME MIN/MAX JOIN FILTER (docs/RUNTIME_MINMAX_FILTER_DESIGN.md).
     // Parallel to `key_idx`: the engine-owned RuntimeKeyBound slot this key
@@ -1064,7 +1053,7 @@ struct Join2BuildSink : Sink {
     double   consolidate_dense_bpr   = 0.0;  // bytes/output row on the dense gather; 0 = n/m
     double   consolidate_code_bpr    = 0.0;  // bytes/output row on the dict emit;   0 = n/m
 
-    Join2BuildSink(std::vector<size_t> keys, std::vector<size_t> payload_idx,
+    Join2BuildSinkBase(std::vector<size_t> keys, std::vector<size_t> payload_idx,
                    std::vector<DrakenType> types, std::vector<const LogicalType*> logical,
                    std::vector<std::vector<EmptyColElem>> element,
                    int asof = -1, int asof_type = 0, bool track = false,
@@ -1096,19 +1085,25 @@ struct Join2BuildSink : Sink {
         return m;
     }
 
+};
+
+template <class K>
+struct Join2BuildSink : Join2BuildSinkBase {
+    using Join2BuildSinkBase::Join2BuildSinkBase;
+
     std::unique_ptr<GlobalSinkState> make_global() override {
-        auto g = std::make_unique<Join2BuildGlobal>();
+        auto g = std::make_unique<Join2BuildGlobal<K>>();
         g->schema_morsel = make_schema_morsel();
         g->asof_kind = asof_kind;
         return g;
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
-        return std::make_unique<Join2BuildLocal>();
+        return std::make_unique<Join2BuildLocal<K>>();
     }
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls,
                     ErrCtx& err) override {
-        auto& l = static_cast<Join2BuildLocal&>(ls);
+        auto& l = static_cast<Join2BuildLocal<K>&>(ls);
         uint32_t rows = in->num_rows();
         if (rows == 0) return SinkResult::CONTINUE;
         // Retain this morsel's PAYLOAD COLUMNS ONLY. A CxxColumn is a shared_ptr to
@@ -1129,13 +1124,12 @@ struct Join2BuildSink : Sink {
         const uint32_t mi = static_cast<uint32_t>(l.morsels.size());
         const uint32_t rows_before = l.next_row;
         const size_t nulls_before = l.null_row_m.size();
-        const size_t eqnulls_before = l.eqnull_m.size();
         l.morsels.push_back(std::move(view));
 
         // Draken owns the key hash for the whole morsel; per-row nullness is read from
         // the key columns (not the hash) so NULL keys are excluded as before.
-        std::vector<uint64_t> rowh;
-        if (!compute_row_hashes(in, key_idx, rowh, err)) return SinkResult::CONTINUE;
+        std::vector<K> rowh;
+        if (!compute_key_ids(in, key_idx, rowh, err)) return SinkResult::CONTINUE;
 
         // RUNTIME MIN/MAX capture. One batched draken call per bounded key
         // column per morsel — NOT free, and not pretended to be: the hash above
@@ -1172,13 +1166,7 @@ struct Join2BuildSink : Sink {
             }
         }
 
-        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, key_idx);
         for (uint32_t i = 0; i < rows; ++i) {
-            if (eqk != nullptr && key_row_null(*eqk, i)) {   // single key's NULL group
-                l.eqnull_m.push_back(mi);
-                l.eqnull_r.push_back(i);
-                continue;
-            }
             // NULL in ANY key column: the row can never equi-match; record for the
             // null-aware ANTI contract and skip the table insert. Under `null_equal`
             // (set operations) there is nothing to exclude — NULL is a value that
@@ -1223,8 +1211,7 @@ struct Join2BuildSink : Sink {
         // Nothing addresses this morsel (no keyed row and — under FULL OUTER —
         // no retained NULL-keyed row either): don't pin its buffers for the
         // lifetime of the build table.
-        if (l.next_row == rows_before && l.null_row_m.size() == nulls_before
-                && l.eqnull_m.size() == eqnulls_before) {
+        if (l.next_row == rows_before && l.null_row_m.size() == nulls_before) {
             l.morsels.pop_back();
         } else {
             int64_t small = 0;
@@ -1238,8 +1225,8 @@ struct Join2BuildSink : Sink {
     }
 
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx&) override {
-        auto& g = static_cast<Join2BuildGlobal&>(gs);
-        auto& l = static_cast<Join2BuildLocal&>(ls);
+        auto& g = static_cast<Join2BuildGlobal<K>&>(gs);
+        auto& l = static_cast<Join2BuildLocal<K>&>(ls);
         std::lock_guard<std::mutex> lk(g.mtx);
         g.saw_null_key = g.saw_null_key || l.saw_null_key;
         // Runtime min/max: two scalars per bounded key column, O(1) under the
@@ -1295,10 +1282,6 @@ struct Join2BuildSink : Sink {
         for (size_t r = 0; r < l.null_row_m.size(); ++r) {
             g.null_row_m.push_back(morsel_off + l.null_row_m[r]);
             g.null_row_r.push_back(l.null_row_r[r]);
-        }
-        for (size_t r = 0; r < l.eqnull_m.size(); ++r) {
-            g.eqnull_m.push_back(morsel_off + l.eqnull_m[r]);
-            g.eqnull_r.push_back(l.eqnull_r[r]);
         }
         // Queue this worker's key hashes — an O(1) move, NOT O(rows) inserts under the
         // lock — and build the CSR once, in parallel, in finalize(). row_hashes[r] is
@@ -1369,7 +1352,7 @@ struct Join2BuildSink : Sink {
     //
     // The arithmetic below is unchanged: each `return false` became a `return
     // <reason>`, and the measurements it already made are now also recorded.
-    ConsolidateOutcome decide_consolidation(const Join2BuildGlobal& g) {
+    ConsolidateOutcome decide_consolidation(const Join2BuildGlobalBase& g) {
         const int64_t est_rows = est_output_rows;
         consolidate_est_rows = est_rows;
         consolidate_build_rows = static_cast<uint64_t>(g.total_rows);
@@ -1421,7 +1404,7 @@ struct Join2BuildSink : Sink {
     }
 
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
-        auto& g = static_cast<Join2BuildGlobal&>(gs);
+        auto& g = static_cast<Join2BuildGlobal<K>&>(gs);
         // Unconditional, and FIRST: every path below addresses build rows through
         // row_m/row_r, and ASOF reads them too (its combine() populates `index`
         // instead of queuing hash chunks, but it queues row addresses like everyone
@@ -1442,21 +1425,6 @@ struct Join2BuildSink : Sink {
             } else {
                 build_join_csr(g);
             }
-        }
-        if (!g.eqnull_m.empty()) {
-            // The tail below assumes its rows start at total_rows; no mode sets both.
-            if (track_matches) {
-                err.code = 1;
-                err.msg = "join build: IS NOT DISTINCT FROM keys with FULL OUTER tracking "
-                          "is not a supported combination";
-                return;
-            }
-            g.eqnull_first = static_cast<uint32_t>(g.row_m.size());
-            g.eqnull_rows = static_cast<uint32_t>(g.eqnull_m.size());
-            g.row_m.insert(g.row_m.end(), g.eqnull_m.begin(), g.eqnull_m.end());
-            g.row_r.insert(g.row_r.end(), g.eqnull_r.begin(), g.eqnull_r.end());
-            g.eqnull_m.clear();
-            g.eqnull_r.clear();
         }
         if (track_matches) {
             // The keyed row space [0, total_rows) is sealed (the CSR above was
@@ -1506,16 +1474,18 @@ struct Join2BuildSink : Sink {
 };
 
 struct Join2Ref {
-    const Join2BuildGlobal* g = nullptr;
+    bool wide = false;   // the plan's key-id width (E39): every operator on this ref uses it
+    const Join2BuildGlobalBase* g = nullptr;
     std::once_flag asof_sorted;   // ASOF probe: per-group rows sorted by asof key
 };
 
 // ---- INNER / LEFT_OUTER probe: fan-out matches, build payload first ----------------
 
+template <class K>
 struct Join2ProbeState : OperatorState {
     MorselPtr pending_in;
     uint32_t row = 0;
-    std::vector<uint64_t> rowh;   // per-morsel probe-key hashes (draken-owned)
+    std::vector<K> rowh;   // per-morsel probe-key hashes (draken-owned)
 };
 
 
@@ -1534,6 +1504,7 @@ inline bool probe_keys_nullable(const MorselPtr& in, const std::vector<size_t>& 
     return false;
 }
 
+template <class K>
 struct Join2ProbeOperator : Operator {
     std::vector<size_t> probe_key_idx;
     std::vector<size_t> probe_payload_idx;
@@ -1556,7 +1527,7 @@ struct Join2ProbeOperator : Operator {
           ref(r), left_outer(outer), track_matches(track), null_equal(null_eq) {}
 
     std::unique_ptr<OperatorState> make_state() override {
-        return std::make_unique<Join2ProbeState>();
+        return std::make_unique<Join2ProbeState<K>>();
     }
 
     // Emit the build half as a DICT over the consolidated build payload — the whole
@@ -1572,7 +1543,7 @@ struct Join2ProbeOperator : Operator {
     // build side, or a LEFT OUTER row with no build match at all, has to be
     // reprojected onto the output's own bitmap. That is one bit per row against the
     // 16+ bytes the dense gather would have copied.
-    static bool emit_build_dict(const Join2BuildGlobal& g,
+    static bool emit_build_dict(const Join2BuildGlobalBase& g,
                                 const std::vector<uint32_t>& build_rows, uint32_t n,
                                 CxxMorsel& out, ErrCtx& err) {
         const size_t vbytes = (static_cast<size_t>(n) + 7) / 8;
@@ -1643,7 +1614,7 @@ struct Join2ProbeOperator : Operator {
                            const std::vector<uint32_t>& build_rows,
                            const std::vector<uint32_t>& probe_rows,
                            ErrCtx& err) {
-        const Join2BuildGlobal& g = *ref->g;
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         uint32_t n = static_cast<uint32_t>(build_rows.size());
         // The schema morsel always carries exactly one column per build payload
         // column, whether or not any row was ever retained.
@@ -1739,7 +1710,7 @@ struct Join2ProbeOperator : Operator {
     OpResult execute(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                      ErrCtx& err) override {
         const OpResult r = execute_input(in, st_, out, err);
-        if (r != OpResult::HAVE_MORE) static_cast<Join2ProbeState&>(st_).pending_in.reset();
+        if (r != OpResult::HAVE_MORE) static_cast<Join2ProbeState<K>&>(st_).pending_in.reset();
         return r;
     }
 
@@ -1753,12 +1724,12 @@ struct Join2ProbeOperator : Operator {
         // other keyed sink/operator in this engine already guards n==0 first;
         // this one and AsofProbeOperator below were missing it.
         if (in->num_rows() == 0) return OpResult::NEED_INPUT;
-        auto& st = static_cast<Join2ProbeState&>(st_);
-        const Join2BuildGlobal& g = *ref->g;
+        auto& st = static_cast<Join2ProbeState<K>&>(st_);
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         if (st.pending_in != in) {
             st.pending_in = in;
             st.row = 0;
-            if (!compute_row_hashes(in, probe_key_idx, st.rowh, err))
+            if (!compute_key_ids(in, probe_key_idx, st.rowh, err))
                 return OpResult::NEED_INPUT;
         }
         uint32_t n = in->num_rows();
@@ -1770,7 +1741,6 @@ struct Join2ProbeOperator : Operator {
         // onto the same path a non-nullable key already takes.
         const bool keys_nullable =
             !null_equal && probe_keys_nullable(in, probe_key_idx);
-        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, probe_key_idx);
 
         while (st.row < n) {
             uint32_t row = st.row;
@@ -1789,10 +1759,7 @@ struct Join2ProbeOperator : Operator {
                 size_t before = build_rows.size();
                 // const + thread-safe fan-out: appends (build_row, probe_row) for every
                 // build row whose key hash matches. Equality is 64-bit hash identity.
-                if (eqk != nullptr && key_row_null(*eqk, row))
-                    g.eqnull_append(row, build_rows, probe_rows);
-                else
-                    g.probe_append(st.rowh[row], row, build_rows, probe_rows);
+                g.probe_append(st.rowh[row], row, build_rows, probe_rows);
                 if (track_matches) {
                     std::atomic<uint8_t>* m = g.matched.get();
                     for (size_t bi = before; bi < build_rows.size(); ++bi)
@@ -1842,8 +1809,19 @@ enum class AsofOp : uint8_t { GtEq = 0, Gt = 1, LtEq = 2, Lt = 3 };
 // identical for both and are held here rather than copied — the ordering the
 // bisect assumes and the ordering the sort produces have to be ONE definition or
 // they drift into a silent wrong answer.
-struct SortedGroupProbeOperator : Join2ProbeOperator {
-    using Join2ProbeOperator::Join2ProbeOperator;
+template <class K>
+struct SortedGroupProbeOperator : Join2ProbeOperator<K> {
+    using Join2ProbeOperator<K>::probe_key_idx;
+    using Join2ProbeOperator<K>::probe_payload_idx;
+    using Join2ProbeOperator<K>::ref;
+    using Join2ProbeOperator<K>::left_outer;
+    using Join2ProbeOperator<K>::track_matches;
+    using Join2ProbeOperator<K>::null_equal;
+    using Join2ProbeOperator<K>::kBatch;
+    using Join2ProbeOperator<K>::kNoBuildRow;
+    using Join2ProbeOperator<K>::emit_build_dict;
+    using Join2ProbeOperator<K>::build_output;
+    using Join2ProbeOperator<K>::Join2ProbeOperator;
 
     // Sort every equi group's row list by asof key, once, before the first probe.
     // Runs under the ref's once_flag: exactly one thread mutates; the rest wait.
@@ -1852,7 +1830,7 @@ struct SortedGroupProbeOperator : Join2ProbeOperator {
     void ensure_sorted() {
         auto* mref = const_cast<Join2Ref*>(ref);
         std::call_once(mref->asof_sorted, [&]() {
-            auto* g = const_cast<Join2BuildGlobal*>(ref->g);
+            auto* g = const_cast<Join2BuildGlobal<K>*>(static_cast<const Join2BuildGlobal<K>*>(ref->g));
             auto items = g->index.items();
             g->asof_sorted.reserve(items.size());
             g->asof_index.reserve(items.size());
@@ -1870,7 +1848,7 @@ struct SortedGroupProbeOperator : Join2ProbeOperator {
     }
 
     // One build row's ASOF key, reassembled from the parallel build vectors.
-    static AsofKey build_key(const Join2BuildGlobal& g, int64_t row) {
+    static AsofKey build_key(const Join2BuildGlobal<K>& g, int64_t row) {
         AsofKey key;
         if (g.asof_kind == AsofKeyKind::String) {
             key.ptr = g.asof_str_ptr[static_cast<size_t>(row)];
@@ -1885,18 +1863,31 @@ struct SortedGroupProbeOperator : Join2ProbeOperator {
 
 };
 
-struct AsofProbeOperator : SortedGroupProbeOperator {
+template <class K>
+struct AsofProbeOperator : SortedGroupProbeOperator<K> {
+    using Join2ProbeOperator<K>::probe_key_idx;
+    using Join2ProbeOperator<K>::probe_payload_idx;
+    using Join2ProbeOperator<K>::ref;
+    using Join2ProbeOperator<K>::left_outer;
+    using Join2ProbeOperator<K>::track_matches;
+    using Join2ProbeOperator<K>::null_equal;
+    using Join2ProbeOperator<K>::kBatch;
+    using Join2ProbeOperator<K>::kNoBuildRow;
+    using Join2ProbeOperator<K>::emit_build_dict;
+    using Join2ProbeOperator<K>::build_output;
+    using SortedGroupProbeOperator<K>::ensure_sorted;
+    using SortedGroupProbeOperator<K>::build_key;
     size_t asof_probe_idx;
     AsofOp op;
 
     AsofProbeOperator(std::vector<size_t> keys, std::vector<size_t> payload,
                       const Join2Ref* r, size_t asof_idx, int op_code)
-        : SortedGroupProbeOperator(std::move(keys), std::move(payload), r,
+        : SortedGroupProbeOperator<K>(std::move(keys), std::move(payload), r,
                                    /*outer=*/true),
           asof_probe_idx(asof_idx), op(static_cast<AsofOp>(op_code)) {}
 
     int64_t match_row(const std::vector<int64_t>& rows, const AsofKey& k,
-                      const Join2BuildGlobal& g) const {
+                      const Join2BuildGlobal<K>& g) const {
         const int64_t none = static_cast<int64_t>(kNoBuildRow);
         const AsofKeyKind kind = g.asof_kind;
         auto cmp = [&](int64_t r, const AsofKey& v) {
@@ -1931,7 +1922,7 @@ struct AsofProbeOperator : SortedGroupProbeOperator {
     OpResult execute(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                      ErrCtx& err) override {
         const OpResult r = execute_input(in, st_, out, err);
-        if (r != OpResult::HAVE_MORE) static_cast<Join2ProbeState&>(st_).pending_in.reset();
+        if (r != OpResult::HAVE_MORE) static_cast<Join2ProbeState<K>&>(st_).pending_in.reset();
         return r;
     }
 
@@ -1942,12 +1933,12 @@ struct AsofProbeOperator : SortedGroupProbeOperator {
         // and the in->columns[asof_probe_idx] read below assume a real column exists.
         if (in->num_rows() == 0) return OpResult::NEED_INPUT;
         ensure_sorted();
-        auto& st = static_cast<Join2ProbeState&>(st_);
-        const Join2BuildGlobal& g = *ref->g;
+        auto& st = static_cast<Join2ProbeState<K>&>(st_);
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         if (st.pending_in != in) {
             st.pending_in = in;
             st.row = 0;
-            if (!compute_row_hashes(in, probe_key_idx, st.rowh, err))
+            if (!compute_key_ids(in, probe_key_idx, st.rowh, err))
                 return OpResult::NEED_INPUT;
         }
         uint32_t n = in->num_rows();
@@ -2013,14 +2004,28 @@ struct AsofProbeOperator : SortedGroupProbeOperator {
 // the batch limit; this one has to suspend MID-RUN and resume inside the same run on
 // the next call, which is what BandProbeState::run_pos exists for.
 
-struct BandProbeState : Join2ProbeState {
+template <class K>
+struct BandProbeState : Join2ProbeState<K> {
     const std::vector<int64_t>* run = nullptr;   // the current probe row's sorted group
     size_t run_pos = 0;                          // next index to emit within the run
     size_t run_end = 0;                          // one past the run's last index
     bool in_run = false;
 };
 
-struct BandProbeOperator : SortedGroupProbeOperator {
+template <class K>
+struct BandProbeOperator : SortedGroupProbeOperator<K> {
+    using Join2ProbeOperator<K>::probe_key_idx;
+    using Join2ProbeOperator<K>::probe_payload_idx;
+    using Join2ProbeOperator<K>::ref;
+    using Join2ProbeOperator<K>::left_outer;
+    using Join2ProbeOperator<K>::track_matches;
+    using Join2ProbeOperator<K>::null_equal;
+    using Join2ProbeOperator<K>::kBatch;
+    using Join2ProbeOperator<K>::kNoBuildRow;
+    using Join2ProbeOperator<K>::emit_build_dict;
+    using Join2ProbeOperator<K>::build_output;
+    using SortedGroupProbeOperator<K>::ensure_sorted;
+    using SortedGroupProbeOperator<K>::build_key;
     // Probe columns holding this row's two bounds; -1 = that end is unbounded (a
     // one-sided band, `build > bound`, selects from/to the run's edge).
     int lo_idx, hi_idx;
@@ -2029,20 +2034,20 @@ struct BandProbeOperator : SortedGroupProbeOperator {
     BandProbeOperator(std::vector<size_t> keys, std::vector<size_t> payload,
                       const Join2Ref* r, int lo, int hi,
                       bool lower_closed_, bool upper_closed_)
-        : SortedGroupProbeOperator(std::move(keys), std::move(payload), r,
+        : SortedGroupProbeOperator<K>(std::move(keys), std::move(payload), r,
                                    /*outer=*/false),
           lo_idx(lo), hi_idx(hi),
           lower_closed(lower_closed_), upper_closed(upper_closed_) {}
 
     std::unique_ptr<OperatorState> make_state() override {
-        return std::make_unique<BandProbeState>();
+        return std::make_unique<BandProbeState<K>>();
     }
 
     // The half-open [begin, end) of `rows` the band selects. Empty when the bounds
     // cross (an inverted band selects nothing, which is the right answer, not an
     // error) — normalised here so the caller never sees end < begin.
     void match_range(const std::vector<int64_t>& rows, const AsofKey* lo_key,
-                     const AsofKey* hi_key, const Join2BuildGlobal& g,
+                     const AsofKey* hi_key, const Join2BuildGlobal<K>& g,
                      size_t& begin, size_t& end) const {
         const AsofKeyKind kind = g.asof_kind;
         auto cmp = [&](int64_t r, const AsofKey& v) {
@@ -2070,7 +2075,7 @@ struct BandProbeOperator : SortedGroupProbeOperator {
     OpResult execute(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                      ErrCtx& err) override {
         const OpResult r = execute_input(in, st_, out, err);
-        if (r != OpResult::HAVE_MORE) static_cast<BandProbeState&>(st_).pending_in.reset();
+        if (r != OpResult::HAVE_MORE) static_cast<BandProbeState<K>&>(st_).pending_in.reset();
         return r;
     }
 
@@ -2081,13 +2086,13 @@ struct BandProbeOperator : SortedGroupProbeOperator {
         // bound-column reads below assume real columns exist.
         if (in->num_rows() == 0) return OpResult::NEED_INPUT;
         ensure_sorted();
-        auto& st = static_cast<BandProbeState&>(st_);
-        const Join2BuildGlobal& g = *ref->g;
+        auto& st = static_cast<BandProbeState<K>&>(st_);
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         if (st.pending_in != in) {
             st.pending_in = in;
             st.row = 0;
             st.in_run = false;
-            if (!compute_row_hashes(in, probe_key_idx, st.rowh, err))
+            if (!compute_key_ids(in, probe_key_idx, st.rowh, err))
                 return OpResult::NEED_INPUT;
         }
         const uint32_t n = in->num_rows();
@@ -2157,7 +2162,18 @@ struct SemiAntiProbeState : OperatorState {};   // whole-morsel filter; no resum
 // Derives from Join2ProbeOperator purely to reuse `build_output` — the (build
 // payload | probe payload) pair gather — for the residual path below. The emit is
 // this class's own: probe rows only, never a joined row.
-struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
+template <class K>
+struct SemiAntiProbeOperator : Join2ProbeOperator<K>, EmitSubset {
+    using Join2ProbeOperator<K>::probe_key_idx;
+    using Join2ProbeOperator<K>::probe_payload_idx;
+    using Join2ProbeOperator<K>::ref;
+    using Join2ProbeOperator<K>::left_outer;
+    using Join2ProbeOperator<K>::track_matches;
+    using Join2ProbeOperator<K>::null_equal;
+    using Join2ProbeOperator<K>::kBatch;
+    using Join2ProbeOperator<K>::kNoBuildRow;
+    using Join2ProbeOperator<K>::emit_build_dict;
+    using Join2ProbeOperator<K>::build_output;
     bool anti;         // false = SEMI, true = ANTI (either flavour)
     bool null_aware;   // ANTI only: true = NOT IN's UNKNOWN rules, false = plain anti
 
@@ -2211,7 +2227,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
                           bool emit_existence_ = false,
                           bool existence_three_valued_ = false,
                           std::string existence_name_ = {})
-        : Join2ProbeOperator(std::move(keys), std::move(payload), r, /*outer=*/false,
+        : Join2ProbeOperator<K>(std::move(keys), std::move(payload), r, /*outer=*/false,
                              /*track=*/false, null_eq),
           anti(anti_), null_aware(null_aware_),
           residual(std::move(res)), residual_fn(res_fn),
@@ -2297,7 +2313,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
     // not NULL). A template so the per-row probe's verdict expression inlines here
     // exactly as it was written inline before, and the radix probe supplies its own.
     template <class FoundOf>
-    OpResult emit_flag(const MorselPtr& in, const Join2BuildGlobal& g, FoundOf found_of,
+    OpResult emit_flag(const MorselPtr& in, const Join2BuildGlobal<K>& g, FoundOf found_of,
                        bool keys_nullable,
                        bool build_empty, uint32_t n, MorselPtr& out, ErrCtx& err) {
         const size_t bytes = (static_cast<size_t>(n) + 7) / 8;
@@ -2406,7 +2422,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
     OpResult execute(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                      ErrCtx& err) override {
         (void)st_;
-        const Join2BuildGlobal& g = *ref->g;
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         uint32_t n = in->num_rows();
         if (n == 0) return OpResult::NEED_INPUT;
 
@@ -2420,17 +2436,16 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
         // reproduces the same rule per row below.
         if (anti && null_aware && g.saw_null_key && !emit_existence)
             return OpResult::NEED_INPUT;
-        bool build_empty = (g.total_rows == 0 && !g.saw_null_key && g.eqnull_rows == 0);
+        bool build_empty = (g.total_rows == 0 && !g.saw_null_key);
 
-        std::vector<uint64_t> rowh;
-        if (!build_empty && !compute_row_hashes(in, probe_key_idx, rowh, err))
+        std::vector<K> rowh;
+        if (!build_empty && !compute_key_ids(in, probe_key_idx, rowh, err))
             return OpResult::NEED_INPUT;
         // `null_equal` (set operations) makes NULL an ordinary matching value, so
         // there is no null row to special-case — the per-row checks below collapse
         // onto the same path a non-nullable key already takes.
         const bool keys_nullable =
             !null_equal && probe_keys_nullable(in, probe_key_idx);
-        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, probe_key_idx);
 
         // With a residual, existence has to be decided per candidate pair, so the
         // key-matching pairs are materialized and the predicate evaluated over them
@@ -2454,10 +2469,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
                         }
                     }
                     if (any_null) continue;   // NULL key never equi-matches
-                    if (eqk != nullptr && key_row_null(*eqk, i))
-                        g.eqnull_append(i, build_rows, probe_rows);
-                    else
-                        g.probe_append(rowh[i], i, build_rows, probe_rows);
+                    g.probe_append(rowh[i], i, build_rows, probe_rows);
                     // Bound the pair batch: fan-out is probe_rows x rows-per-key, which
                     // is unbounded in general. Flushing after a COMPLETE probe row keeps
                     // every row's pairs contiguous (a single high-fan-out row may push
@@ -2476,9 +2488,7 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
         auto found_of = [&](uint32_t i) {
             return residual_fn != nullptr
                        ? (matched[i] != 0)
-                       : (eqk != nullptr && key_row_null(*eqk, i))
-                             ? g.eqnull_rows > 0
-                             : (!build_empty && g.probe_row_count(rowh[i]) > 0);
+                       : (!build_empty && g.probe_row_count(rowh[i]) > 0);
         };
         if (emit_existence) return emit_flag(in, g, found_of, keys_nullable,
                                              build_empty, n, out, err);
@@ -2528,18 +2538,15 @@ struct SemiAntiProbeOperator : Join2ProbeOperator, EmitSubset {
 // then is the morsel emitted — by the per-row operators' own emit code, reading each
 // row's matches from its run. The output gather is therefore exactly what the per-row
 // operator does; what differs is the table and that lookups are a pass of their own.
+template <class K>
 struct RadixMorselRuns {
-    std::vector<uint64_t> h;             // per row: the key hash
+    std::vector<K> h;                    // per row: the key id
     std::vector<uint8_t> live;           // per row: 1 = key not NULL (nullable keys only)
     std::vector<uint32_t> start, count;  // per row: its run in radix.rows (count 0 = none)
-    // Single-key IS NOT DISTINCT FROM: 1 = NULL key, matched by the build's eqnull
-    // rows rather than a run (any_eqnull false = no such row in this morsel).
-    std::vector<uint8_t> eqnull;
-    bool any_eqnull = false;
 
     bool compute(const MorselPtr& in, const std::vector<size_t>& key_idx, bool null_equal,
-                 const RadixJoinTable& t, ErrCtx& err) {
-        if (!compute_row_hashes(in, key_idx, h, err)) return false;
+                 const RadixJoinTable<K>& t, ErrCtx& err) {
+        if (!compute_key_ids(in, key_idx, h, err)) return false;
         const uint32_t n = in->num_rows();
         // A key with no validity needs no per-row liveness: filling and testing `live`
         // anyway cost ~9% of TPC-H SF100 Q8 (600M probe rows), measured 2026-11-07.
@@ -2552,12 +2559,8 @@ struct RadixMorselRuns {
         }
         start.resize(n);
         count.assign(n, 0);
-        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, key_idx);
-        any_eqnull = eqk != nullptr;
-        if (any_eqnull) eqnull.assign(n, 0);
         for (uint32_t i = 0; i < n; ++i) {
             if (nullable && !live[i]) continue;
-            if (any_eqnull && key_row_null(*eqk, i)) { eqnull[i] = 1; continue; }
             uint32_t s = 0, c = 0;
             t.find(h[i], t.part_of(h[i]), s, c);
             start[i] = s;
@@ -2567,17 +2570,29 @@ struct RadixMorselRuns {
     }
 };
 
+template <class K>
 struct RadixJoin2ProbeState : OperatorState {
-    RadixMorselRuns runs;
+    RadixMorselRuns<K> runs;
     MorselPtr pending_in;
     uint32_t row = 0;
 };
 
-struct RadixJoin2ProbeOperator : Join2ProbeOperator {
-    using Join2ProbeOperator::Join2ProbeOperator;
+template <class K>
+struct RadixJoin2ProbeOperator : Join2ProbeOperator<K> {
+    using Join2ProbeOperator<K>::probe_key_idx;
+    using Join2ProbeOperator<K>::probe_payload_idx;
+    using Join2ProbeOperator<K>::ref;
+    using Join2ProbeOperator<K>::left_outer;
+    using Join2ProbeOperator<K>::track_matches;
+    using Join2ProbeOperator<K>::null_equal;
+    using Join2ProbeOperator<K>::kBatch;
+    using Join2ProbeOperator<K>::kNoBuildRow;
+    using Join2ProbeOperator<K>::emit_build_dict;
+    using Join2ProbeOperator<K>::build_output;
+    using Join2ProbeOperator<K>::Join2ProbeOperator;
 
     std::unique_ptr<OperatorState> make_state() override {
-        return std::make_unique<RadixJoin2ProbeState>();
+        return std::make_unique<RadixJoin2ProbeState<K>>();
     }
 
     // Join2ProbeOperator::execute's emit, reading each row's matches from its run.
@@ -2587,22 +2602,22 @@ struct RadixJoin2ProbeOperator : Join2ProbeOperator {
     OpResult execute(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                      ErrCtx& err) override {
         const OpResult r = execute_input(in, st_, out, err);
-        if (r != OpResult::HAVE_MORE) static_cast<RadixJoin2ProbeState&>(st_).pending_in.reset();
+        if (r != OpResult::HAVE_MORE) static_cast<RadixJoin2ProbeState<K>&>(st_).pending_in.reset();
         return r;
     }
 
     OpResult execute_input(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                            ErrCtx& err) {
         if (in->num_rows() == 0) return OpResult::NEED_INPUT;
-        auto& st = static_cast<RadixJoin2ProbeState&>(st_);
-        const Join2BuildGlobal& g = *ref->g;
+        auto& st = static_cast<RadixJoin2ProbeState<K>&>(st_);
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         if (st.pending_in != in) {
             st.pending_in = in;
             st.row = 0;
             if (!st.runs.compute(in, probe_key_idx, null_equal, g.radix, err))
                 return OpResult::NEED_INPUT;
         }
-        const RadixMorselRuns& r = st.runs;
+        const RadixMorselRuns<K>& r = st.runs;
         const uint32_t* trows = g.radix.rows.get();
         const uint32_t n = in->num_rows();
         std::vector<uint32_t> build_rows, probe_rows;
@@ -2611,9 +2626,7 @@ struct RadixJoin2ProbeOperator : Join2ProbeOperator {
         while (st.row < n) {
             const uint32_t row = st.row;
             const uint32_t c = r.count[row];
-            if (r.any_eqnull && r.eqnull[row]) {
-                g.eqnull_append(row, build_rows, probe_rows);
-            } else if (c != 0) {
+            if (c != 0) {
                 const uint32_t s = r.start[row];
                 for (uint32_t k = 0; k < c; ++k) {
                     build_rows.push_back(trows[s + k]);
@@ -2645,14 +2658,31 @@ struct RadixJoin2ProbeOperator : Join2ProbeOperator {
     }
 };
 
-struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator {
-    using SemiAntiProbeOperator::SemiAntiProbeOperator;
+template <class K>
+struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator<K> {
+    using Join2ProbeOperator<K>::probe_key_idx;
+    using Join2ProbeOperator<K>::probe_payload_idx;
+    using Join2ProbeOperator<K>::ref;
+    using Join2ProbeOperator<K>::null_equal;
+    using Join2ProbeOperator<K>::kBatch;
+    using Join2ProbeOperator<K>::kNoBuildRow;
+    using SemiAntiProbeOperator<K>::anti;
+    using SemiAntiProbeOperator<K>::null_aware;
+    using SemiAntiProbeOperator<K>::residual;
+    using SemiAntiProbeOperator<K>::residual_fn;
+    using SemiAntiProbeOperator<K>::emit_existence;
+    using SemiAntiProbeOperator<K>::existence_three_valued;
+    using SemiAntiProbeOperator<K>::existence_name;
+    using SemiAntiProbeOperator<K>::resolve_pairs;
+    using SemiAntiProbeOperator<K>::emit_flag;
+    using SemiAntiProbeOperator<K>::emit_survivors;
+    using SemiAntiProbeOperator<K>::SemiAntiProbeOperator;
 
     // SemiAntiProbeOperator::execute's verdict + emit, reading each row's matches from
     // its run. Stateless per morsel, like the per-row operator.
     OpResult execute(const MorselPtr& in, OperatorState& st_, MorselPtr& out,
                      ErrCtx& err) override {
-        const Join2BuildGlobal& g = *ref->g;
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
         const uint32_t n = in->num_rows();
         if (n == 0) return OpResult::NEED_INPUT;
         // Morsel-independent outcomes need no lookup: NOT IN against a build holding a
@@ -2661,9 +2691,9 @@ struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator {
         if (anti && null_aware && g.saw_null_key && !emit_existence)
             return OpResult::NEED_INPUT;
         if (g.total_rows == 0 && !g.saw_null_key)
-            return SemiAntiProbeOperator::execute(in, st_, out, err);
+            return SemiAntiProbeOperator<K>::execute(in, st_, out, err);
 
-        RadixMorselRuns r;
+        RadixMorselRuns<K> r;
         if (!r.compute(in, probe_key_idx, null_equal, g.radix, err))
             return OpResult::NEED_INPUT;
         const uint32_t* trows = g.radix.rows.get();
@@ -2674,7 +2704,6 @@ struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator {
             probe_rows.reserve(kBatch);
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t s = r.start[i], c = r.count[i];
-                if (r.any_eqnull && r.eqnull[i]) g.eqnull_append(i, build_rows, probe_rows);
                 for (uint32_t k = 0; k < c; ++k) {
                     build_rows.push_back(trows[s + k]);
                     probe_rows.push_back(i);
@@ -2687,9 +2716,7 @@ struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator {
             if (!resolve_pairs(in, build_rows, probe_rows, matched, err))
                 return OpResult::NEED_INPUT;
         } else {
-            for (uint32_t i = 0; i < n; ++i)
-                matched[i] = (r.any_eqnull && r.eqnull[i]) ? g.eqnull_rows != 0
-                                                           : r.count[i] != 0;
+            for (uint32_t i = 0; i < n; ++i) matched[i] = r.count[i] != 0;
         }
         const bool keys_nullable = !null_equal && probe_keys_nullable(in, probe_key_idx);
         auto found_of = [&](uint32_t i) { return matched[i] != 0; };
@@ -2741,7 +2768,7 @@ struct UnmatchedBuildSource : Source {
     SourceResult get_morsel(GlobalSourceState& gs_, LocalSourceState&,
                             MorselPtr& out, ErrCtx& err) override {
         auto& gsrc = static_cast<UnmatchedBuildSourceGlobal&>(gs_);
-        const Join2BuildGlobal& g = *ref->g;
+        const Join2BuildGlobalBase& g = *ref->g;
         const uint32_t keyed = g.total_rows;
         const uint32_t domain = keyed + g.tail_null_rows;
         for (;;) {
@@ -2773,7 +2800,7 @@ struct UnmatchedBuildSource : Source {
             // tail's marginal memory cost here is zero and it saves the copy. If the
             // block is absent the tail takes the gather exactly as before.
             if (g.consolidated != nullptr) {
-                if (!Join2ProbeOperator::emit_build_dict(g, order, n, *morsel, err))
+                if (!Join2ProbeOperator<uint64_t>::emit_build_dict(g, order, n, *morsel, err))
                     return SourceResult::FINISHED;
             } else if (!g.morsels.empty()) {
                 MorselPtr bhalf = gather_rows(g.morsels, order, 0, n, g.row_m, g.row_r,
@@ -2891,7 +2918,7 @@ struct SemiAntiBuildSource : Source {
     SourceResult get_morsel(GlobalSourceState& gs_, LocalSourceState&,
                             MorselPtr& out, ErrCtx& err) override {
         auto& gsrc = static_cast<SemiAntiBuildSourceGlobal&>(gs_);
-        const Join2BuildGlobal& g = *ref->g;
+        const Join2BuildGlobalBase& g = *ref->g;
         const uint32_t keyed = g.total_rows;
         // Rows [keyed, keyed + tail_null_rows) are the NULL-keyed build rows finalize()
         // appended after the CSR was sealed. They are invisible to the CSR, so nothing
@@ -2944,8 +2971,9 @@ struct SemiAntiBuildSource : Source {
 // for the residual path. Building the (build|probe) pair morsel is not trivial — it is
 // the gather that decides which types a join can carry — and a second copy of it here
 // would be the duplication §3 forbids.
+template <class K>
 struct Join2MarkSink : Sink {
-    Join2ProbeOperator pair;
+    Join2ProbeOperator<K> pair;
     ExprProgram residual;
     ExprEvalFn residual_fn = nullptr;
 
@@ -3021,18 +3049,18 @@ struct Join2MarkSink : Sink {
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState&,
                     ErrCtx& err) override {
-        const Join2BuildGlobal& g = *pair.ref->g;
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*pair.ref->g);
         uint32_t n = in->num_rows();
         if (n == 0 || g.total_rows == 0) return SinkResult::CONTINUE;
 
-        std::vector<uint64_t> rowh;
-        if (!compute_row_hashes(in, pair.probe_key_idx, rowh, err))
+        std::vector<K> rowh;
+        if (!compute_key_ids(in, pair.probe_key_idx, rowh, err))
             return SinkResult::CONTINUE;
         const bool keys_nullable = probe_keys_nullable(in, pair.probe_key_idx);
 
         std::vector<uint32_t> build_rows, probe_rows;
-        build_rows.reserve(Join2ProbeOperator::kBatch);
-        probe_rows.reserve(Join2ProbeOperator::kBatch);
+        build_rows.reserve(Join2ProbeOperator<K>::kBatch);
+        probe_rows.reserve(Join2ProbeOperator<K>::kBatch);
         std::atomic<uint8_t>* marks = g.matched.get();
 
         // The build table is chosen once per morsel, never per row.
@@ -3055,7 +3083,7 @@ struct Join2MarkSink : Sink {
                             1, std::memory_order_relaxed);
                     build_rows.clear();
                     probe_rows.clear();
-                } else if (build_rows.size() >= Join2ProbeOperator::kBatch
+                } else if (build_rows.size() >= Join2ProbeOperator<K>::kBatch
                            && !resolve_pairs(in, build_rows, probe_rows, err)) {
                     return;
                 }
@@ -3063,10 +3091,10 @@ struct Join2MarkSink : Sink {
             if (residual_fn != nullptr) resolve_pairs(in, build_rows, probe_rows, err);
         };
         if (g.radix_active)
-            scan([&](uint64_t k, uint32_t r, std::vector<uint32_t>& bo,
+            scan([&](const K& k, uint32_t r, std::vector<uint32_t>& bo,
                      std::vector<uint32_t>& po) { g.radix_probe_append(k, r, bo, po); });
         else
-            scan([&](uint64_t k, uint32_t r, std::vector<uint32_t>& bo,
+            scan([&](const K& k, uint32_t r, std::vector<uint32_t>& bo,
                      std::vector<uint32_t>& po) { g.probe_append(k, r, bo, po); });
         return SinkResult::CONTINUE;
     }
@@ -3125,54 +3153,61 @@ struct DeferredJoin2Probe : Operator {
           existence_three_valued(existence_three_valued_),
           existence_name(std::move(existence_name_)) {}
 
+    // The probe operators for this ref's key-id width (Join2Ref::wide, set at plan time).
+    template <class K>
+    void build_inner() {
+        if (is_band) {
+            inner = std::make_unique<BandProbeOperator<K>>(
+                key_idx, payload_idx, ref, band_lo_idx, band_hi_idx,
+                band_lower_closed, band_upper_closed);
+        } else if (asof_probe_idx >= 0) {
+            inner = std::make_unique<AsofProbeOperator<K>>(
+                key_idx, payload_idx, ref,
+                static_cast<size_t>(asof_probe_idx), asof_op);
+        } else if (mode == JoinMode::Semi || mode == JoinMode::Anti
+                   || mode == JoinMode::AntiNullAware
+                   || mode == JoinMode::SemiNotDistinct
+                   || mode == JoinMode::AntiNotDistinct) {
+            const bool is_anti = mode != JoinMode::Semi
+                                 && mode != JoinMode::SemiNotDistinct;
+            radix_inner = std::make_unique<RadixSemiAntiProbeOperator<K>>(
+                key_idx, payload_idx, ref, is_anti,
+                mode == JoinMode::AntiNullAware, residual, residual_fn,
+                emit_prune, emit_cols, join_mode_null_equal(mode),
+                emit_existence, existence_three_valued, existence_name);
+            inner = std::make_unique<SemiAntiProbeOperator<K>>(
+                key_idx, payload_idx, ref, is_anti,
+                mode == JoinMode::AntiNullAware, residual, residual_fn,
+                emit_prune, emit_cols, join_mode_null_equal(mode),
+                emit_existence, existence_three_valued, existence_name);
+        } else {
+            // Two INDEPENDENT flags, and the three outer modes are the three
+            // useful combinations of them:
+            //   left_outer    — emit a probe row that matched nothing, with a NULL
+            //                   build half. True when the PROBE side is preserved.
+            //   track_matches — mark the build rows that were hit, so the
+            //                   UnmatchedBuildSource tail can emit the ones that
+            //                   were not. True when the BUILD side is preserved.
+            // FullOuter preserves both and sets both; LeftOuter preserves the probe
+            // side; RightOuter preserves the build side and is INNER probing plus
+            // the marks.
+            const bool probe_preserved = mode == JoinMode::LeftOuter
+                                         || mode == JoinMode::FullOuter;
+            const bool build_preserved = mode == JoinMode::FullOuter
+                                         || mode == JoinMode::RightOuter;
+            radix_inner = std::make_unique<RadixJoin2ProbeOperator<K>>(
+                key_idx, payload_idx, ref, probe_preserved, build_preserved,
+                join_mode_null_equal(mode));
+            inner = std::make_unique<Join2ProbeOperator<K>>(
+                key_idx, payload_idx, ref, probe_preserved, build_preserved,
+                join_mode_null_equal(mode));
+        }
+    }
+
     std::unique_ptr<OperatorState> make_state() override {
         std::call_once(once, [this] {
-            if (is_band) {
-                inner = std::make_unique<BandProbeOperator>(
-                    key_idx, payload_idx, ref, band_lo_idx, band_hi_idx,
-                    band_lower_closed, band_upper_closed);
-            } else if (asof_probe_idx >= 0) {
-                inner = std::make_unique<AsofProbeOperator>(
-                    key_idx, payload_idx, ref,
-                    static_cast<size_t>(asof_probe_idx), asof_op);
-            } else if (mode == JoinMode::Semi || mode == JoinMode::Anti
-                       || mode == JoinMode::AntiNullAware
-                       || mode == JoinMode::SemiNotDistinct
-                       || mode == JoinMode::AntiNotDistinct) {
-                const bool is_anti = mode != JoinMode::Semi
-                                     && mode != JoinMode::SemiNotDistinct;
-                radix_inner = std::make_unique<RadixSemiAntiProbeOperator>(
-                    key_idx, payload_idx, ref, is_anti,
-                    mode == JoinMode::AntiNullAware, residual, residual_fn,
-                    emit_prune, emit_cols, join_mode_null_equal(mode),
-                    emit_existence, existence_three_valued, existence_name);
-                inner = std::make_unique<SemiAntiProbeOperator>(
-                    key_idx, payload_idx, ref, is_anti,
-                    mode == JoinMode::AntiNullAware, residual, residual_fn,
-                    emit_prune, emit_cols, join_mode_null_equal(mode),
-                    emit_existence, existence_three_valued, existence_name);
-            } else {
-                // Two INDEPENDENT flags, and the three outer modes are the three
-                // useful combinations of them:
-                //   left_outer    — emit a probe row that matched nothing, with a NULL
-                //                   build half. True when the PROBE side is preserved.
-                //   track_matches — mark the build rows that were hit, so the
-                //                   UnmatchedBuildSource tail can emit the ones that
-                //                   were not. True when the BUILD side is preserved.
-                // FullOuter preserves both and sets both; LeftOuter preserves the probe
-                // side; RightOuter preserves the build side and is INNER probing plus
-                // the marks.
-                const bool probe_preserved = mode == JoinMode::LeftOuter
-                                             || mode == JoinMode::FullOuter;
-                const bool build_preserved = mode == JoinMode::FullOuter
-                                             || mode == JoinMode::RightOuter;
-                radix_inner = std::make_unique<RadixJoin2ProbeOperator>(
-                    key_idx, payload_idx, ref, probe_preserved, build_preserved,
-                    join_mode_null_equal(mode));
-                inner = std::make_unique<Join2ProbeOperator>(
-                    key_idx, payload_idx, ref, probe_preserved, build_preserved,
-                    join_mode_null_equal(mode));
-            }
+            if (ref->wide) build_inner<draken::ops::KeyId128>();
+            else build_inner<uint64_t>();
         });
         return active()->make_state();
     }

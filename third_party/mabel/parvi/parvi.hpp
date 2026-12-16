@@ -187,9 +187,11 @@ inline std::uint32_t group_match_mask(const std::uint8_t* control, std::uint8_t 
 #endif
 }
 
-class ParviMap {
+// K: a 64-bit hash, or the E39 128-bit identity (see carchar::BasicCarcharIndex).
+template <class K = std::uint64_t>
+class BasicParviMap {
 public:
-    ParviMap() noexcept {
+    BasicParviMap() noexcept {
         control_.fill(kEmpty);
     }
 
@@ -200,7 +202,7 @@ public:
 
     // Fast read path. Single SIMD group compare on the key's selected group,
     // then key verification on any tag matches. Returns true iff key is present.
-    bool lookup_fast(std::uint64_t key, std::int64_t& payload_ref_out) const noexcept {
+    bool lookup_fast(const K& key, std::int64_t& payload_ref_out) const noexcept {
         const std::size_t base = group_base(key);
         const std::uint8_t tag = key_tag(key);
         std::uint32_t matches = group_match_mask(control_.data() + base, tag);
@@ -220,7 +222,7 @@ public:
     //   * If the key's group is full → returns {kCapacity, false}; caller
     //                                   should promote to CarcharIndex.
     //   * Otherwise                  → inserts and returns {new_slot, true}.
-    ParviResult insert_new(std::uint64_t key, std::int64_t payload_ref) noexcept {
+    ParviResult insert_new(const K& key, std::int64_t payload_ref) noexcept {
         const std::size_t base = group_base(key);
         const std::uint8_t tag = key_tag(key);
         std::uint32_t tag_matches = group_match_mask(control_.data() + base, tag);
@@ -248,7 +250,7 @@ public:
     // Single-probe find-or-insert with a caller-assigned id (the engine's
     // num_groups++ / hashes.size() convention). One tag scan decides hit,
     // insert, and overflow — no second lookup on the hit path.
-    ParviInsert find_or_insert_id(std::uint64_t key, std::int64_t new_id,
+    ParviInsert find_or_insert_id(const K& key, std::int64_t new_id,
                                   std::int64_t& payload_out) noexcept {
         const std::size_t base = group_base(key);
         const std::uint8_t tag = key_tag(key);
@@ -280,7 +282,7 @@ public:
     // which the caller is responsible for routing to the promoted map.
     template <typename PayloadFactory>
     std::pair<std::int64_t, bool> find_or_insert(
-        std::uint64_t key, PayloadFactory&& payload_factory, bool& overflow
+        const K& key, PayloadFactory&& payload_factory, bool& overflow
     ) {
         overflow = false;
         const std::size_t base = group_base(key);
@@ -310,7 +312,7 @@ public:
     // Copy live entries into a CarcharIndex — use when overflow occurs or
     // the caller decides to promote early. reserve() sizes the target with
     // load-factor headroom for the existing entries.
-    void drain_into(::opteryx::carchar::CarcharIndex& target) const {
+    void drain_into(::opteryx::carchar::BasicCarcharIndex<K>& target) const {
         target.reserve(size_);
         for (std::size_t i = 0; i < kCapacity; ++i) {
             if (control_[i] != kEmpty) {
@@ -319,8 +321,8 @@ public:
         }
     }
 
-    std::vector<std::pair<std::uint64_t, std::int64_t>> items() const {
-        std::vector<std::pair<std::uint64_t, std::int64_t>> out;
+    std::vector<std::pair<K, std::int64_t>> items() const {
+        std::vector<std::pair<K, std::int64_t>> out;
         out.reserve(size_);
         for (std::size_t i = 0; i < kCapacity; ++i) {
             if (control_[i] != kEmpty) {
@@ -342,10 +344,12 @@ private:
     // alignment also avoids false sharing when multiple ParviMaps are used
     // concurrently (e.g. per-partition front maps on different threads).
     alignas(64) std::array<std::uint8_t, kCapacity>  control_{};
-    std::array<std::uint64_t, kCapacity>             hashes_{};
+    std::array<K, kCapacity>                         hashes_{};
     std::array<std::int64_t, kCapacity>              payload_refs_{};
     std::size_t                                      size_ = 0;
 };
+
+using ParviMap = BasicParviMap<std::uint64_t>;
 
 // ------------------------------------------------------------------
 // ParviSet: like ParviMap but for set membership (no payloads)

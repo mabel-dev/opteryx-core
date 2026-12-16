@@ -141,20 +141,21 @@ inline bool gj_kind_admitted(GBKind k) {
 // hold one key's many duplicates, so the pass is O(entries x distinct-in-bucket); a
 // rescan of the bucket per entry is O(entries²) and was measured at 17.6x on TPC-DS Q1
 // (~53K rows over a handful of store keys).
+template <class K>
 struct GJBucketKeys {
-    std::vector<uint64_t> hash;
+    std::vector<K> hash;
     std::vector<uint32_t> rep, d;
-    void scan(const JoinCsr& c, size_t b) {
+    void scan(const JoinCsr<K>& c, size_t b) {
         hash.clear(); rep.clear(); d.clear();
         for (uint32_t i = c.off[b]; i < c.off[b + 1]; ++i) {
-            const uint64_t h = c.hashes[i];
+            const K h = c.hashes[i];
             size_t k = 0;
             while (k < hash.size() && hash[k] != h) ++k;
             if (k == hash.size()) { hash.push_back(h); rep.push_back(i); d.push_back(0); }
             ++d[k];
         }
     }
-    size_t find(uint64_t h) const {
+    size_t find(const K& h) const {
         size_t k = 0;
         while (hash[k] != h) ++k;
         return k;
@@ -163,15 +164,18 @@ struct GJBucketKeys {
 
 // ---- stream half: accumulate ------------------------------------------------------
 
+template <class K>
 struct GroupJoinAccumLocal : LocalSinkState {
     std::unique_ptr<GJLanes> lanes;
-    std::vector<uint64_t> h;
+    std::vector<K> h;
     std::vector<uint32_t> mrow, mslot;
     std::vector<uint32_t> codes;
     std::vector<uint8_t> vbits;
     uint64_t streamed = 0, matched = 0;
 };
 
+// K: the join ref's key-id width (Join2Ref::wide).
+template <class K>
 struct GroupJoinAccumSink : Sink {
     GroupJoinState* st;
     std::vector<size_t> key_idx;   // streamed leg's join keys
@@ -187,49 +191,36 @@ struct GroupJoinAccumSink : Sink {
         return std::make_unique<GlobalSinkState>();
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
-        return std::make_unique<GroupJoinAccumLocal>();
+        return std::make_unique<GroupJoinAccumLocal<K>>();
     }
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls_,
                     ErrCtx& err) override {
-        auto& ls = static_cast<GroupJoinAccumLocal&>(ls_);
-        const Join2BuildGlobal& g = *st->ref->g;
+        auto& ls = static_cast<GroupJoinAccumLocal<K>&>(ls_);
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*st->ref->g);
         const uint32_t n = in->num_rows();
         if (n == 0) return SinkResult::CONTINUE;
         ls.streamed += n;
-        if (g.total_rows == 0 && g.eqnull_rows == 0) return SinkResult::CONTINUE;   // nothing can match
+        if (g.total_rows == 0) return SinkResult::CONTINUE;   // nothing can match
         if (!ls.lanes) {
-            // Slot total_rows is the single key's NULL group (Join2BuildGlobal::eqnull_*).
             ls.lanes = std::make_unique<GJLanes>();
-            ls.lanes->allocate(g.total_rows + (g.eqnull_rows != 0 ? 1u : 0u), st->kinds);
+            ls.lanes->allocate(g.total_rows, st->kinds);
         }
         GJLanes& L = *ls.lanes;
-        if (!compute_row_hashes(in, key_idx, ls.h, err)) return SinkResult::CONTINUE;
+        if (!compute_key_ids(in, key_idx, ls.h, err)) return SinkResult::CONTINUE;
         const bool nullable = !null_equal && probe_keys_nullable(in, key_idx);
 
         // Pass 1: each streamed row's slot (or none). The table is chosen per morsel.
         ls.mrow.clear();
         ls.mslot.clear();
-        const DrakenVector* eqk = eqnull_probe_key(null_equal, in, key_idx);
-        // The single key's NULL rows take the NULL group's slot (if the build has one)
-        // and never reach a table lookup.
         auto live = [&](uint32_t i) {
-            if (eqk != nullptr && key_row_null(*eqk, i)) {
-                if (g.eqnull_rows != 0) {
-                    ls.mrow.push_back(i);
-                    ls.mslot.push_back(g.total_rows);
-                }
-                return false;
-            }
             if (!nullable) return true;
             for (size_t k : key_idx)
                 if (!sort_row_valid(in->columns[k].view, i)) return false;
             return true;
         };
-        if (g.total_rows == 0) {   // only the NULL group can match
-            for (uint32_t i = 0; i < n; ++i) (void)live(i);
-        } else if (g.radix_active) {
-            const RadixJoinTable& t = g.radix;
+        if (g.radix_active) {
+            const RadixJoinTable<K>& t = g.radix;
             for (uint32_t i = 0; i < n; ++i) {
                 if (!live(i)) continue;
                 uint32_t s = 0, c = 0;
@@ -239,11 +230,11 @@ struct GroupJoinAccumSink : Sink {
                 ls.mslot.push_back(s);
             }
         } else {
-            const JoinCsr& c = g.csr;
+            const JoinCsr<K>& c = g.csr;
             for (uint32_t i = 0; i < n; ++i) {
                 if (!live(i)) continue;
-                const uint64_t key = ls.h[i];
-                const size_t b = static_cast<size_t>(key) & c.mask;
+                const K key = ls.h[i];
+                const size_t b = static_cast<size_t>(key_route(key)) & c.mask;
                 for (uint32_t e = c.off[b]; e < c.off[b + 1]; ++e) {
                     if (c.hashes[e] == key) {
                         ls.mrow.push_back(i);
@@ -313,7 +304,7 @@ struct GroupJoinAccumSink : Sink {
     }
 
     void combine(GlobalSinkState&, LocalSinkState& ls_, ErrCtx&) override {
-        auto& ls = static_cast<GroupJoinAccumLocal&>(ls_);
+        auto& ls = static_cast<GroupJoinAccumLocal<K>&>(ls_);
         st->streamed_rows.fetch_add(ls.streamed, std::memory_order_relaxed);
         st->matched_rows.fetch_add(ls.matched, std::memory_order_relaxed);
         if (!ls.lanes) return;
@@ -413,6 +404,7 @@ struct GroupJoinSourceGlobal : GlobalSourceState {
     std::atomic<bool> tail_claimed{false};
 };
 
+template <class K>
 struct GroupJoinSource : Source {
     GroupJoinState* st;
     bool per_key;
@@ -445,9 +437,9 @@ struct GroupJoinSource : Source {
     }
 
     // Walk table entries [lo, hi) (radix) or buckets [lo, hi) (CSR).
-    void collect(const Join2BuildGlobal& g, size_t lo, size_t hi, std::vector<Out>& out) const {
+    void collect(const Join2BuildGlobal<K>& g, size_t lo, size_t hi, std::vector<Out>& out) const {
         if (g.radix_active) {
-            const RadixJoinTable& t = g.radix;
+            const RadixJoinTable<K>& t = g.radix;
             const size_t total = g.total_rows;
             // A run that STARTS before `lo` belongs to the chunk that owns its start.
             size_t i = lo;
@@ -465,8 +457,8 @@ struct GroupJoinSource : Source {
                 i = e;
             }
         } else {
-            const JoinCsr& c = g.csr;
-            GJBucketKeys keys;
+            const JoinCsr<K>& c = g.csr;
+            GJBucketKeys<K> keys;
             for (size_t b = lo; b < hi; ++b) {
                 if (c.off[b] == c.off[b + 1]) continue;
                 keys.scan(c, b);
@@ -486,16 +478,7 @@ struct GroupJoinSource : Source {
     // matched. per_key emits them as ONE group (the planner admits per_key LEFT for a
     // single key column only, where every NULL key is the same group); per_row emits
     // each.
-    void collect_tail(const Join2BuildGlobal& g, std::vector<Out>& out) const {
-        // IS NOT DISTINCT FROM over a single key: the NULL group, slot total_rows.
-        if (g.eqnull_rows != 0) {
-            if (per_key) {
-                offer(out, g.eqnull_first, g.total_rows, multiply_d ? g.eqnull_rows : 1u);
-            } else {
-                for (uint32_t r = 0; r < g.eqnull_rows; ++r)
-                    offer(out, g.eqnull_first + r, g.total_rows, 1);
-            }
-        }
+    void collect_tail(const Join2BuildGlobalBase& g, std::vector<Out>& out) const {
         if (unmatched == GJUnmatched::kDrop || g.tail_null_rows == 0) return;
         const uint32_t first = g.total_rows;
         if (per_key) {
@@ -618,7 +601,7 @@ struct GroupJoinSource : Source {
     SourceResult get_morsel(GlobalSourceState& gs_, LocalSourceState&, MorselPtr& out,
                             ErrCtx& err) override {
         auto& gs = static_cast<GroupJoinSourceGlobal&>(gs_);
-        const Join2BuildGlobal& g = *st->ref->g;
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*st->ref->g);
         const size_t domain = g.radix_active ? g.total_rows
                                              : (g.csr.built ? g.csr.mask + 1 : 0);
         std::vector<Out> rows;

@@ -31,11 +31,13 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "core/alloc.h"          // draken_free
 #include "core/buffers.h"
 #include "core/draken_capi.h"    // draken_hash_view_rows
+#include "morsels/cxx_hash.h"    // draken_key_id128_view_lo
 #include "core/type_width.h"     // draken_fixed_width / draken_is_string_family
 #include "core/vector_alloc.h"   // draken_identity_sel
 #include "ladder_widening.hpp"   // is_ladder_widening / ladder_widen
@@ -100,7 +102,10 @@ struct RuntimeKeyFilter {
 
     // From the build side's queued per-worker key hashes (keyed rows only — NULL
     // keys are staged apart and never queued). False = no filter.
-    bool build(const std::vector<std::vector<uint64_t>>& chunks) {
+    // K: the build's key ids; a KeyId128 (E39, a single string key) enters by its `lo`,
+    // which is what opteryx_key_admission_eval computes for a string column.
+    template <class K>
+    bool build(const std::vector<std::vector<K>>& chunks) {
         uint64_t n = 0;
         for (const auto& c : chunks) n += c.size();
         if (n == 0 || n > kBloomMaxKeys) return false;
@@ -117,7 +122,10 @@ struct RuntimeKeyFilter {
             words.assign(nblocks * 8, 0);
         }
         for (const auto& c : chunks)
-            for (uint64_t h : c) insert(h);
+            for (const K& h : c) {
+                if constexpr (std::is_integral_v<K>) insert(h);
+                else insert(h.lo);
+            }
         return true;
     }
 };
@@ -164,6 +172,13 @@ struct KeyAdmissionCtx {
 // as-is; a ladder widening through engine/ladder_widening.hpp; the same bytes under
 // another tag (fixed width, or the string family) re-tagged. So the hash computed
 // here is the hash the join computes on the same row after the Source emits it.
+// The value a filter holds for each row, as its join build computed it: a string key
+// is always a K128 join's (E39), so its string id's `lo`; any other key its 64-bit hash.
+inline int key_filter_hash(const DrakenVector* v, uint64_t* out) {
+    if (draken_is_string_family(v->type)) return draken_key_id128_view_lo(v, out);
+    return draken_hash_view_rows(v, out);
+}
+
 inline int opteryx_key_admission_eval(void* ctx, DrakenVector* col, uint32_t n,
                                       const uint8_t* in_bits, uint8_t* out_bits) noexcept {
     auto* c = static_cast<KeyAdmissionCtx*>(ctx);
@@ -230,7 +245,7 @@ inline int opteryx_key_admission_eval(void* ctx, DrakenVector* col, uint32_t n,
             g.type = v.type;
             g.flags = 0;
             hashes.resize(k);
-            if (g.selection == nullptr || draken_hash_view_rows(&g, hashes.data()) != 0) {
+            if (g.selection == nullptr || key_filter_hash(&g, hashes.data()) != 0) {
                 rc = 5;
             } else {
                 for (uint32_t j = 0; j < k; ++j) {
@@ -242,7 +257,7 @@ inline int opteryx_key_admission_eval(void* ctx, DrakenVector* col, uint32_t n,
         }
     } else {
         hashes.resize(n);
-        if (draken_hash_view_rows(&v, hashes.data()) != 0) {
+        if (key_filter_hash(&v, hashes.data()) != 0) {
             rc = 5;
         } else {
             for (uint32_t i = 0; i < n; ++i) {

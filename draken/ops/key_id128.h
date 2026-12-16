@@ -7,8 +7,12 @@
 //
 //   string, len <= 12   P4(slot): the 16-byte slot (length, then 12 zero-padded
 //                       bytes) through a 4-round keyed AES permutation. Exact.
-//   string, 13-16 B     gxM: one block from 8-byte loads at 0 and len-8, whitened
-//                       with K3 + len, 4 rounds. Injective within a length.
+//   string, 13-15 B     P4 of a second slot encoding: byte 0 = length (13..15),
+//                       bytes 1-15 the string zero-padded. Disjoint from every P4
+//                       slot (byte 0 <= 12, bytes 1-3 zero), so EXACT for <= 15 B.
+//   string, 16 B        Q4: the 16 bytes through 4 rounds on a key schedule of its
+//                       own. Exact within 16 B; 16 B strings alone fill all 2^128
+//                       ids, so 16 B vs shorter is the 2^-128 class.
 //   string, 17-63 B     gxS4: four overlapping 16-byte loads, four whitened chains.
 //   string, >= 64 B     gxB: four chains over 64-byte groups, the last 64 B as tail.
 //   NULL string         P4 of a slot no string has (length 0, non-zero padding).
@@ -18,7 +22,7 @@
 //
 // The keys are secret, drawn at random once per process (draken_key_id128_keys, one
 // home in draken_native): with public keys the rounds invert and anyone could solve
-// for a collision on a key over 16 bytes. OPTERYX_KEY_SEED pins them for tests.
+// for a collision on a key of 16 bytes or more. OPTERYX_KEY_SEED pins them for tests.
 // The ids never leave the process; the 64-bit draken_hash, Morsel.hash and every
 // persisted sketch are unchanged.
 
@@ -44,6 +48,9 @@ struct KeyId128 {
     uint64_t lo, hi;
     bool operator==(const KeyId128& o) const noexcept { return lo == o.lo && hi == o.hi; }
     bool operator!=(const KeyId128& o) const noexcept { return !(*this == o); }
+    // An arbitrary total order (lo, then hi), for sorted runs of equal ids.
+    bool operator<(const KeyId128& o) const noexcept { return lo < o.lo || (lo == o.lo && hi < o.hi); }
+    bool operator>(const KeyId128& o) const noexcept { return o < *this; }
 };
 static_assert(sizeof(KeyId128) == 16, "KeyId128 is two words, interleaved");
 
@@ -81,10 +88,15 @@ struct KeyId128Ctx {
         std::memcpy(&y, b, 8);
         return aes::words(x, y);
     }
-    // 13-16 B. Loads stay inside [p, p + len).
+    // 13-16 B. Loads stay inside [p, p + len). Length must not meet the data only by
+    // XOR before one shared permutation: that made every 13-15 B key share its id with
+    // a 16 B key (SMHasher TwoBytes, 2026-12-16).
     aes::v128 gxM(const uint8_t* p, uint32_t len) const {
-        const aes::v128 b = aes::vxor(ld8x2(p, p + len - 8), aes::add32(K3, len));
-        return aes::round(aes::round(aes::round(aes::round(b, K1), K2), K0), K1);
+        if (len == 16) return aes::round(aes::round(aes::round(aes::round(aes::vxor(aes::load(p), K3), K2), K1), K0), K2);
+        uint64_t a, b;
+        std::memcpy(&a, p, 8);
+        std::memcpy(&b, p + len - 8, 8);
+        return p4(aes::words(a << 8 | len, b >> (8 * (15 - len))));
     }
     aes::v128 short4(aes::v128 b0, aes::v128 b1, aes::v128 b2, aes::v128 b3, uint32_t len) const {
         const aes::v128 c0 = aes::round(aes::vxor(b0, K0), K1), c1 = aes::round(aes::vxor(b1, K1), K1);

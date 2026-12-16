@@ -68,16 +68,14 @@ enum class MediusInsert : std::uint8_t {
     kFull = 2,      // bounded capacity reached; caller must promote
 };
 
-template <std::size_t Capacity = 512>
+// K: a 64-bit hash, or the E39 128-bit identity (see carchar::BasicCarcharIndex).
+template <std::size_t Capacity = 512, class K = std::uint64_t>
 class MediusMap {
     static_assert((Capacity & (Capacity - 1U)) == 0U, "Capacity must be a power of two");
     static_assert(Capacity >= 64, "Capacity below 64 is ParviMap's band");
 
-    struct Slot {
-        std::uint64_t hash;
-        std::int64_t payload;
-    };
-    static_assert(sizeof(Slot) == 16, "Slot must be two 64-bit words for HStride=2");
+    using Slot = ::opteryx::carchar::detail::IndexSlot<K>;
+    static_assert(sizeof(Slot) == 2 * sizeof(K), "Slot must be two keys wide for HStride=2");
 
    public:
     // 0.8 load factor: linear probing degrades sharply past ~0.85, and the whole
@@ -96,11 +94,11 @@ class MediusMap {
     // Probing is carchar's own SIMD probe at HStride = 2 over the merged slots,
     // so this shares the ISA dispatch and the 16-way tag scan rather than
     // duplicating them.
-    MediusInsert find_or_insert_id(std::uint64_t key, std::int64_t new_id,
+    MediusInsert find_or_insert_id(const K& key, std::int64_t new_id,
                                 std::int64_t& payload_out) noexcept {
         const std::uint8_t tag = ::opteryx::carchar::key_tag(key);
         const auto result = ::opteryx::carchar::detail::probe_find_slot_direct<2>(
-            control_.data(), reinterpret_cast<const std::uint64_t*>(slots_.data()),
+            control_.data(), reinterpret_cast<const K*>(slots_.data()),
             Capacity, key, tag);
         if (result.found) {
             payload_out = slots_[result.slot].payload;
@@ -116,9 +114,9 @@ class MediusMap {
         return MediusInsert::kInserted;
     }
 
-    bool lookup_fast(std::uint64_t key, std::int64_t& payload_out) const noexcept {
+    bool lookup_fast(const K& key, std::int64_t& payload_out) const noexcept {
         const auto result = ::opteryx::carchar::detail::probe_find_slot_direct<2>(
-            control_.data(), reinterpret_cast<const std::uint64_t*>(slots_.data()),
+            control_.data(), reinterpret_cast<const K*>(slots_.data()),
             Capacity, key, ::opteryx::carchar::key_tag(key));
         if (!result.found) {
             return false;
@@ -129,7 +127,7 @@ class MediusMap {
 
     // Promotion path: copy live entries into the unbounded tier. reserve() gives
     // the target load-factor headroom so the drain itself does not rehash.
-    void drain_into(::opteryx::carchar::CarcharIndex& target) const {
+    void drain_into(::opteryx::carchar::BasicCarcharIndex<K>& target) const {
         target.reserve(size_);
         for (std::size_t i = 0; i < Capacity; ++i) {
             if (control_[i] != ::opteryx::carchar::kEmpty) {
@@ -148,7 +146,7 @@ class MediusMap {
     }
 
    private:
-    void insert_at(std::size_t slot, std::uint64_t key, std::int64_t payload,
+    void insert_at(std::size_t slot, const K& key, std::int64_t payload,
                    std::uint8_t tag) noexcept {
         control_[slot] = tag;
         // Mirror the tag into the wrap-around padding for slots near the end,

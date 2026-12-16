@@ -275,7 +275,10 @@ struct LoopSpan {
     // DistinctSink, native_group_sinks.hpp). Convergence on a cyclic input is
     // exactly this set refusing the rows it has already seen.
     ankerl::unordered_dense::set<uint64_t> visited;
-    bool visited_null = false;   // single-column rows: the NULL row (key_row_null), never in `visited`
+    // E39: a string or multi-column row (`wide`, plan-time) is a 128-bit KeyId128,
+    // kept in visited_w instead.
+    bool wide = false;
+    ankerl::unordered_dense::set<draken::ops::KeyId128, KeyIdHash> visited_w;
 };
 
 class Engine {
@@ -445,7 +448,7 @@ public:
         out.reserve(loops.size());
         for (const auto& L : loops)
             out.push_back(LoopReading{L.name, L.iterations_run, L.distinct,
-                                      static_cast<uint64_t>(L.visited.size()),
+                                      static_cast<uint64_t>(L.visited.size() + L.visited_w.size()),
                                       L.max_iterations});
         return out;
     }
@@ -475,7 +478,7 @@ public:
         std::vector<Join2BuildReading> out;
         for (const auto& pn : pipelines) {
             if (!pn->sink) continue;
-            const auto* bs = dynamic_cast<const Join2BuildSink*>(pn->sink.get());
+            const auto* bs = dynamic_cast<const Join2BuildSinkBase*>(pn->sink.get());
             if (bs == nullptr) continue;
             out.push_back(Join2BuildReading{
                 bs->stats.identity, bs->stats.display_name,
@@ -524,7 +527,7 @@ public:
     }
     // Plan-time registry of GroupBySinks by pipeline, for set_groupby_topk — the sink
     // is owned by pipelines[p]; this is a non-owning, compile-time-only lookup.
-    std::unordered_map<size_t, GroupBySink*> groupby_sinks_;
+    std::unordered_map<size_t, GroupBySinkBase*> groupby_sinks_;
     std::unordered_map<size_t, DistinctSinkBase*> distinct_sinks_;   // for collect_groupby_stats
     void set_sink_(size_t p, std::unique_ptr<Sink> s) {
         s->stats.identity = current_identity_;
@@ -567,7 +570,7 @@ public:
     // this guards the invariant behind it.
     void add_loop_span(size_t first, size_t last, size_t working, size_t delta,
                        size_t result, bool distinct, uint32_t max_iterations,
-                       std::string name) {
+                       std::string name, bool wide) {
         if (!loops.empty())
             throw std::runtime_error("engine supports one loop span per plan");
         if (first > last || last >= pipelines.size())
@@ -580,6 +583,7 @@ public:
         L.delta_buf = delta;
         L.result_buf = result;
         L.distinct = distinct;
+        L.wide = wide;
         L.max_iterations = max_iterations;
         loops.push_back(std::move(L));
     }
@@ -598,9 +602,19 @@ public:
         buffers[buf]->set_label(current_display_name_);
         return buffers[buf].get();
     }
-    size_t new_join2_ref() {
+    // wide: the join's key-id width (E39) — true = 128-bit (a string key or a
+    // multi-column key). Every build, probe and mark operator on the ref follows it.
+    size_t new_join2_ref(bool wide) {
         join2_refs.push_back(std::make_unique<Join2Ref>());
+        join2_refs.back()->wide = wide;
         return join2_refs.size() - 1;
+    }
+    // A Join2BuildSink for ref `ref`'s key-id width.
+    template <class... A>
+    std::unique_ptr<Sink> make_join2_build_(size_t ref, A&&... a) {
+        if (join2_refs.at(ref)->wide)
+            return std::make_unique<Join2BuildSink<draken::ops::KeyId128>>(std::forward<A>(a)...);
+        return std::make_unique<Join2BuildSink<uint64_t>>(std::forward<A>(a)...);
     }
     // GROUPJOIN shared state (docs/GROUPJOIN_DESIGN.md): the plan-known aggregate
     // specs and operand types, fixed here so every kind is decided before the first
@@ -654,8 +668,13 @@ public:
     // Like Join2MarkSink, it must NOT fill the join ref — only the build pipeline does.
     void set_groupjoin_accum_sink(size_t p, size_t gj, std::vector<size_t> key_idx,
                                   bool null_equal = false) {
-        set_sink_(p, std::make_unique<GroupJoinAccumSink>(groupjoin_states.at(gj).get(),
-                                                          std::move(key_idx), null_equal));
+        GroupJoinState* st = groupjoin_states.at(gj).get();
+        if (st->ref->wide)
+            set_sink_(p, std::make_unique<GroupJoinAccumSink<draken::ops::KeyId128>>(
+                st, std::move(key_idx), null_equal));
+        else
+            set_sink_(p, std::make_unique<GroupJoinAccumSink<uint64_t>>(
+                st, std::move(key_idx), null_equal));
     }
     // GROUPJOIN, emit half. `unmatched`: 0 drop (INNER), 1 organic LEFT (COUNT(*) counts
     // the padded row), 2 null-pad (a LEFT JOIN to a grouped relation).
@@ -663,9 +682,13 @@ public:
                               int unmatched) {
         if (unmatched < 0 || unmatched > 2)
             throw std::runtime_error("set_groupjoin_source: unknown unmatched policy");
-        set_source_(p, std::make_unique<GroupJoinSource>(
-            groupjoin_states.at(gj).get(), per_key, multiply_d,
-            static_cast<GJUnmatched>(unmatched)));
+        GroupJoinState* st = groupjoin_states.at(gj).get();
+        if (st->ref->wide)
+            set_source_(p, std::make_unique<GroupJoinSource<draken::ops::KeyId128>>(
+                st, per_key, multiply_d, static_cast<GJUnmatched>(unmatched)));
+        else
+            set_source_(p, std::make_unique<GroupJoinSource<uint64_t>>(
+                st, per_key, multiply_d, static_cast<GJUnmatched>(unmatched)));
     }
     // This query's spill counters (spill_store.hpp); all zero when nothing spilled.
     SpillStats collect_spill_stats() const { return spill_env.tel.snapshot(); }
@@ -728,7 +751,7 @@ public:
         return runtime_key_filters.size() - 1;
     }
     void set_join2_key_filter_slot(size_t p, size_t slot) {
-        auto* sink = dynamic_cast<Join2BuildSink*>(pipelines[p]->sink.get());
+        auto* sink = dynamic_cast<Join2BuildSinkBase*>(pipelines[p]->sink.get());
         if (sink == nullptr)
             throw std::runtime_error(
                 "set_join2_key_filter_slot: pipeline sink is not a join build sink");
@@ -991,7 +1014,7 @@ public:
         auto payload_logical = intern_logical_vec(lt_kind, lt_unit, lt_precision,
                                                    lt_scale, lt_dimension);
         auto payload_element = decode_elem_chains(elem_chain, payload_types.size());
-        set_sink_(p, std::make_unique<Join2BuildSink>(
+        set_sink_(p, make_join2_build_(ref,
             std::move(key_idx), std::move(payload_idx),
             std::move(payload_types), std::move(payload_logical),
             std::move(payload_element),
@@ -1010,7 +1033,7 @@ public:
     // another's bound and prune the probe on them. That fails loud here rather
     // than producing a plausible wrong answer.
     void set_join2_bound_slots(size_t p, std::vector<int> slots) {
-        auto* sink = dynamic_cast<Join2BuildSink*>(pipelines[p]->sink.get());
+        auto* sink = dynamic_cast<Join2BuildSinkBase*>(pipelines[p]->sink.get());
         if (sink == nullptr)
             throw std::runtime_error(
                 "set_join2_bound_slots: pipeline sink is not a join build sink");
@@ -1025,7 +1048,7 @@ public:
     // build sink on pipeline `p`. One slot per probe bound column; each slot's
     // `ends` (set_runtime_bound_ends) says which end of the range it keeps.
     void set_band_bound_slots(size_t p, std::vector<int> slots) {
-        auto* sink = dynamic_cast<Join2BuildSink*>(pipelines[p]->sink.get());
+        auto* sink = dynamic_cast<Join2BuildSinkBase*>(pipelines[p]->sink.get());
         if (sink == nullptr || sink->asof_idx < 0)
             throw std::runtime_error(
                 "set_band_bound_slots: pipeline sink is not a band build sink");
@@ -1104,9 +1127,14 @@ public:
         prog.count = count;
         prog.col_idx = std::move(col_idx);
         prog.lit_dv = std::move(lit_dv);
-        set_sink_(p, std::make_unique<Join2MarkSink>(
-            std::move(key_idx), std::move(payload_idx), join2_refs[ref].get(),
-            std::move(prog), fn));
+        if (join2_refs.at(ref)->wide)
+            set_sink_(p, std::make_unique<Join2MarkSink<draken::ops::KeyId128>>(
+                std::move(key_idx), std::move(payload_idx), join2_refs[ref].get(),
+                std::move(prog), fn));
+        else
+            set_sink_(p, std::make_unique<Join2MarkSink<uint64_t>>(
+                std::move(key_idx), std::move(payload_idx), join2_refs[ref].get(),
+                std::move(prog), fn));
         // ⛔ Deliberately NO fill_join2_ref here. Only the BUILD pipeline may fill the
         // ref: run() points the ref's global at the filling pipeline's sink result,
         // and this sink's result is an empty base GlobalSinkState — filling from it
@@ -1163,7 +1191,7 @@ public:
         auto payload_logical = intern_logical_vec(lt_kind, lt_unit, lt_precision,
                                                    lt_scale, lt_dimension);
         auto payload_element = decode_elem_chains(elem_chain, payload_types.size());
-        set_sink_(p, std::make_unique<Join2BuildSink>(
+        set_sink_(p, make_join2_build_(ref,
             std::move(key_idx), std::move(payload_idx),
             std::move(payload_types), std::move(payload_logical),
             std::move(payload_element),
@@ -1739,11 +1767,18 @@ public:
     // Streaming ROW_NUMBER top-K per partition (WindowTopKFusionStrategy) — no full
     // sort. See native_group_sinks.hpp's WindowTopKSink for the eligibility scope
     // the compiler enforces before routing here instead of set_window_sink.
+    // wide: the partition key's 128-bit identity (E39: a string or multi-column key).
     void set_window_topk_sink(size_t p, std::vector<size_t> part_idx, size_t order_idx,
-                              bool ascending, size_t k, std::string out_name, size_t buf) {
-        set_sink_(p, std::make_unique<WindowTopKSink>(
-            std::move(part_idx), order_idx, ascending, k, std::move(out_name),
-            sink_buffer_(buf)));
+                              bool ascending, size_t k, std::string out_name, size_t buf,
+                              bool wide) {
+        if (wide)
+            set_sink_(p, std::make_unique<WindowTopKSink<draken::ops::KeyId128>>(
+                std::move(part_idx), order_idx, ascending, k, std::move(out_name),
+                sink_buffer_(buf)));
+        else
+            set_sink_(p, std::make_unique<WindowTopKSink<uint64_t>>(
+                std::move(part_idx), order_idx, ascending, k, std::move(out_name),
+                sink_buffer_(buf)));
     }
     // Framed aggregate window functions: SUM/COUNT/AVG/MIN/MAX OVER (... ROWS/RANGE
     // BETWEEN ...) — see native_window_frame.hpp. `sort_spec`/`n_part` are the same
@@ -1827,10 +1862,18 @@ public:
     void set_groupby_sink(size_t p, std::vector<size_t> key_idx,
                           std::vector<std::string> key_names,
                           std::vector<uint8_t> key_emit,
-                          std::vector<AggSpec2> specs, size_t buf, int64_t ndv_estimate) {
-        auto sink = std::make_unique<GroupBySink>(
-            std::move(key_idx), std::move(key_names), std::move(key_emit),
-            std::move(specs), sink_buffer_(buf), ndv_estimate);
+                          std::vector<AggSpec2> specs, size_t buf, int64_t ndv_estimate,
+                          bool wide) {
+        // wide: the plan's key-identity width (E39), as set_distinct_sink.
+        std::unique_ptr<GroupBySinkBase> sink;
+        if (wide)
+            sink = std::make_unique<GroupBySink<draken::ops::KeyId128>>(
+                std::move(key_idx), std::move(key_names), std::move(key_emit),
+                std::move(specs), sink_buffer_(buf), ndv_estimate);
+        else
+            sink = std::make_unique<GroupBySink<uint64_t>>(
+                std::move(key_idx), std::move(key_names), std::move(key_emit),
+                std::move(specs), sink_buffer_(buf), ndv_estimate);
         sink->spill_env = &spill_env;
         sink->spill_bytes = groupby_spill_bytes_;
         groupby_sinks_[p] = sink.get();
@@ -1958,28 +2001,33 @@ public:
                 const size_t ncols = m->columns.size();
                 std::vector<int32_t> col_idxs(ncols);
                 for (size_t c = 0; c < ncols; ++c) col_idxs[c] = static_cast<int32_t>(c);
-                CxxMorsel* hashm =
-                    cxx_hash_c(m.get(), col_idxs.data(), static_cast<uint32_t>(ncols));
-                if (hashm == nullptr) {
-                    err.code = 1;
-                    err.msg = "recursive UNION: row-hash allocation failed";
-                    return false;
-                }
-                const DrakenVector& hv = hashm->columns[0].view;
-                const uint64_t* row_hashes = static_cast<const uint64_t*>(hv.data);
-                const uint32_t* codes = hv.selection;   // never NULL (draken invariant)
                 std::vector<uint32_t> keep;
                 keep.reserve(m_rows);
-                const DrakenVector* nk = (ncols == 1 && key_may_be_null(m->columns[0].view))
-                                             ? &m->columns[0].view : nullptr;
-                for (uint32_t i = 0; i < m_rows; ++i) {
-                    if (nk != nullptr && key_row_null(*nk, i)) {
-                        if (!L.visited_null) { L.visited_null = true; keep.push_back(i); }
-                        continue;
+                if (L.wide) {
+                    std::vector<draken::ops::KeyId128> ids(m_rows);
+                    if (draken_key_id128_rows(m.get(), col_idxs.data(),
+                                              static_cast<uint32_t>(ncols), ids.data()) != 0) {
+                        err.code = 1;
+                        err.msg = "recursive UNION: a string column's bytes were not materialized";
+                        return false;
                     }
-                    if (L.visited.insert(row_hashes[codes[i]]).second) keep.push_back(i);
+                    for (uint32_t i = 0; i < m_rows; ++i)
+                        if (L.visited_w.insert(ids[i]).second) keep.push_back(i);
+                } else {
+                    CxxMorsel* hashm =
+                        cxx_hash_c(m.get(), col_idxs.data(), static_cast<uint32_t>(ncols));
+                    if (hashm == nullptr) {
+                        err.code = 1;
+                        err.msg = "recursive UNION: row-hash allocation failed";
+                        return false;
+                    }
+                    const DrakenVector& hv = hashm->columns[0].view;
+                    const uint64_t* row_hashes = static_cast<const uint64_t*>(hv.data);
+                    const uint32_t* codes = hv.selection;   // never NULL (draken invariant)
+                    for (uint32_t i = 0; i < m_rows; ++i)
+                        if (L.visited.insert(row_hashes[codes[i]]).second) keep.push_back(i);
+                    cxx_morsel_delete(hashm);
                 }
-                cxx_morsel_delete(hashm);
                 if (keep.size() == m_rows) {
                     survivors.push_back(m);   // all novel — pass through, zero copy
                     continue;
@@ -2098,7 +2146,7 @@ public:
         pn->cpu_ns += telem_process_cpu_now_ns() - c0;
         if (err.code != 0) return Step::FAILED;
         if (pn->fill_join2_ref >= 0) {
-            const auto* bg = static_cast<const Join2BuildGlobal*>(pn->result.get());
+            const auto* bg = static_cast<const Join2BuildGlobalBase*>(pn->result.get());
             join2_refs[static_cast<size_t>(pn->fill_join2_ref)]->g = bg;
             // RUNTIME MIN/MAX JOIN FILTER — the one publish point.
             //

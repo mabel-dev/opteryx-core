@@ -91,6 +91,46 @@ def test_in_subquery_does_not_match(a, b):
     assert rows == []
 
 
+@pytest.mark.parametrize("a, b", PAIRS)
+def test_grouped_count_distinct_counts_both(a, b):
+    rows = _rows(
+        f"SELECT g, COUNT(DISTINCT x) FROM (VALUES (1, '{a}'), (1, '{b}')) AS t (g, x) GROUP BY g"
+    )
+    assert rows == [(1, 2)]
+
+
+@pytest.mark.parametrize("a, b", PAIRS)
+def test_count_distinct_star_over_two_columns(a, b):
+    rows = _rows(f"SELECT COUNT(DISTINCT *) FROM (VALUES (1, '{a}'), (1, '{b}')) AS t (g, x)")
+    assert rows == [(2,)]
+
+
+@pytest.mark.parametrize("a, b", PAIRS)
+def test_multi_column_group_by_keeps_both(a, b):
+    rows = _rows(
+        f"SELECT g, x, COUNT(*) FROM (VALUES (1, '{a}'), (1, '{b}')) AS t (g, x) GROUP BY g, x"
+    )
+    assert sorted(rows) == sorted([(1, a, 1), (1, b, 1)])
+
+
+@pytest.mark.parametrize("a, b", PAIRS)
+def test_window_top_k_keeps_both_partitions(a, b):
+    rows = _rows(
+        "SELECT x, n FROM (SELECT x, n, ROW_NUMBER() OVER (PARTITION BY x ORDER BY n) AS rn "
+        f"FROM (VALUES ('{a}', 1), ('{b}', 2)) AS t (x, n)) AS u WHERE rn <= 1"
+    )
+    assert sorted(rows) == sorted([(a, 1), (b, 2)])
+
+
+@pytest.mark.parametrize("a, b", PAIRS)
+def test_recursive_union_keeps_both(a, b):
+    rows = _rows(
+        f"WITH RECURSIVE t(x) AS (SELECT '{a}' UNION SELECT '{b}' FROM t WHERE x = '{a}') "
+        "SELECT x FROM t"
+    )
+    assert sorted(r[0] for r in rows) == sorted([a, b])
+
+
 def test_derived_pairs_stay_distinct():
     pairs = _derived_pairs(50)
     values = [v for pair in pairs for v in pair]

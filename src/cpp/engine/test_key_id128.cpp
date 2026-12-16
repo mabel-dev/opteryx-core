@@ -3,7 +3,8 @@
 // `digest` mode prints a digest of chained AES rounds; make key-id128-test builds
 // this file twice (hardware rounds, and DRAKEN_AES_FORCE_SCALAR) and requires the
 // two digests to match. The default mode checks the identity's properties: distinct
-// strings (including the 64-bit seed's constructed collisions) get distinct ids, the
+// strings (including the 64-bit seed's constructed collisions and sparse keys across
+// the 13-20 B lengths) get distinct ids, the
 // NULL string id is no string's id, and a multi-column combine depends on position.
 //
 // Build/run: make key-id128-test (ASan + UBSan).
@@ -91,6 +92,17 @@ int main(int argc, char** argv) {
         for (uint32_t b = 0; b < n; ++b) s[b] = static_cast<char>((v >> (8 * b)) & 0xFF);
         strs.insert(s);
     }
+    // Zero keys of every length 13..20 with two non-zero bytes (1..15) at every position
+    // pair: ACROSS lengths. The 13-16 B tier once paired a 15 B key with a 16 B key.
+    for (uint32_t n = 13; n <= 20; ++n)
+        for (uint32_t x = 0; x < n; ++x)
+            for (uint32_t y = x + 1; y < n; ++y)
+                for (uint32_t v = 0; v < 225; ++v) {
+                    std::string s(n, '\0');
+                    s[x] = static_cast<char>(v / 15 + 1);
+                    s[y] = static_cast<char>(v % 15 + 1);
+                    strs.insert(s);
+                }
     for (int i = 0; i < 400000; ++i) {
         const uint32_t len = static_cast<uint32_t>(rng() % 200);
         std::string s(len, '\0');

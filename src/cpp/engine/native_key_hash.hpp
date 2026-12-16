@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "executor.hpp"
@@ -23,6 +24,7 @@
 #include "core/alloc.h"        // draken_malloc / draken_free
 #include "core/vector_owner.h" // VectorOwner, OwnedBuffer
 #include "morsels/cxx_hash.h"  // cxx_hash_c — draken owns the join-key hash
+#include "core/type_width.h"  // draken_is_string_family
 
 namespace opteryx::engine {
 
@@ -45,19 +47,6 @@ namespace opteryx::engine {
 //
 // The caller owns the returned morsel and MUST free it with cxx_morsel_delete
 // AFTER it has finished with `hashes`/`codes` — both point into it.
-// SINGLE-column keys only. A NULL row hashes to the NULL_HASH seed, which is also
-// the seed of one value (INT64 5494274599518006474), and a 64-bit hash of a full
-// 64-bit domain has no spare value for NULL. So a keyed operator keeps NULL-key
-// rows out of its hash structures, in a NULL group of its own. key_may_be_null
-// says whether the column can hold NULL at all; only then call key_row_null.
-// (Multi-column keys need none of this: draken_fold_null_mask separates them.)
-inline bool key_may_be_null(const DrakenVector& v) noexcept {
-    return v.type == DRAKEN_NULL || v.validity != nullptr;
-}
-inline bool key_row_null(const DrakenVector& v, uint32_t i) noexcept {
-    return v.type == DRAKEN_NULL || ((v.validity[i >> 3] >> (i & 7u)) & 1u) == 0u;
-}
-
 struct ShapedKeyHash {
     CxxMorsel*      owner = nullptr;   // free with cxx_morsel_delete
     const uint64_t* hashes = nullptr;  // data_length distinct hashes
@@ -110,6 +99,108 @@ inline bool compute_row_hashes(const MorselPtr& in, const std::vector<size_t>& k
     cxx_morsel_delete(hm);
     return true;
 }
+
+// ---- E39 key ids (draken/ops/key_id128.h) -------------------------------------------
+// A keyed operator templated on its key id K calls these: K = uint64_t is the 64-bit
+// draken hash above, K = KeyId128 the 128-bit id. Same contract either way.
+using draken::ops::KeyId128;
+
+// A key id's routing word — what picks a bucket or partition: the 64-bit hash itself,
+// or a KeyId128's `lo`. Equality always compares the whole id.
+inline uint64_t key_route(uint64_t h) { return h; }
+inline uint64_t key_route(const KeyId128& h) { return h.lo; }
+
+// The plan gives a 64-bit key id only to one fixed-width column (E39); a string or a
+// multi-column key reaching it would key on a hash that collides, so it fails loud.
+inline bool key_id64_admitted(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                              ErrCtx& err) {
+    if (key_idx.size() <= 1
+            && (key_idx.empty() || !draken_is_string_family(in->columns[key_idx[0]].view.type)))
+        return true;
+    err.code = 1;
+    err.msg = "the plan chose a 64-bit key identity for a string or multi-column key "
+              "(E39: those are 128-bit)";
+    return false;
+}
+inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                            std::vector<uint64_t>& out, ErrCtx& err) {
+    return key_id64_admitted(in, key_idx, err) && compute_row_hashes(in, key_idx, out, err);
+}
+inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                            std::vector<KeyId128>& out, ErrCtx& err) {
+    std::vector<int32_t> col_idxs(key_idx.size());
+    for (size_t k = 0; k < key_idx.size(); ++k)
+        col_idxs[k] = static_cast<int32_t>(key_idx[k]);
+    out.resize(in->num_rows());
+    if (draken_key_id128_rows(in.get(), col_idxs.data(), static_cast<uint32_t>(key_idx.size()),
+                              out.data()) != 0) {
+        err.code = 1;
+        err.msg = "native keyed operator: a string key's bytes were not materialized, so "
+                  "it has no 128-bit key id";
+        return false;
+    }
+    return true;
+}
+
+// The 128-bit ShapedKeyHash: a single dictionary-shaped string key gets one id per
+// distinct value plus the NULL id at index data_length - 1 (draken_key_id128_shaped);
+// any other key set one id per row, addressed through the identity codes.
+// ankerl::unordered_dense hasher for a KeyId128: its lo word is already AES-mixed,
+// so it is the table's hash as it stands.
+struct KeyIdHash {
+    using is_avalanching = void;
+    uint64_t operator()(const KeyId128& k) const noexcept { return k.lo; }
+};
+
+struct ShapedKeyId128 {
+    CxxMorsel*      owner = nullptr;   // always nullptr: the ids are owned below
+    std::vector<KeyId128> ids;
+    std::vector<uint32_t> codevec;
+    const KeyId128* hashes = nullptr;
+    const uint32_t* codes = nullptr;
+    uint32_t        data_length = 0;
+    uint32_t        length = 0;
+    bool compressed() const { return data_length < length; }
+};
+
+inline bool compute_key_ids_shaped(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                                   ShapedKeyHash& out, ErrCtx& err) {
+    return key_id64_admitted(in, key_idx, err)
+           && compute_row_hashes_shaped(in, key_idx, out, err);
+}
+inline bool compute_key_ids_shaped(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                                   ShapedKeyId128& out, ErrCtx& err) {
+    const uint32_t n = in->num_rows();
+    out.length = n;
+    if (key_idx.size() == 1) {
+        const DrakenVector& v = in->columns[key_idx[0]].view;
+        if (draken_is_string_family(v.type) && draken_is_compressed(&v)) {
+            out.ids.resize(static_cast<size_t>(v.data_length) + 1u);
+            out.codevec.resize(n);
+            if (draken_key_id128_shaped(in.get(), static_cast<int32_t>(key_idx[0]),
+                                        out.ids.data(), out.codevec.data()) != 0) {
+                err.code = 1;
+                err.msg = "native keyed operator: a string key's bytes were not materialized, "
+                          "so it has no 128-bit key id";
+                return false;
+            }
+            out.hashes = out.ids.data();
+            out.codes = out.codevec.data();
+            out.data_length = v.data_length + 1u;
+            return true;
+        }
+    }
+    if (!compute_key_ids(in, key_idx, out.ids, err)) return false;
+    out.codevec.resize(n);
+    for (uint32_t i = 0; i < n; ++i) out.codevec[i] = i;
+    out.hashes = out.ids.data();
+    out.codes = out.codevec.data();
+    out.data_length = n;
+    return true;
+}
+
+template <class K>
+using ShapedKeyIdOf = std::conditional_t<std::is_integral_v<K>, ShapedKeyHash, ShapedKeyId128>;
 
 // Byte width of one value of `t` in this engine's supported payload type set.
 // DrakenStringSlot is a 16-byte POD (draken/core/string_slot.h) — treating it
