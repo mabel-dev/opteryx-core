@@ -354,6 +354,14 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
 
     # Parameter shortcuts
     _string = ParameterSpec(name="string", type_family="string")
+    # draken_split reads the delimiter once, as a scalar; an empty one is refused at
+    # compile time (compiled_expression.pyx)
+    _split_delimiter = ParameterSpec(
+        name="delimiter",
+        type_family="string",
+        constant_only=True,
+        documentation="The string to split on; must not be empty.",
+    )
     # REGEXP_REPLACE runs on tyran (docs/TYRAN_REGEX_ENGINE_DESIGN.md): the optimizer
     # compiles the constant pattern and replacement and rewrites the call to
     # _TYRAN_REPLACE.
@@ -508,7 +516,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                     id="SPLIT_2",
                     parameters=(
                         _string,
-                        ParameterSpec(name="delimiter", type_family="string"),
+                        _split_delimiter,
                     ),
                     return_spec=ReturnSpec(mode="resolver", resolver=_split_return_type),
                     kernel=KernelSpec(
@@ -521,8 +529,14 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                     id="SPLIT_3",
                     parameters=(
                         _string,
-                        ParameterSpec(name="delimiter", type_family="string"),
-                        ParameterSpec(name="limit", type_family="integer"),
+                        _split_delimiter,
+                        ParameterSpec(
+                            name="limit",
+                            type_family="integer",
+                            constant_only=True,
+                            minimum=1,
+                            documentation="The most splits to make; at least 1. NULL means no limit.",
+                        ),
                     ),
                     return_spec=ReturnSpec(mode="resolver", resolver=_split_return_type),
                     kernel=KernelSpec(

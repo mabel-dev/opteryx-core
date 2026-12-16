@@ -2702,6 +2702,24 @@ cdef Py_ssize_t _linearize(
                 f"of {', '.join(_dm_domain)}, but `{_dm_val!r}` was given."
             )
 
+        # SPLIT's delimiter and limit are constant_only (checked above), so they are
+        # literals here, folded or written; draken_split refuses these values per morsel.
+        if func_val == "SPLIT" and n >= 2:
+            _sp_delim = <object>node.parameters[1].value
+            if _sp_delim == "" or _sp_delim == b"":
+                raise InvalidFunctionParameterError(
+                    "**SPLIT** argument 2 (`delimiter`) must not be empty."
+                )
+            if n == 3:
+                _sp_limit = <object>node.parameters[2].value
+                if _sp_limit is not None and (
+                        isinstance(_sp_limit, bool) or not isinstance(_sp_limit, int)
+                        or _sp_limit < 1):
+                    raise InvalidFunctionParameterError(
+                        "**SPLIT** argument 3 (`limit`) must be a whole number above 0, "
+                        f"but `{_sp_limit!r}` was given."
+                    )
+
         # SUBSTRING(str, start[, count]) / LEFT(str, n) / RIGHT(str, n) — all lower to
         # the one draken_substring kernel (LEFT = start 1 count n; RIGHT = start -n to
         # end). start/count are LITERALS consumed into a substring_ctx; only the string
