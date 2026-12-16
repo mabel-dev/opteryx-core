@@ -81,6 +81,7 @@
                                  // string_arena_of, gather_elem_size, gather_rows,
                                  // make canonical string blocks
 #include "core/string_slot.h"
+#include "core/type_width.h"  // draken_is_string_family — the E39 key-width check
 #include "core/vector_owner.h"
 #include "core/vector_alloc.h"  // draken_identity_sel — the shared global identity permutation
 #include "logical_type.h"        // LogicalType definition (owner only forward-declares it)
