@@ -321,7 +321,37 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
        measured there.
      - A batch pads to its longest row: one 512-token text makes 8 rows cost 2.3 s.
      - A query prompt (instruction + a short query, 27 tokens) takes ~0.02 s.
-   - ⏳ CPU speed on Axion and x86.
+   - ✅ CPU speed on x86, 2026-12-16: the repro box (Intel i5-8500, 6 cores, AVX2, no
+     AVX-512; Debian 12, onnxruntime 1.31.1). The tarchia texts stay off that box (it carries no
+     real data). The corpus is a stand-in: 1,000 slices of `docs/*.md`, each cut to the token
+     length of the matching tarchia text (999 of 1,000 exact).
+     - On the Mac the stand-in took 96.6 s at 4 threads against 95.9 s for the tarchia texts.
+       Another session's single-core compile overlapped the second half of that run.
+     - So the two machines compare like for like.
+
+     | machine, threads | 1,000 texts | rows/s | 1 row | 8 rows | 32 rows | query prompt | install |
+     |---|---|---|---|---|---|---|---|
+     | M5 Pro, 4 | 96.6 s | 10.4 | 0.110 s | 2.31 s | 5.83 s | 0.020 s | 1.8 s |
+     | i5-8500, 4 | 656.1 s | 1.52 | 0.596 s | 15.8 s | 40.3 s | 0.117 s | 15.4 s |
+     | i5-8500, 6 (all) | 528.8 s | 1.89 | 0.466 s | 13.0 s | 33.2 s | 0.098 s | 15.5 s |
+
+     - x86 is ~6.8× slower than the Mac at 4 threads.
+     - It does scale with threads (4 → 6: 1.24×), as the Mac does not. That is consistent with the
+       Mac's matrix units doing its work.
+     - On this box, a full tarchia rebuild (10.7k chunks) on the CPU would take ~1.6 h at 6
+       threads; the L4 (D6) is for that.
+     - An OData prompt is ~0.1 s on this CPU. Cloud Run's CPU is not this one and is unmeasured.
+     - Install takes 15 s here, almost all of it hashing 2.4 GB of weights (that box's disk and
+       SHA-256). That is a cold-start cost for OData; see §8.
+   - ✅ ARM vs x86 vectors (same artifact, same 22 reference vectors as documents and queries):
+     - not byte-identical: 0 of 22 rows equal;
+     - minimum cosine between them 0.9999999967, largest element difference 6.1e-5 (about one
+       fp16 step);
+     - each machine against the fp32 reference: 0.99999998.
+     A table filled on ARM (worker) and queried on x86 (OData) is therefore within tolerance.
+     §3.4's "byte-identical across thread counts" holds on one machine, not across
+     architectures. The x86 box passes all 8 tests in `test_qwen3_capability.py`.
+   - ⏳ CPU speed on Axion (the worker) and on Cloud Run's x86.
 4. **Images:** worker and OData Dockerfiles and install calls. The L4 refresh image (§4).
 5. **Cutover (D5):** deploy worker and OData together. Rebuild tarchia's scopes on the L4
    with `chunked`, then NVD if it has an index. Recalibrate thresholds (§6). Re-run the
@@ -356,10 +386,13 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
 - ◻ Batch size 16 on both CPU and CUDA (the gate's). The L4 likely wants larger batches; tune it
   on the first L4 run.
 - Not measured:
-  - fp32 speed on Axion, x86 and the L4. The dev Mac is measured (§7, step 3): ~10 rows/s for
-    tarchia texts at 4 threads, a query prompt in ~0.02 s. It does not stand in for Axion;
+  - fp32 speed on Axion, Cloud Run's x86 and the L4. Measured (§7, step 3): the dev Mac at
+    ~10 rows/s on 4 threads, with a query prompt in ~0.02 s; an i5-8500 at 1.5–1.9 rows/s, with a
+    prompt in ~0.1 s. The Mac does not stand in for Axion;
   - the tolerance between L4 and CPU vectors, and whether the CUDA path runs at all;
-  - OData's cold start and memory with 2.4 GB of weights. Install on the M5 Pro takes 2.3 s,
-    including hashing the weights.
+  - OData's cold start and memory with 2.4 GB of weights. Install, which includes hashing the
+    weights for the identity, takes ~2 s on the M5 Pro and 15 s on the i5-8500. ◻ If Cloud Run
+    is as slow, OData could take the identity's hash from the image (computed at build) rather
+    than hashing at every cold start. That is an identity-trust change, so it is not done.
   Measured in step 3 (2026-12-16): parity, CPU thread-count identity, and the query/document
   split (§7).
