@@ -224,9 +224,15 @@ value. Two cases:
    (§6) measures it before phase 1 is built. Was: **reopen the hash-identity ruling?** Choose 128-bit identity (this spec), key
    verification (§5.1), or the status quo. §1.1 shows the status quo gives wrong
    answers today, at any scale.
-2. **Width per key set or always 128?** Per key set keeps integer keys as they
+2. **DECIDED 2026-12-16: per key set, and phase 1 covers strings and multi-column
+   keys.** A single string key and every multi-column key set are K128; every
+   other single key stays K64 (a single DECIMAL128 or UUID key stays lossy for now).
+   Was: **width per key set or always 128?** Per key set keeps integer keys as they
    are, at the cost of two code paths per operator.
-3. **How a 128-bit hash vector is represented.** Two options:
+3. **DECIDED 2026-12-16: an engine-only 16-byte buffer.** `cxx_hash_c` and
+   `Morsel.hash` keep returning 64 bits; a separate native 128-bit hash fills an
+   interleaved `{lo, hi}` array (the layout phase 0 measured faster). No
+   `DrakenVector` or Python API change. Was: **how a 128-bit hash vector is represented.** Two options:
    - (a) two `DRAKEN_INT64` vectors (`lo`, `hi`) sharing one selection, which
      needs no ABI change;
    - (b) a 16-byte typed vector. Reusing the UUID or DECIMAL128 physical layout
@@ -238,8 +244,45 @@ value. Two cases:
    sets to K128.
 5. **Performance budget.** What slowdown is acceptable in exchange for exact
    answers? This is the gate for phase 1.
-6. **Ordering with E38.** Landing them together means one seed rewrite and one
+6. **DECIDED 2026-12-16: E38 lands with E39**, as phase 0's 128-bit string set
+   (P4 ≤12 B, gxM 13–16 B, gxS4 17–63 B, gxB ≥64 B). Was: **ordering with E38.** Landing them together means one seed rewrite and one
    sketch drift. E38 alone (64-bit, lane 0) still leaves §1.1 broken.
 7. **The §1.1 bug before E39.** Should it be fixed on its own first, for example by
    routing strings of 5–12 B through `P` and storing 128 bits only for strings,
    or wait for E39?
+
+9. **DECIDED 2026-12-16: the AES keys are secret, drawn at random once per
+   process.** With fixed public keys the rounds invert, so anyone can solve for a
+   collision on a string over 16 B or a multi-column key (for example gxS4's
+   `R(R(c0) ^ c1)`: any `c0'` with `c1' = c1 ^ R(c0) ^ R(c0')`). With secret keys,
+   building a collision needs keys that never leave the process. The ids are
+   engine-only, so nothing needs them stable across runs; `OPTERYX_KEY_SEED` pins
+   the keys for tests and debugging. Keys of 16 B or less stay exact either way.
+
+## 9. Phase 1 build plan (2026-12-16)
+
+Each stage leaves the engine correct and green: an operator switched to K128
+gives right answers on its own.
+
+- **A. Draken.** `draken/simd/aes128.h`: one AES round, x86 `aesenc` semantics,
+  on NEON+AES, AES-NI and portable scalar (byte-identical). `draken/ops/key_id128.h`:
+  `KeyId128 {lo, hi}`; the string id (P4 ≤12 B on the slot, gxM 13–16 B, gxS4
+  17–63 B, gxB ≥64 B); the string NULL id (the impossible slot: length 0, non-zero
+  padding); per-column components for a multi-column key (a ≤8 B value is today's
+  64-bit seed zero-extended and NULL is `{0, 1}`, outside that domain; a 16 B
+  value is its two words); the combine `acc = P_k(acc ^ c_k)` with a key per
+  column position. A native entry fills an engine-owned interleaved `{lo, hi}`
+  array, with a shaped variant (one id per distinct value plus codes) for a single
+  string key. The 64-bit `cxx_hash_c`, `Morsel.hash` and the sketches do not change.
+- **B. Width at plan time.** The compiler passes K64/K128 per keyed operator from
+  the key types; operators are templated on the key type.
+- **C. Operators, one at a time:** DISTINCT; GROUP BY (tables, the six modes,
+  merge, COUNT(DISTINCT) pairs, spill: 16 B hash); joins (CSR, radix, semi/anti,
+  GROUPJOIN, set operations); window top-K, `COUNT(DISTINCT *)`, UNNEST distinct,
+  the recursive UNION, string IN (subquery). CarcharSet/CarcharIndex get a 128-bit
+  variant in `third_party/mabel`.
+- **D. Clean-up.** For K128 the single-key NULL group is not needed (the NULL id
+  is outside the value domain); it stays for K64. E37's carried 64-bit seed no
+  longer feeds a keyed operator once strings are K128: extend it to 128 bits or
+  delete it (to decide when C is done).
+- **E. Sign-off.** §6 phase 2 and §7.

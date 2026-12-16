@@ -358,8 +358,8 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
 4. **Images:** worker and OData Dockerfiles and install calls. The L4 refresh image (§4).
    - ✅ Built 2026-12-16, not deployed. Core 0.10.19 (published 2026-12-16 18:54) names the
      function `install_qwen3_capability`; it was renamed `load_qwen3_capability` after that
-     release, so both apps need the next core release and their pins bumped to it before they
-     can be committed. ⛔ Both repos release on every push to `main`
+     release. Both apps now pin 0.10.20, which carries the rename; commit them only once
+     0.10.20 is in Artifact Registry. ⛔ Both repos release on every push to `main`
      (worker: release.yaml canary then promote; OData: deploy.yaml canary then gate), so
      committing these edits IS the cutover of step 5: commit both together, and only when the
      tarchia rebuild can follow.
@@ -384,7 +384,27 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
      Run, 6 CPU, minScale 0). onnxruntime holds 2.4 GB of weights for the life of the process,
      and the engine sizes its memory budgets (chunk cache, slab pool) from the whole container,
      not knowing about them. OData cold-starts, so it hashes 2.4 GB on every start (§8).
-   - ⏳ The L4 refresh image: not built. It depends on how a refresh reaches the L4 (§8, open).
+   - ✅ The L4 path, written 2026-12-16, never run (worker.opteryx). Routing (ruled): a `gpu`
+     pool that no fleet node serves, and refresh job documents written straight into the queue,
+     as the release canary does. jobs.opteryx is not involved.
+     - `app/fleet/claim.py`: `gpu` joins `POOLS`.
+     - `Dockerfile`: `--build-arg EMBEDDING_ACCELERATOR=cuda` (linux/amd64) installs
+       onnxruntime-gpu 1.32.0 (built for CUDA 13, cuDNN 9) and NVIDIA's CUDA library wheels,
+       pinned, `--no-deps`, registered with the dynamic loader. The default `cpu` build is the
+       fleet image as before. The image sets `EMBEDDING_ACCELERATOR`; `app/worker.py` passes it
+       to `load_qwen3_capability`, and unset is refused.
+     - `deploy/fleet/startup.sh`: an optional `worker-gpus` metadata key installs Docker's GPU
+       support (nvidia-container-toolkit, NVIDIA's apt repository) and runs the container with
+       `--gpus`. Fleet nodes do not carry it.
+     - `scripts/gpu_node.sh rebuild <node> <image> <principal> <view>...`: creates a spot
+       g2-standard-4 on Google's Deep Learning VM image (Ubuntu 24.04, driver 580), with the
+       fleet template's service account, subnet, config and secrets, `WORKER_POOLS=gpu` and
+       billing events off. It queues the refreshes (`app/gpu_refresh.py`: as the principal, with
+       their policies in each view's workspace), waits, and deletes the node however it ends.
+     - Not done: no CI job builds the CUDA image (it is built by hand, as the Dockerfile says);
+       `app.release_check` cannot run in it without a GPU. Not verified: the boot image family's
+       docker and driver, nvidia-container-toolkit on it, mimalloc preloaded alongside CUDA, and
+       the CUDA path itself (§8). Running it rents the L4: ask first.
 5. **Cutover (D5):** deploy worker and OData together. Rebuild tarchia's scopes on the L4
    with `chunked`, then NVD if it has an index. Recalibrate thresholds (§6). Re-run the
    recall gate against the live engine.
@@ -407,8 +427,8 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
 - ◻ The instruction text: the model's own query prompt (§3.2).
 - ◻ `max_tokens` = 512 (§3.4).
 - ◻ Parity and recall-gate floors (§5).
-- ◻ How a refresh job reaches the L4 rather than the regular fleet (§4). Today every trigger job
-  runs on the worker fleet.
+- ⚖ How a refresh reaches the L4 (2026-12-16): the `gpu` pool, its jobs written straight into
+  the queue (§7, step 4).
 - Whether NVD has an embedding index at all: its schema shows no vector column, and index
   columns are not listed in schemas. Check before step 5.
 - ◻ The CUDA session does not set `session.disable_cpu_ep_fallback`. With it set, any node on

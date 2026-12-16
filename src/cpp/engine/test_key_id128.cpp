@@ -1,0 +1,120 @@
+// E39 KeyId128 self-check (draken/ops/key_id128.h, draken/simd/aes128.h).
+//
+// `digest` mode prints a digest of chained AES rounds; make key-id128-test builds
+// this file twice (hardware rounds, and DRAKEN_AES_FORCE_SCALAR) and requires the
+// two digests to match. The default mode checks the identity's properties: distinct
+// strings (including the 64-bit seed's constructed collisions) get distinct ids, the
+// NULL string id is no string's id, and a multi-column combine depends on position.
+//
+// Build/run: make key-id128-test (ASan + UBSan).
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "ops/key_id128.h"
+
+extern "C" const DrakenKeyId128Keys* draken_key_id128_keys(void) {
+    static const DrakenKeyId128Keys k = {{{0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full},
+                                          {0x165667B19E3779F9ull, 0xD6E8FEB86659FD93ull},
+                                          {0xFF51AFD7ED558CCDull, 0xC4CEB9FE1A85EC53ull},
+                                          {0x2545F4914F6CDD1Dull, 0x8CB92BA72F3D8DD7ull}},
+                                         {0x1234567890ABCDEFull, 0x0FEDCBA987654321ull}};
+    return &k;
+}
+
+using draken::ops::KeyId128;
+using draken::ops::KeyId128Ctx;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+struct IdHash {
+    size_t operator()(const KeyId128& k) const { return k.lo ^ (k.hi * 0x9E3779B97F4A7C15ull); }
+};
+
+KeyId128 id_of(const KeyId128Ctx& ctx, const std::string& s) {
+    DrakenStringSlot slot;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data());
+    const uint32_t n = static_cast<uint32_t>(s.size());
+    if (n <= STR_INLINE_MAX) {
+        str_init_inline(&slot, p, n);
+        return ctx.string_id(&slot, nullptr);
+    }
+    str_init_extern(&slot, p, n, 0);
+    return ctx.string_id(&slot, p);
+}
+
+int digest() {
+    using namespace draken::aes;
+    v128 x = words(0x0123456789ABCDEFull, 0xFEDCBA9876543210ull);
+    v128 k = words(0x0F1E2D3C4B5A6978ull, 0x8796A5B4C3D2E1F0ull);
+    uint64_t d = 0;
+    for (int i = 0; i < 100000; ++i) {
+        x = round(x, k);
+        k = add32(vxor(k, x), static_cast<uint32_t>(i));
+        d = (d * 0x100000001B3ull) ^ lo64(x) ^ (hi64(x) << 1);
+    }
+    std::printf("%016llx\n", static_cast<unsigned long long>(d));
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "digest") == 0) return digest();
+    const KeyId128Ctx ctx;
+    std::mt19937_64 rng(7);
+
+    // The 64-bit inline seed's constructed collisions (E39 §1.1) must part.
+    const char* pairs[][2] = {{"nrttrpzcynnk", "fhuarpzcajms"},
+                              {"olvrjeakbawg", "wexqjeakzrhx"},
+                              {"gckftqemtwbp", "xivutqemgbap"}};
+    for (auto& p : pairs) check(id_of(ctx, p[0]) != id_of(ctx, p[1]), "an E39 1.1 pair collides");
+
+    // Every string of <= 2 bytes, plus low-entropy strings of every length class up
+    // to 200 B: no id repeats, and none is the NULL string id.
+    std::unordered_set<std::string> strs;
+    for (uint32_t v = 0; v < 65536u + 256u + 1u; ++v) {
+        const uint32_t n = v < 65536u ? 2u : (v < 65536u + 256u ? 1u : 0u);
+        std::string s(n, '\0');
+        for (uint32_t b = 0; b < n; ++b) s[b] = static_cast<char>((v >> (8 * b)) & 0xFF);
+        strs.insert(s);
+    }
+    for (int i = 0; i < 400000; ++i) {
+        const uint32_t len = static_cast<uint32_t>(rng() % 200);
+        std::string s(len, '\0');
+        for (uint32_t b = 0; b < len; ++b) s[b] = static_cast<char>('a' + rng() % 3);
+        strs.insert(s);
+    }
+    std::unordered_set<KeyId128, IdHash> seen;
+    for (const std::string& s : strs) {
+        const KeyId128 id = id_of(ctx, s);
+        check(id != ctx.null_string, "a string has the NULL string id");
+        if (!seen.insert(id).second) {
+            check(false, "two strings share an id");
+            break;
+        }
+    }
+
+    // A multi-column combine depends on position: (a, b) != (b, a).
+    for (int i = 0; i < 1000; ++i) {
+        const KeyId128 a{rng(), 0}, b{rng(), 0};
+        const KeyId128 ab = ctx.combine(ctx.combine({0, 0}, a, 0), b, 1);
+        const KeyId128 ba = ctx.combine(ctx.combine({0, 0}, b, 0), a, 1);
+        check(ab != ba, "combine ignores column position");
+    }
+
+    if (failures == 0) std::printf("key_id128: all checks passed (%zu strings)\n", strs.size());
+    return failures == 0 ? 0 : 1;
+}

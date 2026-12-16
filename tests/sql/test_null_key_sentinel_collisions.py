@@ -4,7 +4,8 @@ A NULL key must never be the same key as a value.
 A NULL row hashes to the NULL_HASH seed (draken/simd/simd_hash.h), and the INT64
 value 5494274599518006474 has the same seed, so the keyed operators (GROUP BY,
 DISTINCT, UNION, INTERSECT, EXCEPT) merged NULL with that value. Single-column
-keys keep NULL in its own group; multi-column keys fold the null mask into the
+keys keep NULL in its own group (GROUP BY instead sets the colliding value
+apart, so the NULL group keeps every fast path); multi-column keys fold the null mask into the
 combined hash, so (2, NULL) and (2, SENTINEL) differ.
 """
 
@@ -72,6 +73,20 @@ def test_except_keeps_null(value):
 def test_group_by_aggregates_null_group_apart(value):
     rows = _rows(f"SELECT v, SUM(x) FROM (SELECT x, CASE WHEN x < 3 THEN NULL ELSE {value} END AS v FROM UNNEST([1, 2, 3, 4]) AS x) AS t GROUP BY v")
     assert _null_first(rows) == [(None, 3), (value, 7)]
+
+
+@pytest.mark.parametrize("value", [SENTINEL, CONTROL])
+def test_group_by_dictionary_key_keeps_null_apart(value, tmp_path):
+    """A dictionary-encoded key takes GROUP BY's per-code path, not the per-row one."""
+    import pyarrow
+    import pyarrow.parquet
+
+    keys = [value, None, 1] * 2000
+    table = pyarrow.table({"v": pyarrow.array(keys, pyarrow.int64()), "x": list(range(len(keys)))})
+    pyarrow.parquet.write_table(table, tmp_path / "data.parquet", use_dictionary=["v"])
+    rows = _rows(f"SELECT v, COUNT(*), SUM(x) FROM '{tmp_path}' GROUP BY v")
+    sums = [sum(range(offset, len(keys), 3)) for offset in range(3)]
+    assert _null_first(rows) == [(None, 2000, sums[1]), (1, 2000, sums[2]), (value, 2000, sums[0])]
 
 
 @pytest.mark.parametrize("value", [SENTINEL, CONTROL])

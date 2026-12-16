@@ -9,9 +9,12 @@
 
 namespace opteryx::carchar {
 
-class CarcharSet {
+// K: a 64-bit hash, or the E39 128-bit identity (draken::ops::KeyId128, routing word
+// `lo`). Slots and tags come from the routing word; a hit compares the whole key.
+template <class K = std::uint64_t>
+class BasicCarcharSet {
    public:
-    explicit CarcharSet(std::size_t initial_capacity = kMinCapacity, double load_factor = 0.80)
+    explicit BasicCarcharSet(std::size_t initial_capacity = kMinCapacity, double load_factor = 0.80)
         : load_factor_(load_factor) {
         if (!(load_factor > 0.0 && load_factor < 1.0)) {
             throw std::invalid_argument("load_factor must be between 0 and 1");
@@ -35,11 +38,11 @@ class CarcharSet {
         }
     }
 
-    bool contains(std::uint64_t key) const noexcept {
+    bool contains(const K& key) const noexcept {
         return find_slot(key).found;
     }
 
-    bool insert_or_ignore(std::uint64_t key) {
+    bool insert_or_ignore(const K& key) {
         ensure_insert_capacity();
         const auto result = find_slot(key);
         if (result.found) {
@@ -53,7 +56,7 @@ class CarcharSet {
     // directly into out_indices (int32).  Caller must supply a buffer of at least `length`
     // int32 slots.  Returns the number of newly inserted keys written.
     std::size_t mark_new_indices_32(
-        const std::uint64_t* keys,
+        const K*             keys,
         std::int32_t*        out_indices,
         std::size_t          length
     ) {
@@ -93,39 +96,39 @@ class CarcharSet {
     //
     // No capacity is reserved for the whole run — the table keeps its doubling
     // policy, one block of headroom at a time (feedback_hashtable_sizing).
-    std::size_t mark_new(const std::uint64_t* keys, std::uint8_t* out_is_new, std::size_t length) {
+    std::size_t mark_new(const K* keys, std::uint8_t* out_is_new, std::size_t length) {
         if (keys == nullptr || out_is_new == nullptr || length == 0) {
             return 0;
         }
         std::size_t inserted = 0;
-        std::uint64_t cand_hash[kBatch];
-        std::uint8_t  has_cand[kBatch];
-        static constexpr std::uint64_t kNoHash = 0;
+        K            cand_hash[kBatch];
+        std::uint8_t has_cand[kBatch];
+        static constexpr K kNoHash{};
         for (std::size_t base = 0; base < length; base += kBatch) {
             const std::size_t n = std::min(kBatch, length - base);
             while (size_ + n > resize_threshold_) {
                 resize(capacity_ * 2U);
             }
             const std::uint8_t*  ctrl = control_.data();
-            const std::uint64_t* hs   = hashes_.data();
-            const std::size_t    mask = capacity_ - 1U;
-            const std::uint64_t* run  = keys + base;
+            const K*          hs   = hashes_.data();
+            const std::size_t mask = capacity_ - 1U;
+            const K*          run  = keys + base;
             // Phase 1: independent first-probe loads for every key in the block.
             for (std::size_t j = 0; j < n; ++j) {
-                const std::uint64_t key = run[j];
-                const std::size_t home = static_cast<std::size_t>(key & mask);
+                const K& key = run[j];
+                const std::size_t home = static_cast<std::size_t>(detail::route(key) & mask);
                 const std::size_t index = detail::group_first_candidate(ctrl + home, key_tag(key));
                 const bool has = index < detail::kProbeGroupWidth;
                 // Branch-free: a key without a candidate reads the sentinel, never
                 // an empty slot's (uninitialised) hash.
-                const std::uint64_t* src = has ? hs + ((home + index) & mask) : &kNoHash;
+                const K* src = has ? hs + ((home + index) & mask) : &kNoHash;
                 has_cand[j] = static_cast<std::uint8_t>(has);
                 cand_hash[j] = *src;
             }
             // Phase 2: consume the loads; anything undecided takes the full probe.
             std::uint8_t* verdict = out_is_new + base;
             for (std::size_t j = 0; j < n; ++j) {
-                const std::uint64_t key = run[j];
+                const K& key = run[j];
                 if (has_cand[j] != 0U && cand_hash[j] == key) {
                     verdict[j] = 0U;
                     continue;
@@ -169,7 +172,7 @@ class CarcharSet {
         }
     }
 
-    bool insert_or_ignore_no_reserve(std::uint64_t key) {
+    bool insert_or_ignore_no_reserve(const K& key) {
         const auto result = find_slot(key);
         if (result.found) {
             return false;
@@ -178,7 +181,7 @@ class CarcharSet {
         return true;
     }
 
-    void insert_at(std::size_t slot, std::uint64_t key) {
+    void insert_at(std::size_t slot, const K& key) {
         const std::uint8_t tag = key_tag(key);
         control_[slot] = tag;
         if (slot < (kGroupWidth - 1U)) {
@@ -188,9 +191,9 @@ class CarcharSet {
         ++size_;
     }
 
-    std::size_t find_empty_slot_for_resize(std::uint64_t key) const noexcept {
+    std::size_t find_empty_slot_for_resize(const K& key) const noexcept {
         const std::size_t mask = capacity_ - 1U;
-        std::size_t slot = static_cast<std::size_t>(key & mask);
+        std::size_t slot = static_cast<std::size_t>(detail::route(key) & mask);
         while (control_[slot] != kEmpty) {
             slot = (slot + 1U) & mask;
         }
@@ -200,7 +203,7 @@ class CarcharSet {
     // Direct call — the ISA variant is a compile-time choice, so the tag
     // compare inlines into the caller's row loop instead of hiding behind a
     // function pointer.
-    FindResult find_slot(std::uint64_t key) const {
+    FindResult find_slot(const K& key) const {
         const std::uint8_t tag = key_tag(key);
         const auto result = detail::probe_find_slot_direct(
             control_.data(), hashes_.data(), capacity_, key, tag);
@@ -241,10 +244,12 @@ class CarcharSet {
     std::vector<std::uint8_t, draken::TrackedAllocator<std::uint8_t>> control_;
     // Uninitialized-allocator vector: allocated but never pre-filled — an
     // empty slot's hash is never read (see initialize_storage).
-    std::vector<std::uint64_t, draken::TrackedUninitAllocator<std::uint64_t>> hashes_;
+    std::vector<K, draken::TrackedUninitAllocator<K>> hashes_;
     std::size_t size_ = 0;
     std::size_t resize_threshold_ = 0;
     double load_factor_ = 0.80;
 };
+
+using CarcharSet = BasicCarcharSet<std::uint64_t>;
 
 }  // namespace opteryx::carchar

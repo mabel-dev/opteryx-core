@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <cstring>
 #include <functional>  // std::greater (cxx_ordinal_topn_c)
 #include <memory>
@@ -36,6 +37,8 @@
 #include "morsels/cxx_morsel_c.h"
 #include "morsels/cxx_morsel_ops.h"
 #include "ops/hash.h"                  // take/slice/hash/ordinalize kernels, g_ops_table, simd_hash_i64/simd_mix_hash
+#include "ops/key_id128.h"             // E39 KeyId128: keys, string id, multi-column combine
+#include "core/type_width.h"           // draken_is_string_family
 #include "ops/kernels/cast_kernels.h"  // WP-07: nogil join-key cast (to_float64/to_int64)
 
 namespace draken::owner_ops {
@@ -1851,6 +1854,137 @@ extern "C" CxxMorsel* cxx_hash_c(const CxxMorsel* m, const int32_t* col_idxs, ui
     g_hash_calls.fetch_add(1, std::memory_order_relaxed);
     g_hash_rows.fetch_add(m->num_rows(), std::memory_order_relaxed);
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// E39 128-bit key identity (draken/ops/key_id128.h). The keys live HERE only, so
+// every extension that resolves draken_key_id128_keys (RTLD_GLOBAL) shares one set:
+// two copies would give one key two ids.
+// ---------------------------------------------------------------------------
+namespace {
+
+uint64_t key_splitmix(uint64_t& x) {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+DrakenKeyId128Keys make_key_id128_keys() {
+    DrakenKeyId128Keys k;
+    uint64_t* w = &k.k[0][0];
+    const size_t nw = sizeof(k) / sizeof(uint64_t);
+    if (const char* pin = std::getenv("OPTERYX_KEY_SEED")) {
+        uint64_t x = std::strtoull(pin, nullptr, 10);
+        for (size_t i = 0; i < nw; ++i) w[i] = key_splitmix(x);
+    } else {
+        std::random_device rd;   // secret per process (E39 §8.9)
+        for (size_t i = 0; i < nw; ++i)
+            w[i] = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }
+    return k;
+}
+
+using draken::ops::KeyId128;
+using draken::ops::KeyId128Ctx;
+
+inline bool kid_valid(const DrakenVector& v, uint32_t i) {
+    return v.validity == nullptr || ((v.validity[i >> 3] >> (i & 7u)) & 1u) != 0u;
+}
+
+// One column's string ids per row; `null_id` for NULL rows. False: a long value's
+// bytes were never materialized (payloads elided), so it cannot be identified.
+bool key_string_ids(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128 null_id,
+                    KeyId128* out, uint32_t n) {
+    const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
+    if (sa->payloads_elided) return false;
+    if (draken_is_compressed(&v)) {   // one id per distinct value, then gather
+        std::vector<KeyId128> ids(v.data_length);
+        for (uint32_t d = 0; d < v.data_length; ++d) ids[d] = ctx.string_id(&sa->slots[d], sa->arena);
+        for (uint32_t i = 0; i < n; ++i) out[i] = kid_valid(v, i) ? ids[v.selection[i]] : null_id;
+        return true;
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = kid_valid(v, i) ? ctx.string_id(&sa->slots[v.selection[i]], sa->arena) : null_id;
+    return true;
+}
+
+// One column of a multi-column key as a 128-bit component per row. A <= 8-byte
+// value is its 64-bit draken_hash with hi = 0: the final mix is a bijection, so this
+// is exact and keeps draken_hash's equality across integer widths. A DECIMAL128 that
+// fits int64 matches the DECIMAL(<=18) of equal value (hash_decimal128's contract);
+// one that does not is {lo, hi ^ sext(lo)}, never hi = 0. A UUID is its two words.
+// shortcut: INTERVAL keeps its 64-bit draken_hash identity (months and micros folded,
+// lossy); upgrade when INTERVAL keys need exact identity.
+bool key_components(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128* out,
+                    uint64_t* tmp, uint32_t n) {
+    if (v.type == DRAKEN_NULL) {
+        for (uint32_t i = 0; i < n; ++i) out[i] = ctx.null_comp;
+        return true;
+    }
+    if (draken_is_string_family(v.type)) return key_string_ids(ctx, v, ctx.null_comp, out, n);
+    if (v.type == DRAKEN_UUID) {
+        const uint64_t* d = static_cast<const uint64_t*>(v.data);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t r = v.selection[i];
+            out[i] = kid_valid(v, i) ? KeyId128{d[2 * r], d[2 * r + 1]} : ctx.null_comp;
+        }
+        return true;
+    }
+    draken_hash(v, tmp, n);
+    for (uint32_t i = 0; i < n; ++i) out[i] = kid_valid(v, i) ? KeyId128{tmp[i], 0} : ctx.null_comp;
+    if (v.type == DRAKEN_DECIMAL128) {
+        const __int128* d = static_cast<const __int128*>(v.data);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!kid_valid(v, i)) continue;
+            const __int128 x = d[v.selection[i]];
+            const uint64_t lo = static_cast<uint64_t>(x), hi = static_cast<uint64_t>(x >> 64);
+            const uint64_t sext = static_cast<uint64_t>(static_cast<int64_t>(lo) >> 63);
+            if (hi != sext) out[i] = KeyId128{lo, hi ^ sext};
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+extern "C" const DrakenKeyId128Keys* draken_key_id128_keys(void) {
+    static const DrakenKeyId128Keys keys = make_key_id128_keys();
+    return &keys;
+}
+
+// Each row's id: out[i] for i < num_rows. A single string key is its string id (the
+// NULL string id for NULL rows); any other key set folds its columns' components.
+// Returns 0, or 1 when a key value cannot be identified (elided string payloads).
+extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs,
+                                     uint32_t n_cols, draken::ops::KeyId128* out) {
+    const uint32_t n = m->num_rows();
+    const KeyId128Ctx ctx;
+    if (n_cols == 1 && draken_is_string_family(m->columns[col_idxs[0]].view.type))
+        return key_string_ids(ctx, m->columns[col_idxs[0]].view, ctx.null_string, out, n) ? 0 : 1;
+    std::vector<KeyId128> comp(n);
+    std::vector<uint64_t> tmp(n);
+    for (uint32_t i = 0; i < n; ++i) out[i] = KeyId128{0, 0};
+    for (uint32_t c = 0; c < n_cols; ++c) {
+        if (!key_components(ctx, m->columns[col_idxs[c]].view, comp.data(), tmp.data(), n)) return 1;
+        for (uint32_t i = 0; i < n; ++i) out[i] = ctx.combine(out[i], comp[i], c);
+    }
+    return 0;
+}
+
+// A single string key, shape-preserving: ids[d] for each of the column's
+// data_length values, ids[data_length] = the NULL string id, and codes[i] per row
+// (data_length for a NULL row). `ids` holds data_length + 1 entries, `codes` num_rows.
+extern "C" int draken_key_id128_shaped(const CxxMorsel* m, int32_t col,
+                                       draken::ops::KeyId128* ids, uint32_t* codes) {
+    const DrakenVector& v = m->columns[col].view;
+    const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
+    if (!draken_is_string_family(v.type) || sa->payloads_elided) return 1;
+    const KeyId128Ctx ctx;
+    for (uint32_t d = 0; d < v.data_length; ++d) ids[d] = ctx.string_id(&sa->slots[d], sa->arena);
+    ids[v.data_length] = ctx.null_string;
+    for (uint32_t i = 0; i < v.length; ++i) codes[i] = kid_valid(v, i) ? v.selection[i] : v.data_length;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

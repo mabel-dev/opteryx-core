@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "simd_dispatch.h"
 
@@ -36,6 +37,17 @@ struct ProbeResult {
     std::size_t probes = 0;
 };
 
+// A key is a 64-bit hash or a 128-bit identity with a routing word `lo` (E39
+// KeyId128); slots and tags come from the routing word, and a hit compares the whole key.
+template <class K>
+inline std::uint64_t route(const K& key) noexcept {
+    if constexpr (std::is_integral_v<K>) {
+        return static_cast<std::uint64_t>(key);
+    } else {
+        return key.lo;
+    }
+}
+
 constexpr std::uint64_t kByteOnes64 = 0x0101010101010101ULL;
 constexpr std::uint64_t kByteHighBits64 = 0x8080808080808080ULL;
 
@@ -59,16 +71,16 @@ inline std::uint64_t match_mask64(std::uint64_t group, std::uint8_t tag) noexcep
     return (comparison - kByteOnes64) & ~comparison & kByteHighBits64;
 }
 
-template <std::size_t HStride>
+template <std::size_t HStride, class K = std::uint64_t>
 inline ProbeResult probe_find_slot_scalar(
     const std::uint8_t* control,
-    const std::uint64_t* hashes,
+    const K* hashes,
     std::size_t capacity,
-    std::uint64_t key,
+    const K& key,
     std::uint8_t tag
 ) noexcept {
     const std::size_t mask = capacity - 1U;
-    std::size_t slot = static_cast<std::size_t>(key & mask);
+    std::size_t slot = static_cast<std::size_t>(route(key) & mask);
     std::size_t probes = 0;
 
     while (probes < capacity) {
@@ -125,16 +137,16 @@ inline ProbeResult probe_find_slot_scalar(
 }
 
 #if defined(__AVX2__)
-template <std::size_t HStride>
+template <std::size_t HStride, class K = std::uint64_t>
 inline ProbeResult probe_find_slot_avx2(
     const std::uint8_t* control,
-    const std::uint64_t* hashes,
+    const K* hashes,
     std::size_t capacity,
-    std::uint64_t key,
+    const K& key,
     std::uint8_t tag
 ) noexcept {
     const std::size_t mask = capacity - 1U;
-    std::size_t slot = static_cast<std::size_t>(key & mask);
+    std::size_t slot = static_cast<std::size_t>(route(key) & mask);
     std::size_t probes = 0;
     const __m128i tag_vec = _mm_set1_epi8(static_cast<char>(tag));
     const __m128i empty_vec = _mm_set1_epi8(static_cast<char>(0x80U));
@@ -185,16 +197,16 @@ inline std::uint64_t neon_lane_mask(uint8x16_t eq) noexcept {
            0x8888888888888888ULL;
 }
 
-template <std::size_t HStride>
+template <std::size_t HStride, class K = std::uint64_t>
 inline ProbeResult probe_find_slot_neon(
     const std::uint8_t* control,
-    const std::uint64_t* hashes,
+    const K* hashes,
     std::size_t capacity,
-    std::uint64_t key,
+    const K& key,
     std::uint8_t tag
 ) noexcept {
     const std::size_t mask = capacity - 1U;
-    std::size_t slot = static_cast<std::size_t>(key & mask);
+    std::size_t slot = static_cast<std::size_t>(route(key) & mask);
     std::size_t probes = 0;
     const uint8x16_t tag_vec = vdupq_n_u8(tag);
     const uint8x16_t empty_vec = vdupq_n_u8(0x80U);
@@ -248,16 +260,16 @@ inline bool group_has_tag_or_empty_rvv(const std::uint8_t* control, std::uint8_t
     return __riscv_vfirst_m_b2(interesting, vl) >= 0;
 }
 
-template <std::size_t HStride>
+template <std::size_t HStride, class K = std::uint64_t>
 inline ProbeResult probe_find_slot_rvv(
     const std::uint8_t* control,
-    const std::uint64_t* hashes,
+    const K* hashes,
     std::size_t capacity,
-    std::uint64_t key,
+    const K& key,
     std::uint8_t tag
 ) noexcept {
     const std::size_t mask = capacity - 1U;
-    std::size_t slot = static_cast<std::size_t>(key & mask);
+    std::size_t slot = static_cast<std::size_t>(route(key) & mask);
     std::size_t probes = 0;
 
     while (probes < capacity) {
@@ -323,13 +335,13 @@ inline ProbeResult probe_find_slot_rvv(
 // the 16-way tag compare could never be fused into the caller's row loop and
 // the control-array base could not stay in a register across rows. These call
 // the chosen implementation by name — same code, no indirection.
-template <std::size_t HStride = 1>
+template <std::size_t HStride = 1, class K = std::uint64_t>
 inline ProbeResult probe_find_slot_direct(const std::uint8_t* control,
-                                          const std::uint64_t* hashes,
-                                          std::size_t capacity, std::uint64_t key,
+                                          const K* hashes,
+                                          std::size_t capacity, const K& key,
                                           std::uint8_t tag) noexcept {
-    return SIMD_STATIC_SELECT(probe_find_slot_avx2<HStride>, probe_find_slot_neon<HStride>,
-                              probe_find_slot_rvv<HStride>, probe_find_slot_scalar<HStride>)(
+    return SIMD_STATIC_SELECT((probe_find_slot_avx2<HStride, K>), (probe_find_slot_neon<HStride, K>),
+                              (probe_find_slot_rvv<HStride, K>), (probe_find_slot_scalar<HStride, K>))(
         control, hashes, capacity, key, tag);
 }
 

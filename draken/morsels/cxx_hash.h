@@ -32,3 +32,15 @@
 extern "C" CxxMorsel* cxx_hash_c(const CxxMorsel* m, const int32_t* col_idxs,
                                  uint32_t n_cols);
 extern "C" void cxx_morsel_delete(CxxMorsel* m);
+
+// E39 128-bit key identity (draken/ops/key_id128.h), defined beside cxx_hash_c.
+//   draken_key_id128_rows: out[i] = row i's KeyId128 (a single string key's string
+//     id, else the multi-column combine). 0 = done, 1 = a key value could not be
+//     identified (elided string payloads).
+//   draken_key_id128_shaped: a single string key, one id per distinct value plus the
+//     NULL id at index data_length; codes[i] per row. 1 = not a string key, or elided.
+#include "ops/key_id128.h"
+extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs,
+                                     uint32_t n_cols, draken::ops::KeyId128* out);
+extern "C" int draken_key_id128_shaped(const CxxMorsel* m, int32_t col,
+                                       draken::ops::KeyId128* ids, uint32_t* codes);

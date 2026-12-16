@@ -515,11 +515,11 @@ def test_the_table_holds_both_forms(table, tmp_path):
 
 def test_every_path_over_a_field_shares_one_read_of_it(table):
     # However many paths read one field - one chunk of JSON text, or a VARIANT field's leaves -
-    # they hold what one path does.
-    def held(sql):
-        return _run(sql, pushed=True)[2].telemetry["io_held_peak_bytes"]
+    # they hold what one path does. Each comparison scans one file: across both, the peak
+    # depends on whether the two files' reads overlap, not on what is read.
+    def held(select, where):
+        return _run(f"SELECT {select} FROM {table} WHERE {where}", pushed=True)[2].telemetry["io_held_peak_bytes"]
 
-    assert held(f"SELECT data ->> 'kind', data -> 'kind' FROM {table}") == held(f"SELECT data ->> 'kind' FROM {table}")
-    assert held(f"SELECT data -> 'commit', data -> 'commit' ->> 'rev' FROM {table}") == held(
-        f"SELECT data -> 'commit' FROM {table}"
-    )
+    for where in (f"id < {ROWS}", f"id >= {ROWS}"):
+        assert held("data ->> 'kind', data -> 'kind'", where) == held("data ->> 'kind'", where)
+        assert held("data -> 'commit', data -> 'commit' ->> 'rev'", where) == held("data -> 'commit'", where)

@@ -4940,8 +4940,8 @@ struct GroupByLocal : LocalSinkState {
     int8_t spillable = 0;             // 0 = undecided, 1 = every kind spills, -1 = no
     size_t spill_stride = 0;          // fixed bytes per group: hash + keys + lanes
     std::vector<uint16_t> spill_masks;   // per spec: gb_spill_lane_mask
-    // Single key: this worker's state for the NULL-key rows (GroupByGlobal::nullg).
-    std::unique_ptr<LocalSinkState> nulll;
+    // Single key: this worker's state for the colliding values (GroupByGlobal::collg).
+    std::unique_ptr<LocalSinkState> colll;
 };
 struct GroupByGlobal : GlobalSinkState {
     std::mutex mtx;
@@ -4981,14 +4981,29 @@ struct GroupByGlobal : GlobalSinkState {
     std::array<uint64_t, kGBParts> spill_rows{};      // mtx
     size_t spill_stride = 0;                          // set at the latch
     std::string spill_err;                            // mtx; the first spill failure
-    // Single key: the NULL group. Its hash is also a value's hash (key_may_be_null),
-    // so its rows are grouped in a state of their own — every mode, the spill and the
-    // merge then never see a NULL key beside a value. null_used: a worker sank one.
-    std::unique_ptr<GroupByGlobal> nullg;
-    std::atomic<bool> null_used{false};
-    // Which statistics-seed groups queue_seed takes: 0 all, 1 NULL-key only, -1 none of those.
-    int8_t seed_nulls = 0;
+    // Single key: the values whose hash is the NULL key's (gb_null_key_hash) are
+    // grouped in a state of their own, so no mode, spill or merge ever sees them beside
+    // the NULL group. Real data essentially never holds one, so the NULL group itself
+    // stays on every fast path. coll_used: a worker sank one.
+    std::unique_ptr<GroupByGlobal> collg;
+    std::atomic<bool> coll_used{false};
+    // Which statistics-seed groups queue_seed takes: 0 all, 1 colliding values only,
+    // -1 all but those; seed_coll_skipped: a -1 seed skipped one.
+    int8_t seed_coll = 0;
+    bool seed_coll_skipped = false;
 };
+
+// The hash every NULL single-key row gets: the NULL_HASH seed through the INT64 mix
+// (hash.h's shaped null slot). A value whose seed is NULL_HASH hashes the same.
+inline uint64_t gb_null_key_hash() {
+    static const uint64_t h = [] {
+        const uint64_t seed = static_cast<uint64_t>(NULL_HASH);
+        uint64_t out;
+        simd_hash_i64(&seed, &out, 1u);
+        return out;
+    }();
+    return h;
+}
 
 struct GroupBySink : Sink {
     // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
@@ -5125,11 +5140,10 @@ struct GroupBySink : Sink {
 
     std::unique_ptr<GlobalSinkState> make_global() override {
         auto g = std::make_unique<GroupByGlobal>();
-        const char* ab = getenv("OPTERYX_GB_NULLSPLIT_AB");   // TEMP A/B knob, remove after measuring
-        if (key_idx.size() == 1 && !(ab != nullptr && ab[0] == '0')) {
-            g->nullg = std::make_unique<GroupByGlobal>();
-            g->nullg->seed_nulls = 1;
-            g->seed_nulls = -1;
+        if (key_idx.size() == 1) {
+            g->collg = std::make_unique<GroupByGlobal>();
+            g->collg->seed_coll = 1;
+            g->seed_coll = -1;
         }
         return g;
     }
@@ -5366,6 +5380,14 @@ struct GroupBySink : Sink {
                     gb_stats.da_rejects.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
+            }
+            // Its spill hashes the slots: a range holding the value that hashes like the
+            // NULL slot would merge the two (single key; see GroupByGlobal::collg).
+            const int64_t coll_v = static_cast<int64_t>(NULL_HASH);
+            if (K == 1 && mn <= coll_v && coll_v <= mx) {
+                l.da_mode = -1;
+                gb_stats.da_rejects.fetch_add(1, std::memory_order_relaxed);
+                return;
             }
             const unsigned __int128 dom =
                 static_cast<unsigned __int128>(static_cast<__int128>(mx) - mn + 2);
@@ -6123,39 +6145,35 @@ struct GroupBySink : Sink {
         return true;
     }
 
-    // Single key: route the NULL-key rows to the NULL group's own state (nullg).
-    SinkResult sink(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState& ls,
-                    ErrCtx& err) override {
-        auto& g = static_cast<GroupByGlobal&>(gs);
+    // Single key: move the morsel's colliding values (see GroupByGlobal::collg) to the
+    // colliding state and sink the rest. `hash_of(i)` is row i's key hash. Rare: only a
+    // value whose seed is NULL_HASH gets here.
+    template <typename HashOf>
+    SinkResult divert_colliders(const MorselPtr& in, GroupByGlobal& g, GroupByLocal& l,
+                                HashOf&& hash_of, ErrCtx& err) {
         const uint32_t n = in->num_rows();
-        if (g.nullg == nullptr || n == 0) return sink_rows(in, gs, ls, err);
         const DrakenVector& kv = in->columns[key_idx[0]].view;
-        if (!key_may_be_null(kv)) return sink_rows(in, gs, ls, err);
-        uint32_t first = 0;
-        while (first < n && !key_row_null(kv, first)) ++first;
-        if (first == n) return sink_rows(in, gs, ls, err);
-        auto& l = static_cast<GroupByLocal&>(ls);
-        if (!l.nulll) l.nulll = make_local(*g.nullg);
-        std::vector<uint32_t> nulls, vals(first);
-        for (uint32_t i = 0; i < first; ++i) vals[i] = i;
-        for (uint32_t i = first; i < n; ++i) (key_row_null(kv, i) ? nulls : vals).push_back(i);
+        const uint64_t hn = gb_null_key_hash();
+        std::vector<uint32_t> coll, rest;
+        for (uint32_t i = 0; i < n; ++i)
+            (hash_of(i) == hn && !(key_may_be_null(kv) && key_row_null(kv, i)) ? coll : rest).push_back(i);
+        l.rows_since_flush -= n;   // counted again by the sinks below
+        l.rows_total -= n;
         std::vector<MorselPtr> ms{in};
         std::vector<uint32_t> row_m(n, 0), row_r(n);
         for (uint32_t i = 0; i < n; ++i) row_r[i] = i;
-        auto take = [&](const std::vector<uint32_t>& rows) {
-            return gather_rows(ms, rows, 0, rows.size(), row_m, row_r, in->names, err);
-        };
-        MorselPtr nm = vals.empty() ? in : take(nulls);
+        if (!l.colll) l.colll = make_local(*g.collg);
+        MorselPtr cm = gather_rows(ms, coll, 0, coll.size(), row_m, row_r, in->names, err);
         if (err.code != 0) return SinkResult::CONTINUE;
-        sink_rows(nm, *g.nullg, *l.nulll, err);
-        if (err.code != 0 || vals.empty()) return SinkResult::CONTINUE;
-        MorselPtr vm = take(vals);
+        sink(cm, *g.collg, *l.colll, err);
+        if (err.code != 0 || rest.empty()) return SinkResult::CONTINUE;
+        MorselPtr rm = gather_rows(ms, rest, 0, rest.size(), row_m, row_r, in->names, err);
         if (err.code != 0) return SinkResult::CONTINUE;
-        return sink_rows(vm, gs, ls, err);
+        return sink(rm, g, l, err);
     }
 
-    SinkResult sink_rows(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState& ls,
-                         ErrCtx& err) {
+    SinkResult sink(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState& ls,
+                    ErrCtx& err) override {
         auto& l = static_cast<GroupByLocal&>(ls);
         if (in->num_rows() == 0) return SinkResult::CONTINUE;
         if (!l.init) {
@@ -6242,6 +6260,31 @@ struct GroupBySink : Sink {
             if (!compute_row_hashes(in, key_idx, l.mk_hash, err))
                 return SinkResult::CONTINUE;
             GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _gbA_t0);
+        }
+
+        if (g_.collg != nullptr) {   // single key: any value hashing like NULL? (GroupByGlobal::collg)
+            const DrakenVector& kv = in->columns[key_idx[0]].view;
+            const bool nullable = key_may_be_null(kv);
+            const uint64_t hn = gb_null_key_hash();
+            bool hit = false;
+            if (dict_path) {
+                // Index kv.data_length is the shaped hash's NULL slot, never a value's.
+                for (uint32_t d = 0; d < skh.data_length && !hit; ++d)
+                    hit = skh.hashes[d] == hn && !(nullable && d == kv.data_length);
+            } else {
+                for (uint32_t i = 0; i < rows && !hit; ++i)
+                    hit = l.mk_hash[i] == hn && !(nullable && key_row_null(kv, i));
+            }
+            if (hit) {
+                if (dict_path) {
+                    std::vector<uint64_t> h(rows);
+                    for (uint32_t i = 0; i < rows; ++i) h[i] = skh.hashes[skh.codes[i]];
+                    cxx_morsel_delete(skh.owner);
+                    return divert_colliders(in, g_, l, [&h](uint32_t i) { return h[i]; }, err);
+                }
+                std::vector<uint64_t> h = l.mk_hash;
+                return divert_colliders(in, g_, l, [&h](uint32_t i) { return h[i]; }, err);
+            }
         }
 
         if (dict_path) {
@@ -6688,9 +6731,9 @@ struct GroupBySink : Sink {
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx& err) override {
         auto& l = static_cast<GroupByLocal&>(ls);
         auto& g = static_cast<GroupByGlobal&>(gs);
-        if (l.nulll) {
-            g.null_used.store(true, std::memory_order_relaxed);
-            combine(*g.nullg, *l.nulll, err);
+        if (l.colll) {
+            g.coll_used.store(true, std::memory_order_relaxed);
+            combine(*g.collg, *l.colll, err);
             if (err.code != 0) return;
         }
         if (!l.init) return;
@@ -7776,9 +7819,14 @@ struct GroupBySink : Sink {
         std::array<GBPartition, kGBParts> parts;
         std::array<bool, kGBParts> touched{};
         for (size_t i = 0; i < G; ++i) {
-            // A single key's NULL group is seeded into the NULL group's own state.
-            if (g.seed_nulls != 0 && (g.seed_nulls == 1) != (seed.key_ok[i] == 0)) continue;
             const uint64_t h = hashes[i];
+            if (g.seed_coll != 0) {   // a colliding value seeds the colliding state
+                const bool coll = seed.key_ok[i] != 0 && h == gb_null_key_hash();
+                if (coll != (g.seed_coll == 1)) {
+                    g.seed_coll_skipped |= coll;
+                    continue;
+                }
+            }
             const size_t p = gb_part(h);
             GBPartition& P = parts[p];
             if (!touched[p]) {
@@ -8416,13 +8464,11 @@ struct GroupBySink : Sink {
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
         auto& g = static_cast<GroupByGlobal&>(gs);
         finalize_groups(g, err);
-        if (err.code != 0 || g.nullg == nullptr) return;
-        bool seeded_null = false;
-        for (size_t i = 0; i < seed.groups && !seeded_null; ++i) seeded_null = !seed.key_ok[i];
-        if (!g.null_used.load(std::memory_order_relaxed) && !seeded_null) return;
-        g.nullg->exec_dop = g.exec_dop;
-        g.nullg->query_dop = g.query_dop;
-        finalize_groups(*g.nullg, err);
+        if (err.code != 0 || g.collg == nullptr) return;
+        if (!g.coll_used.load(std::memory_order_relaxed) && !g.seed_coll_skipped) return;
+        g.collg->exec_dop = g.exec_dop;
+        g.collg->query_dop = g.query_dop;
+        finalize_groups(*g.collg, err);
     }
 
     void finalize_groups(GroupByGlobal& g, ErrCtx& err) {

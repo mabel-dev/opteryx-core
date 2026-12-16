@@ -1,6 +1,6 @@
 # Native result write: `query_to_parquet()` for worker results and the odata read
 
-Status: DESIGN RULED (R1-R11). Built: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`) and the engine's parquet result writer, `Session.query_to_parquet()` (§2.1-§2.2, `src/cpp/engine/native_parquet_chunk_sink.hpp`). And the read side (§2.4: `$row_id` behind the session flag `row_id=True`, and `RowIdPagingStrategy`). Not built: the worker/odata/jobs switch (R9) and the §2.5 sizing sweep. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
+Status: DESIGN RULED (R1-R11). Built: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`) and the engine's parquet result writer, `Session.query_to_parquet()` (§2.1-§2.2, `src/cpp/engine/native_parquet_chunk_sink.hpp`). And the read side (§2.4: `$row_id` behind the session flag `row_id=True`, and `RowIdPagingStrategy`). And the R9 switch (2026-12-16, below). The §2.5 sizing sweep is not run (ruled 2026-12-16: ship the defaults). Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
 
 ## 0. Purpose and rulings so far
 
@@ -113,7 +113,7 @@ This adds work on the read side, and those decisions are listed in §4.
 
 ### 2.5 Sizing (R3: re-derive)
 
-These are proposed defaults, each paired with the measurement that should set it:
+**Ruled 2026-12-16: ship these defaults; no local sweep.** The measurements that set them are production quantities: upload throughput on the n4a fleet, worker completion and odata latency. Laptop timings stand in for them poorly. The knobs are re-read from production telemetry after deploy (`worker_timings.write_results_in_stream`, odata page latency). Each default is paired with the measurement that should move it:
 
 | Knob | Default | Set it by |
 |---|---|---|
@@ -155,6 +155,13 @@ Something cheaper, such as a binary sidecar, would only beat this if manifest re
 
 Rollout (R9): one breaking switch. The worker, odata (`_result_order` replaced, its legacy branch deleted) and the jobs API change together. Results written in the old layout are not read after the switch.
 
+Built (2026-12-16), uncommitted in each repository:
+- **worker.opteryx:** `process_statement` drives `query_to_parquet` and forwards each chunk to its file's resumable GCS upload (`blob.open("wb", chunk_size=16 MiB)`: 256 KiB multiples). If the statement fails, the files already finished are deleted. `manifest.parquet` is the engine's `Done.manifest`. `manifest.json` lists `Done.files` in manifest order, with `approx_size` set to each file's `uncompressed_bytes` (added to FileEnd for this). Its `columns` are `str(ColumnType)`. Deleted: the row numbers, compaction, part buffering, `_write_parquet_table`, the manifest entries built from morsels, and `_copy_part_without_column`; SAVE RESULTS now copies parts as they are. `worker_timings` loses `write_results_after_stream`, `manifest_entries` and `row_numbers`. The release check runs every statement through `query_to_parquet` and reads its files back.
+- **odata.opteryx:** the job route builds its session with `row_id=True` and orders by `$row_id`: alone with no `$orderby`, last as a tie-break otherwise, and not at all with `$apply`. `hidden_columns`/`_without_hidden` are deleted. A `$skip` page reads only the files and row groups that hold it: measured as range [150000, 150101) over one file.
+- **jobs.opteryx:** `_without_column` is deleted from `/download`.
+- **Clients:** the IDE (web.opteryx and opteryx-box), the box adapter and opteryx-sqlalchemy page with `$skip`; the `__opteryx_row_number ge N` filter is gone.
+- **Releases needed:** opteryx-core 0.10.20 (`query_to_parquet`, `row_id` and FileEnd's `uncompressed_bytes`; the worker and odata already pin it, jobs needs nothing new), then opteryx-sqlalchemy. The worker's engine contract and release check cannot pass before 0.10.20 is out.
+
 Later reuse, not in this scope: INSERT, CTAS, MERGE and OPTIMIZE could use the same sink and remove `serial_engine.py`'s `_push_impl` loops. Their catalog writer handles would then take raw bytes instead of opening rugo themselves.
 
 ---
@@ -172,7 +179,7 @@ Later reuse, not in this scope: INSERT, CTAS, MERGE and OPTIMIZE could use the s
 
 No design decisions are open. What remains is implementation sequencing and the measurements below.
 
-Baseline: the production service's own telemetry (`worker_timings`, odata request latency). No local baseline run is needed. The one measurement still to do is the §2.5 sizing sweep, after the build.
+Baseline: the production service's own telemetry (`worker_timings`, odata request latency). No local baseline run is needed. The §2.5 sizing comes from that same telemetry after deploy; no local sweep (ruled 2026-12-16).
 
 ## 5. Not proposed
 

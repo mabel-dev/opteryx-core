@@ -1,0 +1,139 @@
+#pragma once
+// draken/ops/key_id128.h — the E39 128-bit key identity (KeyId128) for keyed operators.
+// See draken/docs/design/E39_128bit_key_identity.md (§2, §8, §9).
+//
+// A K128 key set (a single string key, or any multi-column key) is identified by two
+// 64-bit words. `lo` routes (buckets, partitions); equality compares both words.
+//
+//   string, len <= 12   P4(slot): the 16-byte slot (length, then 12 zero-padded
+//                       bytes) through a 4-round keyed AES permutation. Exact.
+//   string, 13-16 B     gxM: one block from 8-byte loads at 0 and len-8, whitened
+//                       with K3 + len, 4 rounds. Injective within a length.
+//   string, 17-63 B     gxS4: four overlapping 16-byte loads, four whitened chains.
+//   string, >= 64 B     gxB: four chains over 64-byte groups, the last 64 B as tail.
+//   NULL string         P4 of a slot no string has (length 0, non-zero padding).
+//   multi-column        acc = P_c(acc ^ comp_c) per column position c, where comp is
+//                       the column's component (key_id128_components) and P_c is P4
+//                       with a whitening key of its own per position.
+//
+// The keys are secret, drawn at random once per process (draken_key_id128_keys, one
+// home in draken_native): with public keys the rounds invert and anyone could solve
+// for a collision on a key over 16 bytes. OPTERYX_KEY_SEED pins them for tests.
+// The ids never leave the process; the 64-bit draken_hash, Morsel.hash and every
+// persisted sketch are unchanged.
+
+#include <cstdint>
+#include <cstring>
+
+#include "core/string_slot.h"
+#include "simd/aes128.h"
+
+extern "C" {
+// Raw key material: four round keys and the NULL component of a multi-column key.
+typedef struct {
+    uint64_t k[4][2];
+    uint64_t null_comp[2];
+} DrakenKeyId128Keys;
+// The process's keys (defined in draken/morsels/cxx_morsel_ops.cpp only).
+const DrakenKeyId128Keys* draken_key_id128_keys(void);
+}
+
+namespace draken { namespace ops {
+
+struct KeyId128 {
+    uint64_t lo, hi;
+    bool operator==(const KeyId128& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    bool operator!=(const KeyId128& o) const noexcept { return !(*this == o); }
+};
+static_assert(sizeof(KeyId128) == 16, "KeyId128 is two words, interleaved");
+
+// The keys as registers, loaded once per call site.
+struct KeyId128Ctx {
+    aes::v128 K0, K1, K2, K3;
+    KeyId128 null_comp;
+    KeyId128 null_string;
+
+    KeyId128Ctx() {
+        const DrakenKeyId128Keys* k = draken_key_id128_keys();
+        K0 = aes::words(k->k[0][0], k->k[0][1]);
+        K1 = aes::words(k->k[1][0], k->k[1][1]);
+        K2 = aes::words(k->k[2][0], k->k[2][1]);
+        K3 = aes::words(k->k[3][0], k->k[3][1]);
+        null_comp = {k->null_comp[0], k->null_comp[1]};
+        // length 0 with non-zero padding: no DrakenStringSlot holds it
+        null_string = out(p4(aes::words(0xFFFFFFFF00000000ull, ~0ull)));
+    }
+
+    static KeyId128 out(aes::v128 v) { return {aes::lo64(v), aes::hi64(v)}; }
+
+    aes::v128 p4(aes::v128 x) const {
+        return aes::round(aes::round(aes::round(aes::round(aes::vxor(x, K0), K1), K2), K0), K1);
+    }
+    aes::v128 finish(aes::v128 h, uint32_t len) const {
+        h = aes::add32(h, len);
+        h = aes::round(h, K0);
+        h = aes::round(h, K1);
+        return aes::round(h, K2);
+    }
+    static aes::v128 ld8x2(const uint8_t* a, const uint8_t* b) {
+        uint64_t x, y;
+        std::memcpy(&x, a, 8);
+        std::memcpy(&y, b, 8);
+        return aes::words(x, y);
+    }
+    // 13-16 B. Loads stay inside [p, p + len).
+    aes::v128 gxM(const uint8_t* p, uint32_t len) const {
+        const aes::v128 b = aes::vxor(ld8x2(p, p + len - 8), aes::add32(K3, len));
+        return aes::round(aes::round(aes::round(aes::round(b, K1), K2), K0), K1);
+    }
+    aes::v128 short4(aes::v128 b0, aes::v128 b1, aes::v128 b2, aes::v128 b3, uint32_t len) const {
+        const aes::v128 c0 = aes::round(aes::vxor(b0, K0), K1), c1 = aes::round(aes::vxor(b1, K1), K1);
+        const aes::v128 c2 = aes::round(aes::vxor(b2, K2), K1), c3 = aes::round(aes::vxor(b3, K3), K1);
+        return finish(aes::round(aes::round(c0, c1), aes::round(c2, c3)), len);
+    }
+    // 16-63 B: loads at 0, min(16, len-16), max(len-32, 0), len-16 cover [0, len).
+    aes::v128 gxS4(const uint8_t* p, uint32_t len) const {
+        const uint32_t o1 = len - 16 < 16 ? len - 16 : 16;
+        const uint32_t o2 = len < 32 ? 0 : len - 32;
+        return short4(aes::load(p), aes::load(p + o1), aes::load(p + o2), aes::load(p + len - 16), len);
+    }
+    // >= 64 B: four chains over 64-byte groups, then the last 64 bytes (overlapping).
+    aes::v128 gxB(const uint8_t* p, uint32_t len) const {
+        const uint32_t ngroups = (len - 1) / 64;
+        aes::v128 c0 = aes::round(aes::vxor(aes::load(p), K0), K1);
+        aes::v128 c1 = aes::round(aes::vxor(aes::load(p + 16), K1), K1);
+        aes::v128 c2 = aes::round(aes::vxor(aes::load(p + 32), K2), K1);
+        aes::v128 c3 = aes::round(aes::vxor(aes::load(p + 48), K3), K1);
+        for (uint32_t g = 1; g < ngroups; ++g) {
+            const uint8_t* q = p + 64 * static_cast<size_t>(g);
+            c0 = aes::round(aes::vxor(c0, aes::load(q)), K1);
+            c1 = aes::round(aes::vxor(c1, aes::load(q + 16)), K1);
+            c2 = aes::round(aes::vxor(c2, aes::load(q + 32)), K1);
+            c3 = aes::round(aes::vxor(c3, aes::load(q + 48)), K1);
+        }
+        const uint8_t* t = p + len - 64;
+        c0 = aes::round(aes::vxor(c0, aes::load(t)), K1);
+        c1 = aes::round(aes::vxor(c1, aes::load(t + 16)), K1);
+        c2 = aes::round(aes::vxor(c2, aes::load(t + 32)), K1);
+        c3 = aes::round(aes::vxor(c3, aes::load(t + 48)), K1);
+        return finish(aes::round(aes::round(c0, c1), aes::round(c2, c3)), len);
+    }
+
+    KeyId128 string_id(const DrakenStringSlot* s, const uint8_t* arena) const {
+        const uint32_t len = s->inl.length;
+        if (len <= STR_INLINE_MAX) return out(p4(aes::load(s)));
+        const uint8_t* p = arena + s->ext.arena_offset;
+        if (len <= 16) return out(gxM(p, len));
+        if (len < 64) return out(gxS4(p, len));
+        return out(gxB(p, len));
+    }
+
+    // One column of a multi-column key folded into the running id.
+    KeyId128 combine(KeyId128 acc, KeyId128 comp, uint32_t position) const {
+        const aes::v128 x = aes::vxor(aes::words(acc.lo, acc.hi), aes::words(comp.lo, comp.hi));
+        const aes::v128 w = aes::add32(K2, position + 1u);
+        return out(aes::round(aes::round(aes::round(aes::round(aes::vxor(x, w), K1), K3), K0), K1));
+    }
+};
+
+}}  // namespace draken::ops

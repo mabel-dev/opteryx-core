@@ -232,6 +232,7 @@ q:
 	@$(MAKE) --no-print-directory variant-encode-test
 	@$(MAKE) --no-print-directory column-input-build-test
 	@$(MAKE) --no-print-directory carchar-set-test
+	@$(MAKE) --no-print-directory key-id128-test
 	@$(MAKE) --no-print-directory pipeline-latch-test
 
 ft: ## Run the fork statement execution tests (CLONE/RESYNC/DETACH) — release floor, not make q
@@ -556,6 +557,22 @@ float-text-exhaustive: ## Same gate over all 2^32 float32 patterns + 100M double
 	    -o $(NATIVE_TEST_DIR)/float_text_exhaustive
 	@$(NATIVE_TEST_DIR)/float_text_exhaustive --exhaustive
 	$(call print_green,"✓ exhaustive float text reference gate passed")
+
+# The hardware AES round for key-id128-test: both wheels' ISA floors carry AES.
+KEY_ID128_ARCH := $(if $(filter x86_64 amd64,$(shell uname -m)),-maes -msse4.1,-march=armv8-a+crc+aes)
+KEY_ID128_CXX = clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined \
+    -fno-omit-frame-pointer $(KEY_ID128_ARCH) -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/third_party/cyan4973 \
+    $(CURDIR)/src/cpp/engine/test_key_id128.cpp
+
+key-id128-test: ## Build and run the E39 KeyId128 self-check (hardware vs scalar AES, identity properties) under ASan/UBSan
+	$(call print_blue,"Building and running KeyId128 tests...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@$(KEY_ID128_CXX) -o $(NATIVE_TEST_DIR)/test_key_id128_hw
+	@$(KEY_ID128_CXX) -DDRAKEN_AES_FORCE_SCALAR -o $(NATIVE_TEST_DIR)/test_key_id128_scalar
+	@test "$$($(NATIVE_TEST_DIR)/test_key_id128_hw digest)" = "$$($(NATIVE_TEST_DIR)/test_key_id128_scalar digest)" \
+	    || (echo "FAIL: hardware and scalar AES rounds differ"; exit 1)
+	@echo "aes round parity: hardware == scalar"
+	@$(NATIVE_TEST_DIR)/test_key_id128_hw
 
 carchar-set-test: ## Build and run the CarcharSet batched-probe (mark_new) oracle test under ASan/UBSan
 	$(call print_blue,"Building and running CarcharSet batched-probe tests...")
