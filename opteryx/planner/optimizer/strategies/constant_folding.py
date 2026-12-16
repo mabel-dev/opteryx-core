@@ -359,6 +359,12 @@ def fold_constants(root: Expression, telemetry: QueryTelemetry, *, plan_context)
         # and any inner identifiers are not visible at this scope.
         return root
 
+    if root.node_type == NodeType.LAMBDA:
+        # A LAMBDA is not a value: its body is folded, never the LAMBDA itself.
+        return root.with_fields(
+            centre=fold_constants(root.centre, telemetry, plan_context=plan_context)
+        )
+
     if root.node_type in (NodeType.DNF, NodeType.CNF):
         root = root.with_fields(
             parameters=_dedupe_branches(

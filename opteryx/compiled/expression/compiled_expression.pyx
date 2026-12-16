@@ -30,6 +30,7 @@ from opteryx.exceptions import IncorrectTypeError
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import NotSupportedError
+from opteryx.expression import HIGHER_ORDER_FUNCTIONS
 
 import datetime as _datetime
 import decimal as _decimal
@@ -500,6 +501,9 @@ cdef frozenset _CAST_FORMAT_AWARE_KERNELS = frozenset((
 DEF _NT_EXTRACTION_OPERATOR = 46
 # NT_BETWEEN (47) has no lowering arm — `lower()` expands BETWEEN into a pair of
 # compares before the C node tree is built (see `expand_between`).
+# A LAMBDA is never an operand of its own: it is lowered only as the second
+# argument of a higher-order function (see _linearize_array_lambda).
+DEF _NT_LAMBDA = 48
 
 
 # ---------------------------------------------------------------------------
@@ -1460,6 +1464,132 @@ cdef Py_ssize_t _push_bool_constant(CompiledBytecode bc, Py_ssize_t depth, objec
     if depth > bc.max_stack_depth:
         bc.max_stack_depth = depth
     return depth
+
+
+cdef Py_ssize_t _linearize_array_lambda(
+    CompiledExpression* node,
+    CompiledBytecode bc,
+    Py_ssize_t depth,
+) except -1:
+    """TRANSFORM / FILTER / ANY_MATCH / ALL_MATCH(array, LAMBDA x : body) —
+    docs/ARRAY_LAMBDA_DESIGN.md §6-§7.
+
+    The body is compiled as its own program over the ELEMENT DOMAIN: its column 0 is
+    the parameter, columns 1.. the outer columns it captures. The outer program loads
+    the array, then each capture, then calls the array-lambda kernel, which runs the
+    body on this VM and folds its results (evaluation.pyx, _array_lambda_kernel). The array's elements
+    reach the kernel the way SORT's do: BC_C_NATIVE_CHILD, resolved through the
+    array column's identity — the compiler hoists a computed array to a column."""
+    from opteryx.expression.evaluator._impl import ArrayLambdaBody
+    from opteryx.expression.evaluator._impl import array_lambda_kernel
+    from opteryx.operators._operators import bytecode_non_c_native_op
+
+    cdef CompiledExpression* arr
+    cdef CompiledExpression* lam
+    cdef CompiledBytecode body
+    cdef BytecodeInstr* slot
+    cdef BytecodeInstr* load
+    cdef PyObject* arr_identity
+    cdef PyObject* arr_literal
+    cdef Py_ssize_t k, sub_depth
+    cdef int op
+    cdef list columns
+    cdef list capture_loads = []
+
+    func = <object>node.value
+    if (node.parameters.size() != 2 or node.parameters[0] == NULL
+            or node.parameters[1] == NULL or node.parameters[1].node_type != _NT_LAMBDA):
+        raise InvalidInternalStateError(f"{func} reached the compiler without (array, LAMBDA)")
+    arr = node.parameters[0]
+    lam = node.parameters[1]
+    if arr.node_type != _NT_IDENTIFIER and arr.node_type != _NT_EVALUATED \
+            and arr.node_type != _NT_AGGREGATOR and arr.node_type != _NT_LITERAL:
+        raise InvalidInternalStateError(
+            f"{func}'s array reached the compiler as an expression, not a column")
+
+    # The result's elements: TRANSFORM's are the body's results, FILTER's the input's
+    # (both are copied, which an ARRAY, VECTOR or NULL element cannot be yet). The
+    # matches return BOOLEAN: no elements.
+    element = None
+    if func == "TRANSFORM" or func == "FILTER":
+        element = (<object>node.source_node).schema_column.column_type.element
+        if element is None:
+            raise InvalidInternalStateError(f"{func} reached the compiler with no element type")
+        if element.physical in (_draken_native.DrakenType.ARRAY,
+                                _draken_native.DrakenType.VECTOR_FP16,
+                                _draken_native.DrakenType.NULL):
+            if func == "TRANSFORM":
+                raise NotSupportedError(
+                    f"TRANSFORM: a LAMBDA body that returns {element.physical.name} is not supported")
+            raise NotSupportedError(
+                f"FILTER: an ARRAY of {element.physical.name} is not supported")
+
+    body = CompiledBytecode()
+    _linearize(lam.centre, body, 0)
+    why = bytecode_non_c_native_op(body)
+    if why:
+        raise NotSupportedError(
+            f"{func}: the LAMBDA body uses {why}, which has no native kernel")
+    for k in range(body.count):
+        op = body.instrs[k].opcode
+        if (op == BC_FUNCTION or op == BC_CAST or op == BC_EXTRACTION or op == BC_BINARY_OP) \
+                and (body.instrs[k].flags & (BC_C_NATIVE_CHILD | BC_C_NATIVE_ARRAY)) != 0:
+            raise NotSupportedError(
+                f"{func}: an array operation inside a LAMBDA body is not supported yet")
+    if body.max_stack_depth > 64:
+        raise NotSupportedError(f"{func}: the LAMBDA body is too deeply nested")
+
+    # Element-domain columns: the parameter, then each captured outer column once.
+    columns = [(<object>lam.source_node).parameter_column.identity]
+    for k in range(body.count):
+        load = &body.instrs[k]
+        if load.opcode == BC_LOAD_COL and (<object>load.column_identity) not in columns:
+            columns.append(<object>load.column_identity)
+            capture_loads.append(k)
+
+    sub_depth = _linearize(arr, bc, depth)
+    # A column's child resolves through its identity, a literal's through the literal.
+    arr_identity = bc.instrs[bc.count - 1].column_identity
+    arr_literal = bc.instrs[bc.count - 1].literal_obj
+    if bc.instrs[bc.count - 1].opcode != BC_LOAD_COL:
+        if bc.instrs[bc.count - 1].opcode != BC_LOAD_LIT_CONST:
+            raise NotSupportedError(f"{func}: this literal array has no native form")
+        arr_identity = NULL
+    for k in capture_loads:
+        slot = bc._push_instr()
+        slot.opcode = BC_LOAD_COL
+        slot.column_identity = body.instrs[k].column_identity
+        slot.column_name = body.instrs[k].column_name
+        bc._hold(<object>slot.column_identity)
+        bc._hold(<object>slot.column_name)
+        sub_depth += 1
+        if sub_depth > bc.max_stack_depth:
+            bc.max_stack_depth = sub_depth
+
+    ts_unit, dec_precision, dec_scale = 0xFF, 0, 0
+    if element is not None:
+        if element.physical in (_draken_native.DrakenType.TIMESTAMP64,
+                                _draken_native.DrakenType.TIME32,
+                                _draken_native.DrakenType.TIME64):
+            ts_unit = _binop_ts_unit(element)
+        dec_precision = _binop_dec_precision(element)
+        dec_scale = _binop_dec_scale(element)
+    holder = ArrayLambdaBody(func, body, columns, ts_unit, dec_precision, dec_scale)
+    bc._hold(holder)
+
+    slot = bc._push_instr()
+    slot.opcode = BC_FUNCTION
+    slot.arity = <int>(1 + len(capture_loads))
+    slot.flags = BC_INSTR_C_NATIVE | BC_C_NATIVE_CHILD
+    if func == "ANY_MATCH" or func == "ALL_MATCH":
+        # draken_ed_match returns a dense n-row BOOL: a mask, usable as a predicate.
+        slot.flags |= BC_RESULT_WRAP_AS_BOOL
+    slot.column_identity = arr_identity
+    if arr_identity == NULL:
+        slot.literal_obj = arr_literal
+    slot.kernel_fn = <void*>(<unsigned long long>array_lambda_kernel())
+    slot.ctx_ptr = <void*>(<unsigned long long>holder.ctx_ptr)
+    return sub_depth - slot.arity + 1
 
 
 cdef Py_ssize_t _linearize(
@@ -2434,6 +2564,9 @@ cdef Py_ssize_t _linearize(
     # ------------------------------------------------------------------
     if nt == _NT_FUNCTION:
         func_val = <object>node.value
+
+        if func_val in HIGHER_ORDER_FUNCTIONS:
+            return _linearize_array_lambda(node, bc, depth)
 
         # IF_THEN_ELSE — synthetic node from the plan compiler's CASE rewrite
         # (no function_ref, no Python fallback; the C kernel is mandatory).

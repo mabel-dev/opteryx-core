@@ -61,6 +61,11 @@ inline uint64_t fp16_row_fnv_seed(const uint16_t* fp16_data, uint32_t dim) {
     return h;
 }
 
+// The LogicalType a VecResult's descriptor fields describe (ts_unit for
+// TIMESTAMP/TIME, dec_precision/dec_scale for DECIMAL, vec_dimension for
+// VECTOR_FP16), or nullptr when it carries none.
+const LogicalType* vecresult_logical_type(const VecResult& r);
+
 // Convert a VecResult into a VectorOwner, transferring ownership (consumes r).
 VectorOwner vecresult_to_owner(VecResult r);
 
@@ -82,6 +87,12 @@ VectorOwner take_child(const VectorOwner& src_child, const std::vector<int32_t>&
 // take / slice — shared type dispatch for every vector type.
 VectorOwner vector_take_impl(const VectorOwner& v, const int32_t* idx, uint32_t n);
 VectorOwner vector_slice_impl(const VectorOwner& v, uint32_t start, uint32_t length);
+
+// Vertical concatenation of N same-type vectors into one dense vector. Type and
+// logical_type come from parts[0]; `context` (may be NULL) names what is being
+// concatenated in every error.
+VectorOwner concat_owners(const std::vector<const VectorOwner*>& parts,
+                          const char* context = nullptr);
 
 // Surviving-row indices (valid AND true) of a DRAKEN_BOOL mask.
 std::vector<int32_t> mask_indices(const DrakenVector& m);

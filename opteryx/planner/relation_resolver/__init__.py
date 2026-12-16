@@ -516,6 +516,12 @@ _PROJECTION_NODES = frozenset(
         LogicalPlanStepType.Exit,
         LogicalPlanStepType.Subquery,
         LogicalPlanStepType.Union,
+        # The logical planner gives every set operation its left leg's projection
+        # (`set_op_node.columns = exit_node.columns`). Leaving these two out made a
+        # view or CTE over INTERSECT/EXCEPT a wildcard boundary, which exposed the
+        # underlying column names instead of the projection's aliases.
+        LogicalPlanStepType.Intersect,
+        LogicalPlanStepType.Except,
     }
 )
 
@@ -567,8 +573,14 @@ def _boundary_columns(sub_plan: LogicalPlan, head_nid: str, relation: str) -> li
     """The projection to stamp on a relation's Subquery boundary node: the body's
     output columns, or the wildcard when its head projects everything it produces.
     (A step's `columns` holds only expressions — the typed step refuses anything
-    else where it is written.)"""
-    return list(_output_columns(sub_plan, head_nid) or [Wildcard(arena=sub_plan.plan_context.expressions)])
+    else where it is written.)
+
+    The head's own frozen list, not a copy: a set operation's binder publishes its
+    settled output columns (re-identified, retyped) to the steps holding that list
+    (binder/set_ops.py `_steps_sharing_columns`), exactly as the logical planner shares
+    it with an inline `FROM (...) AS s` boundary. A copy cut the view and CTE boundary
+    out of that, so it read the set op's first-leg columns as they were before."""
+    return _output_columns(sub_plan, head_nid) or [Wildcard(arena=sub_plan.plan_context.expressions)]
 
 
 def _splice(plan: LogicalPlan, nid: str, node, sub_plan: LogicalPlan, *, plan_context) -> LogicalPlan:

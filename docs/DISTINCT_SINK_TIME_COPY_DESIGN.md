@@ -1,0 +1,145 @@
+# DISTINCT: copy kept rows at sink time instead of retaining input morsels
+
+Status: **proposal — not built, needs architect rulings (§6)**. 2026-12-16.
+
+## 1. Problem
+
+`DistinctSink` (`src/cpp/engine/native_group_sinks.hpp`) never copies a row while it
+sinks. It records `(morsel, row)` references for each locally-new row and **retains
+every input morsel that contained at least one**. `finalize()` dedups across workers
+per hash partition, then pulls the survivors back out of those morsels with
+`gather_rows` (`draken/morsels/sort.hpp:1855`).
+
+Two costs follow, both largest exactly when DISTINCT is expensive (high NDV):
+
+- **Memory.** At high NDV nearly every morsel has a new row, so nearly the whole
+  projected input is held until finalize — every column, every row, not just the kept
+  ones.
+- **The finalize gather.** Survivors are read in random order across hundreds of
+  retained morsels: cache-cold reads of fixed-width cells and string bytes.
+
+## 2. Measured (Mac, `scratch.hits_rugo_262k`, `KVSTORE_LOCATION=` unset, 2026-12-16)
+
+After the chunk-size change (65,536-row output), best of 5, interleaved:
+
+| query | Opteryx | peak RSS | DuckDB (2026-12-15) | peak RSS |
+|---|---|---|---|---|
+| `DISTINCT UserID, SearchPhrase` (24.07M rows) | 0.321 s | 6.6 GB | 0.352 s | 4.5 GB |
+| `DISTINCT UserID` (17.63M rows) | 0.143 s | 2.7 GB | 0.098 s | 1.0 GB |
+
+New phase timers (CPU summed over threads), two-column query:
+
+| phase | CPU | what |
+|---|---|---|
+| `fin_gather_ns` | 2.05 s | finalize `gather_rows` from retained morsels |
+| `probe_ns` | 1.73 s | sink-side per-worker `CarcharSet` dedup |
+| `hash_ns` | 0.37 s | `cxx_hash_c` + densify |
+| `fin_dedup_ns` | 0.31 s | finalize cross-worker dedup |
+| `apply_ns` | 0.24 s | retain morsel + partition push of refs |
+
+The gather is the largest single phase; the retained morsels are the memory gap.
+(`probe_ns` is §5's subject, not this design's.)
+
+## 3. Proposal
+
+In `sink()`, after the local dedup, **copy each locally-new row's output columns into
+the worker's per-partition store**, then drop the morsel reference. No morsel is
+retained past `sink()`.
+
+- Per partition `p` (the existing `gb_part(h)` bucketing, kGBParts = 64): the dedup
+  hash plus one column store per output column — fixed-width cells, string slots with
+  long-string bytes in an arena, lazy validity.
+- `combine()`: unchanged in shape — queue each worker's partition stores (moves under
+  the mutex, O(kGBParts)).
+- `finalize()`: per partition, in parallel as today — cross-worker dedup on the hashes,
+  then emit 65,536-row morsels by copying survivors out of the partition's stores. The
+  reads are now sequential within each worker's store (survivor indices ascend), not
+  scattered across the whole input.
+
+This is the layout GroupBySink already uses for its keys: `GroupKeyColumn`
+(`GBSegArray` raw cells/slots + `GBArena` for long strings + lazy validity, R1 of
+`docs/GROUPBY_REDESIGN_2026_10_12.md`), and its finalize already emits keys from
+queued per-worker stores by reference (`keyref` → `gather_key_column`).
+
+### What it costs
+
+- **Cross-worker duplicates are copied, then discarded.** A row new to worker A and
+  also new to worker B is copied twice; one copy is dropped in finalize. The ratio
+  Σ(local distinct) / (global distinct) decides this. It is ~1 at high NDV with
+  little overlap and up to `dop` when every worker sees every key. At low NDV the
+  absolute amount is tiny (few distinct rows); the bad case is mid-NDV keys spread
+  evenly across all files.
+- **The copy moves into `sink()`.** It runs while the morsel is hot in cache and in
+  the parallel phase, but `sink()` gets slower; the bet is that this is cheaper than
+  the cold random gather it replaces.
+- **Final output is still one more copy** (store → output morsel). An emit that hands
+  the store's segments over as the output vectors (no copy) is possible later where
+  survivors are a contiguous run; not proposed here.
+
+### What it gains (expected, unmeasured)
+
+- Peak memory falls from "projected input" to "Σ(local distinct rows) × output width".
+- `fin_gather_ns` shrinks: sequential reads of compact stores instead of random reads
+  of the whole input.
+
+## 4. DISTINCT ON and key types
+
+- **DISTINCT ON** (`on_idx` non-empty) outputs non-key columns too — the store holds
+  every output column, not just the key columns, and "the kept row" is whichever row
+  first won the local dedup, as today. No semantic change.
+- **Types.** Today's gather handles any type `gather_rows` handles. GroupBySink's key
+  store rejects some key types ("unsupported GROUP BY key column type",
+  native_group_sinks.hpp:5176). The store used here must cover every type
+  `gather_rows` covers, or the change narrows what DISTINCT accepts — a regression.
+
+## 5. Not in scope
+
+- **Per-worker dedup cost (`probe_ns`, 22% of profile samples).** One unpartitioned
+  `CarcharSet` per worker that never flushes. GroupBySink solved the same problem
+  with an adaptive flush (`kGBFlushGroups`) and raw mode. Follows this change, because
+  whether a worker dedups locally at all changes once rows are copied at sink time
+  (in raw mode the sink copies every row and finalize does all the dedup).
+- **Other sinks' 131,072-row output chunks** (GroupBy, Sort, window). Separate
+  decision; unmeasured.
+
+## 6. Decisions for the architect
+
+**D1 — Build a DistinctSink store, or route DISTINCT through GroupBySink?**
+
+- **(a) DistinctSink gets its own per-partition store** built from GroupBySink's
+  storage types (`GroupKeyColumn`/`GBSegVec`/`GBArena`), extended to every type
+  `gather_rows` handles. One operator, one code path, scope limited to this sink.
+- **(b) Route plain `DISTINCT` (and no-aggregate `GROUP BY`) to GroupBySink with zero
+  aggregates.** Gets the store, adaptive flush, raw mode, ticket table and radix merge
+  for free — i.e. it would also cover §5's `probe_ns`. But: today's compiler routes
+  the no-aggregate GROUP BY the *other* way (into DistinctSink, compiler.py ~2775), and
+  GroupBySink refuses "an aggregate node with no aggregates"; DISTINCT ON's carried
+  columns and GroupBySink's narrower key-type set mean DistinctSink would stay for
+  those, so DISTINCT would have two operators chosen by query shape at plan time.
+
+Recommendation: **(a)**. (b) is bigger, reverses an existing routing decision whose
+reason I could not recover (tarchia was unreachable, 401), and splits DISTINCT across
+two operators.
+
+**D2 — Accept copying rows that turn out to be cross-worker duplicates?** Inherent to
+copying at sink time. Recommendation: yes, and measure the mid-NDV case (D3) before
+keeping it.
+
+**D3 — Keep/kill bar.** Build, then interleaved A/B against today's sink on:
+- the two queries above (high NDV);
+- a low-NDV DISTINCT (e.g. `DISTINCT RegionID`) and a mid-NDV, evenly-spread one
+  (e.g. `DISTINCT SearchEngineID, AdvEngineID`);
+- a DISTINCT ON;
+- TPC-H SF100 q22's 10M-in-150M shape (the case that drove the partitioned finalize).
+
+Kept only if wall time is no worse on any of them and peak RSS falls on the high-NDV
+pair; otherwise deleted.
+
+## 7. Build outline (after rulings)
+
+1. Store: per-partition column stores in `DistinctPart`, typed from the first morsel;
+   `sink()` appends new rows' cells/slots/bytes; no `l.morsels`.
+2. `finalize()`: dedup per partition as now; emit by copying survivors from the
+   partition stores; drop `gather_rows` from this sink.
+3. Timers stay (`apply_ns` now includes the copy).
+4. `make q`, A/B per D3, then `make slt` + `make ci`.

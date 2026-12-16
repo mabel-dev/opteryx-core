@@ -323,14 +323,14 @@ def test_empty_iteration_ends_the_loop():
 
 
 def test_general_tier_dfa_flushes_when_full():
-    # `[ab]*a[ab]{11}c` needs ~4096 DFA states, twice the budget: the DFAs drop
+    # `[ab]*a[ab]{12}c` needs ~8192 DFA states, twice the budget: the DFAs drop
     # their states and go on, and every answer still matches a backtracker's.
     import re
 
     rng = random.Random(11)
     no_c = bytes(rng.choice(b"ab") for _ in range(20000))
     subject = bytes(b if i % 200 != 199 else ord("c") for i, b in enumerate(no_c))
-    pattern = rb"[ab]*a[ab]{11}c"
+    pattern = rb"[ab]*a[ab]{12}c"
     regex = tyran.Regex(tyran.compile(pattern))
     assert regex.tier == "general"
     expected = re.findall(pattern, subject)

@@ -31,7 +31,7 @@ from opteryx.exceptions import (
     md_code,
     md_syntax,
 )
-from opteryx.expression import NodeType, format_expression
+from opteryx.expression import HIGHER_ORDER_FUNCTIONS, NodeType, format_expression
 from opteryx.expression.functions import functions as _list_functions
 from opteryx.expression.functions import is_function as _is_function
 from opteryx.expression.intervals import (
@@ -105,6 +105,7 @@ from opteryx.types.logical_type import (
 from opteryx.utils import dates, suggest_alternative
 from opteryx.compiled.structures.expressions import Aggregator
 from opteryx.compiled.structures.expressions import Function
+from opteryx.compiled.structures.expressions import Lambda
 from opteryx.compiled.structures.expressions import Xor
 from opteryx.compiled.structures.expressions import And
 from opteryx.compiled.structures.expressions import BinaryOperator
@@ -2265,7 +2266,7 @@ def function(branch, alias: Optional[List[str]] = None, key=None, *, plan_contex
             raise UnsupportedSyntaxError(
                 "GROUPING() takes exactly one argument: the GROUP BY column to test."
             )
-    elif _is_function(func):
+    elif func in HIGHER_ORDER_FUNCTIONS or _is_function(func):
         node_type = NodeType.FUNCTION
         if filter_condition is not None:
             raise UnsupportedSyntaxError("Filters are not supported with function calls. Move the condition into a **WHERE** clause.")
@@ -2909,6 +2910,43 @@ def json_access(branch, alias: Optional[List[str]] = None, key=None, *, plan_con
         alias=alias or f"{identifier_name}[{key_value}]",
         arena=plan_context.expressions,
     )
+
+
+def lambda_function(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
+    """`LAMBDA x : body` (docs/ARRAY_LAMBDA_DESIGN.md). Where it may appear - the
+    second argument of a higher-order array function - is the binder's to enforce."""
+    params = branch["params"]
+    if "Many" in params:
+        names = ", ".join(p["name"]["value"] for p in params["Many"])
+        raise UnsupportedSyntaxError(
+            f"A {md_syntax('LAMBDA')} takes exactly one parameter, this one has several "
+            f"({md_code(names)})."
+        )
+    body = build(branch["body"], plan_context=plan_context)
+    # Refused here, before the planner reads an aggregate in the body as making the
+    # whole query an aggregation. A body is evaluated once per element: an aggregate
+    # or window has no rows to range over there, and a subquery has no per-element plan.
+    pending = [body]
+    while pending:
+        node = pending.pop()
+        refused = _REFUSED_IN_LAMBDA_BODY.get(node.node_type)
+        if refused is not None:
+            raise UnsupportedSyntaxError(
+                f"A {md_syntax('LAMBDA')} body cannot contain {refused}."
+            )
+        pending.extend(node.children())
+    return Lambda(
+        value=params["One"]["name"]["value"],
+        centre=body,
+        alias=alias,
+        arena=plan_context.expressions,
+    )
+
+
+_REFUSED_IN_LAMBDA_BODY = {
+    NodeType.AGGREGATOR: "an aggregate or window function",
+    NodeType.SUBQUERY: "a subquery",
+}
 
 
 def literal_boolean(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
@@ -3612,6 +3650,7 @@ BUILDERS = {
     "IsNull": is_compare,
     "IsTrue": is_compare,
     "JsonAccess": json_access,
+    "Lambda": lambda_function,
     "Like": pattern_match,
     "MatchAgainst": match_against,
     "Nested": nested,

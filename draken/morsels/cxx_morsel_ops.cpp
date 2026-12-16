@@ -195,6 +195,53 @@ VectorOwner make_bool_take(const VectorOwner& v,
 // C.2: convert a VecResult into a VectorOwner, transferring ownership.
 // Consumes r — do not use r after this call.
 // ---------------------------------------------------------------------------
+// The LogicalType a VecResult's descriptor fields (ts_unit, dec_precision/scale,
+// vec_dimension) describe, or nullptr when it carries none.
+const LogicalType* vecresult_logical_type(const VecResult& r) {
+    // Phase 9c: the timestamp unit descriptor, when the kernel set one.
+    if (r.type == DRAKEN_TIMESTAMP64 && r.ts_unit != 0xFFu) {
+        LogicalType lt;
+        lt.kind           = LogicalKind::TIMESTAMP;
+        lt.unit           = static_cast<TimestampUnit>(r.ts_unit);
+        lt.offset_minutes = 0;
+        return logical_type_intern(lt);
+    }
+    // TIME32/TIME64 results (Phase 9c cast kernels): mirrors the TIMESTAMP64
+    // block above. Both TIME tiers are parameterized-physical types — a result
+    // with no LogicalType attached would fail downstream (to_pylist etc.).
+    if ((r.type == DRAKEN_TIME32 || r.type == DRAKEN_TIME64) && r.ts_unit != 0xFFu) {
+        LogicalType lt;
+        lt.kind           = LogicalKind::TIME;
+        lt.unit           = static_cast<TimestampUnit>(r.ts_unit);
+        lt.offset_minutes = 0;
+        return logical_type_intern(lt);
+    }
+    // S-A.2: attach the DECIMAL precision/scale descriptor when the kernel set one
+    // (dec_precision > 0). Mirrors the timestamp block; the arena DV*/VecResult
+    // carry no LogicalType, so DECIMAL results would otherwise fail to_pylist.
+    if ((r.type == DRAKEN_DECIMAL || r.type == DRAKEN_DECIMAL128) && r.dec_precision > 0u) {
+        LogicalType lt;
+        lt.kind      = LogicalKind::DECIMAL;
+        lt.precision = r.dec_precision;
+        lt.scale     = r.dec_scale;
+        return logical_type_intern(lt);
+    }
+    // Vector results: attach the width descriptor the kernel set. Mirrors the two
+    // blocks above. A VECTOR_FP16 with no dimension is a hard error downstream
+    // (make_fp16_* enforce dimension >= 1), so fail here — where the producing
+    // kernel is still named — rather than at an opaque readback.
+    if (r.type == DRAKEN_VECTOR_FP16) {
+        if (r.vec_dimension == 0u)
+            throw std::invalid_argument(
+                "vecresult_to_owner: VECTOR_FP16 result requires vec_dimension >= 1");
+        LogicalType lt;
+        lt.kind      = LogicalKind::VECTOR;
+        lt.dimension = r.vec_dimension;
+        return logical_type_intern(lt);
+    }
+    return nullptr;
+}
+
 VectorOwner vecresult_to_owner(VecResult r) {
     DrakenVector v;
     v.data        = r.data;
@@ -231,48 +278,8 @@ VectorOwner vecresult_to_owner(VecResult r) {
         owner.arena_buf.reset(own);
     }
 
-    // Phase 9c: attach the timestamp unit descriptor when the kernel set one.
     // DrakenVector/VecResult carry no LogicalType; it lives on the VectorOwner.
-    if (r.type == DRAKEN_TIMESTAMP64 && r.ts_unit != 0xFFu) {
-        LogicalType lt;
-        lt.kind           = LogicalKind::TIMESTAMP;
-        lt.unit           = static_cast<TimestampUnit>(r.ts_unit);
-        lt.offset_minutes = 0;
-        owner.logical_type = logical_type_intern(lt);
-    }
-    // TIME32/TIME64 results (Phase 9c cast kernels): mirrors the TIMESTAMP64
-    // block above. Both TIME tiers are parameterized-physical types — a result
-    // with no LogicalType attached would fail downstream (to_pylist etc.).
-    if ((r.type == DRAKEN_TIME32 || r.type == DRAKEN_TIME64) && r.ts_unit != 0xFFu) {
-        LogicalType lt;
-        lt.kind           = LogicalKind::TIME;
-        lt.unit           = static_cast<TimestampUnit>(r.ts_unit);
-        lt.offset_minutes = 0;
-        owner.logical_type = logical_type_intern(lt);
-    }
-    // S-A.2: attach the DECIMAL precision/scale descriptor when the kernel set one
-    // (dec_precision > 0). Mirrors the timestamp block; the arena DV*/VecResult
-    // carry no LogicalType, so DECIMAL results would otherwise fail to_pylist.
-    if ((r.type == DRAKEN_DECIMAL || r.type == DRAKEN_DECIMAL128) && r.dec_precision > 0u) {
-        LogicalType lt;
-        lt.kind      = LogicalKind::DECIMAL;
-        lt.precision = r.dec_precision;
-        lt.scale     = r.dec_scale;
-        owner.logical_type = logical_type_intern(lt);
-    }
-    // Vector results: attach the width descriptor the kernel set. Mirrors the two
-    // blocks above. A VECTOR_FP16 with no dimension is a hard error downstream
-    // (make_fp16_* enforce dimension >= 1), so fail here — where the producing
-    // kernel is still named — rather than at an opaque readback.
-    if (r.type == DRAKEN_VECTOR_FP16) {
-        if (r.vec_dimension == 0u)
-            throw std::invalid_argument(
-                "vecresult_to_owner: VECTOR_FP16 result requires vec_dimension >= 1");
-        LogicalType lt;
-        lt.kind      = LogicalKind::VECTOR;
-        lt.dimension = r.vec_dimension;
-        owner.logical_type = logical_type_intern(lt);
-    }
+    owner.logical_type = vecresult_logical_type(r);
     // ARRAY results: adopt the owned child element VecResult into child_owner.
     // `data` above owns only the int32_t offsets[length+1]; the elements are the
     // child. Recursive, so ARRAY<ARRAY<T>> chains; VectorOwner's destructor then
@@ -584,6 +591,442 @@ VectorOwner hash_shaped_impl(const VectorOwner& v) {
     r.flags = static_cast<uint8_t>(DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION);
     return vecresult_to_owner(r);
 }
+// ---------------------------------------------------------------------------
+// CONCAT — vertical concatenation of N same-type vectors into one dense vector.
+//
+// Buffer-level; no Python objects, no decode, no factory map. The result type
+// tag and logical_type are taken from the first input (combine requires a
+// uniform schema). Each input is read via the uniform data[selection[i]]
+// access so dense/dict/constant shapes all concatenate correctly.
+// ---------------------------------------------------------------------------
+
+// Was its own hand-copied switch (independently missing TIME32/TIME64 relative
+// to the canonical table); now a thin alias so concat, join, and sort/group-by
+// row-gather can't drift apart from each other again. `lt` is the (already
+// uniformity-checked) logical descriptor: only VECTOR_FP16 reads it, for its
+// dimension × 2 stride.
+static inline size_t concat_fixed_itemsize(DrakenType t,
+                                           const LogicalType* lt) noexcept {
+    return draken_type_itemsize(t, lt);
+}
+
+static VectorOwner concat_fixed(const std::vector<const VectorOwner*>& parts,
+                                size_t itemsize, DrakenType type,
+                                const LogicalType* lt) {
+    uint64_t total = 0u;
+    bool any_null = false;
+    for (const VectorOwner* p : parts) {
+        total += p->vec.length;
+        if (p->vec.validity != nullptr) any_null = true;
+    }
+    if (total > static_cast<uint64_t>(UINT32_MAX))
+        throw std::overflow_error("concat: total length exceeds u32");
+    const uint32_t n = static_cast<uint32_t>(total);
+
+    uint8_t* data = static_cast<uint8_t*>(draken_malloc((n > 0u ? n : 1u) * itemsize));
+    if (!data) throw std::bad_alloc();
+    OwnedBuffer<void> data_buf(data);
+
+    uint8_t* validity = nullptr;
+    OwnedBuffer<uint8_t> val_buf;
+    if (any_null) {
+        const uint32_t padded = ((((n + 7u) >> 3) + 7u) & ~7u);
+        const size_t vbytes = padded > 0u ? padded : 8u;
+        validity = static_cast<uint8_t*>(draken_malloc(vbytes));
+        if (!validity) throw std::bad_alloc();
+        val_buf.reset(validity);
+        std::memset(validity, 0xFF, vbytes);
+    }
+
+    uint32_t out = 0u;
+    for (const VectorOwner* p : parts) {
+        const DrakenVector& v = p->vec;
+        const uint8_t* src = static_cast<const uint8_t*>(v.data);
+        const uint32_t len = v.length;
+        if ((v.flags & DRAKEN_SEL_IDENTITY) && draken_is_dense(&v)) {
+            std::memcpy(data + static_cast<size_t>(out) * itemsize,
+                        src, static_cast<size_t>(len) * itemsize);
+        } else {
+            for (uint32_t i = 0u; i < len; ++i)
+                std::memcpy(data + static_cast<size_t>(out + i) * itemsize,
+                            src + static_cast<size_t>(v.selection[i]) * itemsize,
+                            itemsize);
+        }
+        if (validity) {
+            for (uint32_t i = 0u; i < len; ++i)
+                if (!row_is_valid(v, i))
+                    validity[(out + i) >> 3] &=
+                        static_cast<uint8_t>(~(1u << ((out + i) & 7u)));
+        }
+        out += len;
+    }
+
+    DrakenVector rv = draken_vector_from_dense(data, n, type, validity);
+    VectorOwner owner(rv, std::move(data_buf), std::move(val_buf));
+    owner.logical_type = lt;
+    return owner;
+}
+
+static VectorOwner concat_bool(const std::vector<const VectorOwner*>& parts) {
+    uint64_t total = 0u;
+    bool any_null = false;
+    for (const VectorOwner* p : parts) {
+        total += p->vec.length;
+        if (p->vec.validity != nullptr) any_null = true;
+    }
+    if (total > static_cast<uint64_t>(UINT32_MAX))
+        throw std::overflow_error("concat: total length exceeds u32");
+    const uint32_t n = static_cast<uint32_t>(total);
+
+    const uint32_t bm = (n + 7u) >> 3;
+    const uint32_t padded = ((bm + 7u) & ~7u);
+    const size_t alloc_out = padded > 0u ? padded : 8u;
+    uint8_t* data = static_cast<uint8_t*>(draken_malloc(alloc_out));
+    if (!data) throw std::bad_alloc();
+    std::memset(data, 0, alloc_out);
+    OwnedBuffer<void> data_buf(data);
+
+    uint8_t* validity = nullptr;
+    OwnedBuffer<uint8_t> val_buf;
+    if (any_null) {
+        validity = static_cast<uint8_t*>(draken_malloc(alloc_out));
+        if (!validity) throw std::bad_alloc();
+        val_buf.reset(validity);
+        std::memset(validity, 0xFF, alloc_out);
+    }
+
+    uint32_t out = 0u;
+    for (const VectorOwner* p : parts) {
+        const DrakenVector& v = p->vec;
+        const uint32_t len = v.length;
+        for (uint32_t i = 0u; i < len; ++i) {
+            if (row_is_valid(v, i)) {
+                if (row_bool(v, i))
+                    data[(out + i) >> 3] |= static_cast<uint8_t>(1u << ((out + i) & 7u));
+            } else if (validity) {
+                validity[(out + i) >> 3] &=
+                    static_cast<uint8_t>(~(1u << ((out + i) & 7u)));
+            }
+        }
+        out += len;
+    }
+
+    DrakenVector rv = draken_vector_from_dense(data, n, DRAKEN_BOOL, validity);
+    return VectorOwner(rv, std::move(data_buf), std::move(val_buf));
+}
+
+static VectorOwner concat_string(const std::vector<const VectorOwner*>& parts,
+                                 DrakenType type) {
+    uint64_t total = 0u;
+    size_t   total_extern = 0u;
+    bool     any_null = false;
+    // A slot's OWN offset says whether its payload exists
+    // (STR_ELIDED_PAYLOAD_OFFSET = it does not) — checked per-slot, never
+    // inferred from a vector-level flag (DrakenStringArena.payloads_elided is
+    // not self-zeroing across every arena constructor in the tree, so it is not
+    // a trustworthy gate here; see buffers.h).
+    bool     any_elided = false;
+    for (const VectorOwner* p : parts) {
+        const DrakenVector& v = p->vec;
+        total += v.length;
+        if (v.validity != nullptr) any_null = true;
+        const DrakenStringArena* sa =
+            static_cast<const DrakenStringArena*>(v.data);
+        for (uint32_t i = 0u; i < v.length; ++i) {
+            if (!row_is_valid(v, i)) continue;
+            const DrakenStringSlot* s = &sa->slots[v.selection[i]];
+            if (!str_is_inline(s)) {
+                if (s->ext.arena_offset == STR_ELIDED_PAYLOAD_OFFSET) any_elided = true;
+                else total_extern += s->ext.length;
+            }
+        }
+    }
+    if (total > static_cast<uint64_t>(UINT32_MAX))
+        throw std::overflow_error("concat: total length exceeds u32");
+    if (total_extern > static_cast<size_t>(UINT32_MAX))
+        throw std::overflow_error("concat: total arena bytes exceed 4 GB");
+    const uint32_t n = static_cast<uint32_t>(total);
+
+    constexpr size_t kSlotAlign = alignof(DrakenStringSlot);
+    const size_t struct_end =
+        (sizeof(DrakenStringArena) + kSlotAlign - 1u) & ~(kSlotAlign - 1u);
+    const size_t slots_bytes  = (n > 0u ? n : 1u) * sizeof(DrakenStringSlot);
+    const size_t arena_start  = struct_end + slots_bytes;
+    const size_t validity_start = arena_start + total_extern;
+
+    size_t validity_bytes = 0u;
+    if (any_null) {
+        const uint32_t bm = (n + 7u) / 8u;
+        const uint32_t padded = (bm + 7u) & ~7u;
+        validity_bytes = padded > 0u ? padded : 8u;
+    }
+    const size_t total_alloc = validity_start + validity_bytes;
+
+    uint8_t* block = static_cast<uint8_t*>(
+        draken_malloc(total_alloc > 0u ? total_alloc : sizeof(DrakenStringArena)));
+    if (!block) throw std::bad_alloc();
+    std::memset(block, 0, total_alloc > 0u ? total_alloc : sizeof(DrakenStringArena));
+    OwnedBuffer<void> data_buf(block);
+
+    DrakenStringArena* sa_out = reinterpret_cast<DrakenStringArena*>(block);
+    DrakenStringSlot*  slots  = reinterpret_cast<DrakenStringSlot*>(block + struct_end);
+    uint8_t* arena  = (total_extern > 0u) ? (block + arena_start) : nullptr;
+    uint8_t* bitmap = any_null ? (block + validity_start) : nullptr;
+
+    sa_out->slots = slots; sa_out->arena = arena;
+    sa_out->length = n; sa_out->arena_used = 0u; sa_out->arena_cap = total_extern;
+    sa_out->null_bitmap = nullptr; sa_out->owns_buffers = 0;
+    sa_out->payloads_elided = any_elided ? 1u : 0u;
+    sa_out->type = type;
+    if (any_null) { std::memset(bitmap, 0xFF, validity_bytes); sa_out->null_bitmap = bitmap; }
+
+    uint32_t out = 0u;
+    for (const VectorOwner* p : parts) {
+        const DrakenVector& v = p->vec;
+        const DrakenStringArena* sa_in =
+            static_cast<const DrakenStringArena*>(v.data);
+        for (uint32_t i = 0u; i < v.length; ++i, ++out) {
+            if (!row_is_valid(v, i)) {
+                if (bitmap)
+                    bitmap[out >> 3] &= static_cast<uint8_t>(~(1u << (out & 7u)));
+                continue;
+            }
+            const DrakenStringSlot* src = &sa_in->slots[v.selection[i]];
+            if (str_is_inline(src)) {
+                slots[out] = *src;
+            } else if (src->ext.arena_offset == STR_ELIDED_PAYLOAD_OFFSET) {
+                // No payload to move; carry the length/prefix and the trap offset.
+                slots[out].ext.length       = src->ext.length;
+                slots[out].ext.prefix       = src->ext.prefix;
+                slots[out].ext.hash32       = src->ext.hash32;
+                slots[out].ext.arena_offset = STR_ELIDED_PAYLOAD_OFFSET;
+            } else {
+                const uint32_t slen = src->ext.length;
+                const uint32_t off  = static_cast<uint32_t>(sa_out->arena_used);
+                std::memcpy(arena + off, str_data(src, sa_in->arena), slen);
+                slots[out].ext.length       = slen;
+                slots[out].ext.prefix       = src->ext.prefix;
+                slots[out].ext.hash32       = src->ext.hash32;
+                slots[out].ext.arena_offset = off;
+                sa_out->arena_used += slen;
+            }
+        }
+    }
+
+    DrakenVector rv = draken_vector_from_dense(sa_out, n, type, bitmap);
+    return VectorOwner(rv, std::move(data_buf), OwnedBuffer<uint8_t>(nullptr));
+}
+
+// CONCAT — DRAKEN_ARRAY (offsets + child, recursive RAII).
+//
+// Result layout mirrors make_array_take: dense int32 offsets[n+1], a single
+// child VectorOwner holding every used element of every part (in part order),
+// and a row-level validity bitmap. Each part's used child elements are gathered
+// via take_child (which references that part's OWN child indices) and the
+// per-part gathered children are then vertically concatenated via concat_owners.
+//
+// NULL-typed / empty parts: a part that contributes no elements (all rows null
+// or empty sublists, e.g. a schema-evolution all-null array column whose child
+// type was never resolved) is simply skipped from the child concat. The concrete
+// element type is therefore adopted from the parts that do carry data, and the
+// skipped part's rows survive as null/empty in the offsets+validity (offsets[i]
+// == offsets[i+1]). If no part carries any element the result keeps an EMPTY
+// child taken from the parts' children; only when no part has a child at all
+// does the result have none.
+static VectorOwner concat_array(const std::vector<const VectorOwner*>& parts) {
+    uint64_t total = 0u;
+    bool any_null = false;
+    for (const VectorOwner* p : parts) {
+        total += p->vec.length;
+        if (p->vec.validity != nullptr) any_null = true;
+    }
+    if (total > static_cast<uint64_t>(UINT32_MAX))
+        throw std::overflow_error("concat: total length exceeds u32");
+    const uint32_t n = static_cast<uint32_t>(total);
+
+    const size_t off_bytes = (static_cast<size_t>(n) + 1u) * sizeof(int32_t);
+    int32_t* new_offsets = static_cast<int32_t*>(draken_malloc(off_bytes));
+    if (!new_offsets) throw std::bad_alloc();
+    OwnedBuffer<void> data_buf(new_offsets);
+    new_offsets[0] = 0;
+
+    OwnedBuffer<uint8_t> val_buf;
+    uint8_t* validity = nullptr;
+    if (any_null) {
+        const uint32_t bm     = (n + 7u) / 8u;
+        const uint32_t padded = ((bm + 7u) & ~7u);
+        const size_t   vbytes = padded > 0u ? padded : 8u;
+        validity = static_cast<uint8_t*>(draken_malloc(vbytes));
+        if (!validity) throw std::bad_alloc();
+        val_buf.reset(validity);
+        std::memset(validity, 0xFF, vbytes);
+    }
+
+    // Gather each part's used child elements; own the gathered children so their
+    // buffers outlive the concat_owners call below.
+    std::vector<VectorOwner> gathered;
+    gathered.reserve(parts.size());
+
+    uint32_t out = 0u;
+    for (const VectorOwner* p : parts) {
+        const DrakenVector& v = p->vec;
+        const int32_t* src_off = static_cast<const int32_t*>(v.data);
+        std::vector<int32_t> child_idx;
+        for (uint32_t i = 0u; i < v.length; ++i, ++out) {
+            if (!row_is_valid(v, i)) {
+                if (validity)
+                    validity[out >> 3] &= static_cast<uint8_t>(~(1u << (out & 7u)));
+                new_offsets[out + 1u] = new_offsets[out];
+                continue;
+            }
+            const uint32_t sel_i = v.selection[i];
+            const int32_t  start = src_off[sel_i];
+            const int32_t  end   = src_off[sel_i + 1u];
+            for (int32_t j = start; j < end; ++j)
+                child_idx.push_back(j);
+            new_offsets[out + 1u] = new_offsets[out] + (end - start);
+        }
+        if (!child_idx.empty()) {
+            if (!p->child_owner)
+                throw std::invalid_argument(
+                    "concat: ARRAY part has elements but no child vector");
+            gathered.push_back(take_child(*p->child_owner, child_idx));
+        }
+    }
+
+    std::unique_ptr<VectorOwner> child;
+    if (!gathered.empty()) {
+        std::vector<const VectorOwner*> child_parts;
+        child_parts.reserve(gathered.size());
+        for (VectorOwner& g : gathered)
+            child_parts.push_back(&g);
+        child = std::make_unique<VectorOwner>(concat_owners(child_parts));
+    } else {
+        // No part contributes an element (every row null or empty), but the
+        // result must still carry an EMPTY child of the element type: a nested
+        // ARRAY whose child is dropped here loses its grandchild type and cannot
+        // be written. Adopt the type from the first resolved (non-NULL) child.
+        const VectorOwner* typed = nullptr;
+        for (const VectorOwner* p : parts) {
+            if (!p->child_owner) continue;
+            if (!typed || (typed->child_owner->vec.type == DRAKEN_NULL &&
+                           p->child_owner->vec.type != DRAKEN_NULL))
+                typed = p;
+        }
+        if (typed)
+            child = std::make_unique<VectorOwner>(
+                take_child(*typed->child_owner, std::vector<int32_t>()));
+    }
+
+    DrakenVector vr = draken_vector_from_dense(new_offsets, n, DRAKEN_ARRAY, validity);
+    VectorOwner owner(vr, std::move(data_buf), std::move(val_buf));
+    owner.logical_type = parts[0]->logical_type;
+    owner.child_owner = std::move(child);
+    return owner;
+}
+
+// `context` names what is being concatenated (a column name, say) and appears in
+// every error below. A concat mismatch is only ever diagnosed by "which column,
+// which types" -- a message carrying neither forces the reader back to the data.
+VectorOwner concat_owners(const std::vector<const VectorOwner*>& parts,
+                          const char* context) {
+    const std::string where = (context && *context)
+                                  ? std::string(" for '") + context + "'"
+                                  : std::string();
+    if (parts.empty())
+        throw std::invalid_argument("concat: empty input" + where);
+    const DrakenType type = parts[0]->vec.type;
+    const LogicalType* lt = parts[0]->logical_type;
+    bool one_type = true;
+    for (size_t i = 1u; i < parts.size(); ++i)
+        if (parts[i]->vec.type != type) { one_type = false; break; }
+    if (!one_type) {
+        // Report WHICH types are present and how many parts carry each -- never a
+        // part's index. The parts are morsels, and morsel boundaries follow thread
+        // scheduling, so an index is a position in a list the reader never sees AND
+        // is not stable between runs of the same query: the identical query would
+        // name "input 5" and "input 7" on alternate runs. Counts are stable, are
+        // order-independent, and say more (a third disagreeing type shows up as a
+        // third entry instead of never being mentioned).
+        std::vector<std::string> names;
+        std::vector<size_t> counts;
+        for (const VectorOwner* p : parts) {
+            std::string name = type_display_name(p->vec.type, p->logical_type);
+            size_t k = 0u;
+            for (; k < names.size(); ++k)
+                if (names[k] == name) break;
+            if (k == names.size()) { names.push_back(std::move(name)); counts.push_back(1u); }
+            else ++counts[k];
+        }
+        std::string found;
+        for (size_t k = 0u; k < names.size(); ++k) {
+            if (k) found += ", ";
+            found += names[k] + " (" + std::to_string(counts[k]) +
+                     (counts[k] == 1u ? " part)" : " parts)");
+        }
+        throw std::invalid_argument(
+            "concat: all inputs must share one type" + where + " - found " + found);
+    }
+
+    // TIMESTAMP64/DECIMAL/DECIMAL128 carry a required out-of-band logical-type
+    // descriptor (unit, or precision/scale) that lives on VectorOwner, not on
+    // the physical DrakenVector. Result type/logical_type below are taken from
+    // parts[0] only; without this check a part missing its descriptor (or
+    // disagreeing with the others) is silently accepted as long as parts[0]
+    // happens to be a well-formed one, and the defect only resurfaces much
+    // later as an opaque "missing logical-type descriptor" error deep in the
+    // writer. Fail here, at the point of concat, instead.
+    if (type == DRAKEN_TIMESTAMP64 || type == DRAKEN_DECIMAL || type == DRAKEN_DECIMAL128) {
+        for (const VectorOwner* p : parts)
+            if (!p->logical_type)
+                throw std::invalid_argument(
+                    "concat: TIMESTAMP/DECIMAL part missing logical-type descriptor" + where);
+        if (type == DRAKEN_TIMESTAMP64) {
+            for (const VectorOwner* p : parts)
+                if (p->logical_type->unit != lt->unit ||
+                    p->logical_type->offset_minutes != lt->offset_minutes)
+                    throw std::invalid_argument(
+                        "concat: TIMESTAMP parts have mismatched unit/offset_minutes" + where);
+        } else {
+            for (const VectorOwner* p : parts)
+                if (p->logical_type->precision != lt->precision ||
+                    p->logical_type->scale != lt->scale)
+                    throw std::invalid_argument(
+                        "concat: DECIMAL parts have mismatched precision/scale" + where);
+        }
+    }
+
+    VectorOwner result = [&]() -> VectorOwner {
+        // VARIANT shares VARCHAR's German-string arena storage exactly (see the
+        // is_varchar_family(...) || type == DRAKEN_VARIANT precedent at this file's
+        // max_display_width binding) -- concat_string is generic over that storage
+        // and only needs `type` to propagate correctly to the result, which it
+        // already does. Not routing VARIANT here isn't a deliberate exclusion (unlike
+        // VARIANT's CAST/comparison/GROUP-BY-key blocks elsewhere): concatenation is
+        // a valid, meaningful operation on VARIANT, just a missed case.
+        if (type == DRAKEN_VARCHAR || type == DRAKEN_NVARCHAR || type == DRAKEN_VARBINARY
+            || type == DRAKEN_VARIANT)
+            return concat_string(parts, type);
+        if (type == DRAKEN_BOOL)
+            return concat_bool(parts);
+        if (type == DRAKEN_ARRAY)
+            return concat_array(parts);
+        const size_t itemsize = concat_fixed_itemsize(type, lt);
+        if (itemsize == 0u)
+            throw std::invalid_argument("concat: unsupported type");
+        return concat_fixed(parts, itemsize, type, lt);
+    }();
+    // Concatenation is NOT provably row-order-preserving from index shape alone
+    // the way slice/mask/identity-take are: whether the result stays sorted
+    // depends on whether part[i]'s last value precedes part[i+1]'s first value,
+    // a real value comparison this call site does not make. Every builder above
+    // already returns flags==0 by fresh construction, but clear explicitly here
+    // — the ONE place every concat path funnels through — so that invariant is a
+    // stated decision, not an accident of "nothing happens to set it today".
+    result.vec.flags &= static_cast<uint8_t>(~(DRAKEN_ROW_SORTED | DRAKEN_ROW_SORTED_DESC));
+    return result;
+}
+
 }  // namespace draken::owner_ops
 
 using namespace draken::owner_ops;

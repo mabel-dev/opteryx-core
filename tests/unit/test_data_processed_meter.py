@@ -148,12 +148,25 @@ def test_a_small_scan_bills_the_minimum():
 
 
 def test_the_minimum_is_per_dataset_not_per_query():
-    """Each scan bills at least the minimum, so a join of two small datasets
-    bills two minimums — and so does a self-UNION, which reads twice."""
+    """Each distinct dataset bills at least the minimum, so a join of two small
+    datasets bills two minimums."""
     joined = _run("SELECT * FROM testdata.astronauts CROSS JOIN $planets")
     assert joined.billing_bytes == 2 * MINIMUM_BILLED_BYTES
+
+
+def test_the_minimum_is_per_dataset_not_per_read():
+    """A relation read more than once bills its minimum once; the per-scan
+    figures still sum to the bill, the first scan carrying the minimum."""
+    single = _run("SELECT id FROM $planets")
     union = _run("SELECT id FROM $planets UNION ALL SELECT id FROM $planets")
-    assert union.billing_bytes == 2 * MINIMUM_BILLED_BYTES
+    assert union.read_bytes == 2 * single.read_bytes
+    assert union.billing_bytes == MINIMUM_BILLED_BYTES
+    per_scan = sorted(union._reading["billing_bytes_by_scan"].values())
+    assert per_scan == [single.read_bytes, MINIMUM_BILLED_BYTES - single.read_bytes]
+    assert sum(per_scan) == union.billing_bytes
+
+    self_join = _run("SELECT * FROM $planets AS a INNER JOIN $planets AS b ON a.id = b.id")
+    assert self_join.billing_bytes == MINIMUM_BILLED_BYTES
 
 
 def test_a_generator_bills_the_minimum():

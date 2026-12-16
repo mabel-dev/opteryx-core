@@ -252,8 +252,11 @@ def extract_join_fields(
 
 def _operand_label(operand) -> str:
     """How a type-mismatch message names one side of a comparison: `source.name`
-    for a column reference, the expression itself for anything else."""
+    for a column reference (`name` for a lambda's parameter, which has no source),
+    the expression itself for anything else."""
     if operand.node_type == NodeType.IDENTIFIER:
+        if operand.source is None:
+            return operand.value
         return f"{operand.source}.{operand.value}"
     return format_expression(operand)
 

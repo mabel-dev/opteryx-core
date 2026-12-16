@@ -215,6 +215,8 @@ cdef extern from "engine/groupby_tel.hpp" namespace "opteryx::engine::groupby_te
         long long probe_ns
         long long apply_ns
         long long calls
+        long long fin_dedup_ns
+        long long fin_gather_ns
         long long parvi_sinks
         long long parvi_promotes
         long long mid_promotes

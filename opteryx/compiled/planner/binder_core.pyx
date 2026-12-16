@@ -36,6 +36,8 @@ from opteryx.exceptions import AmbiguousIdentifierError
 from opteryx.exceptions import ColumnNotFoundError
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import UnexpectedDatasetReferenceError
+from opteryx.exceptions import UnsupportedSyntaxError
+from opteryx.expression import HIGHER_ORDER_FUNCTIONS
 from opteryx.expression import NodeType
 from opteryx.expression import format_expression
 from opteryx.types.literal_values import native_literal_value
@@ -45,6 +47,8 @@ cdef object _EVALUATED = NodeType.EVALUATED
 cdef object _SUBQUERY = NodeType.SUBQUERY
 cdef object _LITERAL = NodeType.LITERAL
 cdef object _NESTED = NodeType.NESTED
+cdef object _FUNCTION = NodeType.FUNCTION
+cdef object _LAMBDA = NodeType.LAMBDA
 
 # binder.py: the Python arms this core calls. Resolved on first use - binder.py
 # imports this module, so it cannot be imported here at load.
@@ -583,6 +587,14 @@ cpdef tuple inner_binder(
     if node_type == _SUBQUERY:
         return _python_arms().bind_correlated_subquery(node, context)
 
+    # A LAMBDA is bound by the higher-order function that takes it (below), never
+    # on its own: reaching one here means it is somewhere a lambda cannot be.
+    if node_type == _LAMBDA:
+        raise UnsupportedSyntaxError(
+            "A **LAMBDA** is only allowed as the second argument of "
+            f"{', '.join(sorted(HIGHER_ORDER_FUNCTIONS))}."
+        )
+
     # A calculated column seen again (it appeared earlier in the plan) need not be
     # recalculated: treat the result like an IDENTIFIER. We discard columns not
     # referenced, so this sometimes holds the only reference to child columns, e.g.
@@ -637,6 +649,13 @@ cpdef tuple inner_binder(
                 node, context, schema_name, schema, found_column, column_name,
                 format_cache, relations_memo,
             )
+
+    # A higher-order function binds its lambda's body in a scope of its own, so it
+    # does not go through the generic child traversal below.
+    if node_type == _FUNCTION and node.value in HIGHER_ORDER_FUNCTIONS:
+        return _python_arms().bind_higher_order(
+            node, context, column_name, format_cache, relations_memo
+        )
 
     schemas = context.schemas
 

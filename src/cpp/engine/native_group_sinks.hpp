@@ -8536,9 +8536,11 @@ struct DistinctSink : Sink {
     bool low_card;   // planner NDV estimate <= kDistinctParviGateNDV → parvi front set
 
     DistinctSink(std::vector<size_t> on, MorselBuffer* b, int64_t ndv_estimate,
-                 size_t chunk = 131072)
+                 size_t chunk = 65536)   // the internal morsel size: consumers cap at 64K, a bigger chunk is re-sliced
         : on_idx(std::move(on)), out(b), chunk_rows(chunk),
-          low_card(ndv_estimate >= 0 && ndv_estimate <= kDistinctParviGateNDV) {}
+          low_card(ndv_estimate >= 0 && ndv_estimate <= kDistinctParviGateNDV) {
+        gb_stats.planner_ndv.store(ndv_estimate, std::memory_order_relaxed);
+    }
 
     std::unique_ptr<GlobalSinkState> make_global() override {
         return std::make_unique<DistinctGlobal>();
@@ -8557,6 +8559,8 @@ struct DistinctSink : Sink {
         auto& l = static_cast<DistinctLocal&>(ls);
         uint32_t rows = in->num_rows();
         if (rows == 0) return SinkResult::CONTINUE;
+        gb_stats.calls.fetch_add(1, std::memory_order_relaxed);
+        GROUPBY_TEL_START(_dA_t0);
 
         // Key columns: explicit on_idx, or every column when empty (SELECT DISTINCT *).
         size_t ncols = in->columns.size();
@@ -8587,6 +8591,8 @@ struct DistinctSink : Sink {
         l.rowh.resize(rows);
         for (uint32_t i = 0; i < rows; ++i) l.rowh[i] = khashes[codes[i]];
         cxx_morsel_delete(hashm);
+        GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _dA_t0);
+        GROUPBY_TEL_START(_dB_t0);
 
         // Local dedup: the indices of rows whose hash is new to THIS worker.
         l.newidx.resize(rows);
@@ -8609,7 +8615,9 @@ struct DistinctSink : Sink {
         } else {
             nnew = l.seen.mark_new_indices_32(l.rowh.data(), l.newidx.data(), rows);
         }
+        GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _dB_t0);
         if (nnew == 0) return SinkResult::CONTINUE;
+        GROUPBY_TEL_START(_dC_t0);
 
         uint32_t mi = static_cast<uint32_t>(l.morsels.size());
         l.morsels.push_back(in);   // retain: a kept row references it
@@ -8621,6 +8629,7 @@ struct DistinctSink : Sink {
             P.ref_m.push_back(mi);
             P.ref_r.push_back(row);
         }
+        GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _dC_t0);
         return SinkResult::CONTINUE;
     }
 
@@ -8672,6 +8681,7 @@ struct DistinctSink : Sink {
                 if (list.empty()) continue;
                 size_t ptotal = 0;
                 for (const DistinctChunk& c : list) ptotal += c.part.hashes.size();
+                GROUPBY_TEL_START(_dF_t0);
                 opteryx::carchar::CarcharSet seen;
                 seen.reserve(ptotal);
                 rm.clear(); rr.clear();
@@ -8687,7 +8697,9 @@ struct DistinctSink : Sink {
                     }
                 }
                 size_t kept = rm.size();
+                GROUPBY_TEL_ACCUM(gb_stats.fin_dedup_ns, _dF_t0);
                 if (kept == 0) continue;
+                GROUPBY_TEL_START(_dG_t0);
                 // gather_rows indexes rows by GLOBAL row id via (row_m, row_r) maps —
                 // here the refs already ARE (morsel, row) pairs, so feed them through.
                 std::vector<uint32_t> order(kept);
@@ -8699,6 +8711,7 @@ struct DistinctSink : Sink {
                     if (errs[tid].code != 0) return;
                     local_out.push_back(std::move(m));
                 }
+                GROUPBY_TEL_ACCUM(gb_stats.fin_gather_ns, _dG_t0);
             }
             if (!local_out.empty()) {
                 std::lock_guard<std::mutex> lk(out_mtx);

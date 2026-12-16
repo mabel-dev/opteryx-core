@@ -1,0 +1,240 @@
+# Array lambdas, Phase 1: TRANSFORM (docs/ARRAY_LAMBDA_DESIGN.md).
+#
+# Results are read through a subscript or LENGTH: the expected values are scalars.
+# testdata.flat.array_types carries a NULL array row (id 2), an empty array (id 3),
+# an array holding only NULL (id 4) and a NULL element among values (id 5).
+
+# --- the body over each element ---------------------------------------------
+
+query T
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x : UPPER(x))[0] FROM $planets ORDER BY id
+----
+MERCURY
+VENUS
+EARTH
+MARS
+JUPITER
+SATURN
+URANUS
+NEPTUNE
+PLUTO
+
+# the keyword is case-insensitive, and `x:` needs no space
+query I
+SELECT TRANSFORM(SPLIT(name, 'a'), lambda x: LENGTH(x))[1] FROM $planets WHERE id = 3
+----
+3
+
+# the result has the input's rows and lengths
+query II
+SELECT SUM(LENGTH(TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x))), SUM(LENGTH(SPLIT(name, 'a'))) FROM $planets
+----
+13 13
+
+query III
+SELECT id, LENGTH(TRANSFORM(smalls, LAMBDA x : x * 10)), TRANSFORM(smalls, LAMBDA x : x * 10)[0] FROM testdata.flat.array_types WHERE id IN (1, 3, 10, 12) ORDER BY id
+----
+1 2 10
+3 0 NULL
+10 2 110
+12 1 1000
+
+# a NULL array row is NULL, an element NULL stays NULL
+query II
+SELECT TRANSFORM(smalls, LAMBDA x : x * 10) IS NULL, LENGTH(TRANSFORM(smalls, LAMBDA x : x * 10)) FROM testdata.flat.array_types WHERE id = 2
+----
+1 NULL
+
+query II
+SELECT TRANSFORM(smalls, LAMBDA x : x * 10)[0], TRANSFORM(smalls, LAMBDA x : x * 10)[1] IS NULL FROM testdata.flat.array_types WHERE id = 5
+----
+70 1
+
+query I
+SELECT TRANSFORM(smalls, LAMBDA x : x IS NULL)[0] FROM testdata.flat.array_types WHERE id = 4
+----
+1
+
+# element types: strings, booleans, floats, timestamps keep their descriptor
+query T
+SELECT TRANSFORM(strs, LAMBDA s : UPPER(s))[0] FROM testdata.flat.array_types WHERE id = 1
+----
+A
+
+query I
+SELECT TRANSFORM(bools, LAMBDA b : NOT b)[0] FROM testdata.flat.array_types WHERE id = 1
+----
+0
+
+query I
+SELECT COUNT(*) FROM testdata.flat.array_types WHERE TRANSFORM(stamps, LAMBDA s : s)[0] = stamps[0]
+----
+7
+
+# a literal array
+query I
+SELECT TRANSFORM([1, 2, 3], LAMBDA x : x * 10)[2]
+----
+30
+
+query II
+SELECT id, TRANSFORM([1, 2, 3], LAMBDA x : x + id)[2] FROM $planets WHERE id < 3 ORDER BY id
+----
+1 4
+2 5
+
+# a CASE in the body
+query T
+SELECT TRANSFORM(SPLIT(name, 'a'), LAMBDA x : CASE WHEN LENGTH(x) > 3 THEN x ELSE 'short' END)[0] FROM $planets WHERE id = 3
+----
+short
+
+# a data error in the body is raised verbatim
+statement error is not a whole number
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x : CAST(x AS INTEGER)) FROM $planets
+
+# --- captures ------------------------------------------------------------------
+
+# a dense outer column
+query II
+SELECT TRANSFORM(SPLIT(name, 'a'), LAMBDA x : LENGTH(x) + id)[0], TRANSFORM(SPLIT(name, 'a'), LAMBDA x : LENGTH(x) + id)[1] FROM $planets WHERE name = 'Earth'
+----
+4 6
+
+# a low-cardinality string column (dictionary-encoded by the scan)
+query T
+SELECT TRANSFORM(missions, LAMBDA m : gender || ':' || m)[0] FROM testdata.astronauts WHERE name = 'Buzz Aldrin'
+----
+Male:Gemini 12
+
+# a constant outer column
+query T
+SELECT TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x || CAST(id AS VARCHAR))[1] FROM $planets WHERE id = 3
+----
+rth3
+
+# a NULL outer value
+query TI
+SELECT name, TRANSFORM(missions, LAMBDA m : m || military_branch)[0] IS NULL FROM testdata.astronauts WHERE name IN ('Buzz Aldrin', 'Joseph M. Acaba') ORDER BY name
+----
+Buzz Aldrin 0
+Joseph M. Acaba 1
+
+# the column the array comes from
+query T
+SELECT TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x || name)[0] FROM $planets WHERE id = 6
+----
+SSaturn
+
+# captures from both sides of a join
+query I
+SELECT COUNT(*) FROM testdata.planets AS p INNER JOIN testdata.satellites AS s ON p.id = s.planetId WHERE TRANSFORM(SPLIT(s.name, 'a'), LAMBDA y : y || p.name)[0] = 'MoonEarth'
+----
+1
+
+# --- scoping ---------------------------------------------------------------------
+
+# the parameter shadows a column of the same name, and an outer UPPER(name) is
+# not reused for the body's
+query TT
+SELECT UPPER(name), TRANSFORM(SPLIT(name, 'a'), LAMBDA name : UPPER(name))[1] FROM $planets WHERE id = 3
+----
+EARTH RTH
+
+# a qualified name reaches the outer column
+query T
+SELECT TRANSFORM(SPLIT(p.name, 'a'), LAMBDA name : name || p.name)[1] FROM $planets AS p WHERE id = 3
+----
+rthEarth
+
+# the same call twice in one SELECT
+query IT
+SELECT LENGTH(TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x)) AS a, TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x)[1] AS b FROM $planets WHERE id = 6
+----
+2 turn
+
+# a column called lambda
+query I
+SELECT lambda FROM (SELECT id AS lambda FROM $planets) AS t WHERE lambda = 2
+----
+2
+
+# --- composition -----------------------------------------------------------------
+
+query I
+SELECT SORT(TRANSFORM(SPLIT(name, 'a'), LAMBDA x : 10 - LENGTH(x)))[0] FROM $planets WHERE id = 6
+----
+6
+
+query T
+SELECT name FROM $planets WHERE TRANSFORM(SPLIT(name, 'a'), LAMBDA x : LENGTH(x))[0] = 1 ORDER BY id
+----
+Earth
+Mars
+Saturn
+
+query II
+SELECT LENGTH(TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x)) AS n, COUNT(*) FROM testdata.satellites GROUP BY LENGTH(TRANSFORM(SPLIT(name, 'a'), LAMBDA x : x)) ORDER BY n
+----
+1 95
+2 60
+3 18
+4 4
+
+# --- chunking: the body runs over at most 65536 elements at a time ---------------
+
+# 30001 elements a row: two rows per chunk, each row's capture still its own
+query IIII
+SELECT SUM(LENGTH(TRANSFORM(SPLIT(RPAD('', 90000, 'ab,'), ','), LAMBDA x : x || name))), COUNT(*), MIN(TRANSFORM(SPLIT(RPAD('', 90000, 'ab,'), ','), LAMBDA x : LENGTH(x) + id)[29999]), MAX(TRANSFORM(SPLIT(RPAD('', 90000, 'ab,'), ','), LAMBDA x : LENGTH(x) + id)[29999]) FROM $planets
+----
+270009 9 3 11
+
+# 70001 elements a row: every row is larger than the bound, a chunk of its own
+query IITT
+SELECT id, LENGTH(TRANSFORM(SPLIT(RPAD('', 210000, 'ab,'), ','), LAMBDA x : x || name)), TRANSFORM(SPLIT(RPAD('', 210000, 'ab,'), ','), LAMBDA x : x || name)[69999], TRANSFORM(SPLIT(RPAD('', 210000, 'ab,'), ','), LAMBDA x : x || name)[70000] FROM $planets WHERE id IN (1, 9) ORDER BY id
+----
+1 70001 abMercury Mercury
+9 70001 abPluto Pluto
+
+# --- rejections ------------------------------------------------------------------
+
+statement error only allowed as the second argument of ALL_MATCH, ANY_MATCH, FILTER, TRANSFORM
+SELECT UPPER(LAMBDA x : x) FROM $planets
+
+statement error body cannot contain an aggregate or window function
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x : COUNT(*)) FROM $planets GROUP BY name
+
+statement error body cannot contain a subquery
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x : (SELECT 1)) FROM $planets
+
+statement error requires an ARRAY as its first argument
+SELECT TRANSFORM(id, LAMBDA x : x) FROM $planets
+
+statement error takes exactly one parameter
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x, y : x) FROM $planets
+
+statement error takes an array and a lambda
+SELECT TRANSFORM(SPLIT(name, ' '), UPPER(name)) FROM $planets
+
+statement error a LAMBDA body that returns ARRAY is not supported
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x : SPLIT(x, 'a')) FROM $planets
+
+statement error a LAMBDA body that returns NULL is not supported
+SELECT TRANSFORM(SPLIT(name, ' '), LAMBDA x : NULL) FROM $planets
+
+# --- `->` and `->>` still parse as JSON access (LAMBDA did not take the arrow) ------
+
+query T
+SELECT '{"a": "x"}' ->> 'a'
+----
+x
+
+query T
+SELECT '{"a": {"b": 2}}' -> 'a' ->> 'b'
+----
+2
+
+query T
+SELECT name FROM $planets WHERE ('{"n": "' || name || '"}') ->> 'n' = 'Mars'
+----
+Mars

@@ -563,6 +563,68 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
             result=("['Earth', 'Mars', 'Venus']",),
         ),
     ),
+    "TRANSFORM": (
+        Example(
+            sql="SELECT TRANSFORM(SPLIT('Venus,Earth,Mars', ','), LAMBDA x : UPPER(x));",
+            result=("['VENUS', 'EARTH', 'MARS']",),
+        ),
+        Example(
+            sql=(
+                "SELECT name, TRANSFORM(SPLIT(name, 'a'), LAMBDA part : LENGTH(part))\n"
+                "FROM $planets\n"
+                "WHERE id <= 4;"
+            ),
+            result=("Mercury | [7]", "Venus | [5]", "Earth | [1, 3]", "Mars | [1, 2]"),
+        ),
+        # The body reads the row's other columns, not only the element.
+        Example(
+            sql=(
+                "SELECT name, TRANSFORM(SPLIT('a,b', ','), LAMBDA x : x || '-' || name)\n"
+                "FROM $planets\n"
+                "WHERE id <= 2;"
+            ),
+            result=("Mercury | ['a-Mercury', 'b-Mercury']", "Venus | ['a-Venus', 'b-Venus']"),
+        ),
+    ),
+    "FILTER": (
+        Example(
+            sql="SELECT FILTER(SPLIT('Venus,,Earth,,Mars', ','), LAMBDA x : x <> '');",
+            result=("['Venus', 'Earth', 'Mars']",),
+        ),
+        Example(
+            sql=(
+                "SELECT name, FILTER(SPLIT(name, 'r'), LAMBDA part : LENGTH(part) > 1)\n"
+                "FROM $planets\n"
+                "WHERE id <= 4;"
+            ),
+            result=(
+                "Mercury | ['Me', 'cu']",
+                "Venus | ['Venus']",
+                "Earth | ['Ea', 'th']",
+                "Mars | ['Ma']",
+            ),
+        ),
+    ),
+    "ANY_MATCH": (
+        Example(
+            sql=(
+                "SELECT name\n"
+                "FROM $planets\n"
+                "WHERE ANY_MATCH(SPLIT(name, 'r'), LAMBDA part : LENGTH(part) = 1);"
+            ),
+            result=("Mercury", "Mars", "Saturn", "Uranus"),
+        ),
+    ),
+    "ALL_MATCH": (
+        Example(
+            sql=(
+                "SELECT name, ALL_MATCH(SPLIT(name, 'r'), LAMBDA part : LENGTH(part) > 1)\n"
+                "FROM $planets\n"
+                "WHERE id <= 4;"
+            ),
+            result=("Mercury | false", "Venus | true", "Earth | true", "Mars | false"),
+        ),
+    ),
     # ---- other -----------------------------------------------------------------
     "HUMANIZE": (
         Example(sql="SELECT HUMANIZE(1234567);", result=("1.2 million",)),

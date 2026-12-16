@@ -1,0 +1,150 @@
+# Array lambdas, Phase 2: FILTER, ANY_MATCH, ALL_MATCH (docs/ARRAY_LAMBDA_DESIGN.md §3).
+#
+# testdata.flat.array_types: id 2 is a NULL array row, id 3 an empty array, id 4 an
+# array holding only NULL, id 5 a NULL element among values (smalls = [7, NULL, 9]).
+
+# --- the §3 table: NULL row, empty array, NULL body result --------------------
+
+# FILTER keeps TRUE only; ANY_MATCH / ALL_MATCH are the Kleene OR / AND of the row
+query IIIII
+SELECT id, LENGTH(FILTER(smalls, LAMBDA x : x > 1)), FILTER(smalls, LAMBDA x : x > 1)[0], ANY_MATCH(smalls, LAMBDA x : x > 1), ALL_MATCH(smalls, LAMBDA x : x > 1) FROM testdata.flat.array_types WHERE id IN (1, 2, 3, 4, 5, 7, 9) ORDER BY id
+----
+1 1 2 1 0
+2 NULL NULL NULL NULL
+3 0 NULL 0 1
+4 0 NULL NULL NULL
+5 2 7 1 NULL
+7 0 NULL 0 0
+9 1 5 1 1
+
+# a predicate that is NULL on every element: nothing kept, every non-empty row NULL
+query IIII
+SELECT id, LENGTH(FILTER(smalls, LAMBDA x : NULL)), ANY_MATCH(smalls, LAMBDA x : NULL), ALL_MATCH(smalls, LAMBDA x : NULL) FROM testdata.flat.array_types WHERE id IN (1, 2, 3) ORDER BY id
+----
+1 0 NULL NULL
+2 NULL NULL NULL
+3 0 0 1
+
+# BOOLEAN arrays used as the predicate itself: all TRUE, all FALSE, mixed, only NULL
+query III
+SELECT id, ANY_MATCH(bools, LAMBDA b : b), ALL_MATCH(bools, LAMBDA b : b) FROM testdata.flat.array_types WHERE id IN (1, 4, 7, 10, 12) ORDER BY id
+----
+1 1 0
+4 NULL NULL
+7 1 1
+10 1 1
+12 0 0
+
+# --- element types: the kept elements keep their type -----------------------------
+
+query IIT
+SELECT id, LENGTH(FILTER(stamps, LAMBDA t : t > CAST('2000-01-01' AS TIMESTAMP))), FILTER(stamps, LAMBDA t : t > CAST('2000-01-01' AS TIMESTAMP))[0] FROM testdata.flat.array_types WHERE id IN (1, 9, 10) ORDER BY id
+----
+1 1 2020-01-01 00:00:00+00:00
+9 2 2000-02-29 00:00:00+00:00
+10 1 2012-12-21 00:00:00+00:00
+
+query IT
+SELECT id, FILTER(strs, LAMBDA s : s IS NOT NULL)[0] FROM testdata.flat.array_types WHERE id IN (1, 4, 5) ORDER BY id
+----
+1 a
+4 NULL
+5 x
+
+# --- captures ---------------------------------------------------------------
+
+query TI
+SELECT name, LENGTH(FILTER(missions, LAMBDA m : m LIKE '%' || LEFT(gender, 1) || '%' OR m LIKE 'Gemini%')) FROM testdata.astronauts WHERE ANY_MATCH(missions, LAMBDA m : m LIKE 'Apollo 1%') ORDER BY name LIMIT 4
+----
+Alan B. Shepard Jr. 1
+Alan L. Bean 0
+Alfred M. Worden 0
+Buzz Aldrin 1
+
+# --- WHERE, HAVING, CASE ------------------------------------------------------
+
+# three formulations of the same set
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE ANY_MATCH(missions, LAMBDA m : m LIKE 'Apollo%')
+----
+34
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE NOT ALL_MATCH(missions, LAMBDA m : NOT m LIKE 'Apollo%')
+----
+34
+
+query I
+SELECT COUNT(*) FROM testdata.astronauts WHERE LENGTH(FILTER(missions, LAMBDA m : m LIKE 'Apollo%')) > 0
+----
+34
+
+# HAVING over an aggregated array: the lambda's parameter is not an ungrouped column
+query II
+SELECT year, COUNT(*) FROM testdata.astronauts GROUP BY year HAVING ANY_MATCH(ARRAY_AGG(name), LAMBDA q : q LIKE 'Neil%') ORDER BY year
+----
+1962 8
+1998 25
+
+query TI
+SELECT CASE WHEN ALL_MATCH(smalls, LAMBDA x : x > 0) THEN 'pos' ELSE 'other' END AS c, COUNT(*) FROM testdata.flat.array_types GROUP BY c ORDER BY c
+----
+other 6
+pos 6
+
+# --- composition --------------------------------------------------------------
+
+query IIII
+SELECT id, TRANSFORM(FILTER(smalls, LAMBDA x : x > 1), LAMBDA y : y * 2)[0], SORT(FILTER(smalls, LAMBDA x : x <> 0))[0], LENGTH(FILTER(SPLIT('a,b,,c', ','), LAMBDA p : p <> '')) FROM testdata.flat.array_types WHERE id IN (1, 5) ORDER BY id
+----
+1 4 1 3
+5 14 7 3
+
+# 1M rows, several morsels: every URL either has an empty path segment or does not
+# (999996 + 4 = 1000000)
+query IIIII
+SELECT SUM(LENGTH(FILTER(SPLIT(URL, '/'), LAMBDA p : p <> ''))), SUM(LENGTH(SPLIT(URL, '/'))), SUM(CASE WHEN ANY_MATCH(SPLIT(URL, '/'), LAMBDA p : p = '') THEN 1 ELSE 0 END), SUM(CASE WHEN ALL_MATCH(SPLIT(URL, '/'), LAMBDA p : p <> '') THEN 1 ELSE 0 END), COUNT(*) FROM testdata.clickbench_tiny
+----
+5368688 6369179 999996 4 1000000
+
+# the same pair under post-aggregate arithmetic
+query I
+SELECT SUM(CASE WHEN ANY_MATCH(SPLIT(URL, '/'), LAMBDA p : p = '') THEN 1 ELSE 0 END) + SUM(CASE WHEN ALL_MATCH(SPLIT(URL, '/'), LAMBDA p : p <> '') THEN 1 ELSE 0 END) FROM testdata.clickbench_tiny
+----
+1000000
+
+# --- chunking: rows larger than the 65536-element bound --------------------------
+
+query IIII
+SELECT id, LENGTH(FILTER(SPLIT(RPAD('', 210000, 'ab,'), ','), LAMBDA x : x <> '')), ANY_MATCH(SPLIT(RPAD('', 210000, 'ab,'), ','), LAMBDA x : x = '' AND id = 9), ALL_MATCH(SPLIT(RPAD('', 210000, 'ab,'), ','), LAMBDA x : x = 'ab' OR id = 1) FROM $planets WHERE id IN (1, 9) ORDER BY id
+----
+1 70000 0 1
+9 70000 1 0
+
+# --- rejections ---------------------------------------------------------------
+
+statement error FILTER requires a BOOLEAN LAMBDA body
+SELECT FILTER(smalls, LAMBDA x : x + 1) FROM testdata.flat.array_types
+
+statement error ANY_MATCH requires a BOOLEAN LAMBDA body
+SELECT ANY_MATCH(strs, LAMBDA s : s) FROM testdata.flat.array_types
+
+statement error ALL_MATCH requires an ARRAY as its first argument
+SELECT ALL_MATCH(name, LAMBDA s : s = 'x') FROM $planets
+
+statement error FILTER takes an array and a lambda
+SELECT FILTER(smalls) FROM testdata.flat.array_types
+
+# an array computed and consumed inside the body is refused when planned (Phase 3)
+statement error an array computed inside a LAMBDA body
+SELECT TRANSFORM(SPLIT('ab', ','), LAMBDA x : LENGTH(SPLIT(x, 'b'))) FROM $planets
+
+statement error an array computed inside a LAMBDA body
+SELECT ANY_MATCH(SPLIT('ab', ','), LAMBDA x : ANY_MATCH(SPLIT(x, 'b'), LAMBDA y : y = 'a')) FROM $planets
+
+statement error column *t*
+SELECT FILTER(stamps, LAMBDA t : t > '2000') FROM testdata.flat.array_types
+
+# the aggregate FILTER clause still reaches its own refusal, not the FILTER function
+statement error is not supported. Write the condition inside the aggregate's arguments instead
+SELECT COUNT(*) FILTER (WHERE id > 5) FROM $planets

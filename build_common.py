@@ -734,6 +734,7 @@ def draken_rugo_extensions(parquet_created_by):
                 "draken/core/chunk_cache.cpp",
                 "draken/core/bitmap_ops.cpp",  # E.21: bitmap operations for bytecode VM
                 "draken/core/lazy_region.cpp",  # lazy branch evaluation: row selection / narrow / scatter
+                "draken/core/element_domain.cpp",  # array lambdas: element domain + TRANSFORM fold
                 # bool_vector_from_bits — the CPython-returning bridge that used
                 # to live in bitmap_ops.cpp. Split out so core/bitmap_ops.h stays
                 # free of <Python.h> (CLAUDE.md §2/§5). Same .so, same
