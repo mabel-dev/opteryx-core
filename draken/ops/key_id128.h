@@ -57,6 +57,9 @@ static_assert(sizeof(KeyId128) == 16, "KeyId128 is two words, interleaved");
 // The keys as registers, loaded once per call site.
 struct KeyId128Ctx {
     aes::v128 K0, K1, K2, K3;
+    // gxM per-length tables, index len - 13: the byte shuffle from the loads at 0 and
+    // len-8 to the block, the whitening (length byte folded in), the round keys.
+    aes::v128 gxm_sh[4], gxm_w[4], gxm_r1[4], gxm_r2[4];
     KeyId128 null_comp;
     KeyId128 null_string;
 
@@ -67,6 +70,19 @@ struct KeyId128Ctx {
         K2 = aes::words(k->k[2][0], k->k[2][1]);
         K3 = aes::words(k->k[3][0], k->k[3][1]);
         null_comp = {k->null_comp[0], k->null_comp[1]};
+        for (uint32_t L = 13; L <= 16; ++L) {
+            const bool s16 = L == 16;
+            uint8_t m[16];   // 13-15 B: byte 0 left for the length, s[0..6] at 1..7, s[7..L-1] at 8..
+            for (uint32_t j = 0; j < 16; ++j)
+                m[j] = s16 ? static_cast<uint8_t>(j)
+                     : j == 0 ? 0x80
+                     : j < 8 ? static_cast<uint8_t>(j - 1)
+                     : j <= L ? static_cast<uint8_t>(j + 15 - L) : 0x80;
+            gxm_sh[L - 13] = aes::load(m);
+            gxm_w[L - 13] = s16 ? K3 : aes::vxor(K0, aes::words(L, 0));
+            gxm_r1[L - 13] = s16 ? K2 : K1;
+            gxm_r2[L - 13] = s16 ? K1 : K2;
+        }
         // length 0 with non-zero padding: no DrakenStringSlot holds it
         null_string = out(p4(aes::words(0xFFFFFFFF00000000ull, ~0ull)));
     }
@@ -91,12 +107,13 @@ struct KeyId128Ctx {
     // 13-16 B. Loads stay inside [p, p + len). Length must not meet the data only by
     // XOR before one shared permutation: that made every 13-15 B key share its id with
     // a 16 B key (SMHasher TwoBytes, 2026-12-16).
+    // 13-15 B is P4 of the second slot encoding, 16 B is Q4 (own key schedule). No
+    // branch on 16 (mispredicts on mixed lengths): one byte shuffle of the two loads,
+    // per-length tables.
     aes::v128 gxM(const uint8_t* p, uint32_t len) const {
-        if (len == 16) return aes::round(aes::round(aes::round(aes::round(aes::vxor(aes::load(p), K3), K2), K1), K0), K2);
-        uint64_t a, b;
-        std::memcpy(&a, p, 8);
-        std::memcpy(&b, p + len - 8, 8);
-        return p4(aes::words(a << 8 | len, b >> (8 * (15 - len))));
+        const uint32_t i = len - 13;
+        const aes::v128 x = aes::vxor(aes::shuffle(ld8x2(p, p + len - 8), gxm_sh[i]), gxm_w[i]);
+        return aes::round(aes::round(aes::round(aes::round(x, gxm_r1[i]), gxm_r2[i]), K0), gxm_r1[i]);
     }
     aes::v128 short4(aes::v128 b0, aes::v128 b1, aes::v128 b2, aes::v128 b3, uint32_t len) const {
         const aes::v128 c0 = aes::round(aes::vxor(b0, K0), K1), c1 = aes::round(aes::vxor(b1, K1), K1);

@@ -35,6 +35,8 @@ static inline uint64_t hi64(v128 a) { return vgetq_lane_u64(vreinterpretq_u64_u8
 static inline v128 add32(v128 a, uint32_t n) {
     return vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(a), vdupq_n_u32(n)));
 }
+// Byte i of the result is a[m[i]], or 0 where m[i] has its top bit set (0x80).
+static inline v128 shuffle(v128 a, v128 m) { return vqtbl1q_u8(a, m); }
 #elif defined(DRAKEN_AES_NI)
 typedef __m128i v128;
 static inline v128 load(const void* p) { return _mm_loadu_si128(static_cast<const __m128i*>(p)); }
@@ -47,6 +49,7 @@ static inline v128 words(uint64_t lo, uint64_t hi) {
 static inline uint64_t lo64(v128 a) { return static_cast<uint64_t>(_mm_cvtsi128_si64(a)); }
 static inline uint64_t hi64(v128 a) { return static_cast<uint64_t>(_mm_extract_epi64(a, 1)); }
 static inline v128 add32(v128 a, uint32_t n) { return _mm_add_epi32(a, _mm_set1_epi32(static_cast<int>(n))); }
+static inline v128 shuffle(v128 a, v128 m) { return _mm_shuffle_epi8(a, m); }
 #else
 // Portable scalar round. Byte i of the block is row i % 4, column i / 4 (the x86 and
 // AArch64 register layout), so the result matches the hardware rounds exactly.
@@ -109,6 +112,11 @@ static inline v128 add32(v128 a, uint32_t n) {
         std::memcpy(a.b + 4 * i, &w, 4);
     }
     return a;
+}
+static inline v128 shuffle(v128 a, v128 m) {
+    v128 r;
+    for (int i = 0; i < 16; ++i) r.b[i] = (m.b[i] & 0x80) ? 0 : a.b[m.b[i] & 15];
+    return r;
 }
 #endif
 
