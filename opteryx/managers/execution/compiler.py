@@ -2119,6 +2119,18 @@ class _Compiler:
         DrakenType.VARCHAR, DrakenType.NVARCHAR, DrakenType.VARBINARY,
         DrakenType.UUID,
     )
+    # E39 key identity width: a single fixed-width key is its 64-bit draken hash (a
+    # bijection of the value, so exact); a string key or any multi-column key is the
+    # 128-bit id. A single key of unknown type takes the 128-bit id, which is exact
+    # for every type — the 64-bit path refuses a string key at run time.
+    _KEY_ID_STRING_TYPES = (
+        DrakenType.VARCHAR, DrakenType.NVARCHAR, DrakenType.VARBINARY, DrakenType.VARIANT,
+    )
+
+    def _key_id_wide(self, key_types):
+        return len(key_types) != 1 or key_types[0] is None or (
+            key_types[0] in self._KEY_ID_STRING_TYPES)
+
     # WindowTopKSink's ORDER BY key: sort_num_key()'s fixed-width numeric path
     # (native_group_sinks.hpp) — _KEY_COLUMN_TYPES minus the string family and
     # DECIMAL128 (both need the row-comparator machinery WindowSink's full sort
@@ -2786,7 +2798,8 @@ class _Compiler:
                 ndv_estimate = node.group_count_estimate
                 self.nplan.set_distinct_sink(
                     p, key_idx, buf,
-                    _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"))
+                    _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
+                    self._key_id_wide([self._layout_type(None, layout[i]) for i in key_idx]))
                 p2 = self.nplan.new_pipeline()
                 self.nplan.set_buffer_source(p2, buf)
                 # Registered with no aggregate specs: a HeapSort above finds nothing
@@ -2932,9 +2945,11 @@ class _Compiler:
             # Planner NDV estimate for the dedup keys (physical planner, execution_estimates.py);
             # -1 = unknown. Gates the sink's parvi front set.
             ndv_estimate = node.group_count_estimate
+            key_ids = [layout[i] for i in on_idx] if on_idx else list(layout)
             self.nplan.set_distinct_sink(
                 p, on_idx, buf,
-                _estimate_to_int64(ndv_estimate, "distinct-count estimate for DISTINCT"))
+                _estimate_to_int64(ndv_estimate, "distinct-count estimate for DISTINCT"),
+                self._key_id_wide([self._layout_type(None, i) for i in key_ids]))
             p2 = self.nplan.new_pipeline()
             self.nplan.set_buffer_source(p2, buf)
             return p2, layout

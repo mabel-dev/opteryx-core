@@ -525,7 +525,7 @@ public:
     // Plan-time registry of GroupBySinks by pipeline, for set_groupby_topk — the sink
     // is owned by pipelines[p]; this is a non-owning, compile-time-only lookup.
     std::unordered_map<size_t, GroupBySink*> groupby_sinks_;
-    std::unordered_map<size_t, DistinctSink*> distinct_sinks_;   // for collect_groupby_stats
+    std::unordered_map<size_t, DistinctSinkBase*> distinct_sinks_;   // for collect_groupby_stats
     void set_sink_(size_t p, std::unique_ptr<Sink> s) {
         s->stats.identity = current_identity_;
         s->stats.display_name = current_display_name_;
@@ -1900,10 +1900,17 @@ public:
         }
         it->second->arm_topk(std::move(keys), k, ties);
     }
+    // wide: the plan's key-identity width (E39) — true = 128-bit (a string key or a
+    // multi-column key), false = the 64-bit draken hash (a single fixed-width key).
     void set_distinct_sink(size_t p, std::vector<size_t> on_idx, size_t buf,
-                           int64_t ndv_estimate) {
-        auto sink = std::make_unique<DistinctSink>(std::move(on_idx), sink_buffer_(buf),
-                                                   ndv_estimate);
+                           int64_t ndv_estimate, bool wide) {
+        std::unique_ptr<DistinctSinkBase> sink;
+        if (wide)
+            sink = std::make_unique<DistinctSink<draken::ops::KeyId128>>(
+                std::move(on_idx), sink_buffer_(buf), ndv_estimate);
+        else
+            sink = std::make_unique<DistinctSink<uint64_t>>(
+                std::move(on_idx), sink_buffer_(buf), ndv_estimate);
         distinct_sinks_[p] = sink.get();
         set_sink_(p, std::move(sink));
     }

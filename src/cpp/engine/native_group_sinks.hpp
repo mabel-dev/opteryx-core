@@ -8616,32 +8616,36 @@ struct GroupBySink : Sink {
 // One worker's locally-new rows for ONE hash partition. Bucketed at sink time by
 // gb_part of the dedup hash — the same partitioning GroupBySink
 // uses — so the cross-worker dedup can run per-partition in parallel at finalize.
+template <class K>
 struct DistinctPart {
-    std::vector<uint64_t> hashes;         // dedup hash per kept row
+    std::vector<K> hashes;                // dedup key id per kept row
     std::vector<uint32_t> ref_m, ref_r;   // (morsel, row) of each locally-new row
 };
 // One worker's queued contribution to a partition. `base` is where that worker's
 // retained morsels landed in the global morsel list, applied to ref_m at merge time
 // (not under the combine lock).
+template <class K>
 struct DistinctChunk {
     uint32_t base;
-    DistinctPart part;
+    DistinctPart<K> part;
 };
 
+template <class K>
 struct DistinctLocal : LocalSinkState {
-    opteryx::carchar::CarcharSet seen;    // per-worker dedup on the 64-bit key hash
-    opteryx::parvi::ParviSet small;       // low-card front set (kDistinctParviGateNDV)
+    opteryx::carchar::BasicCarcharSet<K> seen;   // per-worker dedup on the key id
+    opteryx::parvi::BasicParviSet<K> small;      // low-card front set (kDistinctParviGateNDV)
     bool use_parvi = false;               // armed by DistinctSink when the estimate is low
     std::vector<MorselPtr> morsels;       // source morsels a kept row references
-    std::array<DistinctPart, kGBParts> parts;   // locally-new rows, hash-partitioned
-    std::vector<uint64_t> rowh;           // per-morsel scratch: dense per-row hash
+    std::array<DistinctPart<K>, kGBParts> parts;   // locally-new rows, hash-partitioned
+    std::vector<K> rowh;                  // per-morsel scratch: dense per-row key id
     std::vector<int32_t> newidx;          // per-morsel scratch: indices of locally-new rows
     std::vector<uint32_t> rowmap;         // per-morsel scratch: probe position -> row (nullable single key)
-    // Single key: the first NULL-key row this worker saw (key_row_null), kept out of
-    // the hash sets because its hash is also a value's hash.
+    // K64 single key: the first NULL-key row this worker saw (key_row_null), kept out
+    // of the hash sets because its hash is also a value's hash.
     bool has_null = false;
     uint32_t null_m = 0, null_r = 0;
 };
+template <class K>
 struct DistinctGlobal : GlobalSinkState {
     std::mutex mtx;
     std::vector<MorselPtr> morsels;
@@ -8652,12 +8656,13 @@ struct DistinctGlobal : GlobalSinkState {
     // SF100 q22 (GROUP BY o_custkey, 10M distinct in 150M rows) that serialized
     // ~6M surviving rows PER WORKER through one lock: 3.4 cores busy at dop=16 and
     // wall time RISING past dop=4.
-    std::array<std::vector<DistinctChunk>, kGBParts> pending;
-    bool has_null = false;                // single key: one NULL row survives, (null_m, null_r)
+    std::array<std::vector<DistinctChunk<K>>, kGBParts> pending;
+    bool has_null = false;                // K64 single key: one NULL row survives, (null_m, null_r)
     uint32_t null_m = 0, null_r = 0;
 };
 
-struct DistinctSink : Sink {
+// The key-width-independent half: what the engine registry and stats read.
+struct DistinctSinkBase : Sink {
     // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
     mutable groupby_tel::GroupByStatsTotal gb_stats;
     std::vector<size_t> on_idx;   // dedup key columns; empty = all columns
@@ -8665,18 +8670,29 @@ struct DistinctSink : Sink {
     size_t chunk_rows;
     bool low_card;   // planner NDV estimate <= kDistinctParviGateNDV → parvi front set
 
-    DistinctSink(std::vector<size_t> on, MorselBuffer* b, int64_t ndv_estimate,
-                 size_t chunk = 65536)   // the internal morsel size: consumers cap at 64K, a bigger chunk is re-sliced
+    DistinctSinkBase(std::vector<size_t> on, MorselBuffer* b, int64_t ndv_estimate,
+                     size_t chunk)
         : on_idx(std::move(on)), out(b), chunk_rows(chunk),
           low_card(ndv_estimate >= 0 && ndv_estimate <= kDistinctParviGateNDV) {
         gb_stats.planner_ndv.store(ndv_estimate, std::memory_order_relaxed);
     }
+};
+
+// K = uint64_t (K64: a single non-string key, its 64-bit draken hash) or KeyId128
+// (K128: a single string key or any multi-column key, E39). The compiler picks.
+template <class K>
+struct DistinctSink : DistinctSinkBase {
+    static constexpr bool kWide = !std::is_integral_v<K>;
+
+    DistinctSink(std::vector<size_t> on, MorselBuffer* b, int64_t ndv_estimate,
+                 size_t chunk = 65536)   // the internal morsel size: consumers cap at 64K, a bigger chunk is re-sliced
+        : DistinctSinkBase(std::move(on), b, ndv_estimate, chunk) {}
 
     std::unique_ptr<GlobalSinkState> make_global() override {
-        return std::make_unique<DistinctGlobal>();
+        return std::make_unique<DistinctGlobal<K>>();
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
-        auto l = std::make_unique<DistinctLocal>();
+        auto l = std::make_unique<DistinctLocal<K>>();
         if (low_card) {
             l->use_parvi = true;
             gb_stats.distinct_parvi_sinks.fetch_add(1, std::memory_order_relaxed);
@@ -8686,7 +8702,7 @@ struct DistinctSink : Sink {
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls,
                     ErrCtx& err) override {
-        auto& l = static_cast<DistinctLocal&>(ls);
+        auto& l = static_cast<DistinctLocal<K>&>(ls);
         uint32_t rows = in->num_rows();
         if (rows == 0) return SinkResult::CONTINUE;
         gb_stats.calls.fetch_add(1, std::memory_order_relaxed);
@@ -8701,10 +8717,29 @@ struct DistinctSink : Sink {
         else
             for (size_t c = 0; c < nkey; ++c) col_idxs[c] = static_cast<int32_t>(on_idx[c]);
 
-        // Draken owns the hash: cxx_hash_c hashes the key columns into one INT64 hash
-        // column. Equality is 64-bit hash identity (the sanctioned contract) — the
-        // CarcharSet stores no key bytes. Null rows collapse to the NULL_HASH sentinel,
-        // so all-NULL keys form one distinct row exactly as SQL DISTINCT requires.
+        const uint32_t mi = static_cast<uint32_t>(l.morsels.size());
+        const DrakenVector* nk = nullptr;
+        bool took_null = false;
+        uint32_t nprobe = rows;
+        l.rowh.resize(rows);
+        if constexpr (kWide) {
+            // Draken owns the id (E39): one KeyId128 per row. A NULL string and a NULL
+            // column component are ids no value has, so NULL keys need no side path.
+            if (draken_key_id128_rows(in.get(), col_idxs.data(), static_cast<uint32_t>(nkey),
+                                      l.rowh.data()) != 0) {
+                err.code = 1;
+                err.msg = "native DISTINCT: a string key's bytes were not materialized";
+                return SinkResult::CONTINUE;
+            }
+        } else {
+        if (nkey != 1 || draken_is_string_family(in->columns[col_idxs[0]].view.type)) {
+            err.code = 1;
+            err.msg = "native DISTINCT: the plan chose a 64-bit key identity for a string "
+                      "or multi-column key (E39: those are 128-bit)";
+            return SinkResult::CONTINUE;
+        }
+        // Draken owns the hash: cxx_hash_c hashes the key column into one INT64 hash
+        // column, bijective for a fixed-width value, so equality is exact.
         CxxMorsel* hashm = cxx_hash_c(in.get(), col_idxs.data(),
                                       static_cast<uint32_t>(nkey));
         if (hashm == nullptr) {
@@ -8718,17 +8753,12 @@ struct DistinctSink : Sink {
         // Densify to one hash per row for the batch dedup probe. (The shape-preserving
         // k-probe fast path for a single compressed key — hashing each distinct value
         // once — is a deferred optimization; the uniform path is correct for all shapes.)
-        l.rowh.resize(rows);
         for (uint32_t i = 0; i < rows; ++i) l.rowh[i] = khashes[codes[i]];
         cxx_morsel_delete(hashm);
-        const uint32_t mi = static_cast<uint32_t>(l.morsels.size());
-        // Single nullable key: NULL rows leave the probe (key_may_be_null); the first
-        // one this worker sees is its NULL row. rowmap maps probe positions back.
-        const DrakenVector* nk = nullptr;
-        if (nkey == 1 && key_may_be_null(in->columns[col_idxs[0]].view))
+        // Nullable key: NULL rows leave the probe (key_may_be_null); the first one
+        // this worker sees is its NULL row. rowmap maps probe positions back.
+        if (key_may_be_null(in->columns[col_idxs[0]].view))
             nk = &in->columns[col_idxs[0]].view;
-        bool took_null = false;
-        uint32_t nprobe = rows;
         if (nk != nullptr) {
             l.rowmap.resize(rows);
             uint32_t k = 0;
@@ -8741,6 +8771,7 @@ struct DistinctSink : Sink {
                 l.rowmap[k++] = i;
             }
             nprobe = k;
+        }
         }
         GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _dA_t0);
         GROUPBY_TEL_START(_dB_t0);
@@ -8774,8 +8805,8 @@ struct DistinctSink : Sink {
         for (size_t j = 0; j < nnew; ++j) {
             const uint32_t pos = static_cast<uint32_t>(l.newidx[j]);
             const uint32_t row = nk != nullptr ? l.rowmap[pos] : pos;
-            uint64_t h = l.rowh[pos];
-            DistinctPart& P = l.parts[gb_part(h)];
+            const K& h = l.rowh[pos];
+            DistinctPart<K>& P = l.parts[gb_part(opteryx::carchar::detail::route(h))];
             P.hashes.push_back(h);
             P.ref_m.push_back(mi);
             P.ref_r.push_back(row);
@@ -8785,8 +8816,8 @@ struct DistinctSink : Sink {
     }
 
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx&) override {
-        auto& g = static_cast<DistinctGlobal&>(gs);
-        auto& l = static_cast<DistinctLocal&>(ls);
+        auto& g = static_cast<DistinctGlobal<K>&>(gs);
+        auto& l = static_cast<DistinctLocal<K>&>(ls);
         std::lock_guard<std::mutex> lk(g.mtx);
         uint32_t base = static_cast<uint32_t>(g.morsels.size());
         for (MorselPtr& m : l.morsels) g.morsels.push_back(std::move(m));
@@ -8799,17 +8830,17 @@ struct DistinctSink : Sink {
         // per-row cross-worker dedup runs partition-parallel in finalize().
         for (size_t p = 0; p < kGBParts; ++p) {
             if (!l.parts[p].hashes.empty())
-                g.pending[p].push_back(DistinctChunk{base, std::move(l.parts[p])});
+                g.pending[p].push_back(DistinctChunk<K>{base, std::move(l.parts[p])});
         }
     }
 
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
-        auto& g = static_cast<DistinctGlobal&>(gs);
+        auto& g = static_cast<DistinctGlobal<K>&>(gs);
         size_t total = 0;
         size_t nonempty_parts = 0;
         for (size_t p = 0; p < kGBParts; ++p) {
             size_t pe = 0;
-            for (const DistinctChunk& c : g.pending[p]) pe += c.part.hashes.size();
+            for (const DistinctChunk<K>& c : g.pending[p]) pe += c.part.hashes.size();
             total += pe;
             if (pe > 0) ++nonempty_parts;
         }
@@ -8843,12 +8874,12 @@ struct DistinctSink : Sink {
                 auto& list = g.pending[p];
                 if (list.empty()) continue;
                 size_t ptotal = 0;
-                for (const DistinctChunk& c : list) ptotal += c.part.hashes.size();
+                for (const DistinctChunk<K>& c : list) ptotal += c.part.hashes.size();
                 GROUPBY_TEL_START(_dF_t0);
-                opteryx::carchar::CarcharSet seen;
+                opteryx::carchar::BasicCarcharSet<K> seen;
                 seen.reserve(ptotal);
                 rm.clear(); rr.clear();
-                for (const DistinctChunk& c : list) {
+                for (const DistinctChunk<K>& c : list) {
                     size_t n = c.part.hashes.size();
                     newi.resize(n);
                     size_t nn = seen.mark_new_indices_32(c.part.hashes.data(),

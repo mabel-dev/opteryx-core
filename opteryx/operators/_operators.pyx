@@ -832,7 +832,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_groupby_key_ranges(size_t p, cppvector[int64_t] lo, cppvector[int64_t] hi,
                                     cppvector[uint8_t] known, int64_t rows) except +
         void set_distinct_sink(size_t p, cppvector[size_t] on_idx, size_t buf,
-                               int64_t ndv_estimate)
+                               int64_t ndv_estimate, bint wide)
         void set_buffer_append_sink(size_t p, size_t buf)
         size_t new_join2_ref()
         void set_join2_build_sink(size_t p, cppvector[size_t] key_idx,
@@ -3299,15 +3299,17 @@ cdef class NativePlan:
         self._e.set_groupby_having(p, <void*>bc.instrs, <int>bc.count, col_idx, lit_dv,
                                    _expr_filter_tramp, no_const_col_idx, no_const_scalar_dv)
 
-    def set_distinct_sink(self, size_t p, list on_idx, size_t buf, int64_t ndv_estimate):
+    def set_distinct_sink(self, size_t p, list on_idx, size_t buf, int64_t ndv_estimate,
+                          bint wide):
         """``on_idx`` = dedup key column indices; empty list = every column.
         ``ndv_estimate`` is the planner's distinct-count estimate (-1 = unknown);
         at or below kDistinctParviGateNDV the sink fronts its per-worker dedup
-        set with a 16-slot parvi set (native_group_sinks.hpp)."""
+        set with a 16-slot parvi set (native_group_sinks.hpp). ``wide`` = the
+        128-bit key identity (E39: a string key or a multi-column key)."""
         cdef cppvector[size_t] on
         for i in on_idx:
             on.push_back(<size_t>i)
-        self._e.set_distinct_sink(p, on, buf, ndv_estimate)
+        self._e.set_distinct_sink(p, on, buf, ndv_estimate, wide)
 
     def set_buffer_append_sink(self, size_t p, size_t buf):
         """Stream this pipeline into a (possibly shared) buffer — UNION ALL legs."""

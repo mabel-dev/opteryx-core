@@ -80,6 +80,11 @@ static_assert((kGroupCount & (kGroupCount - 1U)) == 0U, "group count must be a p
 inline std::size_t group_base(std::uint64_t key) noexcept {
     return static_cast<std::size_t>((key >> 53U) & (kGroupCount - 1U)) * kGroupSlots;
 }
+// A 128-bit identity (E39 KeyId128) selects its group by its routing word.
+template <class K, class = std::enable_if_t<!std::is_integral_v<K>>>
+inline std::size_t group_base(const K& key) noexcept {
+    return group_base(::opteryx::carchar::detail::route(key));
+}
 
 struct ParviResult {
     std::size_t slot = 0;
@@ -351,9 +356,11 @@ struct ParviSetResult {
     bool overflow = false;
 };
 
-class ParviSet {
+// K: a 64-bit hash, or the E39 128-bit identity (see carchar::BasicCarcharSet).
+template <class K = std::uint64_t>
+class BasicParviSet {
 public:
-    ParviSet() noexcept {
+    BasicParviSet() noexcept {
         control_.fill(kEmpty);
     }
 
@@ -364,7 +371,7 @@ public:
 
     // Fast contains: single SIMD group compare on the key's selected group,
     // then key verification.
-    bool contains(std::uint64_t key) const noexcept {
+    bool contains(const K& key) const noexcept {
         const std::size_t base = group_base(key);
         const std::uint8_t tag = key_tag(key);
         std::uint32_t matches = group_match_mask(control_.data() + base, tag);
@@ -383,7 +390,7 @@ public:
     //   * If the key's group is full and key is absent
     //                               → returns {is_new: false, overflow: true}.
     //   * Otherwise                 → inserts and returns {is_new: true, overflow: false}.
-    ParviSetResult insert_or_ignore(std::uint64_t key) noexcept {
+    ParviSetResult insert_or_ignore(const K& key) noexcept {
         const std::size_t base = group_base(key);
         const std::uint8_t tag = key_tag(key);
         std::uint32_t tag_matches = group_match_mask(control_.data() + base, tag);
@@ -422,7 +429,7 @@ public:
     // set in single-shot use (draken Vector::unique).
     template <typename IndexT>
     std::pair<std::size_t, bool> mark_new_indices(
-        const std::uint64_t* keys, IndexT* out_indices, std::size_t length
+        const K* keys, IndexT* out_indices, std::size_t length
     ) noexcept {
         std::size_t count = 0;
         for (std::size_t i = 0; i < length; ++i) {
@@ -440,7 +447,7 @@ public:
     }
 
     // Copy live entries into a CarcharSet for promotion.
-    void drain_into(::opteryx::carchar::CarcharSet& target) const {
+    void drain_into(::opteryx::carchar::BasicCarcharSet<K>& target) const {
         target.reserve(size_);
         for (std::size_t i = 0; i < kCapacity; ++i) {
             if (control_[i] != kEmpty) {
@@ -457,8 +464,10 @@ public:
 private:
 
     alignas(64) std::array<std::uint8_t, kCapacity>  control_{};
-    std::array<std::uint64_t, kCapacity>             hashes_{};
+    std::array<K, kCapacity>                         hashes_{};
     std::size_t                                      size_ = 0;
 };
+
+using ParviSet = BasicParviSet<std::uint64_t>;
 
 }  // namespace opteryx::parvi
