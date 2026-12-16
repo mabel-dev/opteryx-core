@@ -33,6 +33,7 @@ from opteryx.exceptions import (
     md_syntax,
 )
 from opteryx.expression import NodeType, format_expression, get_all_nodes_of_type
+from opteryx.expression import lambda_parameter_references
 from opteryx.models import LogicalColumn
 from opteryx.models import is_expression
 from opteryx.compiled.structures.expressions import And
@@ -2858,8 +2859,12 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                 _seen_expressions.add(_rendering)
                 _having_passthrough.append(_key_node)
 
+        # A lambda's parameter is an element of its array, not a column of the row.
+        _lambda_parameters = lambda_parameter_references(_having)
         for _identifier in get_all_nodes_of_type(_having, select_nodes=(NodeType.IDENTIFIER,)):
             if id(_identifier) in _aggregate_operands or id(_identifier) in _grouped_operands:
+                continue
+            if id(_identifier) in _lambda_parameters:
                 continue
             # A bare identifier naming a SELECT alias (`SUM(q) AS x ... HAVING x > 300`)
             # resolves against the Project's own output — the Project creates it, so it

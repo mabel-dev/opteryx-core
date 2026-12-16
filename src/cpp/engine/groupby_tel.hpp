@@ -18,6 +18,8 @@ namespace opteryx::engine::groupby_tel {
     X(probe_ns, 0)           /* Pass B: find_or_insert_id + partition lane growth */      \
     X(apply_ns, 0)           /* Pass C: per-aggregate-function state update */            \
     X(calls, 0)              /* GroupBySink::sink() calls (morsels) */                    \
+    X(fin_dedup_ns, 0)       /* DistinctSink finalize: cross-worker dedup (cpu sum) */    \
+    X(fin_gather_ns, 0)      /* DistinctSink finalize: gather_rows emit (cpu sum) */      \
     /* Parvi low-card gate engagement. */                                                  \
     X(parvi_sinks, 0)        /* GroupBySink locals armed with parvi partitions */         \
     X(parvi_promotes, 0)     /* partition's parvi front map overflowed (estimate misfire) */ \

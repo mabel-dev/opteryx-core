@@ -1,6 +1,6 @@
 # Array lambdas — TRANSFORM, FILTER, ANY_MATCH, ALL_MATCH
 
-**Status:** DRAFT for architect review (2026-12-15). Nothing built. Decisions D1–D4 open (§9).
+**Status:** APPROVED for build (2026-12-15). D1–D4 ruled (§9). Phases 1 (TRANSFORM) and 2 (FILTER, ANY_MATCH, ALL_MATCH) built 2026-12-16; how they differ from this note is in §12. Phases 3–4 not built.
 **Covers:** four higher-order array functions that take a single-parameter lambda.
 **Builds on:** `DRAKEN_ARRAY` (offsets + `child_owner`, D.13 in `draken/draken_native.cpp`),
 the c-native bytecode VM (`docs/zero_python_expression_engine.md`),
@@ -90,7 +90,7 @@ The following are out of scope. Each is rejected at bind time with a message tha
 
 Trino and Spark use the same semantics.
 
-## 4. Syntax — `LAMBDA x : body` (D1)
+## 4. Syntax — `LAMBDA x : body` (D1) — RULED 2026-12-15
 
 `x -> body` cannot be used, because `->` is already Opteryx's JSON operator.
 
@@ -118,7 +118,13 @@ Alternatives considered:
 - `(x) -> body`: rejected, because `(payload) -> 'a'` is valid JSON access today;
 - renaming the JSON operator: rejected, because it breaks existing queries.
 
-## 5. Names (D2)
+## 5. Names (D2) — RULED 2026-12-15
+
+**Ruling:** `ANY_MATCH` / `ALL_MATCH`, the Trino names.
+- ClickHouse's `arrayExists` / `arrayAll` were rejected.
+- Overloading `ANY(arr, LAMBDA …)` / `ALL(arr, LAMBDA …)` was considered and rejected. In that form `x op ANY/ALL(arr)` would have been sugar for the two-argument call. One more strike against it: a leading `SELECT ALL(…)` parses as the `SELECT ALL` modifier.
+- `TRANSFORM` / `FILTER` are unchanged; the `FILTER` parse risk below still applies.
+
 
 The proposal is `TRANSFORM`, `FILTER`, `ANY_MATCH`, `ALL_MATCH`:
 
@@ -192,7 +198,7 @@ The proposal is `TRANSFORM`, `FILTER`, `ANY_MATCH`, `ALL_MATCH`:
 
 The body must be `is_all_c_native`, the same rule every expression follows; if it isn't, planning fails. There is no fallback.
 
-**Nested program, not inline region (D3).** The body runs over a different row domain: m elements, not n rows. An inline region in the style of `BC_LAZY` would put two row domains on one stack. A nested program keeps the VM's invariant that every stack slot has the morsel's length, and lets the VM run the body by calling itself, unchanged.
+**Nested program, not inline region (D3 — RULED 2026-12-15).** The body runs over a different row domain: m elements, not n rows. An inline region in the style of `BC_LAZY` would put two row domains on one stack. A nested program keeps the VM's invariant that every stack slot has the morsel's length, and lets the VM run the body by calling itself, unchanged.
 
 ## 7. Execution (native, nogil)
 
@@ -288,7 +294,7 @@ There is no per-element interpretation, no Python, and the GIL is never taken.
 
 Measure the effect once it is built.
 
-## 8. Arrays computed inside the body (D4)
+## 8. Arrays computed inside the body (D4) — RULED 2026-12-15: B
 
 Hoisting (§6.4) works on the *outer* program. A body like `LAMBDA s : LENGTH(SPLIT(s, ' '))` has the same problem inside the element domain: SPLIT would produce an ARRAY that isn't the body's final result, which breaks the single-`out_child` rule.
 
@@ -301,10 +307,10 @@ Hoisting (§6.4) works on the *outer* program. A body like `LAMBDA s : LENGTH(SP
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | Lambda syntax | `LAMBDA x : body`, parsed in the dialect's `parse_prefix`; `supports_lambda_functions` stays off (§4) |
-| D2 | Function names | `TRANSFORM` / `FILTER` / `ANY_MATCH` / `ALL_MATCH`; switch to an `ARRAY_` prefix only if `FILTER` won't parse (§5) |
-| D3 | Body representation | Separate program run by the VM calling itself, not an inline region (§6.4) |
-| D4 | Arrays computed inside the body | B: hoist inside the body (§8) |
+| D1 | Lambda syntax | **RULED:** `LAMBDA x : body` (keyword case-insensitive, so `lambda x: x` too), parsed in the dialect's `parse_prefix`; `supports_lambda_functions` stays off (§4) |
+| D2 | Function names | **RULED:** `ANY_MATCH` / `ALL_MATCH`. `TRANSFORM` / `FILTER` stand, with `ARRAY_` prefix only if `FILTER` won't parse (§5) |
+| D3 | Body representation | **RULED:** separate program run by the VM calling itself, not an inline region (§6.4) |
+| D4 | Arrays computed inside the body | **RULED:** B, hoist inside the body (§8) |
 
 ## 10. Phases
 
@@ -370,3 +376,29 @@ Each phase leaves `make q` green. Sign-off needs `make slt` and `make ci`.
 **Regression:** `->` and `->>` everywhere they parse today.
 
 **sqllogictest:** a group for array lambdas.
+
+## 12. As built
+
+### Phase 1 — 2026-12-16
+
+TRANSFORM runs end to end. Where the build differs from §6–§7:
+
+- **Opcode.** No new `BC_ARRAY_LAMBDA` opcode. TRANSFORM compiles to a `BC_FUNCTION` with `BC_INSTR_C_NATIVE | BC_C_NATIVE_CHILD`, whose kernel (`_array_transform_kernel`, evaluation.pyx) carries the body program in its plan-time context (`ArrayLambdaBody`). Arguments: the array, the captures, then the child.
+- **Element views (§7.2).** Every column of E, the parameter included, gets its own gathered selection codes (and validity, when the source has one); `selection + o[0]` is not used. Element views therefore never depend on P being dense with identity selection, which a narrowed CASE/AND branch breaks. A constant source with no validity stays constant.
+- **Fold (§7.4).** TRANSFORM's child is copied out of the body's arena by concatenation (R can be a view of its own inputs, as in `LAMBDA x : x`), not adopted.
+- **Chunking (§7.6).** Built. Chunks are row ranges of at most 65,536 elements; a larger row is a chunk of its own. Each chunk runs in its own frame arena; the results are joined with draken's `concat_owners`, which moved out of `draken_native.cpp` into the Python-free `morsels/cxx_morsel_ops.cpp` for this. The bound is a constant; it has not been measured.
+- **Body refusals** are made when the logical plan is built (`logical_planner_builders.lambda_function`): aggregates, window functions, subqueries. A body whose result is ARRAY or NULL, an array computed inside the body (Phase 3), and nested lambdas are refused with an explicit message.
+- **Folding.** A lambda over a literal array is not folded at plan time: no ARRAY result folds today.
+- **Catalog.** `reference/expression_catalog.py` has a `LAMBDA` entry; its exhaustiveness check requires one for every builder.
+
+### Phase 2 — 2026-12-16
+
+FILTER, ANY_MATCH and ALL_MATCH run end to end, on the same kernel as TRANSFORM (`ArrayLambdaCtx.op` picks the fold) and the same chunk driver (`run_chunks`, element_domain.cpp). Where the build differs from §6–§7:
+
+- **FILTER's child (§7.4)** is a copy of the kept elements (`draken_lz_narrow`), not a selection view of C: a view would borrow C's buffers past the instruction, and VecResult has no way to keep them alive. So FILTER over ARRAY, VECTOR or NULL elements is refused, as TRANSFORM's body results are.
+- **Memory.** FILTER and the matches release each chunk's arena once the chunk is folded; only TRANSFORM keeps them until its concat.
+- **Predicates as filters.** ANY_MATCH / ALL_MATCH carry `BC_RESULT_WRAP_AS_BOOL` (their result is a dense n-row BOOL), so they are accepted as WHERE / HAVING predicates.
+- **HAVING** skips a lambda's parameter in its grouped-column check (`lambda_parameter_references`, opteryx.expression).
+- **The `FILTER` name** parses as a function call in the select list, WHERE and nested (§5's risk); the aggregate `FILTER (WHERE …)` clause still reaches its own refusal.
+- **Body type.** A non-BOOLEAN predicate is refused at bind time; an untyped NULL body is accepted (every element NULL).
+

@@ -15,6 +15,7 @@ from opteryx.exceptions import (
 )
 from opteryx.expression import ExpressionColumn
 from opteryx.expression import NodeType
+from opteryx.expression import HIGHER_ORDER_FUNCTIONS
 from opteryx.expression import get_all_nodes_of_type
 from opteryx.expression.functions import get_catalog as _get_function_catalog
 from opteryx.expression.functions.registrar import fixed_value_function
@@ -55,6 +56,8 @@ from opteryx.compiled.planner.binder_core import locate_identifier  # noqa: F401
 from opteryx.compiled.planner.binder_core import locate_identifier_in_loaded_schemas  # noqa: F401
 from opteryx.compiled.planner.binder_core import merge_schemas  # noqa: F401
 from opteryx.compiled.planner.binder_core import traversive_recursive_bind  # noqa: F401
+from opteryx.planner.binder.higher_order import bind_higher_order  # noqa: F401
+from opteryx.planner.binder.higher_order import bind_higher_order_operands
 
 # Aggregate return-type inference for the binder. Aggregates are dispatched by
 # the physical aggregate operators (not the function catalog), but the binder
@@ -537,7 +540,11 @@ def _bind_reused(node, context, schema_name, schema, found_column, column_name, 
     # Anywhere else — `$derived` (a repeat within the computing step) or a
     # source relation — the children ARE in scope and are bound.
     if schema_name != "$project":
-        node, _ = traversive_recursive_bind(node, context, format_cache, relations_memo)
+        if node.node_type == NodeType.FUNCTION and node.value in HIGHER_ORDER_FUNCTIONS:
+            # A lambda's body binds in its own scope, never the generic traversal's.
+            node, _ = bind_higher_order_operands(node, context, format_cache, relations_memo)
+        else:
+            node, _ = traversive_recursive_bind(node, context, format_cache, relations_memo)
 
     node.schema_column = found_column
     node.query_column = node.alias or column_name

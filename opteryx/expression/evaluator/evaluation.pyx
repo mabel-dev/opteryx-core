@@ -3778,3 +3778,163 @@ cpdef execute_bytecode(CompiledBytecode bc, Morsel morsel):
 # Wire the trampoline into the global function pointer so C++ worker threads
 # can call it without holding the GIL. Done once at module import time.
 opteryx_set_worker_fn(_c_bytecode_worker_trampoline)
+
+
+# ---------------------------------------------------------------------------
+# Array lambdas (docs/ARRAY_LAMBDA_DESIGN.md §7). TRANSFORM, FILTER, ANY_MATCH and
+# ALL_MATCH lower to a C-native BC_FUNCTION whose kernel is _array_lambda_kernel and
+# whose ctx is an ArrayLambdaBody: the body is its own program, run by this VM over
+# the element domain draken_ed_* builds. args = [array, captures..., array's child].
+# ---------------------------------------------------------------------------
+cdef extern from "core/element_domain.h" nogil:
+    ctypedef int (*draken_ed_body_fn)(void* body, const DrakenVector* columns,
+                                      uint32_t ncolumns, uint32_t m,
+                                      DrakenFrameArena* arena,
+                                      const DrakenVector** out, const char** err_msg,
+                                      int* data_error) noexcept nogil
+    VecResult draken_ed_transform(const DrakenVector* array, const DrakenVector* elements,
+                                  const DrakenVector* const* captures, uint32_t ncaptures,
+                                  uint8_t ts_unit, uint8_t dec_precision, uint8_t dec_scale,
+                                  draken_ed_body_fn body_fn, void* body)
+    VecResult draken_ed_filter(const DrakenVector* array, const DrakenVector* elements,
+                               const DrakenVector* const* captures, uint32_t ncaptures,
+                               uint8_t ts_unit, uint8_t dec_precision, uint8_t dec_scale,
+                               draken_ed_body_fn body_fn, void* body)
+    VecResult draken_ed_match(const DrakenVector* array, const DrakenVector* elements,
+                              const DrakenVector* const* captures, uint32_t ncaptures,
+                              int all, draken_ed_body_fn body_fn, void* body)
+
+cdef extern from "ops/kernels/error_handling.h" nogil:
+    VecResult draken_error_sentinel(const char* error_message)
+
+
+# ArrayLambdaCtx.op: which fold the kernel runs.
+DEF _AL_TRANSFORM = 0
+DEF _AL_FILTER = 1
+DEF _AL_ANY = 2
+DEF _AL_ALL = 3
+_ARRAY_LAMBDA_OPS = {"TRANSFORM": _AL_TRANSFORM, "FILTER": _AL_FILTER,
+                     "ANY_MATCH": _AL_ANY, "ALL_MATCH": _AL_ALL}
+
+
+ctypedef struct ArrayLambdaCtx:
+    int op                     # _AL_*
+    BytecodeInstr* instrs      # the body program (owned by ArrayLambdaBody.body)
+    Py_ssize_t count
+    int* col_idx               # per instruction: element column of a LOAD_COL, else -1
+    DrakenVector** lit_dv      # per instruction: a LOAD_LIT_CONST's literal, else NULL
+    uint32_t ncaptures
+    uint8_t ts_unit            # the result elements' descriptors (0xFF / 0 = none);
+                               # FILTER's are its input elements'. Unused by the matches.
+    uint8_t dec_precision
+    uint8_t dec_scale
+
+
+cdef int _array_lambda_body(
+    void* body, const DrakenVector* columns, uint32_t ncolumns, uint32_t m,
+    DrakenFrameArena* arena, const DrakenVector** out, const char** err_msg,
+    int* data_error,
+) noexcept nogil:
+    """draken_ed_body_fn: run the body program over the element-domain columns. The
+    result is copied into `arena`, since the VM's stack is this frame's."""
+    cdef ArrayLambdaCtx* ctx = <ArrayLambdaCtx*>body
+    cdef DrakenVector* cache_inline[256]
+    cdef DrakenVector** cache = _dv_cache_for(ctx.count, cache_inline, arena)
+    cdef DrakenVector* dv_stack[64]
+    cdef DrakenVector dv_store[64]
+    cdef VecResult* child = NULL
+    cdef DrakenVector* result
+    cdef int err_op = 0
+    cdef int rc
+    cdef Py_ssize_t k
+    if cache == NULL:
+        return 99
+    for k in range(ctx.count):
+        if ctx.col_idx[k] >= 0:
+            cache[k] = <DrakenVector*>&columns[ctx.col_idx[k]]
+        else:
+            cache[k] = ctx.lit_dv[k]
+    rc = c_execute_dv_inner(ctx.instrs, ctx.count, cache, dv_stack, dv_store, arena,
+                            (<Py_ssize_t>m + 7) >> 3, m, &err_op, err_msg, &child)
+    if child != NULL:
+        # The compiler refuses a body that produces an ARRAY (§8, Phase 3).
+        draken_vecresult_discard_c(child)
+        err_msg[0] = "a LAMBDA body produced an ARRAY"
+        return 4
+    if rc != 0:
+        data_error[0] = 1 if rc == 96 else 0
+        return rc
+    result = <DrakenVector*>draken_frame_arena_alloc(arena, sizeof(DrakenVector))
+    if result == NULL:
+        return 99
+    result[0] = dv_stack[0][0]
+    out[0] = result
+    return 0
+
+
+cdef VecResult _array_lambda_kernel(
+    void* ctx_ptr, const DrakenVector* const* args, uint32_t nargs,
+) noexcept nogil:
+    """func_fn_t for the array lambdas: args = [array, captures..., array's child]."""
+    cdef ArrayLambdaCtx* ctx = <ArrayLambdaCtx*>ctx_ptr
+    if nargs != ctx.ncaptures + 2:
+        return draken_error_sentinel("array lambda: wrong number of kernel arguments")
+    if ctx.op == _AL_TRANSFORM:
+        return draken_ed_transform(args[0], args[nargs - 1], args + 1, ctx.ncaptures,
+                                   ctx.ts_unit, ctx.dec_precision, ctx.dec_scale,
+                                   _array_lambda_body, ctx_ptr)
+    if ctx.op == _AL_FILTER:
+        return draken_ed_filter(args[0], args[nargs - 1], args + 1, ctx.ncaptures,
+                                ctx.ts_unit, ctx.dec_precision, ctx.dec_scale,
+                                _array_lambda_body, ctx_ptr)
+    return draken_ed_match(args[0], args[nargs - 1], args + 1, ctx.ncaptures,
+                           1 if ctx.op == _AL_ALL else 0, _array_lambda_body, ctx_ptr)
+
+
+def array_lambda_kernel():
+    """The address of the array lambdas' func_fn_t, for the bytecode compiler."""
+    return <unsigned long long><void*>_array_lambda_kernel
+
+
+cdef class ArrayLambdaBody:
+    """A compiled LAMBDA body and the ArrayLambdaCtx the kernel reads. Held by the
+    outer program (CompiledBytecode._hold), so the body outlives every run.
+
+    `columns` are the identities of the element-domain columns, in order: the
+    parameter, then the captures. Every LOAD_COL in the body must be one of them."""
+    cdef ArrayLambdaCtx ctx
+    cdef CompiledBytecode body
+
+    def __cinit__(self, str function, CompiledBytecode body, list columns, int ts_unit,
+                  int dec_precision, int dec_scale):
+        cdef Py_ssize_t k
+        cdef BytecodeInstr* slot
+        self.body = body
+        self.ctx.op = _ARRAY_LAMBDA_OPS[function]
+        self.ctx.instrs = body.instrs
+        self.ctx.count = body.count
+        self.ctx.ncaptures = <uint32_t>(len(columns) - 1)
+        self.ctx.ts_unit = <uint8_t>ts_unit
+        self.ctx.dec_precision = <uint8_t>dec_precision
+        self.ctx.dec_scale = <uint8_t>dec_scale
+        self.ctx.col_idx = <int*>malloc(<size_t>(body.count if body.count > 0 else 1) * sizeof(int))
+        self.ctx.lit_dv = <DrakenVector**>malloc(
+            <size_t>(body.count if body.count > 0 else 1) * sizeof(DrakenVector*))
+        if self.ctx.col_idx == NULL or self.ctx.lit_dv == NULL:
+            raise MemoryError()
+        for k in range(body.count):
+            slot = &body.instrs[k]
+            self.ctx.col_idx[k] = -1
+            self.ctx.lit_dv[k] = NULL
+            if slot.opcode == BC_LOAD_COL:
+                self.ctx.col_idx[k] = columns.index(<bytes>slot.column_identity)
+            elif slot.opcode == BC_LOAD_LIT_CONST:
+                self.ctx.lit_dv[k] = (<Vector>(<object>slot.literal_obj)).unified()
+
+    def __dealloc__(self):
+        free(self.ctx.col_idx)
+        free(self.ctx.lit_dv)
+
+    @property
+    def ctx_ptr(self):
+        return <unsigned long long><void*>&self.ctx

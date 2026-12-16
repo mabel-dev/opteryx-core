@@ -177,7 +177,8 @@ def test_a_well_formed_projection_passes_the_guard():
 
     node = ProjectStep()
     node.columns = [LogicalColumn(node_type=NodeType.IDENTIFIER, source_column="c", arena=_TEST_ARENA)]
-    assert _boundary_columns(_FakePlan(node), "nid", "brands") == list(node.columns)
+    # the head's own frozen list, so a set op's settled columns are published to the boundary
+    assert _boundary_columns(_FakePlan(node), "nid", "brands") is node.columns
 
     # a leaf with no projection at all is the wildcard, not an error
     values = FunctionDatasetStep(function="VALUES")

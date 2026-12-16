@@ -2836,6 +2836,103 @@ cdef class Nested(Expression):
         return new
 
 
+cdef class Lambda(Expression):
+    """LAMBDA expression: `LAMBDA value : centre`, the argument of a higher-order
+    array function (docs/ARRAY_LAMBDA_DESIGN.md). `value` is the parameter's name,
+    `centre` the body. `parameter_column` is the column the parameter binds to (one
+    element of the array); it stays on this object - native code never reads it."""
+
+
+    def __init__(self, value=None, centre=None, parameter_column=None, *, alias=None, query_column=None, schema_column=None, relations=None, do_not_create_column=False, origin=None, ExprArena arena not None):
+        self.node_type = _node_types().LAMBDA
+        self._bind_arena(arena, origin)
+        self._set_common(alias, query_column, schema_column, relations)
+        self.do_not_create_column = do_not_create_column
+        self.value = value
+        self.centre = centre
+        self.parameter_column = parameter_column
+        self._building = False
+        self._sync()
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, value):
+        cdef ExprRow* row
+        self._check_writable()
+        self._value = value
+        if not self._building:
+            row = &self._arena._table.row(self.expr_id)
+            row.value = _utf8(self._value)
+
+    @property
+    def centre(self):
+        return self._centre
+
+    @centre.setter
+    def centre(self, value):
+        cdef ExprRow* row
+        self._check_writable()
+        _require_expression("Lambda.centre", value)
+        self._centre = value
+        if not self._building:
+            row = &self._arena._table.row(self.expr_id)
+            row.centre = _child_id(self, self._centre)
+
+    @property
+    def parameter_column(self):
+        return self._parameter_column
+
+    @parameter_column.setter
+    def parameter_column(self, value):
+        self._check_writable()
+        self._parameter_column = value
+
+    cpdef tuple children(self):
+        cdef list out = []
+        _append_child(out, self._centre)
+        return tuple(out)
+
+    cpdef map_children(self, object fn):
+        self.centre = _map_one(fn, self._centre)
+
+    cdef void _sync(self) except *:
+        """Write the row: the common fields and a Lambda's own."""
+        Expression._sync(self)
+        cdef ExprRow* row = &self._arena._table.row(self.expr_id)
+        row.value = _utf8(self._value)
+        row.centre = _child_id(self, self._centre)
+
+    cdef Expression _shallow_copy(self):
+        cdef Lambda new = Lambda.__new__(Lambda)
+        new.node_type = self.node_type
+        self._share_common_into(new)
+        new._value = self._value
+        new._centre = self._centre
+        new._parameter_column = self._parameter_column
+        return new
+
+    cpdef Expression copy(self, dict memo=None):
+        if self._arena._sealed:
+            return self
+        if memo is None:
+            memo = {}
+        cached = memo.get(id(self))
+        if cached is not None:
+            return cached
+        cdef Lambda new = Lambda.__new__(Lambda)
+        new.node_type = self.node_type
+        memo[id(self)] = new
+        self._copy_common_into(new, memo)
+        new._value = self._value
+        new._centre = _copy_value(self._centre, memo)
+        new._parameter_column = self._parameter_column
+        new._sync()
+        return new
+
+
 cdef class Subquery(Expression):
     """SUBQUERY expression."""
 
@@ -3016,7 +3113,7 @@ cdef class Evaluated(Expression):
         return new
 
 
-EXPRESSION_TYPES = frozenset({LogicalColumn, Literal, Comparison, BinaryOperator, UnaryOperator, ExtractionOperator, And, Or, Xor, Not, Dnf, Cnf, Between, Case, Cast, Function, Aggregator, Nested, Subquery, Wildcard, Evaluated})
+EXPRESSION_TYPES = frozenset({LogicalColumn, Literal, Comparison, BinaryOperator, UnaryOperator, ExtractionOperator, And, Or, Xor, Not, Dnf, Cnf, Between, Case, Cast, Function, Aggregator, Nested, Lambda, Subquery, Wildcard, Evaluated})
 
 # The expression classes that declare each field — for the generic walkers that
 # read one field off expressions of any type (`type(expr) in

@@ -32,7 +32,7 @@ constexpr uint8_t kClassEdge = 3;
 // Bounds each lazy DFA's memory (1 KiB of transitions per state). A DFA that
 // fills it drops every state and goes on from the one it was building, as RE2
 // resets its cache; at worst one state is built per byte.
-constexpr size_t kMaxDfaStates = 2048;
+constexpr size_t kMaxDfaStates = 4096;
 // find_backtrack's bitmap, in bits (RE2's BitState uses the same bound): 32 KiB.
 constexpr size_t kBitStateBits = 256 * 1024;
 // A one-pass program with more nodes keeps BitState: bounds the table at

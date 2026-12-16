@@ -52,6 +52,15 @@ Plan transform for  L INTERSECT ALL R  (EXCEPT ALL is identical with anti join):
 ROW_NUMBER here has NO ORDER BY — within a partition of identical rows any distinct
 numbering is correct, which is exactly what the streaming WindowNode produces.
 
+The legs are paired by POSITION, as SQL specifies and as the DISTINCT forms are
+(binder/set_ops `_rewrite_setop_to_join`): column i of the left leg against column i
+of the right, each leg's Window partitioned by its OWN columns. This used to key
+everything on the LEFT leg's names, so `SELECT name, id ... INTERSECT ALL SELECT id,
+name ...` compared name with name and answered every row, `SELECT id ... INTERSECT ALL
+SELECT planetId ...` died looking for `id` on the right, and a left leg naming one
+column twice (`SELECT name, ..., name AS m`) put that name in the dropping Project
+twice and was refused as ambiguous.
+
 INTERSECT ALL / EXCEPT ALL with wildcard or unresolvable column names are left for
 a later stage (the column names are needed to build the partition / join keys).
 """
@@ -150,6 +159,33 @@ def _insert_window_on_edge(plan: LogicalPlan, leg_nid: str, setop_nid: str, wind
     return window_nid
 
 
+# The node types whose `columns` state a leg's output projection.
+_LEG_PROJECTIONS = (
+    LogicalPlanStepType.Project,
+    LogicalPlanStepType.Union,
+    LogicalPlanStepType.Intersect,
+    LogicalPlanStepType.Except,
+)
+
+
+def _leg_columns(plan: LogicalPlan, leg_nid: str):
+    """The columns a set-op leg projects, read off the leg's top projection.
+
+    The leg's EXIT, which declared them, was removed when the set operation was
+    planned. Above its projection a leg holds only column-less nodes (an ORDER BY,
+    a LIMIT), so walk down through those. None when there is no single projection
+    to find - the caller then leaves the node to fail loud later."""
+    nid = leg_nid
+    while True:
+        node = plan[nid]
+        if node.node_type in _LEG_PROJECTIONS and node.columns:
+            return node.columns
+        below = plan.ingoing_edges(nid)
+        if node.columns or len(below) != 1:
+            return None
+        nid = below[0][0]
+
+
 class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
     def should_i_run(self, plan: LogicalPlan) -> bool:
         return any(
@@ -176,7 +212,7 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
         for nid in context.bag.get("all_nodes", []):
             setop = plan[nid]
             is_except = setop.node_type == LogicalPlanStepType.Except
-            col_names = _column_names(setop.columns)
+            left_names = _column_names(setop.columns)
 
             live_left = live_relations(plan, nid, setop.left_relation_names)
             live_right = live_relations(plan, nid, setop.right_relation_names)
@@ -190,9 +226,23 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
                 else:
                     right_leg = child
 
-            # ROW_NUMBER over all projected columns on each leg.
-            left_window, left_rn_rel = _make_window(live_left[0], col_names, context.plan_context)
-            right_window, right_rn_rel = _make_window(live_right[0], col_names, context.plan_context)
+            right_columns = _leg_columns(plan, right_leg)
+            right_names = None if right_columns is None else _column_names(right_columns)
+            if right_names is None or len(right_names) != len(left_names):
+                # Not rewritable: the set op stays, and fails loud where nothing can
+                # execute it. The planner has already refused unequal column counts.
+                continue
+
+            # Column i of the left leg against column i of the right. A leg naming one
+            # column at two positions (`name, ..., name AS m`) gives a repeated pair or
+            # a repeated name; each is needed once.
+            pairs = list(dict.fromkeys(zip(left_names, right_names)))
+            left_keys = list(dict.fromkeys(left_names))
+            right_keys = list(dict.fromkeys(right_names))
+
+            # ROW_NUMBER over each leg's own projected columns.
+            left_window, left_rn_rel = _make_window(live_left[0], left_keys, context.plan_context)
+            right_window, right_rn_rel = _make_window(live_right[0], right_keys, context.plan_context)
             _insert_window_on_edge(plan, left_leg, nid, left_window)
             _insert_window_on_edge(plan, right_leg, nid, right_window)
 
@@ -200,8 +250,8 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
             conditions = []
             for left_rel in live_left:
                 for right_rel in live_right:
-                    for col in col_names:
-                        conditions.append(_eq(left_rel, col, right_rel, col, arena=plan.plan_context.expressions))
+                    for left_col, right_col in pairs:
+                        conditions.append(_eq(left_rel, left_col, right_rel, right_col, arena=plan.plan_context.expressions))
             conditions.append(
                 _eq(left_rn_rel, _ROW_NUMBER_NAME, right_rn_rel, _ROW_NUMBER_NAME, arena=plan.plan_context.expressions)
             )
@@ -224,7 +274,7 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
             project = ProjectStep()
             project.columns = [
                 LogicalColumn(node_type=NodeType.IDENTIFIER, source=None, source_column=c, arena=context.plan_context.expressions)
-                for c in col_names
+                for c in left_keys
             ]
             project.passthrough_columns = []
             plan.insert_node_after(project, nid)

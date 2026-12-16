@@ -244,6 +244,42 @@ class BindingContext:
             embedding_indexes=self.embedding_indexes,
         )
 
+    def open_lambda_scope(self) -> "BindingContext":
+        """
+        Return a context for binding a LAMBDA's body (docs/ARRAY_LAMBDA_DESIGN.md).
+
+        The body sees this scope's RELATIONS, so it can capture their columns, but
+        not its `$derived` / `$project`: a body's sub-expressions are computed per
+        ELEMENT, so `x + 1` inside a lambda must never reuse - or be reused as - an
+        outer `x + 1` that names the same text, and its derived columns must not
+        leak out. The body gets its own empty `$derived` instead.
+        """
+        return BindingContext(
+            schemas={
+                **{
+                    name: schema
+                    for name, schema in self.schemas.items()
+                    if name not in ("$derived", "$project")
+                },
+                "$derived": derived.schema(),
+            },
+            query_id=self.query_id,
+            execution_context=self.execution_context,
+            relations=self.relations,
+            telemetry=self.telemetry,
+            plan_context=self.plan_context,
+            outer_schemas=self.outer_schemas,
+            shared_cte_schemas=self.shared_cte_schemas,
+            reused_expressions=self.reused_expressions,
+            manifests=self.manifests,
+            snapshots=self.snapshots,
+            schema_only=self.schema_only,
+            retained_columns=self.retained_columns,
+            schema_steps=self.schema_steps,
+            invisible_identities=self.invisible_identities,
+            embedding_indexes=self.embedding_indexes,
+        )
+
     def open_correlated_scope(self) -> "BindingContext":
         """
         Return a context for binding a nested subquery.

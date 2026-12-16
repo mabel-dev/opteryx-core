@@ -41,6 +41,7 @@ from opteryx.exceptions import md_code
 from opteryx.exceptions import md_column
 from opteryx.exceptions import md_syntax
 from opteryx.expression import NodeType
+from opteryx.expression import HIGHER_ORDER_FUNCTIONS
 from opteryx.models import is_expression
 from opteryx.models import rewrite_children
 from opteryx.operators.window.helpers import FRAMED_AGGREGATE_FUNCTIONS
@@ -1704,16 +1705,6 @@ class _Compiler:
         Same shape as _project_agg_operands, which hoists SUM(a * b) for the same
         reason: the consumer takes a column, so give it one."""
         for node_ in eval_nodes or []:
-            sc = node_.schema_column
-            if sc is not None and sc.identity is not None and sc.identity in layout:
-                # Already a materialized column in the incoming stream — e.g. a
-                # GROUP BY ALL key expression re-read in the final projection, which
-                # shares the AST node with the key already computed pre-aggregate.
-                # Descending into its subtree would chase an inner ARRAY operand
-                # (e.g. SPLIT(name,'/')) back to a raw source column the aggregate
-                # has already legitimately dropped. Same check _add_computed's
-                # compile loop applies per-node, just needed here first too.
-                continue
             layout = self._hoist_array_in_tree(p, node_, layout)
         return layout
 
@@ -1721,6 +1712,12 @@ class _Compiler:
         """The ARRAY-typed operand this node consumes, or None if it consumes none."""
         if node.node_type == NodeType.FUNCTION:
             params = node.parameters or []
+            if (node.value or "").upper() in HIGHER_ORDER_FUNCTIONS:
+                # The array argument of TRANSFORM: its elements are reached through the
+                # column's child, so a computed array becomes a column first.
+                if params[0].node_type == NodeType.LITERAL:
+                    return None
+                return params[0]
             if (node.value or "").upper() in self._ARRAY_CONSUMING_FNS and len(params) == 1:
                 # A LITERAL array binds straight to the kernel (the reducer reads its
                 # child off the literal); projecting it would make a constant-shaped
@@ -1757,7 +1754,18 @@ class _Compiler:
         the c-native kernel set") while the identical `= 'M'` compare ran - and
         `LENGTH(SPLIT(x,'.')) IS NOT NULL` was worse, reaching the engine and dying
         at err_op=-97 on the stale out_child this hoist exists to prevent."""
-        if node is None:
+        if node is None or node.node_type == NodeType.LAMBDA:
+            # A LAMBDA body runs over the element domain, not the stream: an array
+            # inside it is not a stream column (docs/ARRAY_LAMBDA_DESIGN.md §8).
+            return layout
+        sc = node.schema_column
+        if sc is not None and sc.identity is not None and sc.identity in layout:
+            # Already a column in the incoming stream, at ANY depth: an aggregate
+            # under post-aggregate arithmetic (`SUM(LENGTH(SPLIT(x))) + 1`), or a
+            # GROUP BY ALL key re-read in the final projection (it shares the AST
+            # node with the key computed pre-aggregate). Descending would chase an
+            # inner ARRAY operand back to a source column the stream has already
+            # dropped. Same check _add_computed's compile loop applies per node.
             return layout
         for child in node.children():
             layout = self._hoist_array_in_tree(p, child, layout)

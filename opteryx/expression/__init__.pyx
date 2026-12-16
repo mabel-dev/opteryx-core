@@ -95,6 +95,17 @@ class NodeType(int, Enum):
     EXTRACTION_OPERATOR = 46  # 0010 1110 - value extraction: ->, ->>, []
     BETWEEN = 47  # 0010 1111 - range comparison: lower <= col <= upper (optimizer-created)
 
+    # HIGHER-ORDER
+    # 0011 nnnn
+    LAMBDA = 48  # 0011 0000 - `LAMBDA x : body`, a higher-order array function's argument
+
+
+# Functions whose argument is a LAMBDA (docs/ARRAY_LAMBDA_DESIGN.md). Not in the
+# function catalog: the catalog types every argument from its bound column, and a
+# lambda has none - its result type depends on the body, which the binder's
+# higher-order arm types (opteryx/planner/binder/higher_order.py).
+HIGHER_ORDER_FUNCTIONS: frozenset = frozenset({"TRANSFORM", "FILTER", "ANY_MATCH", "ALL_MATCH"})
+
 
 def prioritize_evaluation(expressions):
     non_dependent_expressions = []
@@ -171,6 +182,41 @@ def binary_operands(condition):
             "carry both."
         )
     return left, right
+
+
+def lambda_parameter_references_of(lambda_node):
+    """Every reference in `lambda_node`'s body to its parameter: an unqualified
+    identifier of that name. A nested LAMBDA with the same parameter name shadows
+    this one, so its body is not searched."""
+    name = lambda_node.value.lower()
+    pending = [lambda_node.centre]
+    while pending:
+        node = pending.pop()
+        node_type = node.node_type
+        if node_type == NodeType.LAMBDA and node.value.lower() == name:
+            continue
+        if (
+            node_type == NodeType.IDENTIFIER
+            and not node.source
+            and node.source_column.lower() == name
+        ):
+            yield node
+            continue
+        pending.extend(node.children())
+
+
+def lambda_parameter_references(root) -> set:
+    """The ids of every identifier under `root` that names a lambda's parameter
+    rather than a column — for a walk over identifiers (HAVING's grouped-column
+    check) that runs before binding has told the two apart."""
+    found = set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node.node_type == NodeType.LAMBDA:
+            found.update(id(ref) for ref in lambda_parameter_references_of(node))
+        pending.extend(node.children())
+    return found
 
 
 def get_all_nodes_of_type(root, select_nodes: tuple) -> list:

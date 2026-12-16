@@ -303,6 +303,25 @@ EXPRESSION_DEFINITIONS: dict[str, dict[str, Any]] = {
         "summary": "Null-safe comparison.",
         "syntax_forms": ["a IS DISTINCT FROM b", "a IS NOT DISTINCT FROM b"],
     },
+    "LAMBDA": {
+        "ast_symbols": ["Lambda"],
+        "category": "higher-order",
+        "documentation": (
+            "A one-parameter function of an array element, `LAMBDA x : body`. The "
+            "keyword is case-insensitive. `x` binds to one element and shadows an outer "
+            "column of the same name; a qualified name reaches the outer column."
+        ),
+        "implementation": f"{_BUILDERS_MODULE}.lambda_function",
+        "lowering": "the body is compiled as its own program, run over the array's elements",
+        "node_type": "LAMBDA",
+        "notes": (
+            "Only allowed as the second argument of TRANSFORM. The body may not contain "
+            "an aggregate, window function or subquery, and takes exactly one parameter."
+        ),
+        "status": "active",
+        "summary": "Lambda over array elements.",
+        "syntax_forms": ["TRANSFORM(arr, LAMBDA x : body)"],
+    },
     "MATCH_AGAINST": {
         "ast_symbols": ["MatchAgainst"],
         "category": "pattern",

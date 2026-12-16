@@ -92,9 +92,14 @@ The billed figure, per statement:
     report; they do not run work on anyone's data. SHOW COLUMNS scans the
     relation it describes, and SHOW VARIABLES scans `$variables`, so this is
     decided by the STATEMENT TYPE, not by what the plan contains.
-  * Otherwise each Scan bills max(MINIMUM_BILLED_BYTES, its read bytes) and
-    each FunctionDataset bills MINIMUM_BILLED_BYTES — the minimum is per
-    DATASET, not per query, so a five-way join bills at least five minimums.
+  * Otherwise each DISTINCT RELATION bills max(MINIMUM_BILLED_BYTES, the sum
+    of its scans' read bytes), and each FunctionDataset bills
+    MINIMUM_BILLED_BYTES. The minimum is per dataset, not per query and not
+    per read (architect, 2026-12-16): a five-way join of five datasets bills
+    at least five minimums, while a self-join, a self-UNION, a recursive CTE
+    or a quantified graph pattern that reads one relation many times bills
+    its minimum once and every further read at what it reads. This is the
+    published rule, "a minimum of 10 MB for each dataset a query reads".
     `$one_row` is a dataset like any other here, which is what makes
     `SELECT 1` and a manifest-answered `COUNT(*)` cost the minimum.
   * The statement as a whole bills at least MINIMUM_BILLED_BYTES. A SELECT
@@ -102,7 +107,9 @@ The billed figure, per statement:
     plan has neither (CREATE VIEW, GRANT, DROP TABLE, ...).
 
 The per-node billed figures sum to the node part of the statement's bill, so
-EXPLAIN's per-scan `billed_bytes` still adds up to the query's.
+EXPLAIN's per-scan `billed_bytes` still adds up to the query's: a relation's
+first scan carries any top-up to its minimum, its other scans bill what they
+read.
 
 UNBILLED WORKSPACES
 -------------------
@@ -349,14 +356,35 @@ def _meter_nodes(
     plan: LogicalPlan, shared_ctes: Optional[dict], unbilled_workspaces: frozenset = frozenset()
 ):
     """(node, read, billed, free) for every metered node: each Scan and
-    FunctionDataset. `free` is True for a scan of an unbilled workspace."""
-    for node in _iter_nodes(plan, shared_ctes, _METERED_NODE_TYPES):
-        read = _scan_bytes(node, plan.plan_context)
+    FunctionDataset. `free` is True for a scan of an unbilled workspace.
+
+    The minimum is per distinct relation: the scans of one relation share it,
+    and its first scan carries the top-up. A node naming no relation
+    (`$one_row`, a FunctionDataset) is a dataset of its own."""
+    metered = [
+        (node, read, _scan_relation(node) if node.node_type == LogicalPlanStepType.Scan else None)
+        for node, read in [
+            (node, _scan_bytes(node, plan.plan_context))
+            for node in _iter_nodes(plan, shared_ctes, _METERED_NODE_TYPES)
+        ]
+        + [(node, 0) for node in _folded_scans(plan)]
+    ]
+
+    relation_reads: dict = {}
+    for _, read, relation in metered:
+        if relation is not None:
+            relation_reads[relation] = relation_reads.get(relation, 0) + read
+
+    for node, read, relation in metered:
         free = _is_unbilled_node(node, unbilled_workspaces)
-        yield node, read, _billed_bytes(node, read, unbilled_workspaces), free
-    for node in _folded_scans(plan):
-        free = _is_unbilled_node(node, unbilled_workspaces)
-        yield node, 0, _billed_bytes(node, 0, unbilled_workspaces), free
+        if relation is None:
+            billed = _billed_bytes(node, read, unbilled_workspaces)
+        elif relation in relation_reads:
+            total = relation_reads.pop(relation)
+            billed = _billed_bytes(node, total, unbilled_workspaces) - (0 if free else total - read)
+        else:
+            billed = 0 if free else read
+        yield node, read, billed, free
 
 
 def data_processed_by_scan(
@@ -406,7 +434,7 @@ def measure_data_processed(
 
     Summed over every node the walk yields, NOT over a dict keyed by node — two
     Scan nodes can legitimately read the same relation (each leg of a
-    self-UNION) and must be billed twice.
+    self-UNION), and each read is billed; only the minimum is shared.
 
     `unbilled_workspaces` makes scans of those workspaces free; a statement
     whose every metered node is free bills zero (see the module docstring).

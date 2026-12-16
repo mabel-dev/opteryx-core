@@ -390,6 +390,18 @@ cdef class Nested(Expression):
     cpdef Expression copy(self, dict memo=*)
 
 
+cdef class Lambda(Expression):
+    cdef str _value
+    cdef object _centre
+    cdef object _parameter_column
+
+    cpdef tuple children(self)
+    cpdef map_children(self, object fn)
+    cdef void _sync(self) except *
+    cdef Expression _shallow_copy(self)
+    cpdef Expression copy(self, dict memo=*)
+
+
 cdef class Subquery(Expression):
     cdef object _value
 

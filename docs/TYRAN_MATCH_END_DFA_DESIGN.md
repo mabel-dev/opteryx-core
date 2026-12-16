@@ -189,6 +189,14 @@ States are keyed by what their closure leaves, not by the kernel.
   often for the bytes it covers.
   - shortcut: tyran never gives up; add RE2's bail-out only if a real pattern
     is slower flushing than step 3 would be.
+- **D3, budget raised to 4,096, 2026-12-16.** The 6 h fuzz run found two
+  nullable patterns (crash-140001000, crash-150001000) whose `count` makes
+  ~4.3k finds on ~4.5 KB, each scanning to the end of the subject, with an
+  ordered-DFA working set a little over 4,096 states. At 2,048 every find
+  flushed (6,211 flushes, 3.3 s and 1.8 s against RE2's 76 and 50 ms). Ruled:
+  4,096 states (4 MiB of transitions per DFA): 123 and 85 ms, 28 flushes.
+  8,192 measured 110 and 79 ms; byte-class rows with a byte budget, RE2's
+  layout, were the alternative not taken.
 - **A decoded blob can disagree.** A hand-made program that saves slot 1
   partway through makes step 3's end differ from the DFA's. `find` reports it
   as a malformed program (`std::runtime_error`, as `check_span` does).

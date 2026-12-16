@@ -11,6 +11,7 @@ from opteryx.compiled.structures.plan_steps import PlanStep
 from opteryx.compiled.structures.plan_steps import steps_with
 from opteryx.expression import ExpressionColumn, NodeType, get_all_nodes_of_type
 from opteryx.models import LogicalColumn
+from opteryx.models import current_name_of
 from opteryx.planner.binder.binder import (
     _bound_cast_node,
     _descriptor_carries_meaning,
@@ -648,23 +649,18 @@ def _retype_declared_columns(columns: List[Expression], context: BindingContext,
 
     Positional over `columns` — the same alignment the executor uses (each leg's
     first N columns become the union's N `column_ids`). `context.schemas` is NOT in
-    projection order (see `_columns_for_side`), so it is matched by identity, and an
-    identity appearing at two positions with two different targets (`SELECT id AS a,
-    id AS b ...`) is ambiguous there and left alone rather than resolved by guess.
+    projection order (see `_columns_for_side`), so it is matched by identity — which
+    is unambiguous because `_reidentify_repeated_outputs` has already given every
+    position its own.
     """
     if not columns or len(columns) != len(coerced_types):
         return
 
     retyped_by_identity = {}
-    claimed_identities = set()
     for i, column in enumerate(columns):
         target = coerced_types[i]
         schema_column = column.schema_column
-        if target is None or schema_column is None:
-            continue
-        identity = schema_column.identity
-        if schema_column.column_type == target and identity not in claimed_identities:
-            claimed_identities.add(identity)
+        if target is None or schema_column is None or schema_column.column_type == target:
             continue
         # A retyped output column is a retyped ALIAS row: its own slot and type,
         # the leg column's identity (architect ruling 2026-09-27).
@@ -675,27 +671,8 @@ def _retype_declared_columns(columns: List[Expression], context: BindingContext,
             origin=schema_column.origin,
             column_type=target,
         )
-        if identity in claimed_identities:
-            # Two OUTPUT positions cannot share one identity once they carry different
-            # columns: identity is the engine's column key, so `UnionNode.column_ids`
-            # would name both legs' columns the same and the second would resolve to
-            # the first. `SELECT id AS a, id AS b ... UNION ALL SELECT CAST(id AS
-            # INT64) AS a, CAST(gravity AS FLOAT64) AS b ...` answered `b` with `a`'s
-            # data — the leg projected the two casts correctly (they get their own
-            # identities from `_bound_cast_node`), and the union's duplicated ids threw
-            # one of them away.
-            #
-            # The duplication is legitimate up to here: `SELECT id AS a, id AS b` IS
-            # one column named twice, and the binder deliberately folds those onto one
-            # SchemaColumn. It only stops being expressible where a set operation makes
-            # the positions DIVERGE, which is exactly here, so re-identify here and
-            # nowhere else — the first occurrence keeps the leg's identity, which
-            # projection pushdown and the aggregate-key emit rely on ("the union's
-            # output identities ARE the first leg's").
-            replacement = context.plan_context.columns.remint(replacement, None)
-        claimed_identities.add(replacement.identity)
         column.schema_column = replacement
-        retyped_by_identity.setdefault(identity, replacement)
+        retyped_by_identity[schema_column.identity] = replacement
 
     if not retyped_by_identity:
         return
@@ -712,6 +689,55 @@ def _retype_declared_columns(columns: List[Expression], context: BindingContext,
                 retyped.append(schema_column)
         if changed:
             context.rebind_schema(schema, schema.with_columns(retyped))
+
+
+def _reidentify_repeated_outputs(columns: List[Expression], context: BindingContext) -> None:
+    """Give every output position of a UNION its own identity.
+
+    The binder folds `SELECT f.asset_id, f.asset_id AS found_on` onto ONE SchemaColumn:
+    in a plain SELECT that is one column named twice. A UNION's output identities are
+    its FIRST leg's, so that leg's fold becomes the union's — and identity is the
+    engine's column key: `UnionNode.column_ids` named two positions the same, and a
+    reader of `found_on` above the union resolved to the first position. Every row
+    from a later leg, where the two positions hold DIFFERENT columns
+    (`a.asset_id, ..., f.asset_id AS found_on`), came back with `found_on` equal to
+    `asset_id`.
+
+    The first occurrence keeps the leg's identity, which projection pushdown and the
+    aggregate-key emit rely on ("the union's output identities ARE the first leg's");
+    each repeat is reminted under its output name. The UnionNode's positional select
+    renames each leg's column at that position to it (compiler.py's UnionNode arm),
+    so nothing below the union changes.
+
+    The remint is registered under its own `$set_op` schema key: a Subquery boundary
+    over the union (`FROM (... UNION ALL ...) AS s`, a CTE, a view) builds its schema
+    by finding each projected identity in `context.schemas`, and dropped a column it
+    could not find there. Never under a leg relation's key — `rebind_schema` would
+    re-bind that relation's Scan with a column it cannot read.
+    """
+    seen = set()
+    minted = []
+    for column in columns:
+        schema_column = column.schema_column
+        if schema_column is None:
+            continue
+        if schema_column.identity not in seen:
+            seen.add(schema_column.identity)
+            continue
+        renamed = context.plan_context.columns.alias(
+            schema_column, current_name_of(column), aliases=[], origin=schema_column.origin
+        )
+        replacement = context.plan_context.columns.remint(renamed, None)
+        column.schema_column = replacement
+        seen.add(replacement.identity)
+        minted.append(replacement)
+    if not minted:
+        return
+    existing = context.schemas.get("$set_op")
+    if existing is None:
+        context.schemas["$set_op"] = RelationSchema(name="$set_op", columns=minted)
+    else:
+        context.rebind_schema(existing, existing.with_columns(list(existing.columns) + minted))
 
 
 def _steps_sharing_columns(graph, node) -> list:
@@ -961,9 +987,10 @@ def visit_union(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     # expansion above, so a wildcard union's columns (schema order, which is the
     # order the branch node below a wildcard reports too) line up with the leg
     # types positionally.
+    _reidentify_repeated_outputs(node.columns, context)
     if leg_coerced_types is not None:
         _retype_declared_columns(node.columns, context, leg_coerced_types)
-        _publish_declared_columns(node.columns, exit_holders)
+    _publish_declared_columns(node.columns, exit_holders)
 
     return node, context
 

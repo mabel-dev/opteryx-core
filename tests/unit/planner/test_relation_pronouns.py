@@ -101,6 +101,12 @@ def object_names(node, found=None):
         "ALTER TABLE personal.$me.dataset RESYNC",
         "ALTER TABLE personal.$me.dataset DETACH",
         "ALTER WORKSPACE src SET SECURE personal.$me.dataset TO dst",
+        "DROP PROPERTY GRAPH personal.$me.dataset",
+        "SHOW CREATE PROPERTY GRAPH personal.$me.dataset",
+        "CREATE PROPERTY GRAPH personal.$me.dataset VERTEX TABLES (other.n KEY (id))",
+        "CREATE PROPERTY GRAPH other.g VERTEX TABLES (personal.$me.dataset KEY (id))",
+        "CREATE PROPERTY GRAPH other.g INCLUDES personal.$me.dataset",
+        "CREATE PROPERTY GRAPH other.g INCLUDES other.h, personal.$me.dataset",
     ],
 )
 def test_relation_name_is_resolved(statement):
@@ -116,6 +122,53 @@ def test_qualified_column_reference_is_resolved():
         rewrite("SELECT personal.$me.ds.col FROM personal.$me.ds")
     )
     assert "personal.alice.ds.col" in names, names
+
+
+def graph_table_names(node, found=None):
+    """The graph every GRAPH_TABLE table factor in the tree reads."""
+    from opteryx.planner.graph_table import graph_table_name
+
+    found = [] if found is None else found
+    if isinstance(node, list):
+        for item in node:
+            graph_table_names(item, found)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key == "Table" and isinstance(value, dict) and graph_table_name(value):
+                found.append(graph_table_name(value))
+            graph_table_names(value, found)
+    return found
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT * FROM GRAPH_TABLE (personal.$me.g MATCH (a)-[e]->(b) COLUMNS (a.id AS x))",
+        "SELECT * FROM GRAPH_TABLE (personal.$ME.g MATCH (a) COLUMNS (a.id AS x)) AS t",
+        "SELECT * FROM other.t JOIN GRAPH_TABLE (personal.$me.g MATCH (a) COLUMNS (a.id AS x)) "
+        "AS g ON g.x = t.x",
+        "WITH c AS (SELECT * FROM GRAPH_TABLE (personal.$me.g MATCH (a) COLUMNS (a.id AS x))) "
+        "SELECT * FROM c",
+    ],
+)
+def test_graph_table_graph_name_is_resolved(statement):
+    # The SQL rewriter hands GRAPH_TABLE's graph to the parser as a STRING
+    # argument, not an ObjectName, so it needs its own position - without it the
+    # graph reached the READ check as `personal.$me.g` and was refused.
+    assert graph_table_names(rewrite(statement)) == ["personal.alice.g"]
+
+
+def test_graph_table_quoted_pronoun_is_a_name_the_reader_escaped():
+    statement = "SELECT * FROM GRAPH_TABLE (personal.`$me`.g MATCH (a) COLUMNS (a.id AS x))"
+    assert graph_table_names(rewrite(statement)) == ["personal.`$me`.g"]
+
+
+def test_graph_table_pronoun_validates_the_value():
+    with pytest.raises(SqlError):
+        rewrite(
+            "SELECT * FROM GRAPH_TABLE (personal.$me.g MATCH (a) COLUMNS (a.id AS x))",
+            user="alice.smith",
+        )
 
 
 @pytest.mark.parametrize(
@@ -239,6 +292,13 @@ def test_analyze_query_without_a_user_leaves_the_pronoun_as_written():
     assert described["tables"] == ["personal.$me.notes"], described["tables"]
 
 
+def test_analyze_query_resolves_the_graph_of_a_graph_table():
+    described = opteryx.analyze_query(
+        "SELECT * FROM GRAPH_TABLE (personal.$me.g MATCH (a) COLUMNS (a.id AS x))", user="alice"
+    )
+    assert described["tables"] == ["personal.alice.g"], described["tables"]
+
+
 def test_analyze_query_describes_every_statement_of_a_batch():
     described = opteryx.analyze_query(
         "SELECT * FROM personal.$me.a; INSERT INTO personal.$me.b (x) VALUES (1)",
@@ -284,7 +344,17 @@ def test_check_reports_an_unresolvable_pronoun_rather_than_raising():
 # --- the permission gate sees the resolved name ----------------------------
 
 
-def test_the_permission_gate_is_asked_about_the_resolved_name():
+@pytest.mark.parametrize(
+    "statement, resolved",
+    [
+        ("SELECT * FROM personal.$me.nosuch", "personal.alice.nosuch"),
+        (
+            "SELECT * FROM GRAPH_TABLE (personal.$me.nosuch MATCH (a) COLUMNS (a.id AS x))",
+            "personal.alice.nosuch",
+        ),
+    ],
+)
+def test_the_permission_gate_is_asked_about_the_resolved_name(statement, resolved):
     """The composition that matters.
 
     `$me` is resolved in the AST rewriter, which runs before the binder - so
@@ -355,9 +425,9 @@ def test_the_permission_gate_is_asked_about_the_resolved_name():
 
         session = opteryx.session(user="alice")
         with pytest.raises(Exception):
-            list(session.execute_to_morsels("SELECT * FROM personal.$me.nosuch"))
+            list(session.execute_to_morsels(statement))
 
-        assert "personal.alice.nosuch" in recorder.asked, recorder.asked
+        assert resolved in recorder.asked, recorder.asked
         assert not any("$me" in r.lower() for r in recorder.asked), recorder.asked
     finally:
         module._active, module._consulted = saved

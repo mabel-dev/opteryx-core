@@ -77,7 +77,7 @@ Cheapest first; each step only runs when the one before cannot answer:
    contain (`google\.(com\|ru)` -> `google.`). A row without it is rejected
    with one substring search.
 2. **Lazy DFA.** States are built from the program as the data visits them
-   (at most 2,048, 1 KiB each). It answers "is there a match?" with one table
+   (at most 4,096, 1 KiB each). It answers "is there a match?" with one table
    load and one test per byte, and skips stretches no match can begin in. It
    is the whole of `RLIKE`; for replace and extract it rejects rows without a
    match (skipped for `^`-anchored patterns, which fail fast anyway). Not used
@@ -90,7 +90,7 @@ Cheapest first; each step only runs when the one before cannot answer:
    leftmost-first match ends, and step 3 runs only up to there
    ([TYRAN_MATCH_END_DFA_DESIGN.md](TYRAN_MATCH_END_DFA_DESIGN.md)). It takes
    the patterns step 2 takes, unanchored only. **Since 2026-12-11** a DFA that
-   fills its 2,048-state budget flushes and goes on, as RE2 does, instead of
+   fills its state budget (4,096 since 2026-12-16) flushes and goes on, as RE2 does, instead of
    being given up.
 
 Measured on 100M ClickBench rows, Mac, before -> after these three steps,

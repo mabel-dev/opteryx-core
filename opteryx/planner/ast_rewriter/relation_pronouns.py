@@ -128,8 +128,14 @@ OBJECT_NAME_KEYS = frozenset(
     }
 )
 
-# The key whose value is a LIST of ObjectNames - `DROP TABLE a.b, c.d`.
-OBJECT_NAME_LIST_KEYS = frozenset({"names"})
+# The keys whose value is a LIST of ObjectNames - `DROP TABLE a.b, c.d`, and a
+# property graph's `INCLUDES a.b, c.d` (aside parser).
+OBJECT_NAME_LIST_KEYS = frozenset({"names", "includes"})
+
+# The table factor key. It is not a name, but `GRAPH_TABLE (g MATCH ...)` reaches
+# the parser as `GRAPH_TABLE('g', 'MATCH ...')` (planner/graph_table.py), so its
+# graph name is a STRING argument, not an ObjectName - see `_substitute_graph_table`.
+TABLE_FACTOR_KEY = "Table"
 
 # Keys whose value is a list of BARE `{"value": ...}` parts rather than
 # Identifier-wrapped ones, qualified by the parent that may carry them:
@@ -154,7 +160,12 @@ VALUE_PART_KEYS = {"CompoundIdentifier": None, "variable": "ShowVariable"}
 NAME_PART = re.compile(r"^[A-Za-z0-9_\-]+$")
 
 # Every key `_walk` treats specially, so a node's other keys cost one lookup.
-_NAME_BEARING_KEYS = OBJECT_NAME_KEYS | OBJECT_NAME_LIST_KEYS | frozenset(VALUE_PART_KEYS)
+_NAME_BEARING_KEYS = (
+    OBJECT_NAME_KEYS | OBJECT_NAME_LIST_KEYS | frozenset(VALUE_PART_KEYS) | {TABLE_FACTOR_KEY}
+)
+
+# The parts of a dotted name written as text: a quoted part may hold a dot.
+_TEXT_NAME_PART = re.compile(r'(?:`[^`]*`|"[^"]*"|[^."`])+')
 
 
 def _pronoun(written: str) -> Optional[str]:
@@ -217,6 +228,27 @@ def _substitute_object_name(parts: List[Any], variables) -> None:
             identifier["value"] = _resolve(identifier["value"], variables)
 
 
+def _substitute_graph_table(table: dict, variables) -> None:
+    """Rewrite the pronoun parts of a GRAPH_TABLE's graph name, in place.
+
+    The SQL rewriter carried the name through as the text the reader wrote, so
+    it is resolved as text: split on the dots outside quotes, and a quoted part
+    (which keeps its quotes here) never equals a pronoun.
+    """
+    from opteryx.planner.graph_table import graph_table_name
+
+    if graph_table_name(table) is None:
+        return
+    value = table["args"]["args"][0]["Unnamed"]["Expr"]["Value"]["value"]
+    parts = _TEXT_NAME_PART.findall(value["SingleQuotedString"])
+    if not any(_pronoun(part.strip()) is not None for part in parts):
+        return
+    value["SingleQuotedString"] = ".".join(
+        _resolve(part.strip(), variables) if _pronoun(part.strip()) is not None else part
+        for part in parts
+    )
+
+
 def _is_object_name(value: Any) -> bool:
     """Whether `value` is an ObjectName - a non-empty list of Identifier parts."""
     return (
@@ -240,6 +272,9 @@ def _walk(node: Union[Dict, List], variables, parent_key: Optional[str] = None) 
 
     for key, value in node.items():
         if key in _NAME_BEARING_KEYS:
+            if key == TABLE_FACTOR_KEY and type(value) is dict:
+                # Not a `continue`: the factor's other parts are walked as usual.
+                _substitute_graph_table(value, variables)
             # `Function` shares the `name` key with the relation-bearing nodes. A
             # function called `$me` is not a pronoun, but it is not a relation
             # either, so it is left exactly as written to fail as an unknown

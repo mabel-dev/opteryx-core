@@ -154,6 +154,92 @@ def get_builtin_utility_functions() -> List[FunctionDefinition]:
                 ),
             ),
         ),
+        *_higher_order_functions(),
+    ]
+
+
+def _higher_order_functions() -> List[FunctionDefinition]:
+    """TRANSFORM / FILTER / ANY_MATCH / ALL_MATCH (docs/ARRAY_LAMBDA_DESIGN.md).
+
+    Registered so they are listed and documented like every other function. They
+    are BOUND by the binder's higher-order arm (opteryx/planner/binder/higher_order.py),
+    which runs before catalog resolution and types the result from the lambda's
+    body - a lambda has no bound column for overload resolution to read. The return
+    specs below state that same typing for the catalog's readers."""
+
+    def _transform_return(arg_nodes):
+        """ARRAY of the lambda body's type."""
+        return _CT_ARRAY(arg_nodes[1].centre.schema_column.column_type)
+
+    _arr = ParameterSpec(
+        name="arr", type_family="array", documentation="The array whose elements the lambda reads."
+    )
+
+    def _lambda(what: str) -> ParameterSpec:
+        return ParameterSpec(
+            name="lambda",
+            type_family="lambda",
+            documentation=(
+                f"`LAMBDA x : {what}` - `x` is one element of `arr`; the body may also read "
+                "the row's other columns."
+            ),
+        )
+
+    def _definition(name, summary, documentation, body, return_spec):
+        return FunctionDefinition(
+            name=name,
+            aliases=(),
+            category="array",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
+            summary=summary,
+            documentation=documentation,
+            overloads=(
+                FunctionOverload(
+                    id=f"{name}_1",
+                    parameters=(_arr, _lambda(body)),
+                    return_spec=return_spec,
+                    kernel=KernelSpec(engine="draken", id="array_lambda"),
+                ),
+            ),
+        )
+
+    return [
+        _definition(
+            "TRANSFORM",
+            "Apply a lambda to every element of an array.",
+            "Returns an array of the same length as `arr`, each element replaced by the "
+            "lambda's result for it. A NULL array gives NULL; a NULL element is passed to "
+            "the lambda like any other.",
+            "expression",
+            ReturnSpec(mode="resolver", resolver=_transform_return),
+        ),
+        _definition(
+            "FILTER",
+            "Keep the elements of an array for which a lambda is true.",
+            "Returns the elements of `arr` for which the lambda is TRUE, in order. An "
+            "element whose lambda result is NULL is dropped, as `WHERE` drops a row. A "
+            "NULL array gives NULL.",
+            "condition",
+            ReturnSpec(mode="same_as_arg", arg_index=0),
+        ),
+        _definition(
+            "ANY_MATCH",
+            "True if a lambda is true for any element of an array.",
+            "TRUE if the lambda is TRUE for any element; otherwise NULL if it is NULL for "
+            "any element; otherwise FALSE. An empty array gives FALSE, a NULL array NULL.",
+            "condition",
+            ReturnSpec(mode="fixed", fixed_type=_CT_BOOLEAN),
+        ),
+        _definition(
+            "ALL_MATCH",
+            "True if a lambda is true for every element of an array.",
+            "FALSE if the lambda is FALSE for any element; otherwise NULL if it is NULL "
+            "for any element; otherwise TRUE. An empty array gives TRUE, a NULL array NULL.",
+            "condition",
+            ReturnSpec(mode="fixed", fixed_type=_CT_BOOLEAN),
+        ),
     ]
 
 

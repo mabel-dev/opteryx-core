@@ -34,6 +34,8 @@ _TYPE_LABELS = {
     "varchar": "varchar",
     "nvarchar": "nvarchar",
     "varbinary": "varbinary",
+    # A `LAMBDA x : body` argument (TRANSFORM, FILTER, ANY_MATCH, ALL_MATCH).
+    "lambda": "lambda",
 }
 
 _DOCUMENTATION_CATEGORIES = OrderedDict(
@@ -130,6 +132,10 @@ _DOCUMENTATION_CATEGORIES = OrderedDict(
                 "LEAST",
                 "SORT",
                 "UNNEST",
+                "TRANSFORM",
+                "FILTER",
+                "ANY_MATCH",
+                "ALL_MATCH",
             ),
         ),
         (
@@ -403,6 +409,10 @@ _PARAMETER_DOCUMENTATION_OVERRIDES = {
 }
 
 _RETURN_OVERRIDES = {
+    "TRANSFORM": (
+        "array<type of the lambda body>",
+        "Returns an array with one element per element of `arr`: the lambda's result for it.",
+    ),
     "CASE": (
         "compatible input type",
         "Returns the selected branch value using the first compatible result type from the CASE expression.",
@@ -654,6 +664,11 @@ def _signature_label(name: str, overload: FunctionOverload) -> str:
 
     if name == "POSITION":
         return "POSITION(needle IN haystack)"
+
+    if name == "TRANSFORM":
+        return "TRANSFORM(arr, LAMBDA x : expression)"
+    if name in ("FILTER", "ANY_MATCH", "ALL_MATCH"):
+        return f"{name}(arr, LAMBDA x : condition)"
 
     if name == "SUBSTRING":
         if len(overload.parameters) == 2:

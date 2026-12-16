@@ -14,7 +14,8 @@ use std::boxed::Box;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    AlterTable, AlterTableOperation, BinaryOperator, Expr, Ident, ObjectName, SqlOption,
+    AlterTable, AlterTableOperation, BinaryOperator, Expr, Ident, LambdaFunction,
+    LambdaFunctionParameter, LambdaSyntax, ObjectName, OneOrManyWithParens, SqlOption,
     Statement, Value,
 };
 use sqlparser::dialect::{Dialect, Precedence};
@@ -46,6 +47,55 @@ pub struct OpteryxDialect {}
 /// The one-argument and `FROM` branches are byte-for-byte upstream's behaviour,
 /// including `TRIM(LEADING str)` (no `FROM`, no characters), which has always
 /// parsed as LTRIM and stays parsing that way.
+/// `LAMBDA x : body` (docs/ARRAY_LAMBDA_DESIGN.md §4). True only when the tokens
+/// after LAMBDA are `name [, name ...] :`, so a column or alias called `lambda`
+/// still parses as an identifier.
+///
+/// The dialect deliberately leaves `supports_lambda_functions` OFF: that flag also
+/// turns every `identifier -> ...` into an arrow lambda, which would take `->` away
+/// from JSON access (`payload -> 'a'`).
+fn is_opteryx_lambda(parser: &Parser) -> bool {
+    let mut n = 1;
+    loop {
+        if !matches!(parser.peek_nth_token_ref(n).token, Token::Word(_)) {
+            return false;
+        }
+        match parser.peek_nth_token_ref(n + 1).token {
+            Token::Colon => return true,
+            Token::Comma => n += 2,
+            _ => return false,
+        }
+    }
+}
+
+/// Parses `LAMBDA name [, name ...] : body` into sqlparser's own lambda node. More
+/// than one parameter parses so the planner can refuse it by name.
+fn parse_opteryx_lambda(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token(); // LAMBDA
+    let mut params = vec![];
+    loop {
+        params.push(LambdaFunctionParameter {
+            name: parser.parse_identifier()?,
+            data_type: None,
+        });
+        if !parser.consume_token(&Token::Comma) {
+            break;
+        }
+    }
+    parser.expect_token(&Token::Colon)?;
+    let body = parser.parse_expr()?;
+    let params = if params.len() == 1 {
+        OneOrManyWithParens::One(params.remove(0))
+    } else {
+        OneOrManyWithParens::Many(params)
+    };
+    Ok(Expr::Lambda(LambdaFunction {
+        params,
+        body: Box::new(body),
+        syntax: LambdaSyntax::LambdaKeyword,
+    }))
+}
+
 fn parse_opteryx_trim(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.next_token(); // TRIM
     parser.expect_token(&Token::LParen)?;
@@ -986,6 +1036,9 @@ impl Dialect for OpteryxDialect {
         // named `trim`.
         match &parser.peek_token_ref().token {
             Token::Word(word) if word.keyword == Keyword::TRIM => {}
+            Token::Word(word) if word.keyword == Keyword::LAMBDA => {
+                return is_opteryx_lambda(parser).then(|| parse_opteryx_lambda(parser));
+            }
             _ => return None,
         }
         if parser.peek_nth_token_ref(1).token != Token::LParen {

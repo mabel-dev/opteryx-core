@@ -71,6 +71,186 @@
             }
         ]
     },
+    "ALL_MATCH": {
+        "catalog_name": "ALL_MATCH",
+        "aliases": [],
+        "summary": "True if a lambda is true for every element of an array.",
+        "volatility": "immutable",
+        "deterministic": true,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "ALL_MATCH_1",
+                "label": "ALL_MATCH(arr, LAMBDA x : condition)",
+                "category": "Array Functions",
+                "documentation": "FALSE if the lambda is FALSE for any element; otherwise NULL if it is NULL for any element; otherwise TRUE. An empty array gives TRUE, a NULL array NULL.",
+                "related_functions": [
+                    "GREATEST",
+                    "LEAST",
+                    "SORT",
+                    "UNNEST",
+                    "TRANSFORM"
+                ],
+                "return_type": "BOOLEAN",
+                "returns": {
+                    "type": "BOOLEAN",
+                    "documentation": "Returns the computed result as `BOOLEAN`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array_lambda",
+                    "engine": "draken",
+                    "cost_us_per_million": 0.0
+                },
+                "parameters": [
+                    {
+                        "label": "arr",
+                        "type": "array",
+                        "documentation": "The array whose elements the lambda reads.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "lambda",
+                        "type": "lambda",
+                        "documentation": "`LAMBDA x : condition` - `x` is one element of `arr`; the body may also read the row's other columns.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT name, ALL_MATCH(SPLIT(name, 'r'), LAMBDA part : LENGTH(part) > 1)\nFROM $planets\nWHERE id <= 4;",
+                "result": [
+                    "Mercury | false",
+                    "Venus | true",
+                    "Earth | true",
+                    "Mars | false"
+                ]
+            }
+        ]
+    },
+    "ANY_MATCH": {
+        "catalog_name": "ANY_MATCH",
+        "aliases": [],
+        "summary": "True if a lambda is true for any element of an array.",
+        "volatility": "immutable",
+        "deterministic": true,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "ANY_MATCH_1",
+                "label": "ANY_MATCH(arr, LAMBDA x : condition)",
+                "category": "Array Functions",
+                "documentation": "TRUE if the lambda is TRUE for any element; otherwise NULL if it is NULL for any element; otherwise FALSE. An empty array gives FALSE, a NULL array NULL.",
+                "related_functions": [
+                    "GREATEST",
+                    "LEAST",
+                    "SORT",
+                    "UNNEST",
+                    "TRANSFORM"
+                ],
+                "return_type": "BOOLEAN",
+                "returns": {
+                    "type": "BOOLEAN",
+                    "documentation": "Returns the computed result as `BOOLEAN`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array_lambda",
+                    "engine": "draken",
+                    "cost_us_per_million": 0.0
+                },
+                "parameters": [
+                    {
+                        "label": "arr",
+                        "type": "array",
+                        "documentation": "The array whose elements the lambda reads.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "lambda",
+                        "type": "lambda",
+                        "documentation": "`LAMBDA x : condition` - `x` is one element of `arr`; the body may also read the row's other columns.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT name\nFROM $planets\nWHERE ANY_MATCH(SPLIT(name, 'r'), LAMBDA part : LENGTH(part) = 1);",
+                "result": [
+                    "Mercury",
+                    "Mars",
+                    "Saturn",
+                    "Uranus"
+                ]
+            }
+        ]
+    },
     "BASE64_DECODE": {
         "catalog_name": "BASE64_DECODE",
         "aliases": [],
@@ -2123,6 +2303,102 @@
             }
         ]
     },
+    "FILTER": {
+        "catalog_name": "FILTER",
+        "aliases": [],
+        "summary": "Keep the elements of an array for which a lambda is true.",
+        "volatility": "immutable",
+        "deterministic": true,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "FILTER_1",
+                "label": "FILTER(arr, LAMBDA x : condition)",
+                "category": "Array Functions",
+                "documentation": "Computes the elements of `arr` for which the lambda is true, in order. an element whose lambda result is null is dropped, as `where` drops a row. a null array gives null.",
+                "related_functions": [
+                    "GREATEST",
+                    "LEAST",
+                    "SORT",
+                    "UNNEST",
+                    "TRANSFORM"
+                ],
+                "return_type": "same as `arr`",
+                "returns": {
+                    "type": "same as `arr`",
+                    "documentation": "Returns a value with the same type as `arr`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array_lambda",
+                    "engine": "draken",
+                    "cost_us_per_million": 0.0
+                },
+                "parameters": [
+                    {
+                        "label": "arr",
+                        "type": "array",
+                        "documentation": "The array whose elements the lambda reads.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "lambda",
+                        "type": "lambda",
+                        "documentation": "`LAMBDA x : condition` - `x` is one element of `arr`; the body may also read the row's other columns.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT FILTER(SPLIT('Venus,,Earth,,Mars', ','), LAMBDA x : x <> '');",
+                "result": [
+                    "['Venus', 'Earth', 'Mars']"
+                ]
+            },
+            {
+                "sql": "SELECT name, FILTER(SPLIT(name, 'r'), LAMBDA part : LENGTH(part) > 1)\nFROM $planets\nWHERE id <= 4;",
+                "result": [
+                    "Mercury | ['Me', 'cu']",
+                    "Venus | ['Venus']",
+                    "Earth | ['Ea', 'th']",
+                    "Mars | ['Ma']"
+                ]
+            }
+        ]
+    },
     "FLOOR": {
         "catalog_name": "FLOOR",
         "aliases": [],
@@ -2777,7 +3053,9 @@
                 "related_functions": [
                     "LEAST",
                     "SORT",
-                    "UNNEST"
+                    "UNNEST",
+                    "TRANSFORM",
+                    "FILTER"
                 ],
                 "return_type": "element type of `arr`",
                 "returns": {
@@ -3698,7 +3976,9 @@
                 "related_functions": [
                     "GREATEST",
                     "SORT",
-                    "UNNEST"
+                    "UNNEST",
+                    "TRANSFORM",
+                    "FILTER"
                 ],
                 "return_type": "element type of `arr`",
                 "returns": {
@@ -6789,7 +7069,9 @@
                 "related_functions": [
                     "GREATEST",
                     "LEAST",
-                    "UNNEST"
+                    "UNNEST",
+                    "TRANSFORM",
+                    "FILTER"
                 ],
                 "return_type": "same as `arr`",
                 "returns": {
@@ -7855,6 +8137,109 @@
                 "sql": "SELECT TO_CHAR(72);",
                 "result": [
                     "H"
+                ]
+            }
+        ]
+    },
+    "TRANSFORM": {
+        "catalog_name": "TRANSFORM",
+        "aliases": [],
+        "summary": "Apply a lambda to every element of an array.",
+        "volatility": "immutable",
+        "deterministic": true,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "TRANSFORM_1",
+                "label": "TRANSFORM(arr, LAMBDA x : expression)",
+                "category": "Array Functions",
+                "documentation": "Computes an array of the same length as `arr`, each element replaced by the lambda's result for it. a null array gives null; a null element is passed to the lambda like any other.",
+                "related_functions": [
+                    "GREATEST",
+                    "LEAST",
+                    "SORT",
+                    "UNNEST",
+                    "FILTER"
+                ],
+                "return_type": "array<type of the lambda body>",
+                "returns": {
+                    "type": "array<type of the lambda body>",
+                    "documentation": "Returns an array with one element per element of `arr`: the lambda's result for it."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array_lambda",
+                    "engine": "draken",
+                    "cost_us_per_million": 0.0
+                },
+                "parameters": [
+                    {
+                        "label": "arr",
+                        "type": "array",
+                        "documentation": "The array whose elements the lambda reads.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "lambda",
+                        "type": "lambda",
+                        "documentation": "`LAMBDA x : expression` - `x` is one element of `arr`; the body may also read the row's other columns.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": [
+            {
+                "sql": "SELECT TRANSFORM(SPLIT('Venus,Earth,Mars', ','), LAMBDA x : UPPER(x));",
+                "result": [
+                    "['VENUS', 'EARTH', 'MARS']"
+                ]
+            },
+            {
+                "sql": "SELECT name, TRANSFORM(SPLIT(name, 'a'), LAMBDA part : LENGTH(part))\nFROM $planets\nWHERE id <= 4;",
+                "result": [
+                    "Mercury | [7]",
+                    "Venus | [5]",
+                    "Earth | [1, 3]",
+                    "Mars | [1, 2]"
+                ]
+            },
+            {
+                "sql": "SELECT name, TRANSFORM(SPLIT('a,b', ','), LAMBDA x : x || '-' || name)\nFROM $planets\nWHERE id <= 2;",
+                "result": [
+                    "Mercury | ['a-Mercury', 'b-Mercury']",
+                    "Venus | ['a-Venus', 'b-Venus']"
                 ]
             }
         ]

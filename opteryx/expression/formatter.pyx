@@ -303,6 +303,10 @@ def _format_expression_inner(root, qualify, cache):
         )
         return f"CASE {parts}{else_part}END"
 
+    # Before the INTERNAL_TYPE block: LAMBDA's category bits (0011) include its bit.
+    if node_type == NodeType.LAMBDA:
+        return f"LAMBDA {root.value} : {format_expression(root.centre, qualify_b, cache)}"
+
     if node_type & INTERNAL_TYPE == INTERNAL_TYPE:
         if node_type == NodeType.FUNCTION:
             params = ",".join(
