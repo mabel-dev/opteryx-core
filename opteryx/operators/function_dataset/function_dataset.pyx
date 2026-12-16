@@ -30,7 +30,7 @@ from opteryx.expression import NodeType
 from opteryx.models import QueryProperties
 from opteryx.utils import series
 import draken.draken_native as _draken_native
-from opteryx.types.logical_type import LogicalCategory, ColumnType
+from opteryx.types.logical_type import LogicalCategory, ColumnType, array_builder_arguments
 from opteryx.types import logical_type as _lt
 from draken.interop.vector_sequence import vector_from_sequence
 
@@ -223,13 +223,8 @@ def _values(step):
         if column_types[index] == _draken_native.DrakenType.ARRAY:
             # String literals are held as bytes, which the ARRAY builder would infer
             # as VARBINARY; build the child at the column's declared leaf type.
-            leaf = column.schema_column.column_type.element
-            depth = 1
-            while leaf.physical == _draken_native.DrakenType.ARRAY:
-                leaf = leaf.element
-                depth += 1
             vectors.append(_draken_native.vector_array_from_sequence(
-                values, element_type=leaf.physical, nesting_depth=depth))
+                values, **array_builder_arguments(column.schema_column.column_type)))
             continue
         dtype = _resolve_column_dtype(column_types[index], values)
         # A DECIMAL column is built at its own precision/scale (`logical`).

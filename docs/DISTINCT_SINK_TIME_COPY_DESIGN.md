@@ -1,6 +1,7 @@
 # DISTINCT: copy kept rows at sink time instead of retaining input morsels
 
-Status: **proposal — not built, needs architect rulings (§6)**. 2026-12-16.
+Status: **RULED 2026-12-16 — D1 (a), D2 yes, D3 as written; store AMENDED 2026-12-16 to
+partition-ordered compact morsels (§6, D1 amendment). Built; A/B per D3 pending.**
 
 ## 1. Problem
 
@@ -121,6 +122,20 @@ Recommendation: **(a)**. (b) is bigger, reverses an existing routing decision wh
 reason I could not recover (tarchia was unreachable, 401), and splits DISTINCT across
 two operators.
 
+**D1 amendment (RULED 2026-12-16): the store is compact morsels, not `GroupKeyColumn`.**
+`GroupKeyColumn` holds fixed-width cells and strings only; `gather_rows` also handles
+BOOL bit-packing, the self-describing NULL type, recursive ARRAY, elided string
+payloads and the logical descriptor. Extending the key store would restate all of that
+twice (append and emit). Instead `sink()` counting-sorts the morsel's new rows by
+partition and calls the existing `gather_rows` once on that order, producing one
+compact morsel per input morsel in which each partition's rows are one contiguous run.
+The compact morsel is retained; the input is not. Same memory and copy count as (a),
+type coverage identical to today. Expected trade: column-at-a-time sink copy from a
+hot morsel (better than a 64-way row scatter), but finalize reads one run per compact
+morsel per partition (short runs at mid NDV). If D3's mid-NDV case loses, coalesce new
+rows across several input morsels before the gather, or revert to the `GroupKeyColumn`
+route.
+
 **D2 — Accept copying rows that turn out to be cross-worker duplicates?** Inherent to
 copying at sink time. Recommendation: yes, and measure the mid-NDV case (D3) before
 keeping it.
@@ -137,9 +152,9 @@ pair; otherwise deleted.
 
 ## 7. Build outline (after rulings)
 
-1. Store: per-partition column stores in `DistinctPart`, typed from the first morsel;
-   `sink()` appends new rows' cells/slots/bytes; no `l.morsels`.
-2. `finalize()`: dedup per partition as now; emit by copying survivors from the
-   partition stores; drop `gather_rows` from this sink.
+1. Store (as amended): `sink()` counting-sorts new rows by `gb_part`, `gather_rows`
+   them into one compact morsel, retains that; `DistinctPart` refs point into it.
+2. `finalize()`: unchanged — dedup per partition, `gather_rows` survivors from the
+   compact morsels.
 3. Timers stay (`apply_ns` now includes the copy).
 4. `make q`, A/B per D3, then `make slt` + `make ci`.

@@ -8509,10 +8509,14 @@ struct DistinctLocal : LocalSinkState {
     opteryx::carchar::CarcharSet seen;    // per-worker dedup on the 64-bit key hash
     opteryx::parvi::ParviSet small;       // low-card front set (kDistinctParviGateNDV)
     bool use_parvi = false;               // armed by DistinctSink when the estimate is low
-    std::vector<MorselPtr> morsels;       // source morsels a kept row references
+    std::vector<MorselPtr> morsels;       // compact morsels: only the locally-new rows
     std::array<DistinctPart, kGBParts> parts;   // locally-new rows, hash-partitioned
     std::vector<uint64_t> rowh;           // per-morsel scratch: dense per-row hash
     std::vector<int32_t> newidx;          // per-morsel scratch: indices of locally-new rows
+    // Per-morsel scratch for the compact gather: new rows ordered by partition, and
+    // the identity order / all-zero morsel map gather_rows takes (grow-only).
+    std::vector<uint32_t> by_part, iota, zeros;
+    std::vector<MorselPtr> one;           // the input morsel, held only for the gather
 };
 struct DistinctGlobal : GlobalSinkState {
     std::mutex mtx;
@@ -8619,15 +8623,43 @@ struct DistinctSink : Sink {
         if (nnew == 0) return SinkResult::CONTINUE;
         GROUPBY_TEL_START(_dC_t0);
 
-        uint32_t mi = static_cast<uint32_t>(l.morsels.size());
-        l.morsels.push_back(in);   // retain: a kept row references it
+        // Copy the new rows out now (docs/DISTINCT_SINK_TIME_COPY_DESIGN.md): counting-
+        // sort them by partition, gather that order into one compact morsel, and keep
+        // the compact morsel instead of the input — each partition's rows are then one
+        // contiguous run in it, and the input is released when this call returns.
+        std::array<uint32_t, kGBParts> start{};
+        for (size_t j = 0; j < nnew; ++j) ++start[gb_part(l.rowh[l.newidx[j]])];
+        uint32_t acc = 0;
+        for (size_t p = 0; p < kGBParts; ++p) { uint32_t c = start[p]; start[p] = acc; acc += c; }
+        std::array<uint32_t, kGBParts> pos = start;
+        l.by_part.resize(nnew);
         for (size_t j = 0; j < nnew; ++j) {
             uint32_t row = static_cast<uint32_t>(l.newidx[j]);
-            uint64_t h = l.rowh[row];
-            DistinctPart& P = l.parts[gb_part(h)];
-            P.hashes.push_back(h);
-            P.ref_m.push_back(mi);
-            P.ref_r.push_back(row);
+            l.by_part[pos[gb_part(l.rowh[row])]++] = row;
+        }
+        if (l.iota.size() < nnew) {
+            size_t old = l.iota.size();
+            l.iota.resize(nnew);
+            for (size_t i = old; i < nnew; ++i) l.iota[i] = static_cast<uint32_t>(i);
+            l.zeros.resize(nnew, 0);
+        }
+        l.one.assign(1, in);
+        MorselPtr compact = gather_rows(l.one, l.iota, 0, nnew, l.zeros, l.by_part,
+                                        in->names, err);
+        l.one.clear();
+        if (compact == nullptr || err.code != 0) return SinkResult::CONTINUE;
+
+        uint32_t mi = static_cast<uint32_t>(l.morsels.size());
+        l.morsels.push_back(std::move(compact));
+        for (size_t p = 0; p < kGBParts; ++p) {
+            uint32_t b = start[p], e = pos[p];
+            if (b == e) continue;
+            DistinctPart& P = l.parts[p];
+            for (uint32_t r = b; r < e; ++r) {
+                P.hashes.push_back(l.rowh[l.by_part[r]]);
+                P.ref_m.push_back(mi);
+                P.ref_r.push_back(r);
+            }
         }
         GROUPBY_TEL_ACCUM(gb_stats.apply_ns, _dC_t0);
         return SinkResult::CONTINUE;

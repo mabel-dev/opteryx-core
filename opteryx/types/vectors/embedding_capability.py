@@ -45,8 +45,10 @@ from pathlib import Path
 
 from opteryx.exceptions import InvalidConfigurationError
 
-# The core kernel's registry name. A capability replaces this entry.
+# The core kernels' registry names. A capability replaces both entries: documents (the text
+# as is) and the query side of an embedding-index search (docs/QWEN3_EMBEDDING_DESIGN.md §3.2).
 _EMBED_KERNEL_NAME = "draken_embed"
+_EMBED_QUERY_KERNEL_NAME = "draken_embed_query"
 
 # Width of the core static-hash embedding.
 _CORE_DIMENSIONS = 256
@@ -120,9 +122,10 @@ def embedding_dimensions() -> int:
 
 
 def register_embedding_capability(
-    name: str, dimensions: int, kernel_ptr: int, identity: str
+    name: str, dimensions: int, kernel_ptr: int, identity: str, *, query_kernel_ptr: int
 ) -> None:
-    """Install `kernel_ptr` as the embedding kernel, replacing the core static-hash one.
+    """Install `kernel_ptr` (documents) and `query_kernel_ptr` (the prompt of an
+    embedding-index search) as the embedding kernels, replacing the core static-hash ones.
 
     Args:
         name: capability name, for diagnostics (e.g. "minilm-l6-v2").
@@ -131,6 +134,8 @@ def register_embedding_capability(
             C-ABI kernel. It must live for the process lifetime, and must honour the width
             handed to it in `vector_dim_ctx` or return an error sentinel.
         identity: the exact embedder (see EmbeddingCapability).
+        query_kernel_ptr: the same contract, for the query side. A model with no query
+            instruction passes `kernel_ptr` again.
 
     Raises:
         InvalidConfigurationError: on a bad width, or on a width change after the width has
@@ -146,7 +151,7 @@ def register_embedding_capability(
             provided_value=repr(dimensions),
             valid_value_description="an integer width between 1 and 65535.",
         )
-    if kernel_ptr == 0:
+    if kernel_ptr == 0 or query_kernel_ptr == 0:
         raise InvalidConfigurationError(
             config_item="embedding_capability.kernel_ptr",
             provided_value="0",
@@ -166,6 +171,7 @@ def register_embedding_capability(
     from draken.ops.kernels._kernel_registry import register_kernel
 
     register_kernel(_EMBED_KERNEL_NAME, kernel_ptr)
+    register_kernel(_EMBED_QUERY_KERNEL_NAME, query_kernel_ptr)
     _active = EmbeddingCapability(name=name, dimensions=dimensions, identity=identity)
 
 
@@ -184,7 +190,7 @@ def _onnxruntime_library() -> Path:
         raise MissingDependencyError(
             "onnxruntime",
             hint="onnxruntime is not installed — install its native library with "
-            '`pip install --no-deps "onnxruntime>=1.30,<2"` to use the MiniLM embedding '
+            '`pip install --no-deps "onnxruntime>=1.30,<2"` to use an ONNX embedding '
             "capability.",
         )
     capi = Path(next(iter(spec.submodule_search_locations))) / "capi"
@@ -268,5 +274,94 @@ def install_minilm_capability(max_length: int = 256, accelerator: str = None) ->
         int(dimensions),
         int(kernel_ptr),
         identity=f"minilm-l6-v2:{max_length}:sha256:{digest.hexdigest()}",
+        query_kernel_ptr=int(kernel_ptr),
+    )
+    return active_embedding_capability()
+
+
+# ◻ (docs/QWEN3_EMBEDDING_DESIGN.md §3.2, awaiting a ruling): the model's own `query` prompt,
+# verbatim from its sentence-transformers config. The query text follows with no space.
+QWEN3_QUERY_INSTRUCTION = (
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+)
+
+
+def install_qwen3_capability(
+    max_tokens: int = 512, accelerator: str = "cpu", threads: int = None
+) -> EmbeddingCapability:
+    """Make embeddings mean Qwen3-Embedding-0.6B (fp32, 1024 dimensions) for the rest of
+    this process. docs/QWEN3_EMBEDDING_DESIGN.md.
+
+    Needs onnxruntime's native library (`pip install --no-deps "onnxruntime>=1.30,<2"`, or
+    `onnxruntime-gpu` for "cuda") and the model, which is NOT shipped: the artifact
+    (model.onnx, model.onnx.data, tokenizer.json) in the directory OPTERYX_QWEN3_MODEL_DIR
+    names. Call during startup, before any query that embeds is planned. Explicit by design:
+    nothing installs it implicitly, and nothing falls back to the static hash.
+
+    Documents embed as they are; the prompt of a search over an embedding index embeds with
+    QWEN3_QUERY_INSTRUCTION prepended (draken_embed_query).
+
+    `max_tokens` (◻ 512): longer texts are truncated; part of the identity.
+    `accelerator`: "cpu", or "cuda" (the L4 bulk refresh, TF32 off). The same model file
+    either way, so the identity does not depend on it. A CUDA provider that cannot load
+    raises; it never falls back to the CPU.
+    `threads`: CPU intra-op threads; None means every core this process may use (affinity
+    and cgroup quota). Not part of the identity: the vectors are the same at any count.
+
+    Raises:
+        MissingDependencyError: onnxruntime is not installed, or the model is absent.
+        InvalidConfigurationError: a bad argument, or embeddings already planned at another width.
+    """
+    from opteryx.compiled.nanobind import qwen3_native
+    from opteryx.exceptions import MissingDependencyError
+
+    configured = os.environ.get("OPTERYX_QWEN3_MODEL_DIR", "").strip()
+    if not configured:
+        raise MissingDependencyError(
+            "Qwen3-Embedding-0.6B",
+            hint="the Qwen3 model is not configured — download the artifact (model.onnx, "
+            "model.onnx.data, tokenizer.json) and set OPTERYX_QWEN3_MODEL_DIR to that directory.",
+        )
+    model_dir = Path(configured).expanduser()
+    files = [model_dir / n for n in ("model.onnx", "model.onnx.data", "tokenizer.json")]
+    missing = [f.name for f in files if not f.is_file()]
+    if missing:
+        raise MissingDependencyError(
+            "Qwen3-Embedding-0.6B",
+            hint=f"the Qwen3 model is not complete at {model_dir} (missing {missing}) — check "
+            "OPTERYX_QWEN3_MODEL_DIR.",
+        )
+    if accelerator not in ("cpu", "cuda"):
+        raise InvalidConfigurationError(
+            config_item="accelerator",
+            provided_value=repr(accelerator),
+            valid_value_description='"cpu" or "cuda".',
+        )
+    if threads is not None and (isinstance(threads, bool) or not isinstance(threads, int) or threads < 1):
+        raise InvalidConfigurationError(
+            config_item="threads",
+            provided_value=repr(threads),
+            valid_value_description="a positive integer, or None for every available core.",
+        )
+    library = _onnxruntime_library()
+
+    digest = hashlib.sha256()
+    for path in files:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    instruction_digest = hashlib.sha256(QWEN3_QUERY_INSTRUCTION.encode("utf-8")).hexdigest()
+
+    kernel_ptr, query_kernel_ptr, dimensions = qwen3_native.install_embed_capability(
+        str(library), str(files[0]), str(files[2]), max_tokens, accelerator, threads or 0,
+        QWEN3_QUERY_INSTRUCTION,
+    )
+    register_embedding_capability(
+        "qwen3-embedding-0.6b",
+        int(dimensions),
+        int(kernel_ptr),
+        identity=f"qwen3-embedding-0.6b:{max_tokens}:{dimensions}:instr-sha256:{instruction_digest}"
+        f":sha256:{digest.hexdigest()}",
+        query_kernel_ptr=int(query_kernel_ptr),
     )
     return active_embedding_capability()

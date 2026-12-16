@@ -27,7 +27,10 @@ _TEST_IDENTITY = "test-hash:256"
 
 
 def _install(name, identity):
-    register_embedding_capability(name, 256, lookup_kernel("draken_embed")[0], identity)
+    register_embedding_capability(
+        name, 256, lookup_kernel("draken_embed")[0], identity,
+        query_kernel_ptr=lookup_kernel("draken_embed_query")[0],
+    )
 
 
 @pytest.fixture

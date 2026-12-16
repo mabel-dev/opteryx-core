@@ -209,7 +209,7 @@ def _higher_order_functions() -> List[FunctionDefinition]:
         _definition(
             "TRANSFORM",
             "Apply a lambda to every element of an array.",
-            "Returns an array of the same length as `arr`, each element replaced by the "
+            "Builds an array of the same length as `arr`, each element replaced by the "
             "lambda's result for it. A NULL array gives NULL; a NULL element is passed to "
             "the lambda like any other.",
             "expression",
@@ -218,7 +218,7 @@ def _higher_order_functions() -> List[FunctionDefinition]:
         _definition(
             "FILTER",
             "Keep the elements of an array for which a lambda is true.",
-            "Returns the elements of `arr` for which the lambda is TRUE, in order. An "
+            "Keeps the elements of `arr` for which the lambda is TRUE, in order. An "
             "element whose lambda result is NULL is dropped, as `WHERE` drops a row. A "
             "NULL array gives NULL.",
             "condition",

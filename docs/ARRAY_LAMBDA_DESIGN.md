@@ -402,3 +402,9 @@ FILTER, ANY_MATCH and ALL_MATCH run end to end, on the same kernel as TRANSFORM 
 - **The `FILTER` name** parses as a function call in the select list, WHERE and nested (§5's risk); the aggregate `FILTER (WHERE …)` clause still reaches its own refusal.
 - **Body type.** A non-BOOLEAN predicate is refused at bind time; an untyped NULL body is accepted (every element NULL).
 
+### Additions — 2026-12-16
+
+- **Grouping checks.** Both checks over the SELECT list / ORDER BY above a grouping (`_check_projection_grouped`'s walk and `_rebase_over_aggregate`) skip a lambda's parameter, as HAVING does, so `FILTER(ARRAY_AGG(name), LAMBDA x : …)` binds.
+- **Arrays computed inside a body** (`LENGTH(SPLIT(x, ' '))`) are refused at bind time (`higher_order._refuse_inner_arrays`), naming the sub-expression, instead of failing at execution. Phase 3 lifts this.
+- **Row values in a body reuse the row's columns (architect ruling 2026-12-16).** A body sub-expression that reads no lambda parameter, and holds no lambda of its own, is a row value: it binds to the row scope's column for the same expression, kept aside by `open_lambda_scope` in `lambda_outer_schemas` and consulted only by `inner_binder`'s reuse step, never by name lookup. Over a GROUP BY that is the only way to read a group-key expression, whose operands the grouping dropped (`LAMBDA x : x || CAST(LENGTH(name) AS VARCHAR)` under `GROUP BY LENGTH(name)`); the compiler then loads it as a captured column. The §6 rule is unchanged for anything that reads a parameter: `x + 1` in a body never reuses an outer `x + 1`, including when the parameter shadows a column of the same name. A nested lambda keeps the outermost row scope, never its parent's per-element `$derived`.
+

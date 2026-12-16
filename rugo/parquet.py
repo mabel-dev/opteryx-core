@@ -1207,6 +1207,10 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
             for batch in batches:
                 w.write_row_group(batch)   # one row group per call
 
+    `w.write_row_group_ranges([(morsel, start, length), ...])` writes one row
+    group from row ranges of held morsels, in order, reading the rows where
+    they are (no slice, no combine).
+
     Every batch must share the same column schema (names/types).
     """
     return _native.open_parquet_writer(sink, compression=compression,

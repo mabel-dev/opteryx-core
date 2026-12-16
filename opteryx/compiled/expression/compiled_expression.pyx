@@ -31,6 +31,7 @@ from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import NotSupportedError
 from opteryx.expression import HIGHER_ORDER_FUNCTIONS
+from opteryx.types.logical_type import array_builder_arguments
 
 import datetime as _datetime
 import decimal as _decimal
@@ -49,8 +50,9 @@ from draken.core.buffers cimport DRAKEN_BOOL, DRAKEN_UUID
 cdef object _EPOCH_DATE = _datetime.date(1970, 1, 1)
 
 
-# Leaf element types vector_array_from_sequence builds as themselves (see the
-# DRAKEN_ARRAY arm below); any other leaf falls back to an INT64 child.
+# Leaf element types a literal ARRAY may reach SORT / GREATEST / LEAST with. The
+# builder now types DATE / TIME / TIMESTAMP / DECIMAL leaves too (2026-12-16), but
+# the reducers over a literal of those have not been verified, so they stay refused.
 _LITERAL_ARRAY_LEAVES = frozenset((
     _draken_native.DrakenType.INT8, _draken_native.DrakenType.INT16,
     _draken_native.DrakenType.INT32, _draken_native.DrakenType.INT64,
@@ -172,9 +174,16 @@ cdef Vector _materialise_constant_literal(object value, int physical_type,
             return Vector(_draken_native.vector_decimal128_from_constant(
                 None, 1, precision, scale if scale >= 0 else 0))
         if physical_type == <int>DRAKEN_ARRAY:
-            # One null ARRAY row; the child type rides on `logical`/the schema, and
-            # a null row has no elements to type either way.
-            return Vector(_draken_native.vector_array_from_sequence([None]))
+            # One null ARRAY row. Its child has no elements, but its TYPE is still
+            # read: a lambda runs its body over the (empty) element view, and an
+            # untyped builder defaults the child to INT64, so a VARCHAR body met an
+            # INT64 element. The declared ARRAY type decides the child, as for a
+            # non-null ARRAY literal below.
+            if array_type is None or array_type.element is None:
+                raise InvalidInternalStateError(
+                    "a NULL ARRAY literal reached the compiler without its element type")
+            return Vector(_draken_native.vector_array_from_sequence(
+                [None], **array_builder_arguments(array_type)))
         if physical_type == <int>DRAKEN_TIMESTAMP64:
             null_ts = _draken_native.vector_reinterpret_as_timestamp64(
                 _draken_native.vector_from_constant(None, 1))
@@ -314,13 +323,8 @@ cdef Vector _materialise_constant_literal(object value, int physical_type,
         # Vector rather than a bare Python list.
         # String elements are held as bytes, which the builder would infer as
         # VARBINARY; the literal's declared ARRAY ColumnType decides the child.
-        leaf = array_type.element
-        depth = 1
-        while leaf.physical == _draken_native.DrakenType.ARRAY:
-            leaf = leaf.element
-            depth += 1
         return Vector(_draken_native.vector_array_from_sequence(
-            [list(value)], element_type=leaf.physical, nesting_depth=depth))
+            [list(value)], **array_builder_arguments(array_type)))
     if isinstance(value, _datetime.date) and not isinstance(value, _datetime.datetime):
         ordinal = (value - _EPOCH_DATE).days
         int_vec = _draken_native.vector_from_constant(ordinal, 1)
@@ -1380,7 +1384,7 @@ cdef object _typed_null_literal(CompiledExpression* node):
             and lg is not None and lg.precision:
         return _materialise_constant_literal(
             None, ptype, int(lg.precision), int(lg.scale), lg)
-    return _materialise_constant_literal(None, ptype, -1, -1, lg)
+    return _materialise_constant_literal(None, ptype, -1, -1, lg, ct)
 
 
 cdef Py_ssize_t _linearize_lazy(
@@ -1716,7 +1720,7 @@ cdef Py_ssize_t _linearize(
                             int(_lit_lg.precision), int(_lit_lg.scale), _lit_lg)
                     else:
                         const_lit = _materialise_constant_literal(
-                            value_obj, node.physical_type, -1, -1, _lit_lg)
+                            value_obj, node.physical_type, -1, -1, _lit_lg, _lit_ct)
                 else:
                     const_lit = _materialise_constant_literal(value_obj, node.physical_type)
                 slot.opcode = BC_LOAD_LIT_CONST
@@ -3358,26 +3362,32 @@ cdef Py_ssize_t _linearize(
             # must use the SAME embedder as every other consumer, so hand them the
             # resolved draken_embed rather than let them embed for themselves: an
             # embedder of their own would silently diverge the moment a capability
-            # replaces the core one.
+            # replaces the core one. The _INDEX overloads compare stored document vectors
+            # with the prompt, so the prompt is the QUERY side: draken_embed_query
+            # (docs/QWEN3_EMBEDDING_DESIGN.md §3.2). The _TEXT overloads have no query
+            # side; both texts embed as documents.
             if (func_name in ("COSINE_SIMILARITY", "COSINE_DISTANCE")
                     and _fn_overload_id is not None
                     and (_fn_overload_id.endswith("_TEXT") or _fn_overload_id.endswith("_INDEX"))):
                 from draken.ops.kernels._kernel_registry import (
                     alloc_cosine_text_ctx, lookup_kernel as _lk_embed)
                 from opteryx.types.vectors.embedding_capability import embedding_dimensions
-                _emb_fn, _emb_unused = _lk_embed("draken_embed")
+                _emb_name = "draken_embed_query" if _fn_overload_id.endswith("_INDEX") else "draken_embed"
+                _emb_fn, _emb_unused = _lk_embed(_emb_name)
                 if _emb_fn is None:
-                    # draken_embed is core and always registered; its absence means the
+                    # Both names are core and always registered; an absence means the
                     # registry is broken, not that this expression is unsupported.
                     raise ValueError(
-                        "compiled_expression: draken_embed is not registered — "
+                        f"compiled_expression: {_emb_name} is not registered — "
                         "COSINE_SIMILARITY over text cannot be lowered")
                 _fn_ctx_alloc = alloc_cosine_text_ctx
                 _fn_ctx_arg = (int(embedding_dimensions()), _emb_fn)
             # MATCH (col) AGAINST (str) is COSINE_SIMILARITY(col, str) >= threshold, so it
             # delegates to the SAME resolved draken_embed for exactly the reason the _TEXT
             # arm above does — a MATCH that embedded differently from COSINE_SIMILARITY
-            # would be the same split-brain in a new place. The threshold comes off the
+            # would be the same split-brain in a new place. MATCH reads an embedding index,
+            # so its prompt is the query side (draken_embed_query), as for the _INDEX
+            # overloads above. The threshold comes off the
             # node, where the binder put it after reading the `match_threshold` session
             # variable (the variables are not in scope here), so a compiled plan keeps the
             # threshold it was compiled with.
@@ -3385,10 +3395,10 @@ cdef Py_ssize_t _linearize(
                 from draken.ops.kernels._kernel_registry import (
                     alloc_match_ctx, lookup_kernel as _lk_match_embed)
                 from opteryx.types.vectors.embedding_capability import embedding_dimensions
-                _emb_fn, _emb_unused = _lk_match_embed("draken_embed")
+                _emb_fn, _emb_unused = _lk_match_embed("draken_embed_query")
                 if _emb_fn is None:
                     raise ValueError(
-                        "compiled_expression: draken_embed is not registered — "
+                        "compiled_expression: draken_embed_query is not registered — "
                         "MATCH cannot be lowered")
                 _match_thresh = func_py_node.match_threshold
                 if _match_thresh is None:

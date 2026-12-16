@@ -1,6 +1,10 @@
 # Qwen3-Embedding-0.6B — replacing MiniLM as the embedding capability (design, 2026-12-16)
 
-Status: **design, not built.** Rulings marked ⚖ are the architect's (2026-12-15/16).
+Status: **step 1 done** (the fp32 artifact passes both gates). **Step 2 built**: the tokenizer
+matches the reference on every case tested (§3.3). **Step 3 built on the CPU** (2026-12-16, §7):
+the capability, both entry points and the query side of the `*_INDEX` kernels; the CUDA backend
+is written but has never run, and no speed has been measured yet. Rulings marked ⚖ are the architect's
+(2026-12-15/16).
 Items marked ◻ are recommendations awaiting a ruling.
 
 Related: [RAG_EMBEDDING_COLUMN_DESIGN.md](RAG_EMBEDDING_COLUMN_DESIGN.md) (embedding columns,
@@ -32,6 +36,19 @@ Qwen won 9 cases and lost 4 (net +5). What the numbers say:
 - A longer window does not replace chunking: one vector per whole fact scored worst.
 - Scores sit higher: lowest correct hit 0.53 (MiniLM 0.37). Every threshold needs recalibrating (§6).
 
+Step 1 (2026-12-16, `dev/qwen3_embedding_export.py`, `dev/qwen3_embedding_gate.py`), same 124
+cases, max 512 tokens, the model's own query prompt (§3.2):
+
+| top-5 recall | head | named | real | tail | **all** |
+|---|---|---|---|---|---|
+| fp32 reference (sentence-transformers) | 0.94 | 0.93 | 1.00 | 0.88 | **0.92** |
+| int8, dynamic quantisation, per-channel, MatMul only | 0.87 | 0.88 | 1.00 | 0.85 | **0.87** |
+
+- The fp32 ONNX export matched the reference exactly: cosine 1.0000 on 424 texts.
+- Dynamic int8 was rejected. Its cosine to fp32 had a median of 0.966 and a minimum of 0.91,
+  and it gave up 5 of the 8 points Qwen gains over MiniLM.
+- It took 1,622 s on the Mac CPU for the 10,737 chunks, so it showed no speed advantage either.
+
 Cost, measured on an M5 Pro, 1,000 texts of 1 KB:
 
 | | MiniLM | Qwen3-0.6B |
@@ -49,15 +66,17 @@ measured choice per platform, never the library default.
 - ⚖ **D2: the tokenizer must give exactly the model's tokens.** The reference is HF
   `tokenizers`. Building on its Rust crate was weighed against a native C++ implementation;
   see §3.3 for the recommendation and the equality gate either way.
-- ⚖ **D3: INT8.** One int8 ONNX model file everywhere: worker, OData and bulk refreshes. The
-  identity pins the weights, so every process that embeds for an index uses the same file.
+- ⚖ **D3: fp32** (2026-12-16, superseding INT8 after the step 1 gate, §1). One fp32 ONNX model
+  file everywhere: worker, OData and bulk refreshes. The identity pins the weights, so every
+  process that embeds for an index uses the same file. 2.4 GB of weights. fp16 was weighed and
+  not taken: x86 has no fp16 arithmetic, ONNX Runtime's fp16 CPU coverage is partial, there is
+  an overflow risk, and vectors would differ between ARM and x86.
 - ⚖ **D4: 1024 dimensions.** No Matryoshka truncation. fp16 storage: 2 KB per row.
 - ⚖ **D5: hard cutover.** We are the only known user. Indexes pinned to MiniLM refuse to bind
   (the existing identity check) until rebuilt. That breakage is accepted.
-- ⚖ **D6: bulk refreshes run off the worker.** Following D3 (int8 is a CPU format), the
-  bulk machine is a large spot **CPU** VM, not an L4: an L4 wants fp16, and ONNX Runtime's GPU
-  path handles dynamic int8 poorly (from memory, not measured). Rebuild order: tarchia first
-  (in use), then NVD.
+- ⚖ **D6: bulk refreshes run on a spot L4.** The CPU-VM detour existed only for int8. An fp32
+  file runs on ONNX Runtime's CUDA backend as it is. Rebuild order: tarchia first (in use),
+  then NVD.
 - ⚖ **D7: MiniLM is deleted after cutover.** No dual-capability period beyond the cutover.
 
 ## 3. Shape
@@ -78,10 +97,13 @@ with the same structure as `minilm_native.cpp`:
 
 ### 3.1 Model and pooling
 
-- **Model:** Qwen3-Embedding-0.6B exported to ONNX (output `last_hidden_state`), then
-  dynamically quantised to int8 (weights int8, activations quantised at run time). Both steps
-  are a script in `dev/`. The artifact is hosted at
-  `gs://opteryx/models/qwen3-embedding-0.6b/<sha>/`, pinned the way MiniLM's is.
+- **Model:** Qwen3-Embedding-0.6B at a pinned revision, exported to fp32 ONNX (output
+  `last_hidden_state`). The weights are in external data (`model.onnx.data`), since they are
+  over protobuf's 2 GB limit. The script is `dev/qwen3_embedding_export.py`. The artifact is
+  hosted at
+  `gs://opteryx/models/Qwen3-Embedding-0.6B/97b0c614/` (uploaded 2026-12-16), laid out the
+  way MiniLM's is. It holds the model, the tokenizer files, `SHA256SUMS`, and the upstream
+  `README.md`, which carries the Apache-2.0 licence declaration; the repo has no LICENSE file.
   `OPTERYX_QWEN3_MODEL_DIR` points at it.
 - **Pooling: last token.** Qwen is a decoder with causal attention, so only the final position
   has seen the whole text. This differs from MiniLM, which mean-pools. Within a padded batch the
@@ -101,11 +123,10 @@ with the same structure as `minilm_native.cpp`:
   document embedding.
 - The registry gains one kernel name, `draken_embed_query`. The core static-hash capability
   registers the same kernel under both names, so its behaviour does not change.
-- ◻ **The instruction text.** The 0.88 above used a tarchia-specific instruction: "Given a
-  question from a developer, retrieve the project memory note that answers it". The engine
-  needs one instruction for every table. Recommend Qwen's general retrieval instruction ("Given a
-  web search query, retrieve relevant passages that answer the query", with "web" dropped), and
-  re-measuring the eval with it before ratifying.
+- ◻ **The instruction text: the model's own `query` prompt**, verbatim from its
+  sentence-transformers config: `Instruct: Given a web search query, retrieve relevant passages
+  that answer the query\nQuery:`. The text follows with no space. Measured at 0.92 top-5 (§1),
+  better than the tarchia-specific instruction's 0.88. One instruction serves every table.
 - The instruction is part of the identity (§3.4): changing it changes every query vector.
 
 ### 3.3 Tokenizer (D2)
@@ -132,21 +153,45 @@ Options considered:
 | llama.cpp | being a full Qwen runtime | a large, fast-moving vendored C++ tree and GGUF weights instead of ONNX |
 | **native C++ in `qwen3_native.cpp`** | **the equality gate below** | **NFC tables only** |
 
-◻ **Recommendation: native C++.** This matches the precedent: `minilm_native.cpp` already
+⚖ **Native C++** (building it was ruled 2026-12-16). This matches the precedent: `minilm_native.cpp` already
 hand-writes MiniLM's WordPiece. It keeps Rust and extra runtimes off the execution path.
 
 - **Pre-split as a UTF-8 state machine, not a regex.** tyran cannot run this pattern: it matches
   bytes, refuses `\p{...}`, and has no lookahead, all by ruling (TYRAN §2, §4). Those rulings
   stand. The pattern is fixed, so a hand-written scanner is simpler than a general engine. The
   lookahead only means a whitespace run before a word gives up its last space to that word.
-- **Character classes from the vendored RE2 tables.** `third_party/re2/re2/unicode_groups.cc`
-  holds generated code-point ranges for every Unicode category. L and N are a binary search over
-  those ranges. RE2 already ships in `opteryx_core`, and `qwen3_native` lives there too, so the
-  standalone rugo wheel is unaffected.
-- **NFC from generated tables.** Neither RE2 nor `utf8h` carries composition data. A generator
-  in `dev/` builds the tables from Unicode data, the same pattern as RE2's
-  `make_unicode_groups.py`. Pure-ASCII text is already NFC, so normalisation runs only when a
-  non-ASCII byte is present.
+- **The reference mixes two Unicode versions.** Both were probed on 2026-12-16:
+  - Its pre-split classifies by **Unicode 16.0**: letters new in 16.0 are letters, unassigned
+    code points are not.
+  - Its NFC (the `unicode-normalization-alignments` crate) knows **Unicode 9.0** only. Marks
+    and decompositions assigned in 10.0 or later are left alone.
+  - `\s` is the White_Space property: TAB, U+0085, NBSP and U+3000 are whitespace; U+001C,
+    U+180E, U+200B and U+FEFF are not.
+  - The contractions fold `ſ` (U+017F) to `s`.
+  So RE2's tables (Unicode 14.0) would be wrong for both halves, and are not used.
+- **Generated tables.** `dev/generate_qwen3_tokenizer_tables.py` writes
+  `src/cpp/qwen3_tokenizer_tables.h`:
+  - letters, numbers and whitespace from Unicode 16.0 (Python 3.14's `unicodedata`; the
+    generator refuses another version);
+  - NFC data from the same source, restricted to code points assigned by 9.0. The ages come from
+    `DerivedAge.txt` 16.0.0, fetched at generation and checked against a pinned SHA-256. This is
+    exact because normalisation data never changes once a character is assigned.
+  Pure-ASCII text skips NFC.
+- **Built:**
+  - `src/cpp/qwen3_tokenizer.{hpp,cpp}`. It loads `tokenizer.json` with the vendored yyjson
+    and refuses any file whose normaliser, pre-split pattern, model or post-processor differs
+    from what it implements;
+  - the `qwen3_native` extension, with a test binding for now;
+  - `tests/embeddings/test_qwen3_tokenizer.py`.
+  Identical ids to the reference on:
+  - the constructed cases;
+  - every tarchia opteryx_core fact and chunk (11.7k texts);
+  - 220,000 fuzz texts across the scripts, marks, Hangul, presentation forms and Unicode 15/16
+    letters.
+  Before the 9.0 restriction, 604 of 20,000 fuzz texts differed and real text did not. NVD's
+  descriptions are not yet in the corpus.
+- **Invalid UTF-8** (a VARBINARY operand) has no reference behaviour, since the reference takes
+  Python `str`. Each bad byte is one "other" character that NFC leaves alone.
 - **BPE:** `vocab.json` and `merges.txt` are loaded at install, giving a hash map of merge
   ranks and the standard lowest-rank-first merge within each pre-split piece.
 - **The equality gate, whichever option is built:** token ids identical to HF `tokenizers`
@@ -160,9 +205,15 @@ hand-writes MiniLM's WordPiece. It keeps Rust and extra runtimes off the executi
 qwen3-embedding-0.6b:<max_tokens>:1024:instr-sha256:<instruction>:sha256:<model + tokenizer files>
 ```
 
-The identity hashes the weights and the tokenizer files together, the way MiniLM hashes
-`model.onnx` and `vocab.txt`. Accelerator and thread count are not part of it: the same file
-must give the same vectors on every device (§5 tests this).
+The identity hashes `model.onnx`, `model.onnx.data` and the tokenizer files together, the way
+MiniLM hashes `model.onnx` and `vocab.txt`. Accelerator and thread count are not part of it.
+
+- On the CPU, vectors are byte-identical across thread counts (§5).
+- The L4 (D6) runs different kernels, so its vectors match the CPU's to a tolerance, not to the
+  byte. A table filled on the L4 is then queried on the CPU. This is the same file under the
+  same identity, as MiniLM's CoreML and CPU are today. §5 gates the tolerance.
+- CUDA's TF32 mode is turned off for this session. TF32 rounds fp32 matrix inputs to a 10-bit
+  mantissa, and that would be a silent change of precision.
 
 ◻ **`max_tokens`: 512.** tarchia's chunks are ~200 tokens and NVD descriptions are short.
 Cost grows with length, and whole-fact vectors measured worse anyway (§1). Text past the limit
@@ -173,11 +224,12 @@ is truncated, and the identity records the limit, as MiniLM's does.
 | process | where | role | change |
 |---|---|---|---|
 | worker | n4a-standard-4, ARM (Axion), spot | fills embedding columns on write, a few rows at a time (~0.3 s per row) | Dockerfile: model stage, `install_qwen3_capability()` in `app/worker.py` |
-| bulk refresh | ◻ a large spot Axion VM (e.g. C4A, up to 72 vCPU), same image | full rebuilds: cutover, new scopes, NVD | the worker image on a bigger machine. ◻ How the refresh job is routed to it is open (§8) |
-| OData | Cloud Run, x86 | embeds the prompt at plan time (~0.1–0.3 s per prompt, unmeasured on int8) | Dockerfile stage, `app/main.py`, memory sized for the model |
+| bulk refresh | spot `g2-standard-4` (1 × L4; ~$0.28/h spot, 2026-12-15) | full rebuilds: cutover, new scopes, NVD | an x86 + CUDA build of the worker image: onnxruntime-gpu and the CUDA backend in the capability (`accelerator="cuda"`). ◻ How the refresh job is routed to it is open (§8) |
+| OData | Cloud Run, x86 | embeds the prompt at plan time (~0.1–0.3 s per prompt, estimated) | Dockerfile stage, `app/main.py`, memory sized for 2.4 GB of weights plus the runtime |
 
-- **Int8 on CPU:** ONNX Runtime has int8 kernels for ARM64 and for AVX2/AVX-512. Measured
-  numbers on the dev ARM machine and on an x86 box are a gate before the images change (§7, step 3).
+- **fp32 on CPU:** measured on the dev ARM machine and on an x86 box before the images change
+  (§7, step 3). This is a fact for sizing, not a gate.
+- **Image size:** 2.4 GB of weights per image, in the worker and OData. MiniLM is ~90 MB.
 - **Threads:** `cpu_embed_threads()` in `minilm_native.cpp` already sizes the pool to the
   cgroup or affinity mask. Reuse it.
 
@@ -191,39 +243,69 @@ is truncated, and the identity records the limit, as MiniLM's does.
   - a missing runtime, model or tokenizer fails loudly.
   Runs under `make test-embeddings`.
 - **Tokenizer equality gate** (§3.3), in `tests/embeddings/`. The corpora come from `dev/`.
-- **Model parity:** int8 vectors against the sentence-transformers fp32 reference on the eval
-  texts. ◻ Floor: cosine ≥ 0.99 per text. Int8 is not bit-equal to fp32; the recall gate below
-  is what decides.
-- **Recall gate:** the 124 eval cases through the engine (not locally) with the int8 model.
-  ◻ Accept if top-5 recall is ≥ 0.87, within a point of the measured 0.88.
+- **Model parity:** the artifact's vectors against the sentence-transformers fp32 reference,
+  over every eval chunk and query (`dev/qwen3_embedding_gate.py`). ◻ Floor: cosine ≥ 0.999 per
+  text. It is fp32 against fp32, so only an export or pooling fault falls below it. The same
+  floor applies between the L4's and the CPU's vectors.
+- **Recall gate:** the 124 eval cases, run locally on the artifact (step 1) and then through the
+  engine (step 5). ◻ Accept if top-5 recall is ≥ 0.91, within a point of the measured 0.92.
 - `make q`, `make slt`, `make ci` for sign-off.
 
 ## 6. Thresholds
 
 `MATCH_THRESHOLD` (0.3 in the worker and OData images) and tarchia's `THRESHOLD` (0.35),
 `FACTS_THRESHOLD` (0.3) and `search_chunks` default were all calibrated on MiniLM. They are
-recalibrated on Qwen int8 from two sets: the eval cases (relevant) and prompts about nothing in
+recalibrated on Qwen from two sets: the eval cases (relevant) and prompts about nothing in
 memory (irrelevant). The method is tarchia's README: the floor sits between the lowest
 relevant score and the irrelevant prompts' best scores. Until then, the eval's lowest hit score
 (0.53, fp32) is the starting point, not a ruling.
 
 ## 7. Order of work
 
-1. **Model artifact** (`dev/`):
-   - export and int8 quantisation script;
+1. **Model artifact** ✅ (`dev/`; uploaded 2026-12-16):
+   - export script (fp32);
    - model parity check;
-   - recall gate run locally with the int8 file and the general instruction (§3.2);
+   - recall gate run locally on the artifact;
    - upload to `gs://`.
    Needs no engine change.
-2. **Tokenizer** (`qwen3_native.cpp`, `dev/` NFC generator): built against the equality gate.
-3. **Capability:**
-   - ONNX session, last-token pooling, the two entry points, `install_qwen3_capability()`;
-   - `draken_embed_query` in the registry and in the binder's `*_INDEX` substitution;
-   - tests (§5);
-   - CPU numbers on ARM (dev) and x86.
-4. **Images:** worker and OData Dockerfiles and install calls. Bulk-refresh machine (§4).
-5. **Cutover (D5):** deploy worker and OData together. Rebuild tarchia's scopes on the bulk
-   machine with `chunked`, then NVD if it has an index. Recalibrate thresholds (§6). Re-run the
+2. **Tokenizer** ✅ (`qwen3_tokenizer.cpp`, `dev/generate_qwen3_tokenizer_tables.py`): built
+   against the equality gate. Open: NVD descriptions in the corpus.
+3. **Capability** (built 2026-12-16, except as marked):
+   - ✅ `src/cpp/qwen3_native.cpp`: one ONNX session (fp32, CPU or CUDA), right padding,
+     last-token pooling, L2 normalisation in double, fp16 packing; batches of 16 rows in
+     token-length order. Kernels `draken_embed_qwen3` (documents) and `draken_embed_query_qwen3`
+     (instruction + text). The width 1024 is a constant (D4): a model with another hidden size,
+     other inputs or a non-fp32 output is refused at install.
+   - ✅ `install_qwen3_capability(max_tokens=512, accelerator="cpu", threads=None)` in
+     `embedding_capability.py`. The identity hashes `model.onnx`, `model.onnx.data` and
+     `tokenizer.json` (the files the engine reads; `vocab.json`/`merges.txt` are not read).
+     Installing takes 2.3 s on the M5 Pro, most of it hashing 2.4 GB. The thread count is an
+     argument (None = cores allowed by affinity and cgroup quota), not an env var.
+   - ✅ `register_embedding_capability` takes a required `query_kernel_ptr` and registers it as
+     `draken_embed_query`. The core registers its static hash under both names
+     (`kernel_registry.cpp`). MiniLM passes its one kernel twice, so its behaviour is unchanged.
+   - ✅ The query side: the substitution is in `compiled_expression.pyx` (lowering), not the
+     binder. `COSINE_SIMILARITY`/`COSINE_DISTANCE` `_INDEX` overloads and `_MATCH_AGAINST` take
+     `draken_embed_query`. The `_TEXT` overloads and the embedding-column fill (INSERT, MERGE)
+     keep `draken_embed`.
+   - ✅ Tests: `tests/embeddings/test_qwen3_capability.py`, 8 tests, all pass locally. Parity is
+     against `tests/embeddings/qwen3_reference.json`, written by `dev/qwen3_embedding_reference.py`
+     with the gate's ONNX reference (11 texts as documents and as queries: empty, short, CJK,
+     mixed scripts, an added token, a 700-word text truncated at 512). The test reads it in plain
+     Python, so it needs no numpy.
+   - ✅ Measured: engine fp16 against the fp32 ONNX reference, minimum cosine 1.000000 (22 vectors).
+     fp16 bytes identical at 1, 4 and 8 threads. A query differs from its document (cosine
+     < 0.95). It equals, byte for byte, the document embedding of instruction + text. Query
+     "dog" scores these documents: puppy 0.50, spreadsheet 0.15, invoice 0.16. The document
+     "dog" scores puppy 0.87.
+   - ⏳ The CUDA backend (`accelerator="cuda"`) is written but has **never run**: there is no GPU
+     here. It uses `CUDAProviderOptionsV2` with `use_tf32=0`. A CUDA provider that fails to load
+     fails the install. Nodes ONNX Runtime places on the CPU itself (shape ops) are not refused;
+     see §8.
+   - ⏳ CPU speed on ARM (dev, waiting until the machine is free) and on x86.
+4. **Images:** worker and OData Dockerfiles and install calls. The L4 refresh image (§4).
+5. **Cutover (D5):** deploy worker and OData together. Rebuild tarchia's scopes on the L4
+   with `chunked`, then NVD if it has an index. Recalibrate thresholds (§6). Re-run the
    recall gate against the live engine.
 6. **tarchia** (its repo):
    - thresholds;
@@ -241,13 +323,23 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
 
 ## 8. Open points
 
-- ◻ The instruction text (§3.2).
-- ◻ The tokenizer: native C++ (§3.3).
+- ◻ The instruction text: the model's own query prompt (§3.2).
 - ◻ `max_tokens` = 512 (§3.4).
 - ◻ Parity and recall-gate floors (§5).
-- ◻ The bulk machine type, and how a refresh job reaches it rather than the regular fleet (§4).
-  Today every trigger job runs on the worker fleet.
+- ◻ How a refresh job reaches the L4 rather than the regular fleet (§4). Today every trigger job
+  runs on the worker fleet.
 - Whether NVD has an embedding index at all: its schema shows no vector column, and index
   columns are not listed in schemas. Check before step 5.
-- Not measured: int8 speed on Axion and x86, the int8 quality loss, OData cold start with the
-  model. Steps 1 and 3 measure them.
+- ◻ The CUDA session does not set `session.disable_cpu_ep_fallback`. With it set, any node on
+  the CPU provider fails the session. ONNX Runtime places some shape nodes on the CPU itself,
+  so it may refuse every transformer. Without it, a node the CUDA provider lacks runs on the
+  CPU silently, in fp32 and correct, but slow. To be decided on the first L4 run.
+- ◻ Batch size 16 on both CPU and CUDA (the gate's). The L4 likely wants larger batches; tune it
+  on the first L4 run.
+- Not measured:
+  - fp32 speed on Axion, x86, the dev ARM machine (waiting until it is free) and the L4;
+  - the tolerance between L4 and CPU vectors, and whether the CUDA path runs at all;
+  - OData's cold start and memory with 2.4 GB of weights. Install on the M5 Pro takes 2.3 s,
+    including hashing the weights.
+  Measured in step 3 (2026-12-16): parity, CPU thread-count identity, and the query/document
+  split (§7).

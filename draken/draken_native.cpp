@@ -4506,6 +4506,26 @@ static nb::object child_elem_to_py(const VectorOwner& child, uint32_t child_idx)
         return instant_to_py_datetime(row_int64(child.vec, child_idx), child.logical_type);
     if (child.vec.type == DRAKEN_DATE32)
         return days_to_py_date(static_cast<int32_t>(row_narrow_int(child.vec, child_idx)));
+    // TIME and DECIMAL children, as their scalar counterparts render (the top-level
+    // __getitem__ arms). Without them both fell through to a raw int64 read, which
+    // for DECIMAL128 is the wrong VALUE (half of the int128).
+    if (child.vec.type == DRAKEN_TIME32 || child.vec.type == DRAKEN_TIME64) {
+        if (!child.logical_type)
+            throw std::invalid_argument("TIME array child is missing its logical-type descriptor");
+        const int64_t raw = (child.vec.type == DRAKEN_TIME64)
+            ? row_int64(child.vec, child_idx)
+            : static_cast<int64_t>(row_narrow_int(child.vec, child_idx));
+        return raw_to_py_time(raw, child.logical_type->unit);
+    }
+    if (child.vec.type == DRAKEN_DECIMAL) {
+        require_decimal_descriptor(child, "array element");
+        return unscaled_to_py_decimal(row_int64(child.vec, child_idx), child.logical_type->scale);
+    }
+    if (child.vec.type == DRAKEN_DECIMAL128) {
+        require_decimal_descriptor(child, "array element");
+        return unscaled128_to_py_decimal(row_int128(child.vec, child_idx),
+                                         child.logical_type->scale);
+    }
     if (is_float_type(child.vec.type))
         return nb::cast(row_float(child.vec, child_idx));
     if (child.vec.type == DRAKEN_BOOL)
@@ -4594,14 +4614,25 @@ static int resolve_element_type_arg(nb::handle obj) {
         "an int DrakenType value, or None");
 }
 
+// The descriptor a parameterised leaf type needs (vector_array_from_sequence's
+// unit / precision / scale): TIMESTAMP64 and TIME carry a unit, DECIMAL a
+// precision and scale. Threaded unchanged down the nesting recursion.
+struct ArrayLeafDescriptor {
+    std::string unit;       // "" = not supplied
+    int precision = 0;      // 0 = not supplied
+    int scale = 0;
+};
+
 static VectorOwner make_array_from_sequence(
-        nb::list seq, int element_type = -1, int nesting_depth = 0) {
+        nb::list seq, int element_type = -1, int nesting_depth = 0,
+        const ArrayLeafDescriptor& leaf = ArrayLeafDescriptor{}) {
     const uint32_t length = static_cast<uint32_t>(seq.size());
 
     enum ChildType { CT_UNKNOWN, CT_INT8, CT_INT16, CT_INT32, CT_INT64,
                      CT_UINT8, CT_UINT16, CT_UINT32, CT_UINT64,
                      CT_FLOAT32, CT_FLOAT64, CT_BOOL, CT_STRING, CT_BINARY,
-                     CT_ARRAY };
+                     CT_ARRAY, CT_DATE32, CT_TIME32, CT_TIME64, CT_TIMESTAMP64,
+                     CT_DECIMAL, CT_DECIMAL128 };
     ChildType child_type = CT_UNKNOWN;
     const bool leaf_is_uint64 = (nesting_depth == 1) && (element_type == DRAKEN_UINT64);
     // Declared leaf type wins over inference. Only at the leaf level, and only
@@ -4622,9 +4653,24 @@ static VectorOwner make_array_from_sequence(
             case DRAKEN_VARCHAR:
             case DRAKEN_NVARCHAR:  child_type = CT_STRING; break;
             case DRAKEN_VARBINARY: child_type = CT_BINARY; break;
+            // Inference cannot reach these at all (a date is not an int): the
+            // declared leaf decides, and its descriptor is required.
+            case DRAKEN_DATE32:      child_type = CT_DATE32;      break;
+            case DRAKEN_TIME32:      child_type = CT_TIME32;      break;
+            case DRAKEN_TIME64:      child_type = CT_TIME64;      break;
+            case DRAKEN_TIMESTAMP64: child_type = CT_TIMESTAMP64; break;
+            case DRAKEN_DECIMAL:     child_type = CT_DECIMAL;     break;
+            case DRAKEN_DECIMAL128:  child_type = CT_DECIMAL128;  break;
             default: break;
         }
     }
+    if ((child_type == CT_TIME32 || child_type == CT_TIME64 || child_type == CT_TIMESTAMP64)
+            && leaf.unit.empty())
+        throw std::invalid_argument(
+            "vector_array_from_sequence: a TIME or TIMESTAMP leaf requires `unit`");
+    if ((child_type == CT_DECIMAL || child_type == CT_DECIMAL128) && leaf.precision < 1)
+        throw std::invalid_argument(
+            "vector_array_from_sequence: a DECIMAL leaf requires `precision` and `scale`");
 
     // Pass 1: detect child type, compute offsets, collect flat child elements.
     std::vector<int32_t> offsets(length + 1u);
@@ -4732,6 +4778,55 @@ static VectorOwner make_array_from_sequence(
         }
     }
 
+    // A temporal leaf's elements may be Python date/time/datetime objects, or ints
+    // already in the leaf's STORAGE unit (days for DATE32, `unit` counts for TIME
+    // and TIMESTAMP64) - the form an opteryx ARRAY literal holds. Ints are stored
+    // as they are and the child is tagged with the declared type; one array is
+    // one form or the other, never a mix.
+    if (child_type == CT_DATE32 || child_type == CT_TIME32 || child_type == CT_TIME64
+            || child_type == CT_TIMESTAMP64) {
+        bool any_int = false, any_object = false;
+        for (auto item : flat_children) {
+            if (item.is_none()) continue;
+            if (PyLong_Check(item.ptr()) && !PyBool_Check(item.ptr())) any_int = true;
+            else any_object = true;
+        }
+        if (any_int && any_object)
+            throw std::invalid_argument(
+                "vector_array_from_sequence: a temporal leaf takes Python temporal values "
+                "or storage-unit ints, not a mix");
+        if (any_int) {
+            std::unique_ptr<VectorOwner> raw;
+            if (child_type == CT_DATE32 || child_type == CT_TIME32)
+                raw = std::make_unique<VectorOwner>(
+                    make_narrow_int_from_sequence<int32_t, DRAKEN_INT32>(flat_children, "int32"));
+            else
+                raw = std::make_unique<VectorOwner>(make_int64_from_sequence(flat_children));
+            if (child_type == CT_DATE32) {
+                raw->vec.type = DRAKEN_DATE32;
+            } else {
+                LogicalType lt;
+                lt.kind = (child_type == CT_TIMESTAMP64) ? LogicalKind::TIMESTAMP : LogicalKind::TIME;
+                lt.unit = str_to_unit(leaf.unit);
+                lt.offset_minutes = 0;
+                if (child_type == CT_TIME32 && lt.unit != TimestampUnit::SECONDS
+                        && lt.unit != TimestampUnit::MILLISECONDS)
+                    throw std::invalid_argument("TIME32 unit must be \"s\" or \"ms\"");
+                if (child_type == CT_TIME64 && lt.unit != TimestampUnit::MICROSECONDS
+                        && lt.unit != TimestampUnit::NANOSECONDS)
+                    throw std::invalid_argument("TIME64 unit must be \"us\" or \"ns\"");
+                raw->vec.type = (child_type == CT_TIMESTAMP64) ? DRAKEN_TIMESTAMP64
+                              : (child_type == CT_TIME64)      ? DRAKEN_TIME64
+                                                               : DRAKEN_TIME32;
+                raw->logical_type = logical_type_intern(lt);
+            }
+            DrakenVector v = draken_vector_from_dense(off_buf, length, DRAKEN_ARRAY, validity);
+            VectorOwner owner(v, std::move(data_buf), std::move(validity_buf));
+            owner.child_owner = std::move(raw);
+            return owner;
+        }
+    }
+
     // Build child VectorOwner.
     std::unique_ptr<VectorOwner> child;
     switch (child_type) {
@@ -4767,7 +4862,48 @@ static VectorOwner make_array_from_sequence(
             break;
         case CT_ARRAY:
             child = std::make_unique<VectorOwner>(make_array_from_sequence(
-                flat_children, element_type, nesting_depth - 1));
+                flat_children, element_type, nesting_depth - 1, leaf));
+            break;
+        case CT_DATE32:
+            child = std::make_unique<VectorOwner>(make_date32_from_sequence(flat_children));
+            break;
+        case CT_TIME32: {
+            const TimestampUnit u = str_to_unit(leaf.unit);
+            if (u != TimestampUnit::SECONDS && u != TimestampUnit::MILLISECONDS)
+                throw std::invalid_argument("TIME32 unit must be \"s\" or \"ms\"");
+            child = std::make_unique<VectorOwner>(
+                make_time_from_sequence<int32_t, DRAKEN_TIME32>(flat_children, u));
+            break;
+        }
+        case CT_TIME64: {
+            const TimestampUnit u = str_to_unit(leaf.unit);
+            if (u != TimestampUnit::MICROSECONDS && u != TimestampUnit::NANOSECONDS)
+                throw std::invalid_argument("TIME64 unit must be \"us\" or \"ns\"");
+            child = std::make_unique<VectorOwner>(
+                make_time_from_sequence<int64_t, DRAKEN_TIME64>(flat_children, u));
+            break;
+        }
+        case CT_TIMESTAMP64:
+            child = std::make_unique<VectorOwner>(
+                make_timestamp_from_sequence(flat_children, str_to_unit(leaf.unit), 0));
+            break;
+        case CT_DECIMAL:
+            if (leaf.precision > 18 || leaf.scale < 0 || leaf.scale > leaf.precision)
+                throw std::invalid_argument(
+                    "vector_array_from_sequence: DECIMAL leaf precision must be in [1, 18] "
+                    "and scale in [0, precision]");
+            child = std::make_unique<VectorOwner>(make_decimal_from_sequence(
+                flat_children, static_cast<uint8_t>(leaf.precision),
+                static_cast<uint8_t>(leaf.scale)));
+            break;
+        case CT_DECIMAL128:
+            if (leaf.precision > 38 || leaf.scale < 0 || leaf.scale > leaf.precision)
+                throw std::invalid_argument(
+                    "vector_array_from_sequence: DECIMAL128 leaf precision must be in "
+                    "[1, 38] and scale in [0, precision]");
+            child = std::make_unique<VectorOwner>(make_decimal128_from_sequence(
+                flat_children, static_cast<uint8_t>(leaf.precision),
+                static_cast<uint8_t>(leaf.scale)));
             break;
         case CT_FLOAT32:
             child = std::make_unique<VectorOwner>(
@@ -9027,13 +9163,18 @@ NB_MODULE(draken_native, m) {
     //
     // Ownership: parent owns child; freeing parent frees entire subtree.
     m.def("vector_array_from_sequence",
-        [](nb::list seq, nb::object element_type, int nesting_depth) {
+        [](nb::list seq, nb::object element_type, int nesting_depth,
+           std::string unit, int precision, int scale) {
             return make_array_from_sequence(
-                seq, resolve_element_type_arg(element_type), nesting_depth);
+                seq, resolve_element_type_arg(element_type), nesting_depth,
+                ArrayLeafDescriptor{std::move(unit), precision, scale});
         },
         nb::arg("sequence"),
         nb::arg("element_type") = nb::none(),
         nb::arg("nesting_depth") = 0,
+        nb::arg("unit") = std::string(),
+        nb::arg("precision") = 0,
+        nb::arg("scale") = 0,
         "Build a dense DRAKEN_ARRAY Vector from a Python list[list | None].\n"
         "Each non-null element must be a list (or tuple) of homogeneous elements.\n"
         "Child type inferred: int → INT64, str → VARCHAR, bytes → VARBINARY,\n"
@@ -9053,7 +9194,13 @@ NB_MODULE(draken_native, m) {
         "signedness, or a declared VARCHAR/NVARCHAR/VARBINARY, OVERRIDES the type\n"
         "inferred from the values (a VARCHAR leaf accepts bytes or str, a VARBINARY\n"
         "leaf bytes only); for other types it is used only when a level has no\n"
-        "inferable child (all rows null/empty). element_type<0/nesting_depth<=0\n"
+        "inferable child (all rows null/empty). A DATE32, TIME32/TIME64, TIMESTAMP64\n"
+        "or DECIMAL/DECIMAL128 leaf is built from date / time / datetime / Decimal\n"
+        "values (or, for the temporal leaves, ints already in the storage unit:\n"
+        "days for DATE32, `unit` counts for TIME/TIMESTAMP64 - not mixed with objects)\n"
+        "and needs its descriptor: `unit` (\"s\"/\"ms\"/\"us\"/\"ns\") for\n"
+        "TIME and TIMESTAMP, `precision` and `scale` for DECIMAL.\n"
+        "element_type<0/nesting_depth<=0\n"
         "keeps the legacy value-only behaviour (default INT64 leaf).\n"
         "element_type accepts a DrakenType member (dn.DrakenType.VARCHAR), its raw\n"
         "int value, or None/-1 for \"not supplied\".\n"

@@ -46,6 +46,7 @@ def _install(identity):
         256,
         lookup_kernel("draken_embed")[0],
         identity,
+        query_kernel_ptr=lookup_kernel("draken_embed_query")[0],
     )
 
 

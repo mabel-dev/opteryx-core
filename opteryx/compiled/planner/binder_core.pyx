@@ -136,6 +136,25 @@ cpdef _rebind(context, dict schemas, RelationSchema old, RelationSchema new):
     context.rebind_schema(old, new)
 
 
+cdef bint _reads_lambda_parameter(object node, frozenset parameters):
+    """Whether `node` reads a lambda parameter in scope, or holds a lambda of its own
+    (whose parameter is not marked until that lambda is bound). A parameter reference
+    is marked with its column before the body binds (higher_order.py)."""
+    cdef list pending = [node]
+    cdef object current
+    cdef object column
+    while pending:
+        current = pending.pop()
+        if current.node_type == _LAMBDA:
+            return True
+        if current.node_type == _IDENTIFIER:
+            column = current.schema_column
+            if column is not None and column.identity in parameters:
+                return True
+        pending.extend(current.children())
+    return False
+
+
 cpdef _append_derived(context, dict schemas, SchemaColumn column):
     """Add `column` to the scope's `$derived` schema."""
     cdef RelationSchema derived_schema = schemas["$derived"]
@@ -649,6 +668,26 @@ cpdef tuple inner_binder(
                 node, context, schema_name, schema, found_column, column_name,
                 format_cache, relations_memo,
             )
+
+    # Inside a LAMBDA body, a sub-expression that reads no lambda parameter is a
+    # ROW value: reuse the row scope's column for it. Over a GROUP BY this is how a
+    # group-key expression (`LAMBDA x : x || CAST(LENGTH(name) AS VARCHAR)` under
+    # `GROUP BY LENGTH(name)`) is read - its operands are gone above the grouping.
+    # One that reads a parameter (`x + 1`) is per-element and is never reused.
+    if (
+        context.lambda_outer_schemas
+        and node_type != _IDENTIFIER
+        and node_type != _LITERAL
+        and not _reads_lambda_parameter(node, context.lambda_parameters)
+    ):
+        for schema_name, raw in context.lambda_outer_schemas.items():
+            schema = <RelationSchema?>raw
+            found_column = schema.find_lower(lowered)
+            if found_column is not None and _same_text_outside_case(found_column, column_name):
+                return _python_arms()._bind_reused(
+                    node, context, schema_name, schema, found_column, column_name,
+                    format_cache, relations_memo,
+                )
 
     # A higher-order function binds its lambda's body in a scope of its own, so it
     # does not go through the generic child traversal below.

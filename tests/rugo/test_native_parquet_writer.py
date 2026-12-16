@@ -708,3 +708,16 @@ if __name__ == "__main__":
     test_rugo_can_parse_own_footer()
     test_two_string_array_columns_keep_values()
     print("✅ okay")
+
+
+def test_uint64_bounds_are_unsigned():
+    """write_parquet_with_bounds decodes a UINT64 column's statistics as unsigned.
+    Until 2026-12-16 a max of 2**64 - 1 came back as -1 (the bytes read signed),
+    while the file's own statistics were already compared unsigned."""
+    import draken.draken_native as dn
+    from draken.vectors.vector import Vector
+    from rugo.parquet import write_parquet_with_bounds
+
+    nb = dn.vector_uint64_from_sequence([1, 2**63 + 5, None, 2**64 - 1])
+    _, bounds = write_parquet_with_bounds(Morsel.from_vectors(["u"], [Vector(nb)]))
+    assert bounds == {0: (1, 2**64 - 1)}

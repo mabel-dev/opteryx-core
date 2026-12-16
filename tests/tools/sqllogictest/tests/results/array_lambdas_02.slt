@@ -61,6 +61,23 @@ Alan L. Bean 0
 Alfred M. Worden 0
 Buzz Aldrin 1
 
+# a typed NULL ARRAY literal: its (empty) child carries the declared element type,
+# so a body that reads the element type-checks against it
+query IIII
+SELECT ANY_MATCH(CAST(NULL AS ARRAY<VARCHAR>), LAMBDA x : UPPER(x) = 'A'), ALL_MATCH(CAST(NULL AS ARRAY<VARCHAR>), LAMBDA x : x = 'a'), FILTER(CAST(NULL AS ARRAY<VARCHAR>), LAMBDA x : x = 'a') IS NULL, TRANSFORM(CAST(NULL AS ARRAY<VARCHAR>), LAMBDA x : UPPER(x)) IS NULL
+----
+NULL NULL 1 1
+
+query III
+SELECT ANY_MATCH(CAST(NULL AS ARRAY<DATE>), LAMBDA x : x > CAST('2020-01-01' AS DATE)), ALL_MATCH(CAST(NULL AS ARRAY<TIME>), LAMBDA x : x > CAST('01:00:00' AS TIME)), FILTER(CAST(NULL AS ARRAY<DATE>), LAMBDA x : x > CAST('2020-01-01' AS DATE)) IS NULL
+----
+NULL NULL 1
+
+query III
+SELECT ANY_MATCH(CAST(NULL AS ARRAY<TIMESTAMP>), LAMBDA x : x > CAST('2020-01-01' AS TIMESTAMP)), ANY_MATCH(CAST(NULL AS ARRAY<DOUBLE>), LAMBDA x : x > 1.5), ALL_MATCH(CAST(NULL AS ARRAY<BOOLEAN>), LAMBDA x : x)
+----
+NULL NULL NULL
+
 # --- WHERE, HAVING, CASE ------------------------------------------------------
 
 # three formulations of the same set
@@ -85,6 +102,58 @@ SELECT year, COUNT(*) FROM testdata.astronauts GROUP BY year HAVING ANY_MATCH(AR
 ----
 1962 8
 1998 25
+
+# the same in the SELECT list and ORDER BY
+query IT
+SELECT LENGTH(name) AS n, FILTER(ARRAY_AGG(name), LAMBDA x : x LIKE 'M%') FROM $planets GROUP BY LENGTH(name) ORDER BY n
+----
+4 [Mars]
+5 []
+6 []
+7 [Mercury]
+
+query I
+SELECT LENGTH(name) AS n FROM $planets GROUP BY LENGTH(name) ORDER BY ANY_MATCH(ARRAY_AGG(name), LAMBDA x : x LIKE 'M%'), n
+----
+5
+6
+4
+7
+
+# a group-key EXPRESSION read in a body reuses the grouping's column
+query IT
+SELECT LENGTH(name) AS n, TRANSFORM(ARRAY_AGG(name), LAMBDA x : x || CAST(LENGTH(name) + 1 AS VARCHAR)) FROM $planets GROUP BY LENGTH(name) ORDER BY n
+----
+4 [Mars5]
+5 [Venus6,Earth6,Pluto6]
+6 [Saturn7,Uranus7]
+7 [Mercury8,Jupiter8,Neptune8]
+
+query I
+SELECT LENGTH(name) AS n FROM $planets GROUP BY LENGTH(name) HAVING ALL_MATCH(ARRAY_AGG(name), LAMBDA x : LENGTH(x) = LENGTH(name)) ORDER BY n
+----
+4
+5
+6
+7
+
+# a body expression that reads the parameter is per-element, never the row's, even
+# when the parameter shadows a column and the text is identical
+query TT
+SELECT UPPER(name), TRANSFORM(SPLIT('a,b', ','), LAMBDA name : UPPER(name)) FROM $planets WHERE id <= 2 ORDER BY id
+----
+MERCURY [A,B]
+VENUS [A,B]
+
+query TT
+SELECT TRANSFORM(SPLIT('a,b', ','), LAMBDA name : UPPER(name)), UPPER(name) FROM $planets WHERE id <= 2 ORDER BY id
+----
+[A,B] MERCURY
+[A,B] VENUS
+
+# a body column that is not grouped is still refused
+statement error Column `id` in the \*\*SELECT\*\* clause must appear in the \*\*GROUP BY\*\* clause
+SELECT LENGTH(name) AS n, TRANSFORM(ARRAY_AGG(name), LAMBDA x : x || CAST(id AS VARCHAR)) FROM $planets GROUP BY LENGTH(name)
 
 query TI
 SELECT CASE WHEN ALL_MATCH(smalls, LAMBDA x : x > 0) THEN 'pos' ELSE 'other' END AS c, COUNT(*) FROM testdata.flat.array_types GROUP BY c ORDER BY c

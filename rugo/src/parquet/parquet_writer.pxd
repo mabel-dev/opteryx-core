@@ -5,6 +5,7 @@ from libc.stdint cimport uint8_t, uint32_t, int32_t, int64_t
 from libc.stddef cimport size_t
 from libcpp.pair cimport pair
 from libcpp.string cimport string
+from libcpp.unordered_set cimport unordered_set
 from libcpp.vector cimport vector
 
 cdef extern from "_parquet_writer.hpp" namespace "rugo_pq_write":
@@ -135,6 +136,52 @@ cdef extern from "variant_encode.hpp" namespace "rugo::variant":
 
     cdef cppclass ShredType:
         ShredType()
+
+
+cdef extern from "core/vector_owner.h":
+    cdef cppclass VectorOwner:
+        pass
+
+
+cdef extern from "_column_input_build.hpp" namespace "rugo_pq_write":
+
+    # draken columns -> ColumnInputs (the conversion `_encode` drives).
+    cdef cppclass RowRange:
+        vector[const VectorOwner*] columns
+        uint32_t start
+        uint32_t length
+
+    cdef cppclass BuildOptions:
+        bint use_dict
+        bint bloom_all
+        bint bloom_by_name
+        unordered_set[string] bloom_names
+        bint alp_all
+        bint alp_by_name
+        vector[string] alp_requested
+        bint has_sorted_by
+        string sorted_by
+        bint sorted_descending
+        size_t variant_sample_rows
+
+    cdef cppclass VariantShredState:
+        bint known
+
+    cdef cppclass ColumnKind:
+        bint has
+        int type
+        bint is_utf8
+        int logical
+        bint is_unsigned
+
+    cdef cppclass BuiltColumns:
+        vector[ColumnInput] cols
+        vector[size_t] owners
+        vector[ColumnKind] kinds
+
+    void build_column_inputs(const vector[string]& names, const vector[RowRange]& ranges,
+                             const BuildOptions& opt, VariantShredState* shred,
+                             BuiltColumns& out) except + nogil
 
 
 cdef extern from "variant_columns.hpp" namespace "rugo_pq_write":

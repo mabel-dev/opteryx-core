@@ -104,7 +104,9 @@ def bind_higher_order_operands(node, context, format_cache, relations_memo):
     )
     for reference in lambda_parameter_references_of(lambda_node):
         reference.schema_column = parameter_column
-    body, _ = inner_binder(lambda_node.centre, context.open_lambda_scope(), {}, {})
+    body, _ = inner_binder(
+        lambda_node.centre, context.open_lambda_scope(parameter_column.identity), {}, {}
+    )
     _refuse_inner_arrays(func, body)
     lambda_node.centre = body
     lambda_node.parameter_column = parameter_column

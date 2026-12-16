@@ -1605,6 +1605,39 @@ extensions.append(
     )
 )
 
+# Embedding capability (Qwen3-Embedding-0.6B, docs/QWEN3_EMBEDDING_DESIGN.md). Built like
+# minilm_native (ONNX Runtime dlopened, draken symbols resolved at load time). Hidden
+# visibility: it compiles in its own yyjson, which must not bind to another extension's copy.
+extensions.append(
+    Extension(
+        "opteryx.compiled.nanobind.qwen3_native",
+        sources=[
+            "src/cpp/qwen3_native.cpp",
+            "src/cpp/qwen3_tokenizer.cpp",
+            "third_party/yyjson/src/yyjson.c",
+            "third_party/nanobind/src/nb_combined.cpp",
+        ],
+        include_dirs=include_dirs
+        + [
+            "src/cpp",
+            "third_party/onnxruntime/include",
+            "third_party/yyjson/src",
+            "third_party/nanobind",
+            "third_party/nanobind/src",
+            "third_party/nanobind/ext/robin_map/include",
+            # draken/core/fp16.h -> <fp16/fp16.h>: rows are packed to fp16 (VECTOR_FP16).
+            "third_party/usearch/fp16/include",
+        ],
+        depends=["src/cpp/qwen3_tokenizer.hpp", "src/cpp/qwen3_tokenizer_tables.h"],
+        extra_compile_args=CPP_FLAGS
+        + ["-fno-strict-aliasing", "-DNB_COMPACT_ASSERTIONS"]
+        + ([] if is_win() else ["-fvisibility=hidden", "-fvisibility-inlines-hidden"]),
+        extra_link_args=LD_EXTRA
+        + (["-undefined", "dynamic_lookup"] if is_mac() else ["-ldl", "-Wl,--allow-shlib-undefined"]),
+        language="c++",
+    )
+)
+
 # C++ Parquet IO pipeline with lock-free queues
 extensions.append(
     Extension(

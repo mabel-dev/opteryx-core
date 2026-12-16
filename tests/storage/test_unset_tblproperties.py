@@ -30,10 +30,14 @@ _OWNER_POLICY = [{"pattern": "*", "role": "owner"}]
 
 @pytest.fixture
 def embedder():
-    register_embedding_capability("test", 256, lookup_kernel("draken_embed")[0], "test-hash:256")
+    register_embedding_capability(
+        "test", 256, lookup_kernel("draken_embed")[0], "test-hash:256",
+        query_kernel_ptr=lookup_kernel("draken_embed_query")[0],
+    )
     yield
     register_embedding_capability(
-        "static-hash", 256, lookup_kernel("draken_embed")[0], CORE_EMBEDDING_IDENTITY
+        "static-hash", 256, lookup_kernel("draken_embed")[0], CORE_EMBEDDING_IDENTITY,
+        query_kernel_ptr=lookup_kernel("draken_embed_query")[0],
     )
 
 

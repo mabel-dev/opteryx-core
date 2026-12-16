@@ -2323,7 +2323,7 @@
                 "id": "FILTER_1",
                 "label": "FILTER(arr, LAMBDA x : condition)",
                 "category": "Array Functions",
-                "documentation": "Computes the elements of `arr` for which the lambda is true, in order. an element whose lambda result is null is dropped, as `where` drops a row. a null array gives null.",
+                "documentation": "Keeps the elements of `arr` for which the lambda is TRUE, in order. An element whose lambda result is NULL is dropped, as `WHERE` drops a row. A NULL array gives NULL.",
                 "related_functions": [
                     "GREATEST",
                     "LEAST",
@@ -8161,7 +8161,7 @@
                 "id": "TRANSFORM_1",
                 "label": "TRANSFORM(arr, LAMBDA x : expression)",
                 "category": "Array Functions",
-                "documentation": "Computes an array of the same length as `arr`, each element replaced by the lambda's result for it. a null array gives null; a null element is passed to the lambda like any other.",
+                "documentation": "Builds an array of the same length as `arr`, each element replaced by the lambda's result for it. A NULL array gives NULL; a NULL element is passed to the lambda like any other.",
                 "related_functions": [
                     "GREATEST",
                     "LEAST",

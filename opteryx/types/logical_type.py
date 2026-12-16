@@ -270,6 +270,27 @@ def ARRAY(element_type: ColumnType) -> ColumnType:
     return ColumnType(DrakenType.ARRAY, logical=None, element=element_type)
 
 
+_ARRAY_LEAF_UNITS = {"SECONDS": "s", "MILLISECONDS": "ms", "MICROSECONDS": "us", "NANOSECONDS": "ns"}
+
+
+def array_builder_arguments(array_type: ColumnType) -> dict:
+    """The keyword arguments `vector_array_from_sequence` takes to build a vector of
+    `array_type`: its leaf type, nesting depth, and the leaf's descriptor (a TIME or
+    TIMESTAMP unit, a DECIMAL precision and scale)."""
+    leaf = array_type.element
+    depth = 1
+    while leaf.physical == DrakenType.ARRAY:
+        leaf = leaf.element
+        depth += 1
+    arguments = {"element_type": leaf.physical, "nesting_depth": depth}
+    if leaf.physical in (DrakenType.TIME32, DrakenType.TIME64, DrakenType.TIMESTAMP64):
+        arguments["unit"] = _ARRAY_LEAF_UNITS[leaf.logical.unit.name]
+    elif leaf.physical in (DrakenType.DECIMAL, DrakenType.DECIMAL128):
+        arguments["precision"] = leaf.logical.precision
+        arguments["scale"] = leaf.logical.scale
+    return arguments
+
+
 # ---------------------------------------------------------------------------
 # Canonical (de)serialization — the authoritative wire/persistence form of a
 # ColumnType. Used by ColumnDescriptor.to_dict()/from_dict() (D-4 Phase 2 "full break":

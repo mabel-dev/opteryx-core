@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 from typing import Dict
+from typing import FrozenSet
 from typing import List
 from typing import Set
 from typing import Tuple
@@ -139,6 +140,14 @@ class BindingContext:
     # with. COSINE / MATCH over the text column bind to the index (RAG design §6.2).
     # Added by the scan that binds one. Shared by reference like invisible_identities.
     embedding_indexes: Dict[bytes, Tuple[Any, Any]] = field(default_factory=dict)
+    # Inside a LAMBDA body: the identities of the parameters in scope (every nesting
+    # level), and the enclosing row scope's `$derived` / `$project`. A body
+    # sub-expression that reads no parameter is a row value, and reuses the row's
+    # column for it from these (binder_core.inner_binder) - over a GROUP BY that is
+    # the only way to read a group-key expression, whose operands are gone. Never
+    # used for name lookup: an outer alias stays invisible to the body.
+    lambda_parameters: FrozenSet[Any] = frozenset()
+    lambda_outer_schemas: Dict[str, Any] = field(default_factory=dict)
 
     def rebind_schema(self, old, new) -> None:
         """Replace schema `old` by `new` everywhere this bind shares it: this
@@ -242,9 +251,11 @@ class BindingContext:
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
             embedding_indexes=self.embedding_indexes,
+            lambda_parameters=self.lambda_parameters,
+            lambda_outer_schemas=self.lambda_outer_schemas,
         )
 
-    def open_lambda_scope(self) -> "BindingContext":
+    def open_lambda_scope(self, parameter_identity) -> "BindingContext":
         """
         Return a context for binding a LAMBDA's body (docs/ARRAY_LAMBDA_DESIGN.md).
 
@@ -253,6 +264,10 @@ class BindingContext:
         ELEMENT, so `x + 1` inside a lambda must never reuse - or be reused as - an
         outer `x + 1` that names the same text, and its derived columns must not
         leak out. The body gets its own empty `$derived` instead.
+
+        The row scope's `$derived` / `$project` are kept aside in
+        `lambda_outer_schemas`, for the one reuse that is correct: a body
+        sub-expression that reads no lambda parameter is a row value.
         """
         return BindingContext(
             schemas={
@@ -278,6 +293,18 @@ class BindingContext:
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
             embedding_indexes=self.embedding_indexes,
+            lambda_parameters=self.lambda_parameters | {parameter_identity},
+            # A nested lambda keeps the ROW scope: its parent's own `$derived` is
+            # per-element, not a row value.
+            lambda_outer_schemas=(
+                self.lambda_outer_schemas
+                if self.lambda_parameters
+                else {
+                    name: schema
+                    for name, schema in self.schemas.items()
+                    if name in ("$derived", "$project")
+                }
+            ),
         )
 
     def open_correlated_scope(self) -> "BindingContext":

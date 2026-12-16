@@ -2291,6 +2291,12 @@ def scanned_relations(graph) -> list:
     has to be judged against the relations THIS walk sees - the bound plan,
     before the optimizer can replace a scan with a statistics-only `$one_row`
     and hide the relation it answered from.
+
+    The bodies in `plan_context.shared_ctes` are walked too: a CTE referenced
+    more than once, and every recursive CTE's anchor and term, runs off to the
+    side and is not in this graph (relation_resolver `_finalize_cte_sharing`).
+    Missing them left a materialized view with no refresh trigger, and no
+    workspace or egress check, on any table read only through such a CTE.
     """
     from opteryx.planner.logical_planner import LogicalPlanStepType
     from opteryx.planner.relation_resolver import _expression_subqueries
@@ -2309,6 +2315,8 @@ def scanned_relations(graph) -> list:
                 _collect(subquery.value)
 
     _collect(graph)
+    for body in graph.plan_context.shared_ctes.values():
+        _collect(body)
     return relations
 
 

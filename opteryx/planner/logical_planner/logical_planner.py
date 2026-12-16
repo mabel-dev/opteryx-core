@@ -2040,6 +2040,11 @@ def _rebase_over_aggregate(
         memo[id(tree)] = _reference
         return _reference
 
+    if tree.node_type == NodeType.LAMBDA:
+        # A lambda's parameter is an element of its array, not a column of the row: its
+        # references are left as they are, and the rest of the body is rebased.
+        skipped.update(lambda_parameter_references(tree))
+
     if tree.node_type == NodeType.AGGREGATOR:
         # Every aggregate above the grouping is registered as one of its outputs before
         # this runs. One that is not means the collection missed a clause, which is a
@@ -2089,12 +2094,19 @@ def _refuse_ungrouped_select_expression(
         if _key.node_type == NodeType.IDENTIFIER
     ]
 
+    # A lambda's parameter is an element of its array, not a column of the row.
+    _lambda_parameters = set()
+
     def _walk(_node, _clause):
         if _node.node_type in (NodeType.AGGREGATOR, NodeType.LITERAL):
             return
         if format_expression(_node).lower() in _key_renderings:
             return
+        if _node.node_type == NodeType.LAMBDA:
+            _lambda_parameters.update(lambda_parameter_references(_node))
         if _node.node_type == NodeType.IDENTIFIER:
+            if id(_node) in _lambda_parameters:
+                return
             _name = (_node.source_column or "").lower()
             if _name in window_outputs or _name in _aliases:
                 return

@@ -1,6 +1,6 @@
 # Native result write: `query_to_parquet()` for worker results and the odata read
 
-Status: DESIGN RULED (R1-R10), not built. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
+Status: DESIGN RULED (R1-R10). Built so far: rugo's C++ column conversion with row ranges (§2.6, `_column_input_build.hpp`, `write_row_group_ranges`); the engine sink and the read side are not built. Revised 2026-12-16 after the architect's direction (§0, §4). Everything in this document comes from reading the code. Nothing was benchmarked.
 
 ## 0. Purpose and rulings so far
 
@@ -116,7 +116,7 @@ These are proposed defaults, each paired with the measurement that should set it
 
 ### 2.6 Batching without copies
 
-`_encode` already gathers `data[selection[i]]` into new buffers, and strings become `StrSlice`s, which appear to point into the source arena. (Still to verify that a `StrSlice` never copies its payload.) If a C++ version builds a row group's `ColumnInput` from **row ranges across one or more held morsels**:
+**Built (2026-12-16):** `build_column_inputs` (`rugo/src/parquet/_column_input_build.hpp`) builds a row group's `ColumnInput`s from **row ranges across one or more held morsels**; a whole morsel is one range. Strings are `StrSlice`s into the source arena and are never copied (verified). A dictionary-shaped column keeps its dictionary only when the row group is one range; across ranges each morsel has its own dictionary, so values are gathered and the writer builds the row group's. With it:
 - there is no `slice` for 131,072-row sink chunks and no `combine` for small morsels;
 - no new arena is built, so draken's uint32 arena-offset ceiling (the 1 GiB `MORSEL_MAX_ARENA_BYTES`) does not apply here, and only the row-group byte cap in §2.5 remains;
 - the morsels being referenced are held (`shared_ptr<CxxMorsel>`) until `add_row_group` returns.

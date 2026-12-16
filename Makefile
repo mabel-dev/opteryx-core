@@ -201,7 +201,7 @@ update: ## Update all dependencies
 
 # === TESTING ===
 
-test-embeddings: ## MiniLM capability tests (needs onnxruntime installed --no-deps + OPTERYX_MINILM_MODEL_DIR)
+test-embeddings: ## Embedding capability tests (needs onnxruntime installed --no-deps + OPTERYX_MINILM_MODEL_DIR, OPTERYX_QWEN3_MODEL_DIR, OPTERYX_QWEN3_TOKENIZER_CORPUS)
 	@$(PYTEST) tests/embeddings -q -p no:cacheprovider
 
 test: ## Run full test suite with compiled extensions
@@ -230,6 +230,7 @@ q:
 	@$(MAKE) --no-print-directory slab-pool-test
 	@$(MAKE) --no-print-directory packed-codes-test
 	@$(MAKE) --no-print-directory variant-encode-test
+	@$(MAKE) --no-print-directory column-input-build-test
 	@$(MAKE) --no-print-directory carchar-set-test
 	@$(MAKE) --no-print-directory pipeline-latch-test
 
@@ -352,7 +353,7 @@ st: ## Run skene regression suite (native C++ suite + Python binding/scan/dispat
 NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-test err-latch-test \
 	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
-	variant-encode-test page-index-test rle-dict-test fsst-test
+	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test
 
 nt: ## Run every native C++ test binary (runs them all; fails if any failed)
 	@status=0; failed=''; \
@@ -634,6 +635,21 @@ variant-encode-test: ## Build and run the JSON -> Variant encoder / shredder tes
 	    -o $(NATIVE_TEST_DIR)/variant_encode_test
 	@$(NATIVE_TEST_DIR)/variant_encode_test
 	$(call print_green,"✓ Variant encoder tests passed")
+
+column-input-build-test: ## Build and run the parquet writer's column conversion test (validity per logical row) under ASan/UBSan
+	$(call print_blue,"Building and running column input build tests...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang $(NATIVE_COV_FLAGS) -std=c11 -O1 -g -w -fsanitize=address,undefined -c \
+	    $(CURDIR)/third_party/yyjson/src/yyjson.c -o $(NATIVE_TEST_DIR)/column_input_build_yyjson.o
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/rugo/src -I$(CURDIR)/draken -I$(CURDIR)/third_party/zstd \
+	    -I$(CURDIR)/third_party/zstd/lib -I$(CURDIR)/third_party/ankerl -I$(CURDIR)/third_party/cyan4973 \
+	    -I$(CURDIR)/third_party/bshoshany -I$(CURDIR)/third_party/fastfloat -I$(CURDIR)/third_party/yyjson/src \
+	    $(CURDIR)/tests/rugo/column_input_build_test.cpp $(CURDIR)/draken/core/mem_account.cpp \
+	    $(CURDIR)/draken/core/slab_pool.cpp $(NATIVE_TEST_DIR)/column_input_build_yyjson.o \
+	    -o $(NATIVE_TEST_DIR)/column_input_build_test
+	@$(NATIVE_TEST_DIR)/column_input_build_test
+	$(call print_green,"✓ column input build tests passed")
 
 page-index-test: ## Build and run the PageIndex (ColumnIndex/OffsetIndex) parse + page-predicate tests
 	$(call print_blue,"Building and running PageIndex tests...")

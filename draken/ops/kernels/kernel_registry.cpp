@@ -688,6 +688,10 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     // Embedding capability + COSINE_SIMILARITY / COSINE_DISTANCE (function_vector_distance.cpp).
     // Keyed by catalog OVERLOAD id, not by function name — see kernel_registry.h.
     {"draken_embed", (kernel_fn_t)&draken_embed},
+    // The query side of the *_INDEX kernels (docs/QWEN3_EMBEDDING_DESIGN.md §3.2). The core
+    // static hash has no query instruction, so both names are the same kernel here; a
+    // capability that has one (Qwen3) registers its own under this name.
+    {"draken_embed_query", (kernel_fn_t)&draken_embed},
     {"draken_cosine_similarity_text", (kernel_fn_t)&draken_cosine_similarity_text},
     {"draken_cosine_distance_text", (kernel_fn_t)&draken_cosine_distance_text},
     // The embedding-index overloads (*_INDEX): operand 0 is the stored vectors. MATCH has

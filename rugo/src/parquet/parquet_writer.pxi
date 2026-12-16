@@ -5,21 +5,13 @@
 #
 # write_parquet(morsel) -> bytes
 #
-# Reads each column's DrakenVector in LOGICAL ROW ORDER (data[selection[i]]),
-# gathers it into a contiguous logical-order buffer, and hands plain typed
-# buffers + the (already logical-row-indexed) validity mask to the pure-C++
-# encoder in _parquet_writer.hpp. The encoder knows nothing about draken — this
-# is the only place vectors are touched, mirroring how the reader keeps decode
-# independent of vector construction.
-#
-# Phase 1 scope: INT64, FLOAT64, BOOL, VARCHAR/NVARCHAR/VARBINARY; PLAIN,
-# UNCOMPRESSED, single row group. Other physical types fail loud.
-
-cimport cython
+# The column conversion (DrakenVector -> the encoder's ColumnInputs, in logical
+# row order) is native: _column_input_build.hpp. This edge resolves the Python
+# options and each column's VectorOwner, calls it, and encodes the result with
+# the pure-C++ encoder in _parquet_writer.hpp, which knows nothing about draken.
 
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t, int8_t, int16_t, int32_t, int64_t
 from libc.string cimport memcpy
-from libcpp.memory cimport shared_ptr
 from libcpp.pair cimport pair
 from libcpp.string cimport string
 from libcpp.vector cimport vector
@@ -46,14 +38,11 @@ from draken.core.buffers cimport (
     DRAKEN_VARIANT,
     DRAKEN_DATE32,
     DRAKEN_TIMESTAMP64,
-    DRAKEN_TIME32,
-    DRAKEN_TIME64,
     DRAKEN_INTERVAL,
     DRAKEN_DECIMAL,
     DRAKEN_DECIMAL128,
     DRAKEN_UUID,
     DRAKEN_ARRAY,
-    DRAKEN_NULL,
     DRAKEN_VECTOR_FP16,
     DrakenStringArena,
     DrakenStringSlot,
@@ -67,33 +56,23 @@ cimport parquet_writer
 from parquet_writer cimport (
     ColumnInput,
     ColumnStats,
-    StrSlice,
     WriteParquet,
     PatchParquetColumnsByName,
     AppendSegment,
     AppendParquetRowGroups,
     StreamingParquetWriter,
-    ShredType,
-    VariantColumn,
-    infer_variant,
-    PT_INT32,
+    VectorOwner,
+    RowRange,
+    BuildOptions,
+    VariantShredState,
+    BuiltColumns,
+    build_column_inputs,
     PT_INT64,
     PT_FLOAT,
     PT_DOUBLE,
     PT_BOOLEAN,
     PT_BYTE_ARRAY,
-    PT_FLBA,
     LK_NONE,
-    LK_DATE,
-    LK_TIMESTAMP,
-    LK_DECIMAL,
-    LK_TIME,
-    LK_INTERVAL,
-    LK_UUID,
-    LK_FLOAT16,
-    TU_MILLIS,
-    TU_MICROS,
-    TU_NANOS,
     CODEC_UNCOMPRESSED,
     CODEC_ZSTD,
     PROFILE_FAST,
@@ -121,24 +100,6 @@ cdef int _resolve_profile(str where, str compression, str profile) except -1:
         return PROFILE_STORAGE
     raise ValueError(
         "%s: profile must be 'fast' or 'storage', got %r" % (where, profile))
-
-
-@cython.cdivision(True)
-cdef inline int64_t _floordiv_pos(int64_t a, int64_t b) noexcept nogil:
-    """Floor division for a positive divisor b (Python `//` semantics), in
-    plain C arithmetic so it's usable inside `with nogil` blocks — Cython's
-    default `//`/`%` on C ints requires the GIL for the zero-division check."""
-    cdef int64_t q = a / b
-    if a % b != 0 and a < 0:
-        q -= 1
-    return q
-
-
-cdef inline void _put_u32le(uint8_t* dst, size_t off, uint32_t v) noexcept nogil:
-    dst[off] = <uint8_t>(v & 0xFF)
-    dst[off + 1] = <uint8_t>((v >> 8) & 0xFF)
-    dst[off + 2] = <uint8_t>((v >> 16) & 0xFF)
-    dst[off + 3] = <uint8_t>((v >> 24) & 0xFF)
 
 
 cdef inline string _to_std_string(object name):
@@ -299,7 +260,7 @@ def write_parquet(Morsel morsel not None, str compression="zstd",
     """
     _check_layout_params("write_parquet", max_rows_per_row_group, row_groups_per_block,
                          narrow_chunk_bytes, narrow_run_blocks, narrow_held_budget_bytes)
-    return _encode(morsel, compression, False, bloom_filters, dictionary,
+    return _encode([(morsel, 0, morsel.num_rows)], compression, False, bloom_filters, dictionary,
                    max_rows_per_row_group, max_page_bytes, None,
                    sorted_by, sorted_descending, profile, page_index,
                    row_groups_per_block, alp, statistics,
@@ -331,7 +292,7 @@ def write_parquet_with_bounds(Morsel morsel not None, str compression="zstd",
     _check_layout_params("write_parquet_with_bounds", max_rows_per_row_group,
                          row_groups_per_block, narrow_chunk_bytes, narrow_run_blocks,
                          narrow_held_budget_bytes)
-    return _encode(morsel, compression, True, bloom_filters, dictionary,
+    return _encode([(morsel, 0, morsel.num_rows)], compression, True, bloom_filters, dictionary,
                    max_rows_per_row_group, max_page_bytes, None,
                    sorted_by, sorted_descending, profile, page_index,
                    row_groups_per_block, alp, True,
@@ -385,7 +346,11 @@ cdef void _apply_field_ids(vector[ColumnInput]& cols, list names, list owners,
             raise ValueError("write_parquet: field_ids names %r, which is not a column" % (nm,))
 
 
-cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filters,
+cdef extern from "vectors/_vector_bridge.h":
+    const VectorOwner* draken_owner_unwrap(PyObject* obj) except NULL
+
+
+cdef _encode(list ranges, str compression, bint want_bounds, object bloom_filters,
              bint use_dict=True, Py_ssize_t max_rows_per_row_group=DEFAULT_ROWS_PER_ROW_GROUP,
              Py_ssize_t max_page_bytes=0, object stream_writer=None,
              object sorted_by=None, bint sorted_descending=False,
@@ -394,34 +359,32 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
              object alp=False, bint statistics=True,
              Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
              Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None):
+    # The Python edge of the column conversion: resolve the options and each
+    # column's owner, then build the ColumnInputs natively
+    # (_column_input_build.hpp) and encode them.
     cdef int codec
     cdef int profile_id = _resolve_profile("write_parquet", compression, profile)
-    # Resolve the bloom-filter request: all-eligible / none / a name set.
-    cdef bint bloom_all = (bloom_filters is True)
-    cdef set bloom_names
-    cdef bint bloom_by_name = False
-    if not bloom_all and bloom_filters and bloom_filters is not True:
-        bloom_by_name = True
-        bloom_names = set()
+    cdef BuildOptions opt
+    opt.use_dict = use_dict
+    # Bloom filters: all-eligible / none / a name set.
+    opt.bloom_all = (bloom_filters is True)
+    opt.bloom_by_name = False
+    if not opt.bloom_all and bloom_filters and bloom_filters is not True:
+        opt.bloom_by_name = True
         for _bn in bloom_filters:
-            bloom_names.add(_bn.decode("utf-8") if isinstance(_bn, bytes) else _bn)
-    # Resolve the ALP request: none / every FLOAT32-64 column / named columns.
-    # Each name is held as str AND utf-8 bytes, so it matches a morsel name of
-    # either type without a type test.
-    cdef bint alp_all = (alp is True)
-    cdef bint alp_by_name = not alp_all and alp is not False and alp is not None
-    cdef list alp_requested = []
-    cdef set alp_names = set()
-    if alp_by_name:
+            opt.bloom_names.insert(_to_std_string(_bn))
+    # ALP: none / every FLOAT32-64 column / named columns.
+    opt.alp_all = (alp is True)
+    opt.alp_by_name = not opt.alp_all and alp is not False and alp is not None
+    if opt.alp_by_name:
         for _an in alp:
-            alp_requested.append(_an)
-            alp_names.add(_an)
-            alp_names.add(_an.encode("utf-8"))
-    # Resolve the sort-order hint's column name once (caller-asserted, not
-    # verified — see write_parquet's docstring).
-    cdef str sorted_by_name = None
+            opt.alp_requested.push_back(_to_std_string(_an))
+    # The sort-order hint (caller-asserted, not verified — see write_parquet).
+    opt.has_sorted_by = sorted_by is not None
     if sorted_by is not None:
-        sorted_by_name = sorted_by.decode("utf-8") if isinstance(sorted_by, bytes) else sorted_by
+        opt.sorted_by = _to_std_string(sorted_by)
+    opt.sorted_descending = sorted_descending
+    opt.variant_sample_rows = <size_t>max_rows_per_row_group if max_rows_per_row_group > 0 else 0
     if compression == "zstd":
         codec = CODEC_ZSTD
     elif compression == "none" or compression == "uncompressed":
@@ -432,1097 +395,69 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
             % (compression,)
         )
 
+    # `ranges` is [(Morsel, start, length), ...]: the row group's rows, in order
+    # (a whole morsel is one range). The schema is the first morsel's.
+    if not ranges:
+        raise ValueError("write_parquet: no row ranges to write")
+    cdef Morsel morsel = <Morsel?>ranges[0][0]
     cdef Py_ssize_t ncols = morsel._num_columns()
     if ncols == 0:
         raise ValueError("write_parquet: morsel has no columns")
-    cdef Py_ssize_t nrows = morsel.num_rows
     cdef list names = morsel._col_names
-
-    cdef vector[ColumnInput] cols
-    cols.reserve(ncols)
-
-    # Owning logical-order buffers. Reserved to ncols so push_back never
-    # reallocates — the .data() pointers handed to ColumnInput stay valid for
-    # the lifetime of the WriteParquet call below.
-    cdef vector[vector[int32_t]] i32_store
-    cdef vector[vector[int64_t]] i64_store
-    cdef vector[vector[float]] f32_store
-    cdef vector[vector[double]] f64_store
-    cdef vector[vector[uint8_t]] bool_store
-    cdef vector[vector[StrSlice]] str_store
-    cdef vector[vector[uint8_t]] dec_store   # raw native-endian unscaled bytes
-    cdef vector[vector[uint8_t]] null_store  # synthesized all-null validity masks
-    cdef vector[vector[uint8_t]] level_store # array rep/def level buffers
-    cdef vector[vector[uint32_t]] codes_store # per-row dict codes (preserve path)
-    cdef vector[vector[uint32_t]] row_offset_store # row->level / row->element offset indexes (array cols)
-    codes_store.reserve(ncols)
-    i32_store.reserve(ncols)
-    i64_store.reserve(ncols)
-    f32_store.reserve(ncols)
-    f64_store.reserve(ncols)
-    bool_store.reserve(ncols)
-    str_store.reserve(ncols)
-    dec_store.reserve(ncols)
-    null_store.reserve(ncols)
-    level_store.reserve(2 * ncols)
-
-    # Per-ColumnInput (physical type, is_utf8, logical kind) for bound decoding,
-    # None for a VARIANT leaf; `owners` is the morsel column each was written from.
-    cdef list kinds = []
-    cdef list owners = []
-    # VARIANT columns, written as their shredded leaves: each owns the buffers its
-    # leaves point into, so it lives until the write below returns.
-    cdef vector[shared_ptr[VariantColumn]] variants
-    cdef ShredType shred
-    cdef size_t variant_k = 0
-    cdef size_t first_leaf
-    cdef Py_ssize_t sample
-    cdef str vname
-
-    cdef Vector v
-    cdef const DrakenVector* dv
-    cdef const uint32_t* sel
-    cdef DrakenType t
-    cdef Py_ssize_t i, j
-    cdef uint32_t p
-    cdef ColumnInput ci
-
-    cdef const int32_t* src32
-    cdef const int64_t* src64
-    cdef const double* srcf
-    cdef const uint8_t* srcb
-    cdef DrakenStringArena* arena
-    cdef const DrakenStringSlot* slot
-    cdef vector[int32_t] tmp32
-    cdef vector[int64_t] tmp64
-    cdef vector[float] tmpf32
-    # Narrowed ARRAY-leaf buffers. The per-element loops below stage every
-    # integer leaf in `elem_i64` and every float leaf in `elem_f64` (one branch
-    # per source width, already written and tested); a single nogil pass then
-    # narrows the staged buffer to the leaf's OWN parquet width. Doing it here,
-    # rather than threading two more element kinds through every push site in
-    # those loops, keeps the change to one pass and one place. The pass is
-    # sequential, nogil and trivially vectorizable — cheap next to the
-    # push_back loop that just produced the buffer.
-    cdef vector[int32_t] elem_i32
-    cdef vector[float] elem_f32
-    cdef DrakenType leaf_draken_t
-    cdef Py_ssize_t e_n
-    cdef vector[double] tmpf
-    cdef vector[uint8_t] tmpb
-    cdef vector[StrSlice] tmps
-    cdef vector[uint8_t] tmpdec
-    cdef vector[uint8_t] tmpnull
-    cdef vector[uint32_t] tmpc
-    cdef StrSlice ss
-    cdef bint did_preserve
-    cdef bint dict_shape
-    cdef uint32_t dict_n
-    cdef int dec_w
-    cdef long mul
-    cdef int64_t months, us, days, millis
-    cdef int64_t bad_row
-    cdef object unit, scale_obj, prec_obj, dim_obj, lk_obj
-    cdef uint32_t dim
-    cdef const uint16_t* fp16_data
-    cdef vector[uint8_t] fp16_elems
-    cdef size_t fp16_at
-    cdef int64_t fp16_bad_row
-    # ARRAY locals
-    cdef Vector child
-    cdef const DrakenVector* cdv
-    cdef const uint32_t* child_sel
-    cdef const uint8_t* child_val
-    cdef const int32_t* offs
-    cdef DrakenStringArena* child_arena
-    cdef const DrakenStringSlot* child_slot
-    cdef DrakenType ct
-    cdef int elem_kind
-    cdef int32_t a_start, a_end
-    cdef Py_ssize_t k
-    cdef uint32_t cp
-    cdef uint8_t rlev
-    cdef vector[uint8_t] rep_v, def_v
-    cdef vector[int64_t] elem_i64
-    cdef vector[double] elem_f64
-    cdef vector[uint8_t] elem_b
-    cdef vector[StrSlice] elem_s
-    # depth-2 nested ARRAY (list<list<scalar>>) locals
-    cdef Vector leafv
-    cdef const DrakenVector* mid_dv
-    cdef const DrakenVector* leaf_dv
-    cdef const int32_t* offs_mid
-    cdef const uint32_t* mid_sel
-    cdef const uint8_t* mid_val
-    cdef const uint32_t* leaf_sel
-    cdef const uint8_t* leaf_val
-    cdef DrakenType leaf_t
-    cdef int32_t mstart, mend, lstart, lend
-    cdef uint32_t mp, lp
-    cdef Py_ssize_t mi, li
-    cdef bint first_in_record, first_in_mid
-    # Row-group splitting for arrays: row r's levels are
-    # [row_lvl_off[r], row_lvl_off[r+1]) and its elements are
-    # [row_elem_off[r], row_elem_off[r+1]) -- see ColumnInput comment.
-    cdef vector[uint32_t] row_lvl_off, row_elem_off
-
-    # Keep every column Vector (and ARRAY child Vector) referenced until after
-    # WriteParquet: StrSlice pointers and preserved dict buffers point into
-    # vector-owned memory, and a rebound loop-local would free a child arena
-    # mid-build (zeroing already-captured string element bytes).
-    cdef list keepalive = []
-
+    cdef vector[string] std_names
+    cdef Py_ssize_t i
     for i in range(ncols):
-        v = morsel._get_column(i)
-        keepalive.append(v)
-        dv = v.unified()
-        sel = dv.selection
-        t = dv.type
+        std_names.push_back(_to_std_string(names[i]))
 
-        ci = ColumnInput()
-        ci.name = _to_std_string(names[i])
-        ci.validity = dv.validity
-
-        # Draken logical descriptor for kinds parquet CANNOT express. DATE /
-        # TIME / TIMESTAMP / DECIMAL / INTERVAL all have a parquet logical type
-        # to map onto and are annotated in the schema by the type branches
-        # below, so they need nothing here. IPV4 has no parquet equivalent at
-        # all — it is DRAKEN_UINT32 plus a descriptor the DrakenVector does not
-        # carry — so without this side channel the column is written as a bare
-        # unsigned integer and read back as one: well-formed, wrong type, no
-        # error. See ColumnInput::draken_logical_kind in _parquet_writer.hpp
-        # for the wire format and why only unexpressible kinds belong there.
-        lk_obj = v._nb.logical_type_kind
-        if lk_obj is not None and <int>lk_obj.value == _DRAKEN_LK_IPV4:
-            ci.draken_logical_kind = _DRAKEN_LK_IPV4
-
-        # A compressed-shape vector (constant or true dict) already carries a
-        # dictionary: `data` holds dict_n unique values and `selection` the
-        # per-row codes. Eligible-type branches preserve it (set did_preserve);
-        # the codes are stamped centrally after the type dispatch.
-        if t == DRAKEN_VARIANT:
-            # Written as its shredded group, one ColumnInput per leaf
-            # (docs/parquet_variant_design.md §5.4). The shredding is learnt from the
-            # file's first row group and kept for the rest of the file.
-            vname = names[i].decode("utf-8") if type(names[i]) is bytes else names[i]
-            if sorted_by_name is not None and vname == sorted_by_name:
-                raise ValueError("write_parquet: sorted_by names column %r, a VARIANT, "
-                                 "which has no order" % (vname,))
-            if bloom_by_name and vname in bloom_names:
-                raise ValueError("write_parquet: bloom_filters names column %r, a VARIANT, "
-                                 "which is written without a bloom filter" % (vname,))
-            if alp_by_name and names[i] in alp_names:
-                raise ValueError("write_parquet: alp names column %r, which is not "
-                                 "FLOAT32/FLOAT64" % (vname,))
-            arena = <DrakenStringArena*>dv.data
-            tmps = vector[StrSlice]()
-            tmps.resize(nrows)
-            with nogil:
-                for j in range(nrows):
-                    slot = &arena.slots[sel[j]]
-                    ss.ptr = str_data(slot, arena.arena)
-                    ss.len = str_length(slot)
-                    tmps[j] = ss
-            str_store.push_back(tmps)
-            if stream_writer is not None and (<_StreamingParquetWriter>stream_writer)._shred_known:
-                if variant_k >= (<_StreamingParquetWriter>stream_writer)._shred.size():
-                    raise ValueError("write_parquet: column %r is a VARIANT, and the first "
-                                     "row group has fewer" % (vname,))
-                shred = (<_StreamingParquetWriter>stream_writer)._shred[variant_k]
-            else:
-                sample = nrows
-                if 0 < max_rows_per_row_group < nrows:
-                    sample = max_rows_per_row_group
-                with nogil:
-                    shred = infer_variant(str_store.back().data(), dv.validity, <size_t>sample)
-                if stream_writer is not None:
-                    (<_StreamingParquetWriter>stream_writer)._shred.push_back(shred)
-            variant_k += 1
-            variants.push_back(shared_ptr[VariantColumn](new VariantColumn(ci.name, shred)))
-            first_leaf = cols.size()
-            with nogil:
-                variants.back().get().append(str_store.back().data(), dv.validity,
-                                             <size_t>nrows, use_dict, cols)
-            for j in range(<Py_ssize_t>first_leaf, <Py_ssize_t>cols.size()):
-                owners.append(i)
-                kinds.append(None)
-            continue
-
-        did_preserve = False
-        dict_n = dv.data_length
-        dict_shape = use_dict and dict_n >= 1 and dict_n < <uint32_t>nrows
-
-        # Below: per-column setup (Python attribute/name access, validation)
-        # happens under the GIL; the O(nrows) materialization loop for each
-        # branch runs `with nogil` — it only touches typed C/C++ locals.
-
-        if t == DRAKEN_INT64:
-            tmp64 = vector[int64_t]()
-            src64 = <const int64_t*>dv.data
-            with nogil:
-                if dict_shape:
-                    tmp64.resize(dict_n)
-                    for j in range(dict_n):
-                        tmp64[j] = src64[j]
-                    did_preserve = True
-                else:
-                    tmp64.resize(nrows)
-                    for j in range(nrows):
-                        tmp64[j] = src64[sel[j]]
-                    ci.dict_enabled = use_dict
-            i64_store.push_back(tmp64)
-            ci.type = PT_INT64
-            ci.i64 = i64_store.back().data()
-
-        elif t == DRAKEN_INT8 or t == DRAKEN_INT16 or t == DRAKEN_INT32:
-            # Parquet's narrowest integer physical type is INT32, so int8/int16
-            # sign-extend into it and carry an INTEGER(8|16, isSigned=true)
-            # annotation to record the declared width. INT32 needs no annotation
-            # — the physical type already says exactly that.
-            tmp32 = vector[int32_t]()
-            with nogil:
-                if dict_shape:
-                    tmp32.resize(dict_n)
-                    if t == DRAKEN_INT32:
-                        for j in range(dict_n):
-                            tmp32[j] = (<const int32_t*>dv.data)[j]
-                    elif t == DRAKEN_INT16:
-                        for j in range(dict_n):
-                            tmp32[j] = (<const int16_t*>dv.data)[j]
-                    else:
-                        for j in range(dict_n):
-                            tmp32[j] = (<const int8_t*>dv.data)[j]
-                    did_preserve = True
-                else:
-                    tmp32.resize(nrows)
-                    if t == DRAKEN_INT32:
-                        for j in range(nrows):
-                            tmp32[j] = (<const int32_t*>dv.data)[sel[j]]
-                    elif t == DRAKEN_INT16:
-                        for j in range(nrows):
-                            tmp32[j] = (<const int16_t*>dv.data)[sel[j]]
-                    else:
-                        for j in range(nrows):
-                            tmp32[j] = (<const int8_t*>dv.data)[sel[j]]
-                    ci.dict_enabled = use_dict
-            i32_store.push_back(tmp32)
-            ci.type = PT_INT32
-            ci.i32 = i32_store.back().data()
-            if t == DRAKEN_INT8:
-                ci.int_bit_width = 8
-            elif t == DRAKEN_INT16:
-                ci.int_bit_width = 16
-
-        elif t == DRAKEN_UINT8 or t == DRAKEN_UINT16 or t == DRAKEN_UINT32:
-            # uint8/16/32 all fit physical INT32 as a lossless bit reinterpret;
-            # the INTEGER(width, isSigned=false) annotation tells a reader to
-            # read the slot back as unsigned. A uint32 >= 2**31 therefore lands
-            # in a NEGATIVE int32 slot — correct on the wire, but it is why
-            # compute_stats and the sorted-dictionary comparator must order
-            # unsigned columns with an unsigned compare.
-            tmp32 = vector[int32_t]()
-            with nogil:
-                if dict_shape:
-                    tmp32.resize(dict_n)
-                    if t == DRAKEN_UINT32:
-                        for j in range(dict_n):
-                            tmp32[j] = <int32_t>(<const uint32_t*>dv.data)[j]
-                    elif t == DRAKEN_UINT16:
-                        for j in range(dict_n):
-                            tmp32[j] = <int32_t>(<const uint16_t*>dv.data)[j]
-                    else:
-                        for j in range(dict_n):
-                            tmp32[j] = <int32_t>(<const uint8_t*>dv.data)[j]
-                    did_preserve = True
-                else:
-                    tmp32.resize(nrows)
-                    if t == DRAKEN_UINT32:
-                        for j in range(nrows):
-                            tmp32[j] = <int32_t>(<const uint32_t*>dv.data)[sel[j]]
-                    elif t == DRAKEN_UINT16:
-                        for j in range(nrows):
-                            tmp32[j] = <int32_t>(<const uint16_t*>dv.data)[sel[j]]
-                    else:
-                        for j in range(nrows):
-                            tmp32[j] = <int32_t>(<const uint8_t*>dv.data)[sel[j]]
-                    ci.dict_enabled = use_dict
-            i32_store.push_back(tmp32)
-            ci.type = PT_INT32
-            ci.i32 = i32_store.back().data()
-            ci.is_unsigned = True
-            if t == DRAKEN_UINT8:
-                ci.int_bit_width = 8
-            elif t == DRAKEN_UINT16:
-                ci.int_bit_width = 16
-            else:
-                ci.int_bit_width = 32
-
-        elif t == DRAKEN_UINT64:
-            # uint64 needs the full INT64 slot; INTEGER(64, isSigned=false) makes
-            # a value > INT64_MAX reinterpreted rather than truncated — the bit
-            # pattern of the int64 slot IS the uint64 magnitude.
-            tmp64 = vector[int64_t]()
-            with nogil:
-                if dict_shape:
-                    tmp64.resize(dict_n)
-                    for j in range(dict_n):
-                        tmp64[j] = <int64_t>(<const uint64_t*>dv.data)[j]
-                    did_preserve = True
-                else:
-                    tmp64.resize(nrows)
-                    for j in range(nrows):
-                        tmp64[j] = <int64_t>(<const uint64_t*>dv.data)[sel[j]]
-                    ci.dict_enabled = use_dict
-            i64_store.push_back(tmp64)
-            ci.type = PT_INT64
-            ci.i64 = i64_store.back().data()
-            ci.is_unsigned = True
-            ci.int_bit_width = 64
-
-        elif t == DRAKEN_FLOAT64:
-            tmpf = vector[double]()
-            srcf = <const double*>dv.data
-            with nogil:
-                if dict_shape:
-                    tmpf.resize(dict_n)
-                    for j in range(dict_n):
-                        tmpf[j] = srcf[j]
-                    did_preserve = True
-                else:
-                    tmpf.resize(nrows)
-                    for j in range(nrows):
-                        tmpf[j] = srcf[sel[j]]
-                    ci.dict_enabled = use_dict
-            f64_store.push_back(tmpf)
-            ci.type = PT_DOUBLE
-            ci.f64 = f64_store.back().data()
-
-        elif t == DRAKEN_BOOL:
-            tmpb = vector[uint8_t]()
-            tmpb.resize(nrows)
-            srcb = <const uint8_t*>dv.data  # bit-packed, LSB-first, by physical idx
-            with nogil:
-                for j in range(nrows):
-                    p = sel[j]
-                    tmpb[j] = (srcb[p >> 3] >> (p & 7)) & 1
-            bool_store.push_back(tmpb)
-            ci.type = PT_BOOLEAN
-            ci.boolean = bool_store.back().data()
-
-        elif t == DRAKEN_VARCHAR or t == DRAKEN_NVARCHAR or t == DRAKEN_VARBINARY:
-            arena = <DrakenStringArena*>dv.data
-            tmps = vector[StrSlice]()
-            with nogil:
-                if dict_shape:
-                    tmps.resize(dict_n)
-                    for j in range(dict_n):
-                        slot = &arena.slots[j]
-                        ss.ptr = str_data(slot, arena.arena)
-                        ss.len = str_length(slot)
-                        tmps[j] = ss
-                    did_preserve = True
-                else:
-                    tmps.resize(nrows)
-                    for j in range(nrows):
-                        slot = &arena.slots[sel[j]]
-                        ss.ptr = str_data(slot, arena.arena)
-                        ss.len = str_length(slot)
-                        tmps[j] = ss
-                    ci.dict_enabled = use_dict
-            str_store.push_back(tmps)
-            ci.type = PT_BYTE_ARRAY
-            ci.is_utf8 = (t != DRAKEN_VARBINARY)  # VARCHAR/NVARCHAR -> UTF8
-            ci.strs = str_store.back().data()
-
-        elif t == DRAKEN_FLOAT32:
-            # Written as parquet FLOAT, at its own width. This used to widen to
-            # DOUBLE — lossless per VALUE, but the file then declared float64 and
-            # every reader bound the column at 8 bytes, so a FLOAT32 column could
-            # not survive a rugo write/read round trip as FLOAT32.
-            tmpf32 = vector[float]()
-            with nogil:
-                if dict_shape:
-                    tmpf32.resize(dict_n)
-                    for j in range(dict_n):
-                        tmpf32[j] = (<const float*>dv.data)[j]
-                    did_preserve = True
-                else:
-                    tmpf32.resize(nrows)
-                    for j in range(nrows):
-                        tmpf32[j] = (<const float*>dv.data)[sel[j]]
-                    ci.dict_enabled = use_dict
-            f32_store.push_back(tmpf32)
-            ci.type = PT_FLOAT
-            ci.f32 = f32_store.back().data()
-
-        elif t == DRAKEN_TIME32 or t == DRAKEN_TIME64:
-            unit = v._nb.logical_type_unit
-            if unit is None:
-                raise ValueError(
-                    "write_parquet: TIME column %r missing logical-type unit"
-                    % (names[i],))
-            ci.logical = LK_TIME
-            if t == DRAKEN_TIME32:
-                # parquet TIME(INT32) is MILLIS only; seconds -> millis.
-                mul = 1000 if unit == "s" else 1
-                ci.ts_unit = TU_MILLIS
-                tmp32 = vector[int32_t]()
-                tmp32.resize(nrows)
-                with nogil:
-                    for j in range(nrows):
-                        tmp32[j] = (<const int32_t*>dv.data)[sel[j]] * mul
-                i32_store.push_back(tmp32)
-                ci.type = PT_INT32
-                ci.i32 = i32_store.back().data()
-            else:
-                ci.ts_unit = TU_NANOS if unit == "ns" else TU_MICROS
-                tmp64 = vector[int64_t]()
-                tmp64.resize(nrows)
-                with nogil:
-                    for j in range(nrows):
-                        tmp64[j] = (<const int64_t*>dv.data)[sel[j]]
-                i64_store.push_back(tmp64)
-                ci.type = PT_INT64
-                ci.i64 = i64_store.back().data()
-
-        elif t == DRAKEN_INTERVAL:
-            # draken slot = [int64 months][int64 us]; parquet INTERVAL =
-            # FLBA(12) of 3 LE uint32 (months, days, millis). Sub-ms is dropped
-            # (parquet INTERVAL is millisecond resolution). The fields are
-            # uint32, so a negative interval, or more than 4294967295 months, has
-            # no representation: refused. (days cannot overflow: int64 us is
-            # ~106.7 million days.)
-            srcb = <const uint8_t*>dv.data  # reinterpret as int64 pairs below
-            tmpdec = vector[uint8_t]()
-            tmpdec.resize(<size_t>nrows * 12)
-            bad_row = -1
-            with nogil:
-                for j in range(nrows):
-                    p = sel[j]
-                    months = (<const int64_t*>dv.data)[2 * p]
-                    us = (<const int64_t*>dv.data)[2 * p + 1]
-                    # months outside uint32 (negative or > 4294967295) has high bits set
-                    if ((months >> 32) != 0 or us < 0) and (
-                            dv.validity == NULL or (dv.validity[j >> 3] >> (j & 7)) & 1):
-                        bad_row = j
-                        break
-                    days = _floordiv_pos(us, 86400000000)
-                    millis = _floordiv_pos(us - days * <int64_t>86400000000, 1000)
-                    _put_u32le(tmpdec.data(), <size_t>j * 12, <uint32_t>months)
-                    _put_u32le(tmpdec.data(), <size_t>j * 12 + 4, <uint32_t>days)
-                    _put_u32le(tmpdec.data(), <size_t>j * 12 + 8, <uint32_t>millis)
-            if bad_row >= 0:
-                raise ValueError(
-                    "write_parquet: INTERVAL column %r has a value parquet cannot hold at "
-                    "row %d; parquet INTERVAL stores months, days and milliseconds as "
-                    "unsigned 32-bit numbers, so a negative interval or more than "
-                    "4294967295 months is refused"
-                    % (names[i], bad_row))
-            dec_store.push_back(tmpdec)
-            ci.type = PT_FLBA
-            ci.logical = LK_INTERVAL
-            ci.dec_width = 12
-            ci.dec_raw = dec_store.back().data()
-
-        elif t == DRAKEN_DATE32:
-            tmp32 = vector[int32_t]()
-            src32 = <const int32_t*>dv.data
-            with nogil:
-                if dict_shape:
-                    tmp32.resize(dict_n)
-                    for j in range(dict_n):
-                        tmp32[j] = src32[j]
-                    did_preserve = True
-                else:
-                    tmp32.resize(nrows)
-                    for j in range(nrows):
-                        tmp32[j] = src32[sel[j]]
-                    ci.dict_enabled = use_dict
-            i32_store.push_back(tmp32)
-            ci.type = PT_INT32
-            ci.logical = LK_DATE
-            ci.i32 = i32_store.back().data()
-
-        elif t == DRAKEN_TIMESTAMP64:
-            # Stored int64 is in the descriptor's unit. Map us/ms/ns to the
-            # matching parquet TimeUnit (lossless); convert seconds -> micros.
-            unit = v._nb.logical_type_unit
-            if unit is None:
-                raise ValueError(
-                    "write_parquet: TIMESTAMP column %r missing logical-type "
-                    "descriptor (unit)" % (names[i],))
-            mul = 1
-            if unit == "us":
-                ci.ts_unit = TU_MICROS
-            elif unit == "ms":
-                ci.ts_unit = TU_MILLIS
-            elif unit == "ns":
-                ci.ts_unit = TU_NANOS
-            elif unit == "s":
-                ci.ts_unit = TU_MICROS
-                mul = 1000000
-            else:
-                raise ValueError(
-                    "write_parquet: unsupported timestamp unit %r for %r"
-                    % (unit, names[i]))
-            tmp64 = vector[int64_t]()
-            src64 = <const int64_t*>dv.data
-            with nogil:
-                if dict_shape:
-                    tmp64.resize(dict_n)
-                    for j in range(dict_n):
-                        tmp64[j] = src64[j] * mul
-                    did_preserve = True
-                else:
-                    tmp64.resize(nrows)
-                    for j in range(nrows):
-                        tmp64[j] = src64[sel[j]] * mul
-                    ci.dict_enabled = use_dict
-            i64_store.push_back(tmp64)
-            ci.type = PT_INT64
-            ci.logical = LK_TIMESTAMP
-            ci.i64 = i64_store.back().data()
-
-        elif t == DRAKEN_DECIMAL or t == DRAKEN_DECIMAL128:
-            scale_obj = v._nb.logical_type_scale
-            prec_obj = v._nb.logical_type_precision
-            if scale_obj is None or prec_obj is None:
-                raise ValueError(
-                    "write_parquet: DECIMAL column %r missing logical-type "
-                    "descriptor (scale/precision)" % (names[i],))
-            dec_w = 8 if t == DRAKEN_DECIMAL else 16
-            tmpdec = vector[uint8_t]()
-            srcb = <const uint8_t*>dv.data
-            with nogil:
-                if dict_shape:
-                    tmpdec.resize(<size_t>dict_n * dec_w)
-                    memcpy(tmpdec.data(), srcb, <size_t>dict_n * dec_w)
-                    did_preserve = True
-                else:
-                    tmpdec.resize(<size_t>nrows * dec_w)
-                    for j in range(nrows):
-                        memcpy(tmpdec.data() + <size_t>j * dec_w,
-                               srcb + <size_t>sel[j] * dec_w, dec_w)
-                    ci.dict_enabled = use_dict
-            dec_store.push_back(tmpdec)
-            ci.type = PT_FLBA
-            ci.logical = LK_DECIMAL
-            ci.dec_width = dec_w
-            ci.dec_scale = <int>scale_obj
-            ci.dec_precision = <int>prec_obj
-            ci.dec_raw = dec_store.back().data()
-
-        elif t == DRAKEN_UUID:
-            # FLBA(16) annotated UUID: the 16 bytes verbatim (network order is the
-            # storage order on both sides — docs/UUID_TYPE_DESIGN.md).
-            tmpdec = vector[uint8_t]()
-            tmpdec.resize(<size_t>nrows * 16)
-            srcb = <const uint8_t*>dv.data
-            with nogil:
-                for j in range(nrows):
-                    memcpy(tmpdec.data() + <size_t>j * 16, srcb + <size_t>sel[j] * 16, 16)
-            dec_store.push_back(tmpdec)
-            ci.type = PT_FLBA
-            ci.logical = LK_UUID
-            ci.dec_width = 16
-            ci.dec_raw = dec_store.back().data()
-
-        elif t == DRAKEN_NULL:
-            # Typeless all-null column: emit INT32 with an all-null validity
-            # mask (no values written). The INT32 buffer is never read.
-            tmpnull = vector[uint8_t]()
-            tmpnull.resize((nrows + 7) // 8)  # zero-initialized => all null
-            null_store.push_back(tmpnull)
-            tmp32 = vector[int32_t]()
-            tmp32.resize(nrows)
-            i32_store.push_back(tmp32)
-            ci.type = PT_INT32
-            ci.validity = null_store.back().data()  # override: all-null
-            ci.i32 = i32_store.back().data()
-
-        elif t == DRAKEN_ARRAY:
-            # LIST: 3-level parquet encoding. data = int32 offsets[len+1];
-            # child via array_child. def: 0=null list, 1=empty, 2=null elem,
-            # 3=present; rep: 0=new row, 1=continuation.
-            offs = <const int32_t*>dv.data
-
-            rep_v = vector[uint8_t]()
-            def_v = vector[uint8_t]()
-            elem_i64 = vector[int64_t]()
-            elem_f64 = vector[double]()
-            elem_b = vector[uint8_t]()
-            elem_s = vector[StrSlice]()
-            row_lvl_off = vector[uint32_t]()
-            row_elem_off = vector[uint32_t]()
-
-            if v._nb.array_child_type is None:
-                # Zero elements anywhere in this column (every row's list is
-                # null or empty) -- array_child legitimately has no
-                # child_owner to fetch here (draken_native.cpp raises rather
-                # than return one). Every row can only encode def=0 (null
-                # list) or def=1 (empty list); no element is ever written, so
-                # the leaf physical type is arbitrary -- fall back to INT32,
-                # the same convention as the DRAKEN_NULL column case above.
-                elem_kind = 0
-                leaf_draken_t = DRAKEN_INT32
-                with nogil:
-                    for j in range(nrows):
-                        row_lvl_off.push_back(<uint32_t>rep_v.size())
-                        row_elem_off.push_back(<uint32_t>elem_i64.size())
-                        p = sel[j]
-                        if dv.validity != NULL and not ((dv.validity[p >> 3] >> (p & 7)) & 1):
-                            rep_v.push_back(0); def_v.push_back(0)   # null list
-                        else:
-                            rep_v.push_back(0); def_v.push_back(1)   # empty list
-                    row_lvl_off.push_back(<uint32_t>rep_v.size())
-                    row_elem_off.push_back(<uint32_t>elem_i64.size())
-            else:
-                child = Vector(v._nb.array_child)
-                keepalive.append(child)
-                cdv = child.unified()
-                ct = cdv.type
-                child_sel = cdv.selection
-                child_val = cdv.validity
-
-                if ct == DRAKEN_ARRAY:
-                    # depth-2 nested list: list<list<scalar>>. `child` is the middle
-                    # ARRAY vector; descend once more to the scalar leaf. All-nullable
-                    # nesting scheme (max_rep=2, max_def=5); rep/def per the Dremel
-                    # scheme the reader (_make_array_vector) inverts.
-                    mid_dv = cdv
-                    offs_mid = <const int32_t*>mid_dv.data
-                    mid_sel = mid_dv.selection
-                    mid_val = mid_dv.validity
-                    leafv = Vector(child._nb.array_child)
-                    keepalive.append(leafv)
-                    leaf_dv = leafv.unified()
-                    leaf_t = leaf_dv.type
-                    leaf_sel = leaf_dv.selection
-                    leaf_val = leaf_dv.validity
-                    ci.array_depth = 2
-
-                    leaf_draken_t = leaf_t
-                    if leaf_t in (DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32, DRAKEN_INT64,
-                                  DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32,
-                                  DRAKEN_UINT64):
-                        elem_kind = 0
-                    elif leaf_t == DRAKEN_FLOAT32 or leaf_t == DRAKEN_FLOAT64:
-                        elem_kind = 1
-                    elif leaf_t == DRAKEN_BOOL:
-                        elem_kind = 2
-                        ci.elem_type = PT_BOOLEAN
-                    elif leaf_t in (DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINARY,
-                                    DRAKEN_VARIANT):
-                        elem_kind = 3
-                        ci.elem_type = PT_BYTE_ARRAY
-                        ci.elem_is_utf8 = (leaf_t != DRAKEN_VARBINARY)
-                        child_arena = <DrakenStringArena*>leaf_dv.data
-                    else:
-                        raise ValueError(
-                            "write_parquet: unsupported nested ARRAY leaf type %d for "
-                            "%r (supports int/uint/float/bool/string leaves)"
-                            % (<int>leaf_t, names[i]))
-
-                    with nogil:
-                        for j in range(nrows):
-                            row_lvl_off.push_back(<uint32_t>rep_v.size())
-                            if elem_kind == 0:
-                                row_elem_off.push_back(<uint32_t>elem_i64.size())
-                            elif elem_kind == 1:
-                                row_elem_off.push_back(<uint32_t>elem_f64.size())
-                            elif elem_kind == 2:
-                                row_elem_off.push_back(<uint32_t>elem_b.size())
-                            else:
-                                row_elem_off.push_back(<uint32_t>elem_s.size())
-                            p = sel[j]
-                            if dv.validity != NULL and not ((dv.validity[j >> 3] >> (j & 7)) & 1):
-                                rep_v.push_back(0); def_v.push_back(0)   # null outer list
-                                continue
-                            mstart = offs[p]
-                            mend = offs[p + 1]
-                            if mstart == mend:
-                                rep_v.push_back(0); def_v.push_back(1)   # empty outer list
-                                continue
-                            first_in_record = True
-                            for mi in range(mstart, mend):
-                                rlev = 0 if first_in_record else 1
-                                if mid_val != NULL and not ((mid_val[mi >> 3] >> (mi & 7)) & 1):
-                                    rep_v.push_back(rlev); def_v.push_back(2)  # null middle list
-                                    first_in_record = False
-                                    continue
-                                mp = mid_sel[mi]
-                                lstart = offs_mid[mp]
-                                lend = offs_mid[mp + 1]
-                                if lstart == lend:
-                                    rep_v.push_back(rlev); def_v.push_back(3)  # empty middle list
-                                    first_in_record = False
-                                    continue
-                                first_in_mid = True
-                                for li in range(lstart, lend):
-                                    if first_in_record:
-                                        rlev = 0
-                                    elif first_in_mid:
-                                        rlev = 1
-                                    else:
-                                        rlev = 2
-                                    rep_v.push_back(rlev)
-                                    if leaf_val != NULL and not ((leaf_val[li >> 3] >> (li & 7)) & 1):
-                                        def_v.push_back(4)                 # null leaf element
-                                        first_in_record = False
-                                        first_in_mid = False
-                                        continue
-                                    def_v.push_back(5)                     # present leaf element
-                                    lp = leaf_sel[li]
-                                    if elem_kind == 0:
-                                        if leaf_t == DRAKEN_INT64:
-                                            elem_i64.push_back((<const int64_t*>leaf_dv.data)[lp])
-                                        elif leaf_t == DRAKEN_UINT64:
-                                            elem_i64.push_back(<int64_t>(<const uint64_t*>leaf_dv.data)[lp])
-                                        elif leaf_t == DRAKEN_INT32:
-                                            elem_i64.push_back((<const int32_t*>leaf_dv.data)[lp])
-                                        elif leaf_t == DRAKEN_UINT32:
-                                            elem_i64.push_back(<int64_t>(<const uint32_t*>leaf_dv.data)[lp])
-                                        elif leaf_t == DRAKEN_INT16:
-                                            elem_i64.push_back((<const int16_t*>leaf_dv.data)[lp])
-                                        elif leaf_t == DRAKEN_UINT16:
-                                            elem_i64.push_back(<int64_t>(<const uint16_t*>leaf_dv.data)[lp])
-                                        elif leaf_t == DRAKEN_INT8:
-                                            elem_i64.push_back((<const int8_t*>leaf_dv.data)[lp])
-                                        else:  # UINT8
-                                            elem_i64.push_back(<int64_t>(<const uint8_t*>leaf_dv.data)[lp])
-                                    elif elem_kind == 1:
-                                        if leaf_t == DRAKEN_FLOAT64:
-                                            elem_f64.push_back((<const double*>leaf_dv.data)[lp])
-                                        else:
-                                            elem_f64.push_back((<const float*>leaf_dv.data)[lp])
-                                    elif elem_kind == 2:
-                                        elem_b.push_back(((<const uint8_t*>leaf_dv.data)[lp >> 3] >> (lp & 7)) & 1)
-                                    else:
-                                        child_slot = &child_arena.slots[lp]
-                                        ss.ptr = str_data(child_slot, child_arena.arena)
-                                        ss.len = str_length(child_slot)
-                                        elem_s.push_back(ss)
-                                    first_in_record = False
-                                    first_in_mid = False
-                        # Sentinel: row_lvl_off[nrows]/row_elem_off[nrows] close the
-                        # final row's [start, end) range.
-                        row_lvl_off.push_back(<uint32_t>rep_v.size())
-                        if elem_kind == 0:
-                            row_elem_off.push_back(<uint32_t>elem_i64.size())
-                        elif elem_kind == 1:
-                            row_elem_off.push_back(<uint32_t>elem_f64.size())
-                        elif elem_kind == 2:
-                            row_elem_off.push_back(<uint32_t>elem_b.size())
-                        else:
-                            row_elem_off.push_back(<uint32_t>elem_s.size())
-                else:
-                    leaf_draken_t = ct
-                    if ct in (DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32, DRAKEN_INT64,
-                              DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32, DRAKEN_UINT64):
-                        elem_kind = 0
-                    elif ct == DRAKEN_FLOAT32 or ct == DRAKEN_FLOAT64:
-                        elem_kind = 1
-                    elif ct == DRAKEN_BOOL:
-                        elem_kind = 2
-                        ci.elem_type = PT_BOOLEAN
-                    elif ct in (DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINARY,
-                                DRAKEN_VARIANT):
-                        elem_kind = 3
-                        ci.elem_type = PT_BYTE_ARRAY
-                        ci.elem_is_utf8 = (ct != DRAKEN_VARBINARY)
-                        child_arena = <DrakenStringArena*>cdv.data
-                    else:
-                        raise ValueError(
-                            "write_parquet: unsupported ARRAY element type %d for %r "
-                            "(supports int/uint/float/bool/string elements)"
-                            % (<int>ct, names[i]))
-                    with nogil:
-                        for j in range(nrows):
-                            row_lvl_off.push_back(<uint32_t>rep_v.size())
-                            if elem_kind == 0:
-                                row_elem_off.push_back(<uint32_t>elem_i64.size())
-                            elif elem_kind == 1:
-                                row_elem_off.push_back(<uint32_t>elem_f64.size())
-                            elif elem_kind == 2:
-                                row_elem_off.push_back(<uint32_t>elem_b.size())
-                            else:
-                                row_elem_off.push_back(<uint32_t>elem_s.size())
-                            p = sel[j]
-                            if dv.validity != NULL and not ((dv.validity[p >> 3] >> (p & 7)) & 1):
-                                rep_v.push_back(0); def_v.push_back(0)   # null list
-                                continue
-                            a_start = offs[p]
-                            a_end = offs[p + 1]
-                            if a_start == a_end:
-                                rep_v.push_back(0); def_v.push_back(1)   # empty list
-                                continue
-                            for k in range(a_start, a_end):
-                                rlev = 0 if k == a_start else 1  # ternary-in-push_back miscompiles
-                                rep_v.push_back(rlev)
-                                if child_val != NULL and not ((child_val[k >> 3] >> (k & 7)) & 1):
-                                    def_v.push_back(2)                   # null element
-                                    continue
-                                def_v.push_back(3)                       # present element
-                                cp = child_sel[k]
-                                if elem_kind == 0:
-                                    if ct == DRAKEN_INT64:
-                                        elem_i64.push_back((<const int64_t*>cdv.data)[cp])
-                                    elif ct == DRAKEN_UINT64:
-                                        elem_i64.push_back(<int64_t>(<const uint64_t*>cdv.data)[cp])
-                                    elif ct == DRAKEN_INT32:
-                                        elem_i64.push_back((<const int32_t*>cdv.data)[cp])
-                                    elif ct == DRAKEN_UINT32:
-                                        elem_i64.push_back(<int64_t>(<const uint32_t*>cdv.data)[cp])
-                                    elif ct == DRAKEN_INT16:
-                                        elem_i64.push_back((<const int16_t*>cdv.data)[cp])
-                                    elif ct == DRAKEN_UINT16:
-                                        elem_i64.push_back(<int64_t>(<const uint16_t*>cdv.data)[cp])
-                                    elif ct == DRAKEN_INT8:
-                                        elem_i64.push_back((<const int8_t*>cdv.data)[cp])
-                                    else:  # UINT8
-                                        elem_i64.push_back(<int64_t>(<const uint8_t*>cdv.data)[cp])
-                                elif elem_kind == 1:
-                                    if ct == DRAKEN_FLOAT64:
-                                        elem_f64.push_back((<const double*>cdv.data)[cp])
-                                    else:
-                                        elem_f64.push_back((<const float*>cdv.data)[cp])
-                                elif elem_kind == 2:
-                                    elem_b.push_back(((<const uint8_t*>cdv.data)[cp >> 3] >> (cp & 7)) & 1)
-                                else:
-                                    child_slot = &child_arena.slots[cp]
-                                    ss.ptr = str_data(child_slot, child_arena.arena)
-                                    ss.len = str_length(child_slot)
-                                    elem_s.push_back(ss)
-                        # Sentinel: row_lvl_off[nrows]/row_elem_off[nrows] close the
-                        # final row's [start, end) range.
-                        row_lvl_off.push_back(<uint32_t>rep_v.size())
-                        if elem_kind == 0:
-                            row_elem_off.push_back(<uint32_t>elem_i64.size())
-                        elif elem_kind == 1:
-                            row_elem_off.push_back(<uint32_t>elem_f64.size())
-                        elif elem_kind == 2:
-                            row_elem_off.push_back(<uint32_t>elem_b.size())
-                        else:
-                            row_elem_off.push_back(<uint32_t>elem_s.size())
-
-            level_store.push_back(rep_v)
-            ci.rep_levels = level_store.back().data()
-            level_store.push_back(def_v)
-            ci.def_levels = level_store.back().data()
-            ci.num_levels = def_v.size()
-            row_offset_store.push_back(row_lvl_off)
-            ci.row_level_offsets = row_offset_store.back().data()
-            row_offset_store.push_back(row_elem_off)
-            ci.row_element_offsets = row_offset_store.back().data()
-            ci.is_array = True
-            ci.type = PT_BYTE_ARRAY  # placeholder; element type drives output
-            if elem_kind == 0:
-                # Same ruling as a scalar integer column: the leaf is stored at
-                # the narrowest physical type that holds its DECLARED width, with
-                # an INTEGER(bitWidth, isSigned) annotation where the physical
-                # type does not already say it. Leaves used to widen to INT64
-                # unconditionally (and every unsigned leaf claimed bitWidth 64),
-                # so a list<int32> read back as a list<int64> and the declared
-                # width was gone from the file.
-                if leaf_draken_t in (DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32,
-                                     DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32):
-                    # The staged int64 holds the value; the low 32 bits ARE the
-                    # int32 slot, and for an unsigned value at or above 2**31
-                    # that slot is negative — the on-wire convention the
-                    # INTEGER(width, isSigned=false) annotation decodes.
-                    e_n = <Py_ssize_t>elem_i64.size()
-                    elem_i32 = vector[int32_t]()
-                    elem_i32.resize(e_n)
-                    with nogil:
-                        for j in range(e_n):
-                            elem_i32[j] = <int32_t>elem_i64[j]
-                    i32_store.push_back(elem_i32)
-                    ci.elem_type = PT_INT32
-                    ci.i32 = i32_store.back().data()
-                    ci.num_elements = i32_store.back().size()
-                else:
-                    i64_store.push_back(elem_i64); ci.i64 = i64_store.back().data()
-                    ci.elem_type = PT_INT64
-                    ci.num_elements = i64_store.back().size()
-                if leaf_draken_t == DRAKEN_INT8:
-                    ci.int_bit_width = 8
-                elif leaf_draken_t == DRAKEN_INT16:
-                    ci.int_bit_width = 16
-                elif leaf_draken_t == DRAKEN_UINT8:
-                    ci.is_unsigned = True; ci.int_bit_width = 8
-                elif leaf_draken_t == DRAKEN_UINT16:
-                    ci.is_unsigned = True; ci.int_bit_width = 16
-                elif leaf_draken_t == DRAKEN_UINT32:
-                    ci.is_unsigned = True; ci.int_bit_width = 32
-                elif leaf_draken_t == DRAKEN_UINT64:
-                    ci.is_unsigned = True; ci.int_bit_width = 64
-                # INT32 / INT64 leaves stay bare: the physical type already says
-                # exactly what they are (same rule as the scalar path).
-            elif elem_kind == 1:
-                if leaf_draken_t == DRAKEN_FLOAT32:
-                    e_n = <Py_ssize_t>elem_f64.size()
-                    elem_f32 = vector[float]()
-                    elem_f32.resize(e_n)
-                    with nogil:
-                        for j in range(e_n):
-                            elem_f32[j] = <float>elem_f64[j]
-                    f32_store.push_back(elem_f32)
-                    ci.elem_type = PT_FLOAT
-                    ci.f32 = f32_store.back().data()
-                    ci.num_elements = f32_store.back().size()
-                else:
-                    f64_store.push_back(elem_f64); ci.f64 = f64_store.back().data()
-                    ci.elem_type = PT_DOUBLE
-                    ci.num_elements = f64_store.back().size()
-            elif elem_kind == 2:
-                bool_store.push_back(elem_b); ci.boolean = bool_store.back().data()
-                ci.num_elements = bool_store.back().size()
-            else:
-                str_store.push_back(elem_s); ci.strs = str_store.back().data()
-                ci.num_elements = str_store.back().size()
-
-        elif t == DRAKEN_VECTOR_FP16:
-            # Parquet FINITE_VECTOR(dimension) over a REQUIRED FLBA(2) FLOAT16
-            # element (ruling D-7; docs/RAG_EMBEDDING_COLUMN_DESIGN.md §4.1). The
-            # half bits are copied verbatim: draken and parquet both store them
-            # little-endian. A null row is a null vector (def 0); every other row
-            # is exactly `dimension` present elements (def 2), and the spec
-            # requires them finite, so a NaN or ±Inf is a hard write error.
-            dim_obj = v._nb.logical_type_dimension
-            if dim_obj is None:
-                raise ValueError(
-                    "write_parquet: VECTOR_FP16 column %r missing logical-type "
-                    "descriptor (dimension)" % (names[i],))
-            dim = <uint32_t><int>dim_obj
-            fp16_data = <const uint16_t*>dv.data
-
-            rep_v = vector[uint8_t]()
-            def_v = vector[uint8_t]()
-            fp16_elems = vector[uint8_t]()
-            row_lvl_off = vector[uint32_t]()
-            row_elem_off = vector[uint32_t]()
-            fp16_bad_row = -1
-
-            with nogil:
-                for j in range(nrows):
-                    row_lvl_off.push_back(<uint32_t>rep_v.size())
-                    row_elem_off.push_back(<uint32_t>(fp16_elems.size() // 2))
-                    p = sel[j]
-                    if dv.validity != NULL and not ((dv.validity[p >> 3] >> (p & 7)) & 1):
-                        rep_v.push_back(0); def_v.push_back(0)   # null vector
-                        continue
-                    for k in range(dim):
-                        if (fp16_data[<size_t>p * dim + <size_t>k] & 0x7C00) == 0x7C00:
-                            fp16_bad_row = j
-                            break
-                        rlev = 0 if k == 0 else 1  # ternary-in-push_back miscompiles
-                        rep_v.push_back(rlev)
-                        def_v.push_back(2)                       # present element
-                    if fp16_bad_row >= 0:
-                        break
-                    fp16_at = fp16_elems.size()
-                    fp16_elems.resize(fp16_at + <size_t>dim * 2)
-                    memcpy(fp16_elems.data() + fp16_at,
-                           fp16_data + <size_t>p * dim, <size_t>dim * 2)
-                row_lvl_off.push_back(<uint32_t>rep_v.size())
-                row_elem_off.push_back(<uint32_t>(fp16_elems.size() // 2))
-            if fp16_bad_row >= 0:
-                raise ValueError(
-                    "write_parquet: VECTOR_FP16 column %r row %d holds a NaN or "
-                    "infinite element; a parquet FINITE_VECTOR must be finite"
-                    % (names[i], fp16_bad_row))
-
-            level_store.push_back(rep_v)
-            ci.rep_levels = level_store.back().data()
-            level_store.push_back(def_v)
-            ci.def_levels = level_store.back().data()
-            ci.num_levels = def_v.size()
-            row_offset_store.push_back(row_lvl_off)
-            ci.row_level_offsets = row_offset_store.back().data()
-            row_offset_store.push_back(row_elem_off)
-            ci.row_element_offsets = row_offset_store.back().data()
-            ci.is_array = True
-            ci.vector_dim = <int32_t>dim
-            ci.type = PT_FLBA
-            ci.elem_type = PT_FLBA
-            ci.dec_width = 2
-            ci.logical = LK_FLOAT16
-            dec_store.push_back(fp16_elems)
-            ci.dec_raw = dec_store.back().data()
-            ci.num_elements = dec_store.back().size() // 2
-
-        else:
+    # `keepalive` holds every column Vector until the encode below returns: the
+    # ColumnInputs point into their buffers (strings are never copied).
+    cdef list keepalive = []
+    cdef vector[RowRange] rows
+    cdef RowRange rr
+    cdef Vector v
+    cdef Morsel m
+    cdef Py_ssize_t start, length
+    cdef Py_ssize_t nrows = 0
+    for entry in ranges:
+        m = <Morsel?>entry[0]
+        start = entry[1]
+        length = entry[2]
+        if m._col_names != names:
             raise ValueError(
-                "write_parquet: unsupported column type %d for column %r "
-                "(supports INT8/16/32/64, UINT8/16/32/64, FLOAT32/64, BOOL, VARCHAR/NVARCHAR/"
-                "VARBINARY/VARIANT, DATE32, TIME32/64, TIMESTAMP64, INTERVAL, "
-                "DECIMAL/DECIMAL128, UUID, ARRAY of those, NULL, VECTOR_FP16)"
-                % (<int>t, names[i])
-            )
+                "write_parquet: a row range's columns %r are not the row group's %r"
+                % (m._col_names, names))
+        if start < 0 or length < 0 or start + length > m.num_rows:
+            raise ValueError(
+                "write_parquet: row range (%d, %d) is outside a morsel of %d rows"
+                % (start, length, m.num_rows))
+        rr.columns.clear()
+        for i in range(ncols):
+            v = m._get_column(i)
+            keepalive.append(v)
+            rr.columns.push_back(draken_owner_unwrap(<PyObject*>v._nb))
+        rr.start = <uint32_t>start
+        rr.length = <uint32_t>length
+        rows.push_back(rr)
+        nrows += length
 
-        # PRESERVE path: stamp the per-row dict codes (= the vector's selection)
-        # and dictionary entry count. The typed buffer above holds dict_n values.
-        if did_preserve:
-            tmpc = vector[uint32_t]()
-            tmpc.resize(nrows)
-            with nogil:
-                for j in range(nrows):
-                    tmpc[j] = sel[j]
-            codes_store.push_back(tmpc)
-            ci.codes = codes_store.back().data()
-            ci.dict_count = dict_n
-
-        # Bloom filter: equality-friendly types only (skip FLOAT/BOOL/INTERVAL).
-        if t in (DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32, DRAKEN_INT64,
-                 DRAKEN_DATE32, DRAKEN_TIMESTAMP64, DRAKEN_TIME32, DRAKEN_TIME64,
-                 DRAKEN_DECIMAL, DRAKEN_DECIMAL128, DRAKEN_UUID, DRAKEN_VARCHAR,
-                 DRAKEN_NVARCHAR, DRAKEN_VARBINARY):
-            if bloom_all:
-                ci.bloom = True
-            elif bloom_by_name:
-                nm = names[i]
-                nm = nm.decode("utf-8") if isinstance(nm, bytes) else nm
-                ci.bloom = nm in bloom_names
-
-        # ALP: FLOAT/DOUBLE data pages (scalar or ARRAY leaf).
-        if alp_all or (alp_by_name and names[i] in alp_names):
-            if (ci.type == PT_FLOAT or ci.type == PT_DOUBLE or
-                    (ci.is_array and (ci.elem_type == PT_FLOAT or ci.elem_type == PT_DOUBLE))):
-                ci.alp = True
-            elif alp_by_name:
-                raise ValueError(
-                    "write_parquet: alp names column %r, which is not FLOAT32/FLOAT64"
-                    % (names[i],))
-
-        if sorted_by_name is not None:
-            nm = names[i]
-            nm = nm.decode("utf-8") if isinstance(nm, bytes) else nm
-            if nm == sorted_by_name:
-                ci.sorted_hint = True
-                ci.sorted_descending = sorted_descending
-                ci.sorted_nulls_first = not sorted_descending
-
-        kinds.append((<int>ci.type, bool(ci.is_utf8), <int>ci.logical))
-        owners.append(i)
-        cols.push_back(ci)
-
-    for _an in alp_requested:
-        if _an not in names and _an.encode("utf-8") not in names:
-            raise ValueError("write_parquet: alp names column %r, which is not in the morsel"
-                             % (_an,))
-    if field_ids is not None:
-        _apply_field_ids(cols, names, owners, field_ids)
+    cdef VariantShredState* shred = NULL
     if stream_writer is not None:
-        (<_StreamingParquetWriter>stream_writer)._shred_known = True
+        shred = &(<_StreamingParquetWriter>stream_writer)._shred
+    cdef BuiltColumns built
+    with nogil:
+        build_column_inputs(std_names, rows, opt, shred, built)
+
+    cdef list owners = [<Py_ssize_t>built.owners[i] for i in range(<Py_ssize_t>built.owners.size())]
+    if field_ids is not None:
+        _apply_field_ids(built.cols, names, owners, field_ids)
 
     # Streaming path: hand this batch to the stateful writer as ONE row group
-    # (the whole morsel); it places a block once it holds row_groups_per_block
-    # of them, draining the bytes to the sink. `cols` and every keep-alive
-    # *_store above stay alive through the call (they are locals), which is all
-    # add_row_group needs — it fully encodes the batch. Returns here; no
-    # full-file WriteParquet, no bounds.
+    # (every range); it places a block once it holds row_groups_per_block
+    # of them, draining the bytes to the sink. `built` and `keepalive` stay alive
+    # through the call, which is all add_row_group needs — it fully encodes the
+    # batch. No full-file WriteParquet, no bounds.
     if stream_writer is not None:
-        (<_StreamingParquetWriter>stream_writer)._add_batch(cols, nrows)
+        (<_StreamingParquetWriter>stream_writer)._add_batch(built.cols, nrows)
         return None, None
 
     # Whole-file column statistics are computed only for the caller that reads
@@ -1534,7 +469,7 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
         stats_out = &stats
     cdef vector[uint8_t] out
     with nogil:
-        out = WriteParquet(cols, <size_t>nrows, codec, profile_id, stats_out,
+        out = WriteParquet(built.cols, <size_t>nrows, codec, profile_id, stats_out,
                            <size_t>max_rows_per_row_group, <size_t>max_page_bytes,
                            page_index, <size_t>row_groups_per_block, statistics,
                            <size_t>narrow_chunk_bytes, <size_t>narrow_run_blocks,
@@ -1542,6 +477,12 @@ cdef _encode(Morsel morsel, str compression, bint want_bounds, object bloom_filt
     cdef bytes data = PyBytes_FromStringAndSize(<const char*>out.data(), out.size())
     if not want_bounds:
         return data, None
+    cdef list kinds = [
+        (built.kinds[i].type, bool(built.kinds[i].is_utf8), built.kinds[i].logical,
+         bool(built.kinds[i].is_unsigned))
+        if built.kinds[i].has else None
+        for i in range(<Py_ssize_t>built.kinds.size())
+    ]
     return data, _decode_bounds(kinds, owners, stats)
 
 
@@ -1555,12 +496,12 @@ cdef object _decode_bounds(list kinds, list owners, vector[ColumnStats]& stats):
     cdef dict bounds = {}
     cdef Py_ssize_t i
     cdef int ptype, logical
-    cdef bint is_utf8
+    cdef bint is_utf8, is_unsigned
     cdef bytes mn, mx
     for i in range(len(kinds)):
         if kinds[i] is None or not stats[i].has_minmax:
             continue
-        ptype, is_utf8, logical = kinds[i]
+        ptype, is_utf8, logical, is_unsigned = kinds[i]
         if logical != <int>LK_NONE:
             continue
         mn = PyBytes_FromStringAndSize(<const char*>stats[i].min_bytes.data(),
@@ -1568,8 +509,8 @@ cdef object _decode_bounds(list kinds, list owners, vector[ColumnStats]& stats):
         mx = PyBytes_FromStringAndSize(<const char*>stats[i].max_bytes.data(),
                                        stats[i].max_bytes.size())
         if ptype == <int>PT_INT64:
-            bounds[owners[i]] = (int.from_bytes(mn, "little", signed=True),
-                         int.from_bytes(mx, "little", signed=True))
+            bounds[owners[i]] = (int.from_bytes(mn, "little", signed=not is_unsigned),
+                         int.from_bytes(mx, "little", signed=not is_unsigned))
         elif ptype == <int>PT_FLOAT:
             bounds[owners[i]] = (struct.unpack("<f", mn)[0], struct.unpack("<f", mx)[0])
         elif ptype == <int>PT_DOUBLE:
@@ -1616,8 +557,7 @@ cdef class _StreamingParquetWriter:
     cdef dict _field_ids
     # Each VARIANT column's shredding, in column order, learnt from the first row
     # group and kept for every later one (the file has one schema).
-    cdef vector[ShredType] _shred
-    cdef bint _shred_known
+    cdef VariantShredState _shred
 
     def __cinit__(self, object sink, str compression="zstd", object bloom_filters=True,
                   bint dictionary=True, Py_ssize_t max_page_bytes=0,
@@ -1657,7 +597,6 @@ cdef class _StreamingParquetWriter:
         self._field_ids = field_ids
         self._closed = False
         self._finished = False
-        self._shred_known = False
         self._w = new StreamingParquetWriter(codec, profile_id, <size_t>max_page_bytes,
                                              page_index, <size_t>row_groups_per_block,
                                              statistics, <size_t>narrow_chunk_bytes,
@@ -1698,7 +637,17 @@ cdef class _StreamingParquetWriter:
             raise ValueError("write_row_group: writer is closed")
         if morsel._num_columns() == 0:
             raise ValueError("write_row_group: morsel has no columns")
-        _encode(morsel, self._compression, False, self._bloom_filters,
+        self.write_row_group_ranges([(morsel, 0, morsel.num_rows)])
+
+    def write_row_group_ranges(self, list ranges not None):
+        """Encode one parquet row group from row ranges of held morsels, in
+        order: `ranges` is [(morsel, start, length), ...], every morsel with the
+        row group's columns. The rows are read where they are (no slice, no
+        combine); the morsels must stay alive until this returns, which they do
+        while `ranges` holds them. Streams the block it completes, if any."""
+        if self._closed:
+            raise ValueError("write_row_group: writer is closed")
+        _encode(ranges, self._compression, False, self._bloom_filters,
                 self._dictionary, 0, self._max_page_bytes, stream_writer=self,
                 sorted_by=self._sorted_by, sorted_descending=self._sorted_descending,
                 profile=self._profile, page_index=self._page_index,
