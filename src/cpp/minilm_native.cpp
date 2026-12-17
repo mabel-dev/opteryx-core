@@ -21,6 +21,7 @@
 #include "core/string_slot.h"
 #include "core/vector_alloc.h"
 #include "ops/kernels/kernel_context.h"
+#include "ops/kernels/result_helpers.h"   // kernel_preserve_shape
 #include "ops/vec_result.h"
 
 #include <algorithm>
@@ -635,13 +636,13 @@ extern "C" VecResult draken_embed_minilm(void* ctx, const DrakenVector* const* a
         return minilm_kernel_error(
             "draken_embed: caller asked for a width this minilm capability cannot produce");
 
-    const uint32_t n = v->length;
     const uint32_t k = v->data_length;
     const auto* sa = static_cast<const DrakenStringArena*>(v->data);
 
     try {
-        // Embed the K PHYSICAL values, then gather through selection — the uniform
-        // data[selection[i]] read. A constant operand embeds ONCE rather than n times.
+        // Embed the K PHYSICAL values and keep the operand's encoding: row i reads
+        // data[selection[i]]. A constant operand embeds ONCE and stays one row rather than
+        // being copied out to n identical rows (draken_embed does the same).
         std::vector<std::string> texts;
         texts.reserve(k);
         for (uint32_t j = 0; j < k; ++j) {
@@ -663,44 +664,16 @@ extern "C" VecResult draken_embed_minilm(void* ctx, const DrakenVector* const* a
                 dst[d] = fp16_ieee_from_fp32_value(rows[j][d]);
         }
 
-        const size_t row_bytes = row_cells * sizeof(uint16_t);
-        uint16_t* data = static_cast<uint16_t*>(draken_malloc((n > 0u ? n : 1u) * row_bytes));
-        if (!data) { draken_free(phys); return minilm_kernel_error("draken_embed: allocation failed"); }
-
-        uint8_t* validity = nullptr;
-        if (v->validity != nullptr) {
-            const uint32_t bm = (n + 7u) >> 3;
-            const uint32_t padded = (bm + 7u) & ~7u;
-            validity = static_cast<uint8_t*>(draken_malloc(padded > 0u ? padded : 8u));
-            if (!validity) {
-                draken_free(phys); draken_free(data);
-                return minilm_kernel_error("draken_embed: allocation failed");
-            }
-            std::memcpy(validity, v->validity, bm);
-            if (n & 7u) validity[bm - 1u] &= static_cast<uint8_t>((1u << (n & 7u)) - 1u);
-            for (uint32_t b = bm; b < padded; ++b) validity[b] = 0u;
-        }
-
-        for (uint32_t i = 0; i < n; ++i) {
-            const bool valid = (v->validity == nullptr) || ((v->validity[i >> 3] >> (i & 7u)) & 1u);
-            // Null in -> null out; the row is zeroed rather than left uninitialised.
-            if (!valid) std::memset(data + static_cast<size_t>(i) * row_cells, 0, row_bytes);
-            else        std::memcpy(data + static_cast<size_t>(i) * row_cells,
-                                    phys + static_cast<size_t>(v->selection[i]) * row_cells,
-                                    row_bytes);
-        }
-        draken_free(phys);
-
         VecResult r{};
-        r.data           = data;
-        r.validity       = validity;
-        r.selection      = draken_identity_sel(n);
-        r.owns_selection = false;
-        r.data_length    = n;
-        r.length         = n;
-        r.type           = DRAKEN_VECTOR_FP16;
-        r.flags          = DRAKEN_SEL_IDENTITY;
-        r.vec_dimension  = static_cast<uint16_t>(dims);
+        r.data = phys;
+        r.type = DRAKEN_VECTOR_FP16;
+        try {
+            kernel_preserve_shape(r, v);   // null in -> null out, via the copied validity
+        } catch (const std::bad_alloc&) {
+            draken_free(phys);
+            return minilm_kernel_error("draken_embed: allocation failed");
+        }
+        r.vec_dimension = static_cast<uint16_t>(dims);
         return r;
     } catch (const std::exception&) {
         // No Python object may be built on this path (it runs without the GIL).

@@ -218,7 +218,6 @@ inline uint8_t* string_arena_block(const DrakenStringSlot* src_slots, uint32_t n
 inline void emit_dense_string_column(DrakenStringSlot* src_slots, uint32_t length,
                                      uint8_t* src_arena, size_t arena_len,
                                      uint8_t* validity, DrakenType type, CxxColumn& out,
-                                     uint64_t* keyhash = nullptr,
                                      bool payloads_elided = false,
                                      bool row_sorted = false,
                                      bool row_sorted_descending = false) {
@@ -239,8 +238,6 @@ inline void emit_dense_string_column(DrakenStringSlot* src_slots, uint32_t lengt
                                             OwnedBuffer<uint8_t>(validity),
                                             OwnedBuffer<void>(nullptr),
                                             OwnedBuffer<uint8_t>(src_arena));
-    // E37: attach the scan-carried seed (length entries), taking ownership.
-    if (keyhash) out.own->keyhash_buf = OwnedBuffer<uint64_t>(keyhash);
     out.view = out.own->vec;
 }
 
@@ -252,7 +249,7 @@ inline void emit_dict_string_column(DrakenStringSlot* src_slots, uint32_t data_l
                                     uint8_t* src_arena, size_t arena_len,
                                     uint32_t* codes, uint32_t length,
                                     uint8_t* validity, DrakenType type, CxxColumn& out,
-                                    bool sorted = false, uint64_t* keyhash = nullptr,
+                                    bool sorted = false,
                                     bool row_sorted = false,
                                     bool row_sorted_descending = false) {
     DrakenStringArena* sa = nullptr;
@@ -270,8 +267,6 @@ inline void emit_dict_string_column(DrakenStringSlot* src_slots, uint32_t data_l
                                             OwnedBuffer<uint8_t>(validity),
                                             OwnedBuffer<void>(codes),
                                             OwnedBuffer<uint8_t>(src_arena));
-    // E37: attach the scan-carried seed (data_length distinct entries), taking ownership.
-    if (keyhash) out.own->keyhash_buf = OwnedBuffer<uint64_t>(keyhash);
     out.view = out.own->vec;
 }
 

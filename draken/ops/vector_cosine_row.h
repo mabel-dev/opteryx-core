@@ -1,10 +1,9 @@
 #pragma once
 // draken/ops/vector_cosine_row.h — cosine similarity of ONE pair of fp16 rows.
 //
-// The single definition of the engine's cosine arithmetic. Every caller (the column
-// kernel in vector_cosine.h, the text overloads in function_vector_distance.cpp, and
-// the ANN metric) computes through this function, so the same pair of rows has the
-// same score everywhere.
+// The single definition of the engine's cosine arithmetic. Every caller (the cosine and
+// MATCH kernels in function_vector_distance.cpp) computes through this function, so the
+// same pair of rows has the same score everywhere.
 //
 // Arithmetic contract — identical bits on every ISA:
 //   * fp16 -> fp64 widening is exact, and the product of two fp16 values is exact in
@@ -33,17 +32,21 @@ namespace draken { namespace ops {
 
 struct CosineLanes { double dot[8]; double aa[8]; double bb[8]; };
 
-static inline double cosine_lanes_finish(const CosineLanes& l) noexcept {
-    const double dot = ((l.dot[0] + l.dot[1]) + (l.dot[2] + l.dot[3])) +
-                       ((l.dot[4] + l.dot[5]) + (l.dot[6] + l.dot[7]));
-    const double aa  = ((l.aa[0] + l.aa[1]) + (l.aa[2] + l.aa[3])) +
-                       ((l.aa[4] + l.aa[5]) + (l.aa[6] + l.aa[7]));
-    const double bb  = ((l.bb[0] + l.bb[1]) + (l.bb[2] + l.bb[3])) +
-                       ((l.bb[4] + l.bb[5]) + (l.bb[6] + l.bb[7]));
+static inline double cosine_lanes_tree(const double* v) noexcept {
+    return ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+}
+
+// `bb` is the fixed-tree sum of b's lanes: computed here, or once up front for a constant b
+// (cosine_norm_sq_fp16) — the same additions in the same order, so the same bits.
+static inline double cosine_lanes_finish(const CosineLanes& l, double bb) noexcept {
+    const double dot = cosine_lanes_tree(l.dot);
+    const double aa  = cosine_lanes_tree(l.aa);
     const double denom = std::sqrt(aa) * std::sqrt(bb);
     return (denom == 0.0) ? std::numeric_limits<double>::quiet_NaN() : dot / denom;
 }
 
+// kNormB = false skips b's lanes: the caller already holds b's norm.
+template <bool kNormB>
 static inline void cosine_lanes_scalar(const uint16_t* a, const uint16_t* b, uint32_t dims,
                                        CosineLanes& l) noexcept {
     for (int j = 0; j < 8; ++j) { l.dot[j] = 0.0; l.aa[j] = 0.0; l.bb[j] = 0.0; }
@@ -55,14 +58,14 @@ static inline void cosine_lanes_scalar(const uint16_t* a, const uint16_t* b, uin
         // keeping one rounding point per add matches the SIMD paths by construction.
         const double pab = fa * fb;
         const double paa = fa * fa;
-        const double pbb = fb * fb;
         l.dot[j] += pab;
         l.aa[j]  += paa;
-        l.bb[j]  += pbb;
+        if (kNormB) { const double pbb = fb * fb; l.bb[j] += pbb; }
     }
 }
 
 #if defined(__AVX2__)
+template <bool kNormB>
 static inline void cosine_lanes_avx2(const uint16_t* a, const uint16_t* b, uint32_t dims,
                                      CosineLanes& l) noexcept {
     __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
@@ -87,7 +90,7 @@ static inline void cosine_lanes_avx2(const uint16_t* a, const uint16_t* b, uint3
         const __m256d bhi = _mm256_cvtps_pd(_mm256_extractf128_ps(fb, 1));
         d0 = _mm256_fmadd_pd(alo, blo, d0); d1 = _mm256_fmadd_pd(ahi, bhi, d1);
         a0 = _mm256_fmadd_pd(alo, alo, a0); a1 = _mm256_fmadd_pd(ahi, ahi, a1);
-        b0 = _mm256_fmadd_pd(blo, blo, b0); b1 = _mm256_fmadd_pd(bhi, bhi, b1);
+        if (kNormB) { b0 = _mm256_fmadd_pd(blo, blo, b0); b1 = _mm256_fmadd_pd(bhi, bhi, b1); }
     }
     _mm256_storeu_pd(l.dot, d0); _mm256_storeu_pd(l.dot + 4, d1);
     _mm256_storeu_pd(l.aa,  a0); _mm256_storeu_pd(l.aa + 4,  a1);
@@ -96,6 +99,7 @@ static inline void cosine_lanes_avx2(const uint16_t* a, const uint16_t* b, uint3
 #endif
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+template <bool kNormB>
 static inline void cosine_lanes_neon(const uint16_t* a, const uint16_t* b, uint32_t dims,
                                      CosineLanes& l) noexcept {
     float64x2_t d[4], sa[4], sb[4];
@@ -125,7 +129,7 @@ static inline void cosine_lanes_neon(const uint16_t* a, const uint16_t* b, uint3
         for (int j = 0; j < 4; ++j) {
             d[j]  = vfmaq_f64(d[j],  av[j], bv[j]);
             sa[j] = vfmaq_f64(sa[j], av[j], av[j]);
-            sb[j] = vfmaq_f64(sb[j], bv[j], bv[j]);
+            if (kNormB) sb[j] = vfmaq_f64(sb[j], bv[j], bv[j]);
         }
     }
     for (int j = 0; j < 4; ++j) {
@@ -139,9 +143,27 @@ static inline void cosine_lanes_neon(const uint16_t* a, const uint16_t* b, uint3
 static inline double cosine_row_fp16(const uint16_t* a, const uint16_t* b,
                                      uint32_t dims) noexcept {
     CosineLanes l;
-    SIMD_STATIC_SELECT(cosine_lanes_avx2, cosine_lanes_neon,
-                       cosine_lanes_scalar, cosine_lanes_scalar)(a, b, dims, l);
-    return cosine_lanes_finish(l);
+    SIMD_STATIC_SELECT(cosine_lanes_avx2<true>, cosine_lanes_neon<true>,
+                       cosine_lanes_scalar<true>, cosine_lanes_scalar<true>)(a, b, dims, l);
+    return cosine_lanes_finish(l, cosine_lanes_tree(l.bb));
+}
+
+// ||b||^2 of one row, summed exactly as cosine_row_fp16 sums b's lanes.
+static inline double cosine_norm_sq_fp16(const uint16_t* b, uint32_t dims) noexcept {
+    CosineLanes l;
+    SIMD_STATIC_SELECT(cosine_lanes_avx2<false>, cosine_lanes_neon<false>,
+                       cosine_lanes_scalar<false>, cosine_lanes_scalar<false>)(b, b, dims, l);
+    return cosine_lanes_tree(l.aa);
+}
+
+// cosine_row_fp16 against a b whose cosine_norm_sq_fp16 is already known: b's lanes are
+// not recomputed. Same bits as cosine_row_fp16(a, b, dims).
+static inline double cosine_row_fp16_normed_b(const uint16_t* a, const uint16_t* b,
+                                              uint32_t dims, double b_norm_sq) noexcept {
+    CosineLanes l;
+    SIMD_STATIC_SELECT(cosine_lanes_avx2<false>, cosine_lanes_neon<false>,
+                       cosine_lanes_scalar<false>, cosine_lanes_scalar<false>)(a, b, dims, l);
+    return cosine_lanes_finish(l, b_norm_sq);
 }
 
 }} // namespace draken::ops

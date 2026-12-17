@@ -458,8 +458,11 @@ if arch == "x86_64":
     # which schedules for a 2013 microarchitecture; production runs on Zen/
     # Golden Cove. -mtune=generic keeps the same instruction set (no new ISA
     # requirement, so no SIGILL risk) while scheduling for modern parts.
-    CPP_FLAGS.extend(["-march=haswell", "-mtune=generic"])
-    C_FLAGS.extend(["-march=haswell", "-mtune=generic"])
+    # -maes: neither GCC's nor clang's haswell implies AES-NI (some Haswell-era
+    # Pentium/Celeron parts lack it); without it the E39 key id (draken/simd/aes128.h)
+    # takes the scalar round. draken/__init__.py refuses CPUs without `aes`.
+    CPP_FLAGS.extend(["-march=haswell", "-mtune=generic", "-maes"])
+    C_FLAGS.extend(["-march=haswell", "-mtune=generic", "-maes"])
 elif arch == "aarch64" and not is_mac():
     # armv8-a+crc+aes sets the AArch64 ISA floor. Plain armv8-a (GCC's default)
     # lacks the AES/PMULL extension, which the JSONL structural scan's

@@ -161,6 +161,7 @@ Built (2026-12-16), uncommitted in each repository:
 - **odata.opteryx:** the job route builds its session with `row_id=True` and orders by `$row_id`: alone with no `$orderby`, last as a tie-break otherwise, and not at all with `$apply`. `hidden_columns`/`_without_hidden` are deleted. A `$skip` page reads only the files and row groups that hold it: measured as range [150000, 150101) over one file.
 - **jobs.opteryx:** `_without_column` is deleted from `/download`.
 - **Clients:** the IDE (web.opteryx and opteryx-box), the box adapter and opteryx-sqlalchemy page with `$skip`; the `__opteryx_row_number ge N` filter is gone.
+- **Deploy:** worker, odata, jobs and web together (and opteryx-box if it runs against the same services), then release opteryx-sqlalchemy. Results written before the deploy keep the row-number column and show it as an ordinary column; ruled 2026-12-17: accepted, they age out.
 - **Releases needed:** opteryx-core 0.10.20 (`query_to_parquet`, `row_id` and FileEnd's `uncompressed_bytes`; the worker and odata already pin it, jobs needs nothing new), then opteryx-sqlalchemy. The worker's engine contract and release check cannot pass before 0.10.20 is out.
 
 Later reuse, not in this scope: INSERT, CTAS, MERGE and OPTIMIZE could use the same sink and remove `serial_engine.py`'s `_push_impl` loops. Their catalog writer handles would then take raw bytes instead of opening rugo themselves.

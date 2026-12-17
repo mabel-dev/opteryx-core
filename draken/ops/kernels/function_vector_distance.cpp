@@ -55,7 +55,7 @@
 // ASCII alnum class.
 //
 // Zero-magnitude vectors: cosine of a zero-norm vector is 0.0/0.0 -> NaN, per
-// draken/ops/vector_cosine.h. That is the engine's answer and it is deliberate: NaN is
+// draken/ops/vector_cosine_row.h. That is the engine's answer and it is deliberate: NaN is
 // the honest IEEE result of an undefined direction, and it propagates visibly rather
 // than masquerading as "perfectly dissimilar". The retired Python path answered 0.0,
 // which silently conflated "undefined" with "orthogonal".
@@ -361,59 +361,130 @@ uint8_t* merged_validity(const DrakenVector* a, const DrakenVector* b, uint32_t 
     return out;
 }
 
+// What the cosine body writes: the score (COSINE_SIMILARITY), 1 - clip(score)
+// (COSINE_DISTANCE), or `score >= threshold` as a bit (MATCH). One loop for all three, so
+// MATCH thresholds exactly the score COSINE_SIMILARITY returns.
+enum class CosineOut { Similarity, Distance, Match };
+
 // Row-wise cosine over two PHYSICAL fp16 blocks, read through each operand's own
 // selection — the uniform data[selection[i]] pattern, correct for any encoding.
-// The arithmetic is cosine_row_fp16, the same function cosine_sim_fp16 uses.
-VecResult cosine_over_embedded(const uint16_t* pa, const uint32_t* sel_a,
-                               const uint16_t* pb, const uint32_t* sel_b,
-                               uint32_t n, uint32_t dims, uint8_t* validity,
-                               bool as_distance) {
-    double* dst = static_cast<double*>(draken_malloc((n > 0u ? n : 1u) * sizeof(double)));
-    if (!dst) throw std::bad_alloc();
-
+// The arithmetic is cosine_row_fp16 (ops/vector_cosine_row.h); kBNormed
+// takes b's norm from `b_norm_sq` (the plan-time literal's) instead of recomputing it per
+// row, with the same bits. `dst` is n doubles, or for Match n bits, zeroed by the caller.
+template <CosineOut kOut, bool kBNormed>
+void cosine_over_embedded(const uint16_t* pa, const uint32_t* sel_a,
+                          const uint16_t* pb, const uint32_t* sel_b,
+                          uint32_t n, uint32_t dims, const uint8_t* validity,
+                          double b_norm_sq, double threshold, void* dst) {
     for (uint32_t i = 0; i < n; ++i) {
-        if (!vd_row_valid(validity, i)) { dst[i] = 0.0; continue; }
+        if (!vd_row_valid(validity, i)) {
+            if (kOut != CosineOut::Match) static_cast<double*>(dst)[i] = 0.0;
+            continue;
+        }
         const uint16_t* ra = pa + static_cast<size_t>(sel_a[i]) * dims;
         const uint16_t* rb = pb + static_cast<size_t>(sel_b[i]) * dims;
-        double sim = draken::ops::cosine_row_fp16(ra, rb, dims);
-        if (as_distance) {
+        double sim = kBNormed ? draken::ops::cosine_row_fp16_normed_b(ra, rb, dims, b_norm_sq)
+                              : draken::ops::cosine_row_fp16(ra, rb, dims);
+        if (kOut == CosineOut::Match) {
+            // NaN (zero-magnitude embedding) fails >=: an undefined direction is not a match.
+            if (sim >= threshold)
+                static_cast<uint8_t*>(dst)[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
+            continue;
+        }
+        if (kOut == CosineOut::Distance) {
             // 1 - clip(sim, -1, 1); NaN survives the clip (both compares are false).
             if (sim < -1.0) sim = -1.0; else if (sim > 1.0) sim = 1.0;
             sim = 1.0 - sim;
         }
-        dst[i] = sim;
+        static_cast<double*>(dst)[i] = sim;
     }
+}
 
+template <CosineOut kOut>
+void cosine_over_embedded(const uint16_t* pa, const uint32_t* sel_a,
+                          const uint16_t* pb, const uint32_t* sel_b,
+                          uint32_t n, uint32_t dims, const uint8_t* validity,
+                          const double* b_norm_sq, double threshold, void* dst) {
+    if (b_norm_sq != nullptr)
+        cosine_over_embedded<kOut, true>(pa, sel_a, pb, sel_b, n, dims, validity,
+                                         *b_norm_sq, threshold, dst);
+    else
+        cosine_over_embedded<kOut, false>(pa, sel_a, pb, sel_b, n, dims, validity,
+                                          0.0, threshold, dst);
+}
+
+void cosine_dispatch(CosineOut out, const uint16_t* pa, const uint32_t* sel_a,
+                     const uint16_t* pb, const uint32_t* sel_b, uint32_t n, uint32_t dims,
+                     const uint8_t* validity, const double* b_norm_sq, double threshold,
+                     void* dst) {
+    switch (out) {
+        case CosineOut::Similarity:
+            cosine_over_embedded<CosineOut::Similarity>(pa, sel_a, pb, sel_b, n, dims, validity,
+                                                        b_norm_sq, threshold, dst);
+            return;
+        case CosineOut::Distance:
+            cosine_over_embedded<CosineOut::Distance>(pa, sel_a, pb, sel_b, n, dims, validity,
+                                                      b_norm_sq, threshold, dst);
+            return;
+        case CosineOut::Match:
+            cosine_over_embedded<CosineOut::Match>(pa, sel_a, pb, sel_b, n, dims, validity,
+                                                   b_norm_sq, threshold, dst);
+            return;
+    }
+}
+
+// n dense output cells: doubles, or for Match a zeroed padded bitmap.
+void* alloc_cosine_out(CosineOut out, uint32_t n) {
+    if (out != CosineOut::Match) {
+        void* p = draken_malloc((n > 0u ? n : 1u) * sizeof(double));
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+    const uint32_t padded = ((((n + 7u) >> 3) + 7u) & ~7u);
+    void* p = draken_malloc(padded ? padded : 8u);
+    if (!p) throw std::bad_alloc();
+    std::memset(p, 0, padded ? padded : 8u);
+    return p;
+}
+
+VecResult dense_cosine_result(CosineOut out, void* data, uint8_t* validity, uint32_t n) {
     VecResult r;
-    r.data           = dst;
+    r.data           = data;
     r.validity       = validity;
     r.selection      = draken_identity_sel(n);
     r.owns_selection = false;
     r.data_length    = n;
     r.length         = n;
-    r.type           = DRAKEN_FLOAT64;
-    r.flags          = DRAKEN_SEL_IDENTITY;
+    r.type           = (out == CosineOut::Match) ? DRAKEN_BOOL : DRAKEN_FLOAT64;
+    r.flags          = (out == CosineOut::Match)
+                           ? static_cast<uint8_t>(DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION)
+                           : static_cast<uint8_t>(DRAKEN_SEL_IDENTITY);
     return r;
 }
 
-// Shared body for the text overloads and the embedding-index overloads.
+// Shared body for the text overloads, the embedding-index overloads and MATCH.
 //
 // `a_embedded`: operand a is an embedding index column (VECTOR_FP16, already embedded on
 // write by the same embedder — the binder checked the identity), so only b, the literal,
 // is embedded. That is the whole point of the index: the column is read, not re-embedded.
 //
-// Delegates BOTH sides to the bind-time-resolved `draken_embed` (ctx->embed_fn) rather
+// `c->query`: operand b is a literal, embedded ONCE when the expression was compiled (by
+// the same embed_fn, so the same vector) and carried here with its norm. Without it b is
+// embedded per batch. Embedding the literal per batch was a model inference per morsel
+// under a model-backed capability.
+//
+// Delegates embedding to the bind-time-resolved `draken_embed` (ctx->embed_fn) rather
 // than embedding here. COSINE_SIMILARITY(a, b) over strings and
 // COSINE_SIMILARITY(EMBED(a), EMBED(b)) are the same question, so they must go through
 // the same embedder — including when a capability has replaced the core one. An
 // embedding implementation of its own here was duplicated logic that agreed with EMBED
 // only by coincidence, and stopped the moment MiniLM was installed.
-VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_t nargs,
-                             bool as_distance, bool a_embedded, const char* who) {
+VecResult cosine_text_kernel(const struct cosine_text_ctx* c, const DrakenVector* const* args,
+                             uint32_t nargs, CosineOut out, double threshold, bool a_embedded,
+                             const char* who) {
     if (nargs != 2u) return draken_error_sentinel_fmt("%s: expected 2 arguments", who);
-    if (ctx == nullptr)
+    if (c == nullptr)
         return draken_error_sentinel_fmt("%s: missing embedding context", who);
-    const auto* c = static_cast<const struct cosine_text_ctx*>(ctx);
     if (c->dimension == 0u)
         return draken_error_sentinel_fmt("%s: vector dimension must be >= 1", who);
     if (c->embed_fn == nullptr)
@@ -429,6 +500,11 @@ VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_
     }
     if (a->length != b->length)
         return draken_error_sentinel_fmt("%s: operand lengths must match", who);
+    // The plan-time embedding stands for operand b: it must be the non-null constant the
+    // expression was compiled from, or the answer would be for a different b.
+    if (c->query != nullptr && !(draken_is_constant(b) && b->validity == nullptr))
+        return draken_error_sentinel_fmt("%s: operand 1 was embedded at plan time but is not a "
+                                         "non-null constant", who);
 
     // Stack-local: the embed kernel only reads the width from it, so there is no nested
     // ctx to own or free.
@@ -439,125 +515,141 @@ VecResult cosine_text_kernel(void* ctx, const DrakenVector* const* args, uint32_
     // EMBED keeps each operand's encoding (draken_embed): one fp16 row per VALUE,
     // reached through the result's selection — which it OWNS for a dictionary, so
     // the selection is freed with the rest.
-    // An embedding index operand is BORROWED: its buffers belong to the column, so it
-    // is wrapped with owns=false and never freed here.
+    // An embedding index operand, and the plan-time query, are BORROWED: they are left
+    // with data == nullptr in their VecResult and never freed here.
     auto release = [](VecResult& v) {
-        if (v.data == nullptr) return;   // borrowed (embedding index operand)
+        if (v.data == nullptr) return;
         draken_free(v.data);
         draken_free(v.validity);
         if (v.owns_selection) draken_free(const_cast<uint32_t*>(v.selection));
     };
     VecResult va{};
-    const void* a_data = nullptr;
-    const uint32_t* a_sel = nullptr;
+    VecResult a_view{};
     if (a_embedded) {
-        a_data = a->data;
-        a_sel  = a->selection;
+        a_view.data      = a->data;
+        a_view.selection = a->selection;
     } else {
         va = embed(&ectx, &a, 1u);
         if (va.data == nullptr) return va;   // propagate the embed kernel's error verbatim
-        a_data = va.data;
-        a_sel  = va.selection;
+        a_view.data      = va.data;
+        a_view.selection = va.selection;
     }
-    VecResult vb = embed(&ectx, &b, 1u);
-    if (vb.data == nullptr) { release(va); return vb; }
-    VecResult a_view{};
-    a_view.data = const_cast<void*>(a_data);
-    a_view.selection = a_sel;
+    VecResult vb{};
+    VecResult b_view{};
+    if (c->query != nullptr) {
+        b_view.data      = const_cast<uint16_t*>(c->query);
+        b_view.selection = draken_zero_sel(b->length);
+    } else {
+        vb = embed(&ectx, &b, 1u);
+        if (vb.data == nullptr) { release(va); return vb; }
+        b_view.data      = vb.data;
+        b_view.selection = vb.selection;
+    }
+    const double* b_norm = (c->query != nullptr) ? &c->query_norm_sq : nullptr;
 
     uint8_t* val = nullptr;
+    void* dst = nullptr;
     try {
         // One side a non-null constant, the other compressed: one cosine per value of
         // the compressed side; the result keeps its encoding.
         const DrakenVector* xv = nullptr;
         const VecResult* ex = nullptr;   // the compressed side's embedding
         const VecResult* ec = nullptr;   // the constant side's embedding
+        const double* ec_norm = nullptr; // the constant side's norm, when known
         if (draken_is_constant(b) && b->validity == nullptr && draken_is_compressed(a)) {
-            xv = a; ex = &a_view; ec = &vb;
+            xv = a; ex = &a_view; ec = &b_view; ec_norm = b_norm;
         } else if (draken_is_constant(a) && a->validity == nullptr && draken_is_compressed(b)) {
-            xv = b; ex = &vb; ec = &a_view;
+            xv = b; ex = &b_view; ec = &a_view;
         }
         if (xv != nullptr) {
             const uint32_t k = xv->data_length;
-            VecResult r = cosine_over_embedded(
-                static_cast<const uint16_t*>(ex->data), draken_identity_sel(k),
-                static_cast<const uint16_t*>(ec->data), draken_zero_sel(k),
-                k, c->dimension, nullptr, as_distance);
-            try {
-                kernel_preserve_shape(r, xv);
-            } catch (...) {
-                draken_free(r.data);
-                throw;
+            const CosineOut score = (out == CosineOut::Match) ? CosineOut::Similarity : out;
+            dst = alloc_cosine_out(score, k);
+            cosine_dispatch(score, static_cast<const uint16_t*>(ex->data), draken_identity_sel(k),
+                            static_cast<const uint16_t*>(ec->data), draken_zero_sel(k),
+                            k, c->dimension, nullptr, ec_norm, threshold, dst);
+            if (out == CosineOut::Match) {
+                // k scores, one per value; each logical row reads its value's score.
+                const uint32_t n = xv->length;
+                const double* scores = static_cast<const double*>(dst);
+                void* bits = alloc_cosine_out(CosineOut::Match, n);
+                for (uint32_t i = 0; i < n; ++i)
+                    if (scores[xv->selection[i]] >= threshold)
+                        static_cast<uint8_t*>(bits)[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
+                draken_free(dst);
+                dst = bits;
+                VecResult r = dense_cosine_result(out, dst, nullptr, n);
+                r.validity = kernel_copy_validity(xv);
+                release(va); release(vb);
+                return r;
             }
+            VecResult r = dense_cosine_result(out, dst, nullptr, k);
+            kernel_preserve_shape(r, xv);
             release(va); release(vb);
             return r;
         }
         const uint32_t n = a->length;
         val = merged_validity(a, b, n);
-        VecResult r = cosine_over_embedded(
-            static_cast<const uint16_t*>(a_data), a_sel,
-            static_cast<const uint16_t*>(vb.data), vb.selection,
-            n, c->dimension, val, as_distance);
+        dst = alloc_cosine_out(out, n);
+        cosine_dispatch(out, static_cast<const uint16_t*>(a_view.data), a_view.selection,
+                        static_cast<const uint16_t*>(b_view.data), b_view.selection,
+                        n, c->dimension, val, b_norm, threshold, dst);
         release(va); release(vb);
-        return r;
+        return dense_cosine_result(out, dst, val, n);
     } catch (const std::exception& e) {
         release(va); release(vb);
         draken_free(val);
+        draken_free(dst);
         return draken_error_sentinel_fmt("%s: %s", who, e.what());
     }
 }
 
-// SQL `MATCH (col) AGAINST (str)` — cosine_text_kernel thresholded to BOOL.
-//
-// Deliberately calls cosine_text_kernel rather than reimplementing the comparison: MATCH
-// is DEFINED as `COSINE_SIMILARITY(col, str) >= threshold`, so running the same code makes
-// the two agree by construction rather than by review. A second scoring implementation
-// here is exactly the split-brain the text overloads already had once.
-//
-// NaN (zero-magnitude embedding — empty or stopword-only text) fails `>=` and yields
-// false, without a special case: an undefined direction is not a match.
-VecResult match_against_kernel(void* ctx, const DrakenVector* const* args, uint32_t nargs,
-                               const char* who) {
-    if (ctx == nullptr) return draken_error_sentinel_fmt("%s: missing match context", who);
-    const auto* m = static_cast<const struct match_ctx*>(ctx);
+// One string as a 1-row VARCHAR vector, for embedding a literal at plan time.
+VecResult embed_literal(void* embed_fn, uint32_t dims, const uint8_t* text, uint32_t len) {
+    DrakenStringSlot slot;
+    draken_build_string_slot(&slot, text, len, 0u);
+    DrakenStringArena arena{};
+    arena.slots  = &slot;
+    arena.arena  = const_cast<uint8_t*>(text);   // the one long payload sits at offset 0
+    arena.length = 1u;
+    arena.type   = DRAKEN_VARCHAR;
+    DrakenVector v{};
+    v.data        = &arena;
+    v.selection   = draken_identity_sel(1u);
+    v.data_length = 1u;
+    v.length      = 1u;
+    v.validity    = nullptr;
+    v.type        = DRAKEN_VARCHAR;
+    v.flags       = DRAKEN_SEL_IDENTITY;
+    struct vector_dim_ctx ectx;
+    ectx.dimension = dims;
+    const DrakenVector* argv = &v;
+    return reinterpret_cast<func_fn_t>(embed_fn)(&ectx, &argv, 1u);
+}
 
-    struct cosine_text_ctx cctx;
-    cctx.dimension = m->dimension;
-    cctx.embed_fn  = m->embed_fn;
-    // Validates arity/types/lengths and propagates any error sentinel verbatim.
-    VecResult sim = cosine_text_kernel(&cctx, args, nargs, /*as_distance=*/false,
-                                       /*a_embedded=*/true, who);
-    if (sim.data == nullptr) return sim;
-
-    const uint32_t n      = sim.length;
-    const uint32_t padded = ((((n + 7u) >> 3) + 7u) & ~7u);
-    auto* bits = static_cast<uint8_t*>(draken_malloc(padded ? padded : 8u));
-    if (!bits) {
-        draken_free(sim.data);
-        draken_free(sim.validity);
-        return draken_error_sentinel_fmt("%s: allocation failed", who);
-    }
-    std::memset(bits, 0, padded ? padded : 8u);
-
-    // sim is dense, or keeps a compressed operand's encoding (cosine_text_kernel), so
-    // row i reads data[selection[i]]; its validity is per logical row and carries over.
-    const double* scores = static_cast<const double*>(sim.data);
-    for (uint32_t i = 0; i < n; ++i) {
-        if (scores[sim.selection[i]] >= m->threshold) bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
-    }
-
-    VecResult r{};
-    r.data           = bits;
-    r.validity       = sim.validity;   // ownership moves to the result
-    r.selection      = draken_identity_sel(n);
-    r.owns_selection = false;
-    r.data_length    = n;
-    r.length         = n;
-    r.type           = DRAKEN_BOOL;
-    r.flags          = DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION;
-    draken_free(sim.data);
-    if (sim.owns_selection) draken_free(const_cast<uint32_t*>(sim.selection));
-    return r;
+// Fill `c` and, when `has_query`, embed the literal into `query_store` (dims fp16 cells,
+// trailing the ctx in the same malloc so kernel_free_context's single free() releases it).
+// Returns nullptr, or the embed kernel's error message.
+const char* init_cosine_ctx(struct cosine_text_ctx* c, uint16_t* query_store, uint32_t dimension,
+                            void* embed_fn, const uint8_t* query_text, uint32_t query_len,
+                            int has_query) {
+    c->dimension     = dimension;
+    c->embed_fn      = embed_fn;
+    c->query         = nullptr;
+    c->query_norm_sq = 0.0;
+    if (!has_query) return nullptr;
+    VecResult q = embed_literal(embed_fn, dimension, query_text, query_len);
+    if (q.data == nullptr) return q.error_msg;
+    // One row, whatever selection the embedder handed back.
+    std::memcpy(query_store,
+                static_cast<const uint16_t*>(q.data) + static_cast<size_t>(q.selection[0]) * dimension,
+                static_cast<size_t>(dimension) * sizeof(uint16_t));
+    draken_free(q.data);
+    draken_free(q.validity);
+    if (q.owns_selection) draken_free(const_cast<uint32_t*>(q.selection));
+    c->query         = query_store;
+    c->query_norm_sq = draken::ops::cosine_norm_sq_fp16(query_store, dimension);
+    return nullptr;
 }
 
 }  // namespace
@@ -565,22 +657,32 @@ VecResult match_against_kernel(void* ctx, const DrakenVector* const* args, uint3
 extern "C" {
 
 // malloc, NOT draken_malloc: every ctx is released through kernel_free_context, which
-// calls plain free(). Matches kernel_alloc_format_ctx and friends.
-struct cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn) {
-    auto* c = static_cast<struct cosine_text_ctx*>(malloc(sizeof(struct cosine_text_ctx)));
+// calls plain free(). The plan-time query embedding trails the struct in the same block.
+struct cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn,
+                                                     const uint8_t* query_text, uint32_t query_len,
+                                                     int has_query, const char** error) {
+    *error = nullptr;
+    const size_t extra = has_query ? static_cast<size_t>(dimension) * sizeof(uint16_t) : 0u;
+    auto* c = static_cast<struct cosine_text_ctx*>(malloc(sizeof(struct cosine_text_ctx) + extra));
     if (!c) return nullptr;
-    c->dimension = dimension;
-    c->embed_fn  = embed_fn;
+    *error = init_cosine_ctx(c, reinterpret_cast<uint16_t*>(c + 1), dimension, embed_fn,
+                             query_text, query_len, has_query);
+    if (*error != nullptr) { free(c); return nullptr; }
     return c;
 }
 
-struct match_ctx* kernel_alloc_match_ctx(uint32_t dimension, void* embed_fn, double threshold) {
-    auto* c = static_cast<struct match_ctx*>(malloc(sizeof(struct match_ctx)));
-    if (!c) return nullptr;
-    c->dimension = dimension;
-    c->embed_fn  = embed_fn;
-    c->threshold = threshold;
-    return c;
+struct match_ctx* kernel_alloc_match_ctx(uint32_t dimension, void* embed_fn, double threshold,
+                                         const uint8_t* query_text, uint32_t query_len,
+                                         int has_query, const char** error) {
+    *error = nullptr;
+    const size_t extra = has_query ? static_cast<size_t>(dimension) * sizeof(uint16_t) : 0u;
+    auto* m = static_cast<struct match_ctx*>(malloc(sizeof(struct match_ctx) + extra));
+    if (!m) return nullptr;
+    m->threshold = threshold;
+    *error = init_cosine_ctx(&m->cosine, reinterpret_cast<uint16_t*>(m + 1), dimension, embed_fn,
+                             query_text, query_len, has_query);
+    if (*error != nullptr) { free(m); return nullptr; }
+    return m;
 }
 
 VecResult draken_embed(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
@@ -636,13 +738,15 @@ VecResult draken_embed(void* ctx, const DrakenVector* const* args, uint32_t narg
 
 VecResult draken_cosine_similarity_text(void* ctx, const DrakenVector* const* args,
                                         uint32_t nargs) {
-    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/false, /*a_embedded=*/false,
+    return cosine_text_kernel(static_cast<const struct cosine_text_ctx*>(ctx), args, nargs,
+                              CosineOut::Similarity, 0.0, /*a_embedded=*/false,
                               "draken_cosine_similarity");
 }
 
 VecResult draken_cosine_distance_text(void* ctx, const DrakenVector* const* args,
                                       uint32_t nargs) {
-    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/true, /*a_embedded=*/false,
+    return cosine_text_kernel(static_cast<const struct cosine_text_ctx*>(ctx), args, nargs,
+                              CosineOut::Distance, 0.0, /*a_embedded=*/false,
                               "draken_cosine_distance");
 }
 
@@ -651,13 +755,15 @@ VecResult draken_cosine_distance_text(void* ctx, const DrakenVector* const* args
 // (RAG design §6.2), so only the literal is embedded.
 VecResult draken_cosine_similarity_index(void* ctx, const DrakenVector* const* args,
                                          uint32_t nargs) {
-    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/false, /*a_embedded=*/true,
+    return cosine_text_kernel(static_cast<const struct cosine_text_ctx*>(ctx), args, nargs,
+                              CosineOut::Similarity, 0.0, /*a_embedded=*/true,
                               "draken_cosine_similarity");
 }
 
 VecResult draken_cosine_distance_index(void* ctx, const DrakenVector* const* args,
                                        uint32_t nargs) {
-    return cosine_text_kernel(ctx, args, nargs, /*as_distance=*/true, /*a_embedded=*/true,
+    return cosine_text_kernel(static_cast<const struct cosine_text_ctx*>(ctx), args, nargs,
+                              CosineOut::Distance, 0.0, /*a_embedded=*/true,
                               "draken_cosine_distance");
 }
 
@@ -665,7 +771,12 @@ VecResult draken_cosine_distance_index(void* ctx, const DrakenVector* const* arg
 // the registry name carries the leading underscore.
 VecResult draken__match_against_index(void* ctx, const DrakenVector* const* args,
                                       uint32_t nargs) {
-    return match_against_kernel(ctx, args, nargs, "draken_match_against");
+    // MATCH is DEFINED as `COSINE_SIMILARITY(col, str) >= threshold`, so it runs the same
+    // body, thresholding in the loop: the two agree by construction, not by review.
+    if (ctx == nullptr) return draken_error_sentinel("draken_match_against: missing match context");
+    const auto* m = static_cast<const struct match_ctx*>(ctx);
+    return cosine_text_kernel(&m->cosine, args, nargs, CosineOut::Match, m->threshold,
+                              /*a_embedded=*/true, "draken_match_against");
 }
 
 }  // extern "C"

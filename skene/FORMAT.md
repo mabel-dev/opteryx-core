@@ -1150,9 +1150,6 @@ and rebuilds absolute pointers from stored offsets; continuing past a detected
 inconsistency is memory corruption, not a wrong answer. Every failure MUST name
 what was inconsistent.
 
-`keyhash_buf` (draken's carried key-hash) is deliberately **not** stored. It is a
-derived cache whose absence is correct by construction: a consumer recomputes it.
-
 ---
 
 ## 12. Versions and migration

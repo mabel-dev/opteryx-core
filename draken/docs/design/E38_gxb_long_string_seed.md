@@ -1,5 +1,7 @@
 # E38 — gxB: AES string hash seed (≥ 13 B)
 
+Name: **Gryponyx** (architect, 2026-12-17). The AES string hash family is Gryponyx; the `gx` prefix of its forms (gxM, gxS4, gxB) stands for it.
+
 Status: **PROPOSED**, not implemented. The evidence is a microbenchmark
 (`scratch/hashbench`), run on Apple Silicon only. Decisions for the architect are in §9.
 

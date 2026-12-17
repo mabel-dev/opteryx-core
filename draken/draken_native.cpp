@@ -420,6 +420,14 @@ static VectorOwner make_string_from_sequence(nb::list seq) {
 // data_buf owns the block; validity is embedded in the block.
 // ---------------------------------------------------------------------------
 
+// A string's length as a slot holds it (u32). Longer fails loud: narrowing would
+// keep only a prefix, and every compare and hash would see that prefix.
+static uint32_t slot_length(Py_ssize_t len, const char* where) {
+    if (static_cast<size_t>(len) > static_cast<size_t>(UINT32_MAX))
+        throw std::overflow_error(std::string(where) + ": a string value exceeds 4 GB");
+    return static_cast<uint32_t>(len);
+}
+
 // Unified constant-shape string builder for the VARCHAR / NVARCHAR / VARBINARY
 // family. value_obj is bytes (stored verbatim) or None (→ all-null constant).
 // A Python str must NEVER reach this edge — string literals are encoded to bytes
@@ -444,6 +452,7 @@ static VectorOwner make_string_constant(nb::object value_obj, uint32_t length,
         }
         if (PyBytes_AsStringAndSize(pyobj, const_cast<char**>(&bytes_ptr), &bytes_len) < 0)
             throw nb::python_error();
+        slot_length(bytes_len, "string constant");   // before allocating; narrowed below
         if (validate_utf8 && bytes_len > 0 &&
             utf8nvalid(reinterpret_cast<const utf8_int8_t*>(bytes_ptr),
                        static_cast<size_t>(bytes_len)) != nullptr) {
@@ -596,7 +605,7 @@ static VectorOwner make_string_dict_from_sequence(nb::list seq) {
             if (PyBytes_AsStringAndSize(pybytes, &bptr, &slen) < 0)
                 throw nb::python_error();
             ptrs[i] = bptr;
-            lens[i] = slen;
+            lens[i] = slot_length(slen, "vector_from_string_dict_sequence");
         }
     }
 
@@ -2542,7 +2551,6 @@ static PyObject* own_string_impl(
     uint8_t*          validity,
     uint32_t          length,
     DrakenType        type,
-    const uint64_t*   keyhash,
     bool              payloads_elided,
     bool              adopt_arena)
 {
@@ -2626,14 +2634,6 @@ static PyObject* own_string_impl(
 
         VectorOwner owner(v, std::move(data_buf), std::move(val_buf),
                           OwnedBuffer<void>(nullptr), std::move(adopted));
-        // E37: attach a COPY of the carried per-row seed (dense: length entries).
-        if (keyhash != nullptr && length > 0u) {
-            uint64_t* kh = static_cast<uint64_t*>(
-                draken_malloc(static_cast<size_t>(length) * sizeof(uint64_t)));
-            if (!kh) throw std::bad_alloc();
-            std::memcpy(kh, keyhash, static_cast<size_t>(length) * sizeof(uint64_t));
-            owner.keyhash_buf = OwnedBuffer<uint64_t>(kh);
-        }
         nb::object obj = nb::cast(std::move(owner));
         PyObject* result = obj.ptr();
         Py_INCREF(result);
@@ -2653,19 +2653,17 @@ static PyObject* own_string_impl(
 
 extern "C" PyObject* draken_vector_own_string(
     DrakenStringSlot* slots, uint8_t* arena, size_t arena_len, uint8_t* validity,
-    uint32_t length, DrakenType type,
-    const uint64_t* keyhash,   // E37: per-row hash seed (length entries) or nullptr; COPIED
-    bool payloads_elided)
+    uint32_t length, DrakenType type, bool payloads_elided)
 {
-    return own_string_impl(slots, arena, arena_len, validity, length, type, keyhash,
+    return own_string_impl(slots, arena, arena_len, validity, length, type,
                            payloads_elided, /*adopt_arena=*/false);
 }
 
 extern "C" PyObject* draken_vector_own_string_adopting(
     DrakenStringSlot* slots, uint8_t* arena, size_t arena_len, uint8_t* validity,
-    uint32_t length, DrakenType type, const uint64_t* keyhash, bool payloads_elided)
+    uint32_t length, DrakenType type, bool payloads_elided)
 {
-    return own_string_impl(slots, arena, arena_len, validity, length, type, keyhash,
+    return own_string_impl(slots, arena, arena_len, validity, length, type,
                            payloads_elided, /*adopt_arena=*/true);
 }
 
@@ -2686,8 +2684,7 @@ extern "C" PyObject* draken_vector_own_string_dict(
     uint32_t          data_length,
     uint8_t*          validity,
     uint32_t          length,
-    DrakenType        type,
-    const uint64_t*   keyhash)   // E37: per-DISTINCT hash seed (data_length entries) or nullptr; COPIED
+    DrakenType        type)
 {
     // Take ownership of all four caller buffers immediately via RAII.
     OwnedBuffer<void>    slots_guard(static_cast<void*>(slots));
@@ -2769,15 +2766,6 @@ extern "C" PyObject* draken_vector_own_string_dict(
                                                  type, raw_valid);
 
         VectorOwner owner(v, std::move(data_buf), std::move(val_buf), std::move(codes_buf));
-        // E37: attach a COPY of the carried seed (dict: data_length distinct entries,
-        // addressed by codes exactly like the value slots).
-        if (keyhash != nullptr && data_length > 0u) {
-            uint64_t* kh = static_cast<uint64_t*>(
-                draken_malloc(static_cast<size_t>(data_length) * sizeof(uint64_t)));
-            if (!kh) throw std::bad_alloc();
-            std::memcpy(kh, keyhash, static_cast<size_t>(data_length) * sizeof(uint64_t));
-            owner.keyhash_buf = OwnedBuffer<uint64_t>(kh);
-        }
         nb::object obj = nb::cast(std::move(owner));
         PyObject* result = obj.ptr();
         Py_INCREF(result);
@@ -7403,9 +7391,9 @@ NB_MODULE(draken_native, m) {
                 Py_ssize_t blen = 0;
                 if (PyBytes_AsStringAndSize(pybytes, &bsrc, &blen) < 0)
                     throw nb::python_error();
+                const uint32_t ulen   = slot_length(blen, "compare_scalar");
                 std::string owned(bsrc, static_cast<size_t>(blen));
                 const uint8_t* ubytes = reinterpret_cast<const uint8_t*>(owned.data());
-                const uint32_t ulen   = static_cast<uint32_t>(blen);
                 DrakenStringSlot scalar_slot;
                 if (ulen <= STR_INLINE_MAX) {
                     str_init_inline(&scalar_slot, ubytes, ulen);
@@ -7907,7 +7895,7 @@ NB_MODULE(draken_native, m) {
                         if (PyBytes_AsStringAndSize(pybytes, &bptr, &slen) < 0)
                             throw nb::python_error();
                         const uint8_t* ubytes = reinterpret_cast<const uint8_t*>(bptr);
-                        const uint32_t ulen   = static_cast<uint32_t>(slen);
+                        const uint32_t ulen   = slot_length(slen, "in_list");
                         DrakenStringSlot slot;
                         if (ulen <= STR_INLINE_MAX) {
                             str_init_inline(&slot, ubytes, ulen);

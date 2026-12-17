@@ -98,13 +98,17 @@ cdef extern from "ops/kernels/kernel_registry.h":
         pass
     ctypedef cosine_text_ctx_ cosine_text_ctx
 
-    cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn)
+    cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn,
+                                                  const uint8_t* query_text, uint32_t query_len,
+                                                  int has_query, const char** error)
 
     ctypedef struct match_ctx_:
         pass
     ctypedef match_ctx_ match_ctx
 
-    match_ctx* kernel_alloc_match_ctx(uint32_t dimension, void* embed_fn, double threshold)
+    match_ctx* kernel_alloc_match_ctx(uint32_t dimension, void* embed_fn, double threshold,
+                                      const uint8_t* query_text, uint32_t query_len,
+                                      int has_query, const char** error)
 
     void kernel_free_context(void* ctx)
 
@@ -313,7 +317,7 @@ def alloc_format_ctx(int ts_unit, bytes fmt, int safe=0):
     return <unsigned long long>ctx
 
 
-def alloc_cosine_text_ctx(int dimension, unsigned long long embed_fn):
+def alloc_cosine_text_ctx(int dimension, unsigned long long embed_fn, bytes query=None):
     """Allocate context for the TEXT cosine overloads.
 
     Args:
@@ -322,15 +326,28 @@ def alloc_cosine_text_ctx(int dimension, unsigned long long embed_fn):
             delegate BOTH operands to it rather than embedding themselves, so
             COSINE_SIMILARITY(a, b) and COSINE_SIMILARITY(EMBED(a), EMBED(b)) cannot
             drift apart when a capability replaces the core embedder.
+        query: operand 1 when it is a non-null literal (UTF-8). Embedded HERE, once, with
+            embed_fn, instead of once per batch at execution. None: operand 1 is embedded
+            per batch.
     """
+    cdef const char* error = NULL
+    cdef const uint8_t* text = NULL
+    cdef uint32_t text_len = 0
+    if query is not None:
+        text = <const uint8_t*><const char*>query
+        text_len = <uint32_t>len(query)
     cdef cosine_text_ctx* ctx = kernel_alloc_cosine_text_ctx(
-        <uint32_t>dimension, <void*><unsigned long long>embed_fn)
+        <uint32_t>dimension, <void*><unsigned long long>embed_fn,
+        text, text_len, query is not None, &error)
+    if error != NULL:
+        raise ValueError(f"embedding the COSINE literal failed: {error.decode('utf-8', 'replace')}")
     if ctx == NULL:
         return None
     return <unsigned long long>ctx
 
 
-def alloc_match_ctx(int dimension, unsigned long long embed_fn, double threshold):
+def alloc_match_ctx(int dimension, unsigned long long embed_fn, double threshold,
+                    bytes query=None):
     """Allocate context for MATCH (col) AGAINST (str).
 
     Args:
@@ -341,9 +358,19 @@ def alloc_match_ctx(int dimension, unsigned long long embed_fn, double threshold
         threshold: similarity at or above which a row matches, resolved at bind time from
             the `match_threshold` session variable. Bind time, not execution time: a
             compiled plan keeps answering the question it was compiled for.
+        query: the AGAINST string when it is a non-null literal; see alloc_cosine_text_ctx.
     """
+    cdef const char* error = NULL
+    cdef const uint8_t* text = NULL
+    cdef uint32_t text_len = 0
+    if query is not None:
+        text = <const uint8_t*><const char*>query
+        text_len = <uint32_t>len(query)
     cdef match_ctx* ctx = kernel_alloc_match_ctx(
-        <uint32_t>dimension, <void*><unsigned long long>embed_fn, threshold)
+        <uint32_t>dimension, <void*><unsigned long long>embed_fn, threshold,
+        text, text_len, query is not None, &error)
+    if error != NULL:
+        raise ValueError(f"embedding the MATCH literal failed: {error.decode('utf-8', 'replace')}")
     if ctx == NULL:
         return None
     return <unsigned long long>ctx

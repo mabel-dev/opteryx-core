@@ -16,8 +16,8 @@
 //                  hash-bucketed caller, negligible on filters), so builders now
 //                  leave this 0 and compute NO XXH3. The 4 bytes are reserved (the
 //                  16-byte slot floor is set by the short form, so reclaiming them
-//                  buys nothing). The keying hash lives in VectorOwner::keyhash_buf
-//                  for downstream key columns. See docs/design/E37_carried_key_hash.md.
+//                  buys nothing). Keyed operators identify a string by its E39
+//                  128-bit key id (draken/ops/key_id128.h), computed from the bytes.
 //   arena_offset = u32 byte offset into the enclosing arena; max 4 GB per vector.
 //                  Overflow is a hard error — never wraps silently.
 //
@@ -161,9 +161,7 @@ static inline uint64_t gs_lp_word(const DrakenStringSlot* s) { return s->raw.lo;
 // For short (len <= STR_INLINE_MAX): initialises an inline slot; arena_offset ignored.
 // For long  (len >  STR_INLINE_MAX): initialises an extern slot. hash32 is set to 0
 //   (E37: the field is dead — no reader remains — so NO XXH3 is computed here; this
-//   is the "hash only when a query needs it" default). A column that IS a downstream
-//   GROUP BY/JOIN/DISTINCT key gets its 64-bit hash seed from
-//   draken_build_string_slot_seed (string_hash.h) into VectorOwner::keyhash_buf.
+//   is the "hash only when a query needs it" default).
 //   bytes[0..len) MUST already be written to the enclosing arena at arena_offset.
 //
 // Caller is responsible for writing bytes into the arena and tracking arena_offset.
@@ -191,9 +189,7 @@ static inline void draken_build_string_slot(
 // same hash) therefore always matches, never rejecting — and its value on the one
 // live path, an equality filter vs a long literal, was measured negligible
 // (length+first4 already rejects ~99.9% before hash32 is consulted). With no
-// reader left, the slot no longer computes or carries hash32. The 64-bit keying
-// hash lives in VectorOwner::keyhash_buf when a column is a downstream key (E37
-// carried seed). See draken/docs/design/E37_carried_key_hash.md.
+// reader left, the slot no longer computes or carries hash32.
 static inline int str_equals(const DrakenStringSlot* a, const uint8_t* arena_a,
                              const DrakenStringSlot* b, const uint8_t* arena_b) {
     if (a->raw.lo != b->raw.lo) return 0;  // length or first-4-bytes differ

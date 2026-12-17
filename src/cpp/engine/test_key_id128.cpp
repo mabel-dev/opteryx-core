@@ -122,9 +122,13 @@ int main(int argc, char** argv) {
     // A multi-column combine depends on position: (a, b) != (b, a).
     for (int i = 0; i < 1000; ++i) {
         const KeyId128 a{rng(), 0}, b{rng(), 0};
-        const KeyId128 ab = ctx.combine(ctx.combine({0, 0}, a, 0), b, 1);
-        const KeyId128 ba = ctx.combine(ctx.combine({0, 0}, b, 0), a, 1);
-        check(ab != ba, "combine ignores column position");
+        using draken::aes::words;
+        const auto zero = words(0, 0), wa = words(a.lo, a.hi), wb = words(b.lo, b.hi);
+        const auto w0 = ctx.combine_key(0), w1 = ctx.combine_key(1);
+        const auto ab = ctx.combine_v(ctx.combine_v(zero, wa, w0), wb, w1);
+        const auto ba = ctx.combine_v(ctx.combine_v(zero, wb, w0), wa, w1);
+        check(draken::aes::lo64(ab) != draken::aes::lo64(ba) || draken::aes::hi64(ab) != draken::aes::hi64(ba),
+              "combine ignores column position");
     }
 
     if (failures == 0) std::printf("key_id128: all checks passed (%zu strings)\n", strs.size());

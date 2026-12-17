@@ -286,20 +286,30 @@ struct vector_dim_ctx {
  *
  * `dimension` is the active capability's width, passed to embed_fn in a stack-local
  * vector_dim_ctx — no nested ctx ownership, so kernel_free_context stays a single free().
+ *
+ * `query`: when operand 1 is a literal it is embedded ONCE, when the expression is
+ * compiled, by this same embed_fn, and kept here with its squared norm (summed as the
+ * cosine row sums it, so the scores are bit-identical). It trails the struct in the same
+ * malloc. NULL means operand 1 is not a literal and is embedded per batch.
  */
 struct cosine_text_ctx {
-    uint32_t dimension;
-    void*    embed_fn;   /* func_fn_t: VecResult (*)(void*, const DrakenVector* const*, uint32_t) */
+    uint32_t        dimension;
+    void*           embed_fn;       /* func_fn_t: VecResult (*)(void*, const DrakenVector* const*, uint32_t) */
+    const uint16_t* query;          /* operand 1's fp16 embedding, or NULL */
+    double          query_norm_sq;  /* cosine_norm_sq_fp16(query); 0 when query is NULL */
 };
 
-struct cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn);
+/* Embeds `query_text` with embed_fn when has_query. Returns NULL on allocation failure, or
+ * with *error set to the embed kernel's message when embedding the literal failed. */
+struct cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn,
+                                                     const uint8_t* query_text, uint32_t query_len,
+                                                     int has_query, const char** error);
 
 /**
  * Context for draken__match_against_index (SQL `MATCH (col) AGAINST (str)`).
  *
- * MATCH is defined as `cosine_similarity(col, str) >= threshold`, so the first two fields
- * are cosine_text_ctx's and carry the same meaning — the kernel builds a cosine_text_ctx
- * from them and calls the SAME body the text cosine overloads use. MATCH therefore cannot
+ * MATCH is defined as `cosine_similarity(col, str) >= threshold`, so it holds a
+ * cosine_text_ctx and the kernel calls the SAME body the text cosine overloads use with it. MATCH therefore cannot
  * disagree with COSINE_SIMILARITY on the same inputs: it is that function, thresholded.
  *
  * `threshold` is resolved at BIND time from the `match_threshold` session variable, not
@@ -311,12 +321,14 @@ struct cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* e
  * `>=` and yields false. That is intended: an undefined direction is not a match.
  */
 struct match_ctx {
-    uint32_t dimension;
-    void*    embed_fn;   /* func_fn_t: VecResult (*)(void*, const DrakenVector* const*, uint32_t) */
-    double   threshold;
+    struct cosine_text_ctx cosine;
+    double                 threshold;
 };
 
-struct match_ctx* kernel_alloc_match_ctx(uint32_t dimension, void* embed_fn, double threshold);
+/* As kernel_alloc_cosine_text_ctx, plus the threshold. */
+struct match_ctx* kernel_alloc_match_ctx(uint32_t dimension, void* embed_fn, double threshold,
+                                         const uint8_t* query_text, uint32_t query_len,
+                                         int has_query, const char** error);
 
 #ifdef __cplusplus
 }

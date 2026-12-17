@@ -61,7 +61,6 @@
 #include "metadata.hpp"
 #include "nested_json.hpp"   // STRUCT/MAP leaves folded back into one JSON-text column
 #include "core/string_slot.h"   // Stage 4b: build Draken string slots in the worker
-#include "ops/string_hash.h"    // E37: draken_build_string_slot_seed — slot + carried hash seed
 #include "core/buffers.h"       // DrakenVector / DrakenStringArena — worker-side pass-1 predicate view
 #include "core/bitmap_ops.h"    // simd_popcount — survivor-mask counts
 #include "ops/float_ops.h"      // fp_canon — ingestion canonicalisation of -0.0 / NaN
@@ -322,7 +321,7 @@ static inline bool str_any_long(const int32_t* lens, size_t count) {
 // faults. The STATE is carried explicitly on the arena via out.payloads_elided.
 static inline bool build_direct_string_plain(DecodedColumn& d,
                                              void* (*alloc)(size_t), void (*freefn)(void*),
-                                             ColumnOut& out, bool want_seed,
+                                             ColumnOut& out,
                                              bool length_only, bool adopt) {
     const uint32_t n = static_cast<uint32_t>(d.num_rows);
     const bool nullable = !d.valid_bits.empty();
@@ -362,23 +361,13 @@ static inline bool build_direct_string_plain(DecodedColumn& d,
             std::memcpy(validity, d.valid_bits.data(), d.valid_bits.size());
         }
     }
-    // E37: build the hash seed ONLY when the plan marks this column a downstream
-    // key (want_seed). Non-key columns take the cheap builder — NO XXH3 at all.
-    // null-row seeds stay 0 (the consumer bakes NULL_HASH from validity).
-    uint64_t* keyhash = nullptr;
-    if (want_seed) {
-        keyhash = static_cast<uint64_t*>(alloc((n ? n : 1u) * sizeof(uint64_t)));
-        if (!keyhash) { if (validity) freefn(validity); freefn(arena); freefn(slots); return false; }
-    }
     for (uint32_t i = 0; i < n; ++i) {
         DrakenStringSlot* slot = &slots[i];
         if (nullable && !((nb[i >> 3] >> (i & 7)) & 1)) {
             str_init_null(slot);
-            if (keyhash) keyhash[i] = 0u;
             continue;
         }
         if (i >= vcount) {   // fewer values than present rows: a decoder bug
-            if (keyhash) freefn(keyhash);
             if (validity) freefn(validity);
             freefn(arena); freefn(slots);
             return false;
@@ -389,8 +378,7 @@ static inline bool build_direct_string_plain(DecodedColumn& d,
         // elided (STR_ELIDED_PAYLOAD_OFFSET makes any misuse fault).
         const uint32_t slot_off = (length_only && slen > STR_INLINE_MAX)
             ? STR_ELIDED_PAYLOAD_OFFSET : voffs[i];
-        if (want_seed) draken::ops::draken_build_string_slot_seed(slot, sp, slen, slot_off, &keyhash[i]);
-        else           draken_build_string_slot(slot, sp, slen, slot_off);
+        draken_build_string_slot(slot, sp, slen, slot_off);
     }
 
     out.data = slots;
@@ -399,7 +387,6 @@ static inline bool build_direct_string_plain(DecodedColumn& d,
     out.arena = arena;
     out.arena_len = arena_len;
     out.payloads_elided = length_only;
-    out.keyhash = keyhash;
     return true;
 }
 
@@ -464,7 +451,7 @@ static inline bool build_direct_rle_float_dict(const DecodedColumn& d, bool is_f
                                                ColumnOut& out);
 static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
                                                 void* (*alloc)(size_t), void (*freefn)(void*),
-                                                ColumnOut& out, bool want_seed, bool length_only);
+                                                ColumnOut& out, bool length_only);
 
 // Build the DICT-VARCHAR direct buffers for a dict-encoded byte_array column,
 // mirroring _build_string_dict (consumer) + serialize_string_dict (source): a
@@ -484,11 +471,10 @@ static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
 // instead of plain (it had been copying nothing at all).
 static inline bool build_direct_string_dict(const DecodedColumn& d,
                                             void* (*alloc)(size_t), void (*freefn)(void*),
-                                            ColumnOut& out, bool want_seed = false,
-                                            bool length_only = false) {
+                                            ColumnOut& out, bool length_only = false) {
     // RLE skip-dense carries one string per RUN, not a dict + code source.
     if (!d.rle_run_lengths.empty())
-        return build_direct_rle_string_dict(d, alloc, freefn, out, want_seed, length_only);
+        return build_direct_rle_string_dict(d, alloc, freefn, out, length_only);
     const uint32_t n = static_cast<uint32_t>(d.num_rows);
     const uint32_t dict_size = static_cast<uint32_t>(d.string_dict_lens.size());
     const bool nullable = !d.valid_bits.empty();
@@ -506,15 +492,6 @@ static inline bool build_direct_string_dict(const DecodedColumn& d,
     uint8_t* arena = static_cast<uint8_t*>(alloc(arena_alloc ? arena_alloc : 1u));
     if (!arena) { freefn(slots); return false; }
     if (arena_alloc) std::memcpy(arena, d.string_dict_arena.data(), arena_alloc);
-    // E37: one seed per DISTINCT value (data_length entries) — only when the plan
-    // marks this column a downstream key. Non-key dict columns take the cheap
-    // builder (no XXH3). Dict already hashes per-distinct, so the cost is small,
-    // but the gate keeps the "no key → no hash" invariant uniform.
-    uint64_t* keyhash = nullptr;
-    if (want_seed) {
-        keyhash = static_cast<uint64_t*>(alloc((dict_size ? dict_size : 1u) * sizeof(uint64_t)));
-        if (!keyhash) { freefn(arena); freefn(slots); return false; }
-    }
     // Read the bytes from the SOURCE arena, not the copy: when eliding there is
     // no copy to read. Short values still live INLINE in the slot, so their bytes
     // are always taken; only long-form payloads are dropped, and those slots get
@@ -528,12 +505,11 @@ static inline bool build_direct_string_dict(const DecodedColumn& d,
         const uint32_t slot_off = (slen > STR_INLINE_MAX)
             ? (length_only ? STR_ELIDED_PAYLOAD_OFFSET : s_off)
             : (length_only ? 0u : s_off);
-        if (want_seed) draken::ops::draken_build_string_slot_seed(&slots[k], sp, slen, slot_off, &keyhash[k]);
-        else           draken_build_string_slot(&slots[k], sp, slen, slot_off);
+        draken_build_string_slot(&slots[k], sp, slen, slot_off);
     }
 
     uint32_t* codes = static_cast<uint32_t*>(alloc((n ? n : 1u) * sizeof(uint32_t)));
-    if (!codes) { freefn(keyhash); freefn(arena); freefn(slots); return false; }
+    if (!codes) { freefn(arena); freefn(slots); return false; }
     const uint8_t cw = d.code_width;
     if (!d.dict_codes_array.empty()) {
         expand_packed_codes(d.dict_codes_array.data(), n, cw, codes);
@@ -550,7 +526,7 @@ static inline bool build_direct_string_dict(const DecodedColumn& d,
     uint8_t* validity = nullptr;
     if (nullable) {
         validity = static_cast<uint8_t*>(alloc(d.valid_bits.size()));
-        if (!validity) { freefn(keyhash); freefn(codes); freefn(arena); freefn(slots); return false; }
+        if (!validity) { freefn(codes); freefn(arena); freefn(slots); return false; }
         std::memcpy(validity, d.valid_bits.data(), d.valid_bits.size());
     }
 
@@ -563,7 +539,6 @@ static inline bool build_direct_string_dict(const DecodedColumn& d,
     out.length = n;
     out.dict_sorted = d.dict_ordered;
     out.payloads_elided = length_only;
-    out.keyhash = keyhash;
     return true;
 }
 
@@ -786,8 +761,7 @@ static inline bool build_direct_rle_float_dict(const DecodedColumn& d, bool is_f
 // is constructed, so offsets are assigned as values are appended).
 static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
                                                 void* (*alloc)(size_t), void (*freefn)(void*),
-                                                ColumnOut& out, bool want_seed = false,
-                                                bool length_only = false) {
+                                                ColumnOut& out, bool length_only = false) {
     const uint32_t n = static_cast<uint32_t>(d.num_rows);
     if (!d.valid_bits.empty()) return false;
     const size_t runs = d.rle_run_lengths.size();
@@ -856,11 +830,6 @@ static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
     if (!slots) { freefn(codes); return false; }
     uint8_t* arena = static_cast<uint8_t*>(alloc(uniq_bytes ? uniq_bytes : 1u));
     if (!arena) { freefn(slots); freefn(codes); return false; }
-    uint64_t* keyhash = nullptr;
-    if (want_seed) {
-        keyhash = static_cast<uint64_t*>(alloc((dsz ? dsz : 1u) * sizeof(uint64_t)));
-        if (!keyhash) { freefn(arena); freefn(slots); freefn(codes); return false; }
-    }
 
     // Same elision contract as the other two string builders: when the planner
     // proved every read length-answerable, long-form payloads are not copied and
@@ -872,17 +841,11 @@ static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
         const uint32_t slen = static_cast<uint32_t>(d.rle_str_lens[r]);
         const uint8_t* sp = d.rle_str_arena.data() + d.rle_str_offsets[r];
         if (slen > STR_INLINE_MAX && length_only) {
-            if (want_seed)
-                draken::ops::draken_build_string_slot_seed(&slots[k], sp, slen, STR_ELIDED_PAYLOAD_OFFSET, &keyhash[k]);
-            else
-                draken_build_string_slot(&slots[k], sp, slen, STR_ELIDED_PAYLOAD_OFFSET);
+            draken_build_string_slot(&slots[k], sp, slen, STR_ELIDED_PAYLOAD_OFFSET);
             continue;                      // no arena write, no cursor advance
         }
         std::memcpy(arena + a_off, sp, slen);
-        if (want_seed)
-            draken::ops::draken_build_string_slot_seed(&slots[k], arena + a_off, slen, a_off, &keyhash[k]);
-        else
-            draken_build_string_slot(&slots[k], arena + a_off, slen, a_off);
+        draken_build_string_slot(&slots[k], arena + a_off, slen, a_off);
         a_off += slen;
     }
 
@@ -894,7 +857,6 @@ static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
     out.codes = codes;
     out.validity = nullptr;
     out.length = n;
-    out.keyhash = keyhash;
     out.dict_sorted = false;
     return true;
 }
@@ -3084,9 +3046,6 @@ class ParquetIOPipeline {
                     // buffer (+ validity), doing any compact→positional scatter
                     // itself; the consumer wraps it with zero copy.
                     bool ok;
-                    // E37: this column carries a hash seed only if the plan flagged
-                    // it a downstream key (parallel to the projected column order).
-                    const bool want_seed = (slot_orig < hash_key_columns_.size()) && (hash_key_columns_[slot_orig] != 0);
                     // Every read of this column is length-answerable (proved by
                     // LengthOnlyColumnStrategy) -> its long-value payloads need not
                     // be materialized. Movers that copy payloads without reading them
@@ -3100,10 +3059,10 @@ class ParquetIOPipeline {
                     if (dk == DK_BOOL)
                         ok = build_direct_bool(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout);
                     else if (dk == DK_VARCHAR)
-                        ok = build_direct_string_plain(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout, want_seed, length_only,
+                        ok = build_direct_string_plain(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout, length_only,
                                                        pool_sink_.adopts_decoded_buffers);
                     else if (dk == DK_VARCHAR_DICT)
-                        ok = build_direct_string_dict(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout, want_seed, length_only);
+                        ok = build_direct_string_dict(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout, length_only);
                     else if (dk == DK_INT64_DICT)
                         ok = build_direct_int64_dict(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout);
                     else if (dk == DK_FLOAT64_DICT)
@@ -3666,7 +3625,6 @@ class ParquetIOPipeline {
                                 if (c.validity) result.free_fn(c.validity);
                                 if (c.arena) result.free_fn(c.arena);
                                 if (c.codes) result.free_fn(c.codes);
-                                if (c.keyhash) result.free_fn(c.keyhash);
                             }
                             c = ColumnOut{};
                         };
@@ -4217,13 +4175,6 @@ class ParquetIOPipeline {
 #endif
     }
 
-    // E37: per-projected-column key flag (parallel to the scan's column order).
-    // 1 = build the hash seed for this string column (it is a downstream GROUP BY/
-    // JOIN/DISTINCT key); 0 (default when unset) = cheap slot build, NO XXH3. Set
-    // once by the planner via open_native_scan_plan. Empty → nothing keyed → the
-    // standalone-rugo / SELECT-*/ LIKE default of zero string hashing.
-    std::vector<uint8_t> hash_key_columns_;
-    void set_hash_key_columns(const std::vector<uint8_t>& v) { hash_key_columns_ = v; }
     // Parallel to the projected column order. 1 = the optimizer proved every read
     // of this column is length-answerable (IsEmpty/IsNotEmpty/LENGTH), so its
     // long-value payload is never read and need not be materialized. All-zero
@@ -4265,7 +4216,7 @@ class ParquetIOPipeline {
 #ifdef RUGO_ENABLE_HTTP
     // Query-scoped HTTP tuning (host-connection cap / retries / bandwidth-derived
     // timeout). Set once by the planner, BY VALUE, before any submit — mirrors
-    // decode_workers/hash_key_columns_. NOT stored on HttpClient itself: HttpClient
+    // decode_workers. NOT stored on HttpClient itself: HttpClient
     // is thread_local and outlives any one query (see tl_http_client() below), so
     // read_range() passes &http_tuning_ into get()/get_many() on every call
     // instead of mutating shared client state. http_tuning_set_ == false (the

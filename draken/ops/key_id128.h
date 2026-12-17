@@ -15,7 +15,7 @@
 //                       ids, so 16 B vs shorter is the 2^-128 class.
 //   string, 17-63 B     gxS4: four overlapping 16-byte loads, four whitened chains.
 //   string, >= 64 B     gxB: four chains over 64-byte groups, the last 64 B as tail.
-//   NULL string         P4 of a slot no string has (length 0, non-zero padding).
+//   NULL                NULL_ID, one random id per process for every key type (E39 §2.4).
 //   multi-column        acc = P_c(acc ^ comp_c) per column position c, where comp is
 //                       the column's component (key_id128_components) and P_c is P4
 //                       with a whitening key of its own per position.
@@ -146,9 +146,17 @@ struct KeyId128Ctx {
         return finish(aes::round(aes::round(c0, c1), aes::round(c2, c3)), len);
     }
 
-    KeyId128 string_id(const DrakenStringSlot* s, const uint8_t* arena) const {
+    // Inlined into the row loops so the keys stay in registers across rows; left to the
+    // compiler it was one out-of-line call per row that reloaded the keys.
+    __attribute__((always_inline)) KeyId128 string_id(const DrakenStringSlot* s,
+                                                      const uint8_t* arena) const {
+        if (s->inl.length <= STR_INLINE_MAX) return out(p4(aes::load(s)));
+        return string_id_ext(s, arena);
+    }
+    // > 12 B: out of line, so the long tiers do not bloat every loop.
+    __attribute__((noinline)) KeyId128 string_id_ext(const DrakenStringSlot* s,
+                                                     const uint8_t* arena) const {
         const uint32_t len = s->inl.length;
-        if (len <= STR_INLINE_MAX) return out(p4(aes::load(s)));
         const uint8_t* p = arena + s->ext.arena_offset;
         if (len <= 16) return out(gxM(p, len));
         if (len < 64) return out(gxS4(p, len));
@@ -162,10 +170,6 @@ struct KeyId128Ctx {
                                                        aes::v128 w) const {
         const aes::v128 x = aes::vxor(acc, comp);
         return aes::round(aes::round(aes::round(aes::round(aes::vxor(x, w), K1), K3), K0), K1);
-    }
-    KeyId128 combine(KeyId128 acc, KeyId128 comp, uint32_t position) const {
-        return out(combine_v(aes::words(acc.lo, acc.hi), aes::words(comp.lo, comp.hi),
-                             combine_key(position)));
     }
 };
 

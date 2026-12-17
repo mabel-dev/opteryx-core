@@ -1398,7 +1398,6 @@ public:
                                 const std::vector<int>* string_types = nullptr,
                                 const std::vector<uint8_t>* decimal_columns = nullptr,
                                 const std::vector<int>* logical_coerce = nullptr,
-                                const std::vector<uint8_t>* hash_key_columns = nullptr,
                                 const std::vector<uint8_t>* array_columns = nullptr,
                                 const std::vector<int>* widen_types = nullptr,
                                 int64_t row_limit = -1,
@@ -1415,7 +1414,7 @@ public:
         auto src = std::make_unique<NativeParquetScanSource>(
             pipeline, footer_map, work_items, column_names, in_flight_limit,
             pool, decimal_columns, /*varchar_columns=*/nullptr, string_types, logical_coerce,
-            hash_key_columns, array_columns, widen_types, row_limit, declared_shapes);
+            array_columns, widen_types, row_limit, declared_shapes);
         src->window_bytes = window_bytes;
         uint32_t node_id = set_source_(p, std::move(src));
         if (pipeline != nullptr) pipeline->set_trace_node_id(node_id);
@@ -1464,7 +1463,6 @@ public:
             const std::vector<int>* p1_string_types,
             const std::vector<uint8_t>* p1_decimal_columns,
             const std::vector<int>* p1_logical_coerce,
-            const std::vector<uint8_t>* p1_hash_key_columns,
             const std::vector<uint8_t>* p1_array_columns,
             const std::vector<std::vector<rugo::DeclaredNode>>* p1_declared_shapes,
             rugo::ParquetIOPipeline* p2_pipeline,
@@ -1473,7 +1471,6 @@ public:
             const std::vector<int>* p2_string_types,
             const std::vector<uint8_t>* p2_decimal_columns,
             const std::vector<int>* p2_logical_coerce,
-            const std::vector<uint8_t>* p2_hash_key_columns,
             const std::vector<uint8_t>* p2_array_columns,
             const std::vector<std::vector<rugo::DeclaredNode>>* p2_declared_shapes,
             void* pred_fn, void* pred_ctx, std::vector<int> pred_col_to_p1,
@@ -1503,7 +1500,6 @@ public:
         src->p1_build.string_types = p1_string_types;
         src->p1_build.decimal_columns = p1_decimal_columns;
         src->p1_build.logical_coerce = p1_logical_coerce;
-        src->p1_build.hash_key_columns = p1_hash_key_columns;
         src->p1_build.array_columns = p1_array_columns;
         src->p1_build.declared_shapes = p1_declared_shapes;
         src->p2_pipeline = p2_pipeline;
@@ -1512,7 +1508,6 @@ public:
         src->p2_build.string_types = p2_string_types;
         src->p2_build.decimal_columns = p2_decimal_columns;
         src->p2_build.logical_coerce = p2_logical_coerce;
-        src->p2_build.hash_key_columns = p2_hash_key_columns;
         src->p2_build.array_columns = p2_array_columns;
         src->p2_build.declared_shapes = p2_declared_shapes;
         src->pred_fn = reinterpret_cast<LatmatPredFn>(pred_fn);

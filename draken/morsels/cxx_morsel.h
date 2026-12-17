@@ -120,11 +120,6 @@ static inline size_t cxx_morsel_nbytes(const CxxMorsel* m) noexcept {
         total += draken_vector_nbytes(&c.view);
         if (c.view.type == DRAKEN_ARRAY && c.own && c.own->child_owner)
             total += draken_vector_owner_nbytes(c.own->child_owner.get());
-        // E37: carried key-hash seed buffer (one uint64 per data-element) is
-        // owner-held, invisible to the view-only draken_vector_nbytes, so add it
-        // here to keep the morsel footprint (and the OOM guard) honest.
-        if (c.own && c.own->keyhash_buf)
-            total += static_cast<size_t>(c.view.data_length) * sizeof(uint64_t);
     }
     return total;
 }

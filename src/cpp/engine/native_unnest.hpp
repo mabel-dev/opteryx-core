@@ -23,9 +23,8 @@
 #include <vector>
 
 #include "morsels/cxx_morsel.h"   // CxxMorsel, DRAKEN_ARRAY (via core/buffers.h)
-#include "carchar_set.hpp"        // CarcharSet — the SAME set DistinctSink dedups with
-#include "morsels/cxx_hash.h"     // cxx_hash_c / draken_key_id128_rows — draken owns the key id
-#include "core/type_width.h"      // draken_is_string_family
+#include "carchar_set.hpp"        // BasicCarcharSet — the SAME set DistinctSink dedups with
+#include "morsels/cxx_hash.h"     // draken_key_id128_rows — draken owns the key id
 #include "native_expression.hpp"  // ExprProgram, ExprEvalFn, format_kernel_error
 #include "native_queue_sink.hpp"  // vec_row_is_valid (reused, not duplicated)
 #include "operator.hpp"
@@ -82,8 +81,9 @@ struct UnnestOperator : Operator {
     //
     // Equality is the SAME key identity, in the SAME kind of set, the DistinctSink
     // uses for a one-column key (native_group_sinks.hpp: "the CarcharSet stores no
-    // key bytes"): a string element's 128-bit string id (E39), any other element's
-    // 64-bit draken hash. That identity is what makes the
+    // key bytes"): the 128-bit key id (E39), for every element type, because the
+    // unnested column is never proven non-null (compiler `_non_null`), so the sink
+    // after it is always K128. That identity is what makes the
     // pre-reduction safe rather than merely likely-safe: two values that collide here
     // would collide in the sink too, so this can only ever drop a row the sink was
     // going to collapse anyway. A DIFFERENT hash would be a new way to lose a
@@ -101,9 +101,8 @@ struct UnnestOperator : Operator {
     // Per-worker dedup set for the pushed DISTINCT. Empty and untouched when
     // `distinct_target` is false.
     struct UnnestState : OperatorState {
-        opteryx::carchar::CarcharSet seen;
-        opteryx::carchar::BasicCarcharSet<draken::ops::KeyId128> seen_w;   // string elements
-        std::vector<draken::ops::KeyId128> ids;   // per-morsel scratch: string element ids
+        opteryx::carchar::BasicCarcharSet<draken::ops::KeyId128> seen_w;
+        std::vector<draken::ops::KeyId128> ids;   // per-morsel scratch: element ids
     };
 
     std::unique_ptr<OperatorState> make_state() override {
@@ -134,36 +133,19 @@ struct UnnestOperator : Operator {
         // `mask` is sized to the child length when a filter ran; size it here when
         // DISTINCT is the only fold.
         if (mask.empty()) mask.assign(n, 1u);
-        const DrakenVector& cv = child_morsel.columns[0].view;
-        if (draken_is_string_family(cv.type)) {
-            state.ids.resize(n);
-            if (draken_key_id128_rows(&child_morsel, &key_col, 1u, state.ids.data()) != 0) {
-                err.code = 1;
-                err.msg = "UnnestOperator: pushed DISTINCT over string elements whose "
-                          "bytes were not materialized";
-                return false;
-            }
-            for (uint32_t i = 0u; i < n; ++i) {
-                if (mask[i] == 0u) continue;
-                if (!state.seen_w.insert_or_ignore(state.ids[i])) mask[i] = 0u;
-            }
-            return true;
-        }
-        CxxMorsel* hashm = cxx_hash_c(&child_morsel, &key_col, 1u);
-        if (hashm == nullptr) {
+        // Always the 128-bit id: array elements are never proven non-null, and the
+        // 64-bit NULL hash is also some value's hash (E39 §8.4).
+        state.ids.resize(n);
+        if (draken_key_id128_rows(&child_morsel, &key_col, 1u, state.ids.data()) != 0) {
             err.code = 1;
-            err.msg = "UnnestOperator: pushed DISTINCT could not hash the element "
-                      "column — fail loud rather than emit duplicates as distinct";
+            err.msg = "UnnestOperator: pushed DISTINCT over string elements whose "
+                      "bytes were not materialized";
             return false;
         }
-        std::shared_ptr<CxxMorsel> hash_guard(hashm, cxx_morsel_delete);
-        const DrakenVector& hv = hash_guard->columns[0].view;
-        const uint64_t* hdata = static_cast<const uint64_t*>(hv.data);
         for (uint32_t i = 0u; i < n; ++i) {
             if (mask[i] == 0u) continue;                  // already rejected by WHERE
-            const uint64_t h = hdata[hv.selection[i]];
             // insert_or_ignore returns true when the key was NEW to this worker.
-            if (!state.seen.insert_or_ignore(h)) mask[i] = 0u;
+            if (!state.seen_w.insert_or_ignore(state.ids[i])) mask[i] = 0u;
         }
         return true;
     }

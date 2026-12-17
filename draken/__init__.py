@@ -2,12 +2,12 @@ import ctypes
 import os
 import sys
 
-# x86-64 builds target -march=haswell (build_common.py). On an older CPU the first
-# native instruction is a SIGILL with no message, so check the floor here, in
-# Python, before any extension loads. The flags are those -march=haswell lets the
-# compiler emit on its own (cpuinfo names; `abm` is LZCNT).
+# x86-64 builds target -march=haswell -maes (build_common.py). On an older CPU the
+# first native instruction is a SIGILL with no message, so check the floor here, in
+# Python, before any extension loads. The flags are those -march=haswell -maes lets
+# the compiler emit on its own (cpuinfo names; `abm` is LZCNT).
 _HASWELL_FLAGS = frozenset(
-    {"sse4_2", "popcnt", "avx", "avx2", "fma", "f16c", "bmi1", "bmi2", "movbe", "abm"}
+    {"sse4_2", "popcnt", "avx", "avx2", "fma", "f16c", "bmi1", "bmi2", "movbe", "abm", "aes"}
 )
 
 
@@ -34,7 +34,7 @@ def _require_x86_floor() -> None:
         raise ImportError(
             "draken (opteryx/rugo) is built for x86-64 CPUs with the Haswell (2013) "
             f"instruction set or newer; this CPU lacks {', '.join(sorted(missing))}. "
-            "Run on a newer CPU, or a VM that exposes AVX2/BMI2/FMA to the guest."
+            "Run on a newer CPU, or a VM that exposes AVX2/BMI2/FMA/AES to the guest."
         )
 
 

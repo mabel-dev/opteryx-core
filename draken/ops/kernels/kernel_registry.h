@@ -103,10 +103,6 @@ VecResult draken_cosine_distance_index(void* ctx, const DrakenVector* const* arg
                                        uint32_t nargs);
 VecResult draken__match_against_index(void* ctx, const DrakenVector* const* args,
                                       uint32_t nargs);
-// Allocate context for the TEXT cosine overloads (width + the resolved EMBED kernel
-// they delegate both operands to).
-cosine_text_ctx* kernel_alloc_cosine_text_ctx(uint32_t dimension, void* embed_fn);
-
 // Allocate context for draken_like_any (LIKE ANY / ILIKE ANY). The matcher blob
 // (opteryx.compiled.vector_ops.compile_like_any) is copied behind a u32 length
 // prefix: [u32 blob_len][blob bytes]. Freed by the generic kernel_free_context.

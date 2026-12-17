@@ -446,7 +446,6 @@ private:
     static int64_t column_nbytes(const VectorOwner& owner) {
         size_t bytes = draken_vector_nbytes(&owner.vec);
         if (owner.vec.type == DRAKEN_ARRAY && owner.child_owner) bytes += draken_vector_owner_nbytes(owner.child_owner.get());
-        if (owner.keyhash_buf) bytes += static_cast<size_t>(owner.vec.data_length) * sizeof(uint64_t);
         return static_cast<int64_t>(bytes);
     }
 

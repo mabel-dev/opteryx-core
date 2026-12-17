@@ -13,7 +13,6 @@
 
 #include <algorithm>   // std::push_heap / std::pop_heap (cxx_ordinal_topn_c)
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,8 +42,6 @@
 #include "ops/kernels/cast_kernels.h"  // WP-07: nogil join-key cast (to_float64/to_int64)
 
 namespace draken::owner_ops {
-
-std::atomic<uint64_t> g_e37_carried_hits{0};
 
 // ---------------------------------------------------------------------------
 // D.11: null vector — self-describing, no data buffer; every row is null.
@@ -524,13 +521,6 @@ VectorOwner hash_shaped_impl(const VectorOwner& v) {
     const uint32_t n = v.vec.length;
     if (v.vec.type != DRAKEN_NULL && v.vec.type != DRAKEN_VECTOR_FP16
             && v.vec.type != DRAKEN_DECIMAL128) {
-        // E37: reuse the scan-carried seed if present (string columns only; the
-        // producer sets keyhash_buf iff it equals str_hash_seed — presence ==
-        // validity). Byte-identical to draken_hash_shaped; recompute otherwise.
-        if (v.keyhash_buf) {
-            g_e37_carried_hits.fetch_add(1, std::memory_order_relaxed);
-            return vecresult_to_owner(draken_hash_shaped_carried(v.vec, v.keyhash_buf.get()));
-        }
         return vecresult_to_owner(draken_hash_shaped(v.vec));
     }
     // Dense fallback for NULL / FP16 / DECIMAL128: materialise n row hashes.
@@ -1642,11 +1632,7 @@ CxxMorsel cxx_hash(const CxxMorsel& m, const int32_t* col_idxs, uint32_t n_cols)
             for (uint32_t c = 0u; c < n_cols; ++c) views[c] = &m.columns[col_idxs[c]].view;
             for (uint32_t c = 0u; c < n_cols; ++c) {
                 const CxxColumn& kc = m.columns[col_idxs[c]];
-                // E37: reuse the scan-carried seed for this key column if present.
-                if (kc.own && kc.own->keyhash_buf)
-                    draken_hash_carried_dense(kc.view, kc.own->keyhash_buf.get(), tmp, n);
-                else
-                    draken_hash(kc.view, tmp, n);
+                draken_hash(kc.view, tmp, n);
                 if (c + 1u == n_cols) draken_fold_null_mask(views.data(), n_cols, tmp, n);
                 simd_mix_hash(buf, tmp, static_cast<size_t>(n));
             }
@@ -1827,34 +1813,8 @@ extern "C" void cxx_morsel_delete(CxxMorsel* m) {
     delete m;
 }
 
-// --- TEMP INSTRUMENTATION (OPTERYX_HASH_TIMING) — measure key-hash share. ---
-// Gated on the env var; zero cost when unset. Accumulates wall-ns / calls / rows
-// across all cxx_hash_c callers (GROUP BY, DISTINCT, native JOIN) and dumps at
-// exit. Remove once step-1 numbers are banked.
-static std::atomic<uint64_t> g_hash_ns{0}, g_hash_calls{0}, g_hash_rows{0};
-static const bool g_hash_timing = [](){
-    if (std::getenv("OPTERYX_HASH_TIMING") == nullptr) return false;
-    std::atexit([](){
-        fprintf(stderr, "[HASH_TIMING] cxx_hash_c: %.3f ms over %llu calls, %llu rows"
-                " | E37 carried-seed hits: %llu\n",
-                g_hash_ns.load() / 1e6,
-                (unsigned long long)g_hash_calls.load(),
-                (unsigned long long)g_hash_rows.load(),
-                (unsigned long long)g_e37_carried_hits.load());
-    });
-    return true;
-}();
-
 extern "C" CxxMorsel* cxx_hash_c(const CxxMorsel* m, const int32_t* col_idxs, uint32_t n_cols) {
-    if (!g_hash_timing) return new CxxMorsel(cxx_hash(*m, col_idxs, n_cols));
-    const auto t0 = std::chrono::steady_clock::now();
-    CxxMorsel* out = new CxxMorsel(cxx_hash(*m, col_idxs, n_cols));
-    const auto t1 = std::chrono::steady_clock::now();
-    g_hash_ns.fetch_add((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(),
-                        std::memory_order_relaxed);
-    g_hash_calls.fetch_add(1, std::memory_order_relaxed);
-    g_hash_rows.fetch_add(m->num_rows(), std::memory_order_relaxed);
-    return out;
+    return new CxxMorsel(cxx_hash(*m, col_idxs, n_cols));
 }
 
 // ---------------------------------------------------------------------------
@@ -1872,9 +1832,9 @@ uint64_t key_splitmix(uint64_t& x) {
 }
 
 DrakenKeyId128Keys make_key_id128_keys() {
-    DrakenKeyId128Keys k;
-    uint64_t* w = &k.k[0][0];
-    const size_t nw = sizeof(k) / sizeof(uint64_t);
+    // Fill a flat array and copy it in: indexing k.k[0] past its two words is UB.
+    constexpr size_t nw = sizeof(DrakenKeyId128Keys) / sizeof(uint64_t);
+    uint64_t w[nw];
     if (const char* pin = std::getenv("OPTERYX_KEY_SEED")) {
         uint64_t x = std::strtoull(pin, nullptr, 10);
         for (size_t i = 0; i < nw; ++i) w[i] = key_splitmix(x);
@@ -1883,6 +1843,9 @@ DrakenKeyId128Keys make_key_id128_keys() {
         for (size_t i = 0; i < nw; ++i)
             w[i] = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
     }
+    static_assert(sizeof(w) == sizeof(DrakenKeyId128Keys), "keys are whole words, no padding");
+    DrakenKeyId128Keys k;
+    std::memcpy(&k, w, sizeof(k));
     return k;
 }
 
@@ -1903,20 +1866,26 @@ T* kid_scratch(std::vector<T, draken::TrackedUninitAllocator<T>>& buf, size_t n)
 
 // One column's string ids per row; `null_id` for NULL rows. False: a long value's
 // bytes were never materialized (payloads elided), so it cannot be identified.
-bool key_string_ids(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128 null_id,
-                    KeyId128* out, uint32_t n) {
+// `put(i, id)` stores row i's id: the whole id, or only its `lo` (view_lo).
+template <class Put>
+bool key_string_ids_put(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128 null_id,
+                        uint32_t n, Put put) {
     const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
     if (sa->payloads_elided) return false;
     if (draken_is_compressed(&v)) {   // one id per distinct value, then gather
         thread_local std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>> t_dict;
         KeyId128* ids = kid_scratch(t_dict, v.data_length);
         for (uint32_t d = 0; d < v.data_length; ++d) ids[d] = ctx.string_id(&sa->slots[d], sa->arena);
-        for (uint32_t i = 0; i < n; ++i) out[i] = kid_valid(v, i) ? ids[v.selection[i]] : null_id;
+        for (uint32_t i = 0; i < n; ++i) put(i, kid_valid(v, i) ? ids[v.selection[i]] : null_id);
         return true;
     }
     for (uint32_t i = 0; i < n; ++i)
-        out[i] = kid_valid(v, i) ? ctx.string_id(&sa->slots[v.selection[i]], sa->arena) : null_id;
+        put(i, kid_valid(v, i) ? ctx.string_id(&sa->slots[v.selection[i]], sa->arena) : null_id);
     return true;
+}
+bool key_string_ids(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128 null_id,
+                    KeyId128* out, uint32_t n) {
+    return key_string_ids_put(ctx, v, null_id, n, [out](uint32_t i, KeyId128 id) { out[i] = id; });
 }
 
 // One column of a multi-column key, as the fused build reads it per row: a <= 8-byte
@@ -2024,10 +1993,8 @@ extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs
 extern "C" int draken_key_id128_view_lo(const DrakenVector* v, uint64_t* out) {
     if (!draken_is_string_family(v->type)) return 1;
     const KeyId128Ctx ctx;
-    std::vector<KeyId128> ids(v->length);
-    if (!key_string_ids(ctx, *v, ctx.null_id, ids.data(), v->length)) return 1;
-    for (uint32_t i = 0; i < v->length; ++i) out[i] = ids[i].lo;
-    return 0;
+    return key_string_ids_put(ctx, *v, ctx.null_id, v->length,
+                              [out](uint32_t i, KeyId128 id) { out[i] = id.lo; }) ? 0 : 1;
 }
 
 // A single string key, shape-preserving: ids[d] for each of the column's

@@ -9,6 +9,11 @@
 #include <cstdint>
 #include <cstring>
 
+// The block layout (words(), lo64/hi64, the 13-15 B length byte) is little-endian.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "draken/simd/aes128.h: big-endian hosts are not supported"
+#endif
+
 // DRAKEN_AES_FORCE_SCALAR: the scalar round on any host (its parity test only).
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES) && !defined(DRAKEN_AES_FORCE_SCALAR)
 #include <arm_neon.h>
@@ -16,6 +21,9 @@
 #elif (defined(__x86_64__) || defined(__i386__)) && defined(__AES__) && !defined(DRAKEN_AES_FORCE_SCALAR)
 #include <immintrin.h>
 #define DRAKEN_AES_NI 1
+#elif (defined(__x86_64__) || defined(__i386__)) && !defined(DRAKEN_AES_FORCE_SCALAR)
+// No silent scalar fallback on x86: the ISA floor carries AES-NI (build_common.py).
+#error "draken/simd/aes128.h: x86 build without AES-NI; compile with -maes"
 #endif
 
 namespace draken { namespace aes {

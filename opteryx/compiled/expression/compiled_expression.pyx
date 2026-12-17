@@ -510,6 +510,19 @@ DEF _NT_EXTRACTION_OPERATOR = 46
 DEF _NT_LAMBDA = 48
 
 
+cdef bytes _embedding_literal(CompiledExpression* operand):
+    """The UTF-8 text of an embedding function's operand 1 when it is a non-null VARCHAR
+    literal — the ctx allocator embeds it once at compile instead of once per batch — else
+    None (a column, an expression or a NULL literal: embedded per batch)."""
+    if operand == NULL or operand.node_type != _NT_LITERAL:
+        return None
+    cdef object py_node = <object>operand.source_node
+    if py_node.type is None or <int>py_node.type.physical.value != <int>DRAKEN_VARCHAR:
+        return None
+    # A VARCHAR literal holds its UTF-8 bytes (logical_planner_builders.literal_string).
+    return py_node.value
+
+
 # ---------------------------------------------------------------------------
 # Bind-time lookups built lazily on first use.
 # ---------------------------------------------------------------------------
@@ -3399,7 +3412,8 @@ cdef Py_ssize_t _linearize(
                         f"compiled_expression: {_emb_name} is not registered — "
                         "COSINE_SIMILARITY over text cannot be lowered")
                 _fn_ctx_alloc = alloc_cosine_text_ctx
-                _fn_ctx_arg = (int(embedding_dimensions()), _emb_fn)
+                _fn_ctx_arg = (int(embedding_dimensions()), _emb_fn,
+                               _embedding_literal(node.parameters[1]))
             # MATCH (col) AGAINST (str) is COSINE_SIMILARITY(col, str) >= threshold, so it
             # delegates to the SAME resolved draken_embed for exactly the reason the _TEXT
             # arm above does — a MATCH that embedded differently from COSINE_SIMILARITY
@@ -3427,7 +3441,8 @@ cdef Py_ssize_t _linearize(
                         "compiled_expression: _MATCH_AGAINST has no match_threshold — "
                         "not bound")
                 _fn_ctx_alloc = alloc_match_ctx
-                _fn_ctx_arg = (int(embedding_dimensions()), _emb_fn, float(_match_thresh))
+                _fn_ctx_arg = (int(embedding_dimensions()), _emb_fn, float(_match_thresh),
+                               _embedding_literal(node.parameters[1]))
             if _fn_skip_lookup:
                 fn_ptr, ctx_wrapper = None, None
             else:

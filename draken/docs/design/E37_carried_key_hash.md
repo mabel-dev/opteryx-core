@@ -1,5 +1,13 @@
 # E37 — Carried key-hash (scan-produced string hash reuse)
 
+**RETIRED 2026-12-17 — the code is deleted.** Under E39 every string key is a 128-bit
+key id computed from the bytes (`draken/ops/key_id128.h`), which never read the 64-bit
+seed, so the scan was computing and copying a seed nothing used. The plumbing
+(`VectorOwner::keyhash_buf`, `ColumnOut.keyhash`, `want_seed` / `hash_key_columns`,
+`draken_build_string_slot_seed`, `draken_hash_carried_dense`,
+`draken_hash_shaped_carried`, the `keyhash` parameter of `draken_vector_own_string*`)
+was removed (E39 §9.D). The text below is the historical design.
+
 Status: **LANDED** for the native parquet scan (Option B, first cut); `make q`
 197/197 green. Measured: `GROUP BY URL` 170.3 → 157.8 ms (~7%); key-hash time in
 `cxx_hash_c` collapsed 16 → 0.7 ms/query (XXH3 re-seed eliminated). Correctness

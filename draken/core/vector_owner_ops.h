@@ -24,11 +24,6 @@
 
 namespace draken::owner_ops {
 
-// E37 TEMP diagnostic counter: scan-carried key-hash seed reuse. Bumped by
-// hash_shaped_impl and the binding's string ingestion; dumped by the
-// OPTERYX_HASH_TIMING atexit hook (morsels/cxx_morsel_ops.cpp).
-extern std::atomic<uint64_t> g_e37_carried_hits;
-
 inline bool row_is_valid(const DrakenVector& v, uint32_t i) noexcept {
     if (v.validity == nullptr) return true;
     return static_cast<bool>((v.validity[i / 8u] >> (i % 8u)) & 1u);

@@ -245,12 +245,6 @@ struct NativeScanColumnBuilder {
     // `is_legal_widen`, the same predicate ALTER is checked against) and sends
     // only the declared target here; this file widens, it does not have a policy.
     const std::vector<int>* widen_types = nullptr;
-    // E37: per-projected-column flag (parallel to column_names) — 1 iff this column
-    // is consumed as a GROUP BY / JOIN / DISTINCT key downstream, so the scan should
-    // carry its hash SEED (VectorOwner::keyhash_buf) for hash-once reuse. Default
-    // null/empty → no column keyed → NO sidecar built (the pay-for-use gate; plain
-    // SELECT / LIKE / standalone rugo build nothing). See E37 §7.2.
-    const std::vector<uint8_t>* hash_key_columns = nullptr;
     // R6: same convention as `decimal_columns` / `varchar_columns`, for ARRAY
     // (parquet LIST) columns — `array_columns[i]` = 1 marks a projected column the
     // plan knows (from the schema) is an ARRAY, and which therefore ALWAYS lands
@@ -269,12 +263,6 @@ struct NativeScanColumnBuilder {
     bool is_array_column(size_t i) const {
         return array_columns != nullptr && i < array_columns->size()
             && (*array_columns)[i] != 0;
-    }
-
-    // E37: does projected column i want its hash seed carried? Default false.
-    bool wants_keyhash(size_t i) const {
-        return hash_key_columns != nullptr && i < hash_key_columns->size()
-            && (*hash_key_columns)[i] != 0;
     }
 
     // Packed coercion plan for projected column i (0 = none).
@@ -578,18 +566,11 @@ struct NativeScanColumnBuilder {
             void* arena = nullptr;
             void* codes = nullptr;
             rugo::morsel_take_string(result, i, &arena, &codes);
-            // E37: take the carried seed ONLY if this column is a downstream key
-            // (else leave it for ~MorselRef to free — no sidecar on non-key columns).
-            uint64_t* kh = nullptr;
-            if (wants_keyhash(i)) {
-                kh = static_cast<uint64_t*>(result.columns[i].keyhash);
-                result.columns[i].keyhash = nullptr;
-            }
             emit_dict_string_column(static_cast<DrakenStringSlot*>(slots), data_length,
                                     static_cast<uint8_t*>(arena), arena_len,
                                     static_cast<uint32_t*>(codes), length,
                                     validity, string_type_for(i), out,
-                                    result.columns[i].dict_sorted, kh,
+                                    result.columns[i].dict_sorted,
                                     result.columns[i].row_sorted,
                                     result.columns[i].row_sorted_descending);
             return true;
@@ -605,16 +586,9 @@ struct NativeScanColumnBuilder {
             void* arena = nullptr;
             void* codes = nullptr;
             rugo::morsel_take_string(result, i, &arena, &codes);  // codes null for plain
-            // E37: take the carried seed ONLY if this column is a downstream key
-            // (else leave it for ~MorselRef to free — no sidecar on non-key columns).
-            uint64_t* kh = nullptr;
-            if (wants_keyhash(i)) {
-                kh = static_cast<uint64_t*>(result.columns[i].keyhash);
-                result.columns[i].keyhash = nullptr;
-            }
             emit_dense_string_column(static_cast<DrakenStringSlot*>(slots), length,
                                      static_cast<uint8_t*>(arena), arena_len,
-                                     validity, string_type_for(i), out, kh,
+                                     validity, string_type_for(i), out,
                                      result.columns[i].payloads_elided,
                                      result.columns[i].row_sorted,
                                      result.columns[i].row_sorted_descending);
@@ -856,7 +830,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // All borrowed from the caller's NativeScanPlan, which outlives this Source for
     // the whole pipeline run (the Python planning frame holds it alive). The per-column
     // decode flags (pool / decimal_columns / varchar_columns / string_types /
-    // logical_coerce / hash_key_columns / array_columns) live on the
+    // logical_coerce / array_columns) live on the
     // NativeScanColumnBuilder base — same arrays, same meaning, shared with the R3
     // latmat Source.
     rugo::ParquetIOPipeline* pipeline;
@@ -1405,7 +1379,6 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                             const std::vector<uint8_t>* varchar_columns_ = nullptr,
                             const std::vector<int>* string_types_ = nullptr,
                             const std::vector<int>* logical_coerce_ = nullptr,
-                            const std::vector<uint8_t>* hash_key_columns_ = nullptr,
                             const std::vector<uint8_t>* array_columns_ = nullptr,
                             const std::vector<int>* widen_types_ = nullptr,
                             int64_t row_limit_ = -1,
@@ -1418,7 +1391,6 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
         varchar_columns = varchar_columns_;
         string_types = string_types_;
         logical_coerce = logical_coerce_;
-        hash_key_columns = hash_key_columns_;
         array_columns = array_columns_;
         widen_types = widen_types_;
         declared_shapes = declared_shapes_;

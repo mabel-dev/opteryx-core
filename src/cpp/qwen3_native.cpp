@@ -26,6 +26,7 @@
 #include "core/string_slot.h"
 #include "core/vector_alloc.h"
 #include "ops/kernels/kernel_context.h"
+#include "ops/kernels/result_helpers.h"   // kernel_preserve_shape
 #include "ops/vec_result.h"
 
 #include "qwen3_tokenizer.hpp"
@@ -352,9 +353,10 @@ inline VecResult kernel_error(const char* msg) {
     return r;
 }
 
-// Embed the K physical values, then gather through selection (the uniform data[selection[i]]
-// read): a constant operand embeds once. Null in, null out (a zeroed row). No Python on this
-// path: it runs without the GIL.
+// Embed the K physical values and keep the operand's encoding: row i reads
+// data[selection[i]]. A constant operand embeds once and stays one row rather than being
+// copied out to n identical 2 KB rows (draken_embed does the same). Null in, null out (via
+// the copied validity). No Python on this path: it runs without the GIL.
 VecResult embed_kernel(void* ctx, const DrakenVector* const* args, uint32_t nargs, bool query) {
     if (nargs != 1u) return kernel_error("draken_embed: expected 1 argument");
     if (g_embedder == nullptr) return kernel_error("draken_embed: qwen3 capability is not loaded");
@@ -365,13 +367,11 @@ VecResult embed_kernel(void* ctx, const DrakenVector* const* args, uint32_t narg
     if (static_cast<const struct vector_dim_ctx*>(ctx)->dimension != kDimensions)
         return kernel_error("draken_embed: caller asked for a width the qwen3 capability cannot produce");
 
-    const uint32_t n = v->length;
     const uint32_t k = v->data_length;
     const auto* sa = static_cast<const DrakenStringArena*>(v->data);
     const std::size_t row_bytes = kDimensions * sizeof(uint16_t);
     uint16_t* phys = nullptr;
-    uint16_t* data = nullptr;
-    uint8_t* validity = nullptr;
+    VecResult r{};
     try {
         std::vector<std::string_view> texts;
         texts.reserve(k);
@@ -380,43 +380,19 @@ VecResult embed_kernel(void* ctx, const DrakenVector* const* args, uint32_t narg
             texts.emplace_back(reinterpret_cast<const char*>(str_data(slot, sa->arena)), str_length(slot));
         }
         phys = static_cast<uint16_t*>(draken_malloc((k > 0u ? k : 1u) * row_bytes));
-        data = static_cast<uint16_t*>(draken_malloc((n > 0u ? n : 1u) * row_bytes));
-        if (!phys || !data) throw std::bad_alloc();
+        if (!phys) throw std::bad_alloc();
         g_embedder->embed(texts, query, phys);
-
-        if (v->validity != nullptr) {
-            const uint32_t bm = (n + 7u) >> 3;
-            const uint32_t padded = (bm + 7u) & ~7u;
-            validity = static_cast<uint8_t*>(draken_malloc(padded > 0u ? padded : 8u));
-            if (!validity) throw std::bad_alloc();
-            std::memcpy(validity, v->validity, bm);
-            if (n & 7u) validity[bm - 1u] &= static_cast<uint8_t>((1u << (n & 7u)) - 1u);
-            for (uint32_t b = bm; b < padded; ++b) validity[b] = 0u;
-        }
-        for (uint32_t i = 0; i < n; ++i) {
-            const bool valid = (v->validity == nullptr) || ((v->validity[i >> 3] >> (i & 7u)) & 1u);
-            uint16_t* dst = data + static_cast<std::size_t>(i) * kDimensions;
-            if (!valid) std::memset(dst, 0, row_bytes);
-            else std::memcpy(dst, phys + static_cast<std::size_t>(v->selection[i]) * kDimensions, row_bytes);
-        }
-        draken_free(phys);
+        r.data = phys;
+        r.type = DRAKEN_VECTOR_FP16;
+        kernel_preserve_shape(r, v);
     } catch (const std::bad_alloc&) {
-        draken_free(phys); draken_free(data); draken_free(validity);
+        draken_free(phys); draken_free(r.validity);
         return kernel_error("draken_embed: allocation failed");
     } catch (const std::exception&) {
-        draken_free(phys); draken_free(data); draken_free(validity);
+        draken_free(phys); draken_free(r.validity);
         return kernel_error("draken_embed: qwen3 inference failed");
     }
-    VecResult r{};
-    r.data           = data;
-    r.validity       = validity;
-    r.selection      = draken_identity_sel(n);
-    r.owns_selection = false;
-    r.data_length    = n;
-    r.length         = n;
-    r.type           = DRAKEN_VECTOR_FP16;
-    r.flags          = DRAKEN_SEL_IDENTITY;
-    r.vec_dimension  = static_cast<uint16_t>(kDimensions);
+    r.vec_dimension = static_cast<uint16_t>(kDimensions);
     return r;
 }
 

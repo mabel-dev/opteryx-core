@@ -459,11 +459,6 @@ struct ColumnOut {
     // per FILE (a relation can mix ms and ns files), so it cannot come from the plan;
     // the scan needs it to scale the stored integers to the declared microseconds.
     uint8_t  time_unit = 0;
-    // E37 carried key-hash: per-data-element hash seed (str_hash_seed) computed
-    // during slot build, one uint64 per slot (plain: length; dict: data_length).
-    // draken_vector_own_string* COPIES it, so unlike the buffers above this is NOT
-    // "taken" — the MorselRef dtor always frees it. nullptr for non-string columns.
-    void*    keyhash = nullptr;
     // DK_ARRAY: the decoded array (a rugo::avro::AvroColumn), freed with the ColumnOut
     // unless the consumer takes its buffers.
     std::shared_ptr<void> nested;
@@ -534,7 +529,6 @@ struct MorselRef {
                 if (c.validity) free_fn(c.validity);
                 if (c.arena) free_fn(c.arena);
                 if (c.codes) free_fn(c.codes);
-                if (c.keyhash) free_fn(c.keyhash);   // E37: always ours (own_string COPIES)
             }
         }
     }

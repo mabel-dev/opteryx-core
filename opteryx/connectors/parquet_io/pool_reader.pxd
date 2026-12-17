@@ -72,7 +72,6 @@ cdef extern from "io_pipeline.hpp" namespace "rugo":
         bint row_sorted      # clustering hint: row order sorted (any shape), trust-gated
         bint row_sorted_descending
         int draken_logical_kind  # draken LogicalKind from the file's KV metadata; 0 = absent
-        void* keyhash        # E37: per-data-element hash seed (uint64), or NULL
         bint payloads_elided # 1 = long-form payload bytes never materialized
 
     cdef cppclass MorselRef:
@@ -102,9 +101,6 @@ cdef extern from "io_pipeline.hpp" namespace "rugo":
         # exec CppThreadPool) instead of self-constructing one — see the injecting
         # constructor in io_pipeline.hpp for the ownership/lifetime contract.
         ParquetIOPipeline(shared_ptr[PriorityPool] pool, size_t queue_capacity) except +
-        # E37: per-projected-column key flag; 1 = build the hash seed for this
-        # string column. Set once at plan time; empty → no string hashing.
-        void set_hash_key_columns(const vector[uint8_t]& v)
         void set_length_only_columns(const vector[uint8_t]& v)
         void set_variant_leaf_passthrough(bint on)
         void set_chunk_cache_admit(bint v)
@@ -286,10 +282,6 @@ cdef class NativeScanPlan:
     # relation presents one type — see `widen_types` in
     # native_parquet_scan_source.hpp for why an uncoerced one breaks concat.
     cdef vector[int] widen_types
-    # E37: parallel to column_names. 1 = this column is a GROUP BY/JOIN/DISTINCT key
-    # downstream, so the native Source carries its hash seed (keyhash_buf). All-zero
-    # (the default) → no sidecar built — the pay-for-use gate.
-    cdef vector[uint8_t] hash_key_columns
     # Parallel to column_names. 1 = every read of this column is length-answerable
     # (LengthOnlyColumnStrategy proved it), so the decoder records lengths but
     # skips copying long-value payloads. All-zero (the default) → decode unchanged.
@@ -376,7 +368,6 @@ cpdef NativeScanPlan open_native_scan_plan(
     logical_coerce=*,
     widen_types=*,
     declared_shapes=*,
-    hash_key_columns=*,
     length_only_columns=*,
     pool=*,
     filesystem=*,

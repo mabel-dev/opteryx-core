@@ -1,5 +1,7 @@
 # E39 — 128-bit key identity
 
+The AES string hash it uses (gxM, gxS4, gxB; E38) is named **Gryponyx** (architect, 2026-12-17).
+
 Status: **PROPOSED**, not implemented and not measured. 2026-12-16: the architect
 chose 128-bit identity as the leading solution for the §1.1 bug (§8.1); the other
 §8 decisions are open. It depends on E38 (the AES
@@ -184,7 +186,7 @@ value. Two cases:
 | hash index, join index | `carchar_index.hpp`, `carchar_join_index.hpp` | `uint64_t` | 128 |
 | UNION visited set | `src/cpp/engine/engine.hpp:272` | one 64-bit row hash | 128 |
 | string IN (subquery / hash set) | `draken/ops/string_predicates.h` | 64-bit hash-only membership | 128 |
-| E37 carried seed | `VectorOwner::keyhash_buf`, `rugo/src/parquet/io_pipeline.hpp` | `uint64_t` seed per value | 16 B per value |
+| E37 carried seed | `VectorOwner::keyhash_buf`, `rugo/src/parquet/io_pipeline.hpp` | `uint64_t` seed per value | deleted 2026-12-17 (§9.D) |
 | spill | `spill_store.hpp`, wherever hashes are spilled | 8 B | 16 B (phase 0 confirms which paths spill hashes) |
 
 **Unchanged:**
@@ -333,6 +335,6 @@ gives right answers on its own.
   a K64 key is proven non-null (§2.4 rule 4). Audit the other NULL encodings
   (64-bit hashes, pruning ordinals, sort keys, dictionary codes, runtime join
   filters) against §2.4 rule 3. E37's carried 64-bit seed no
-  longer feeds a keyed operator once strings are K128: extend it to 128 bits or
-  delete it (to decide when C is done).
+  longer fed a keyed operator once strings were K128: **deleted 2026-12-17**
+  (architect), the scan builds no seed and the plumbing is gone.
 - **E. Sign-off.** §6 phase 2 and §7.

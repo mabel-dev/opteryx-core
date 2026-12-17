@@ -4500,9 +4500,6 @@ class _Compiler:
         if bad_type is not None:
             self.scan_residual_reasons[scan.identity] = "non_admissible_kind:" + bad_type
             return None
-        # E37's hash seed (keyhash_buf) is built for no column: every string key is
-        # a 128-bit id (E39), which never reads the 64-bit seed.
-        hash_key_columns = [0] * len(read_scs)
         # R6: which read columns are ARRAY (parquet LIST). Parallel to read_scs, and
         # exactly the columns the loop above classified kind "array" — the native
         # Source needs the positional flag because all three pool shapes (decimal /
@@ -4513,7 +4510,7 @@ class _Compiler:
         # length but skips copying long-value payloads, which nothing reads.
         # Parallel to read_scs; all-zero when nothing qualifies. This is the
         # identity -> positional translation point (identities do not cross the
-        # native boundary), mirroring hash_key_columns above.
+        # native boundary), mirroring array_columns above.
         _length_only_ids = scan._length_only_columns or frozenset()
         length_only_columns = [1 if sc.identity in _length_only_ids else 0 for sc in read_scs]
         # A pushed VARIANT path is read by its path name, and the footer gate decides it
@@ -4660,7 +4657,6 @@ class _Compiler:
             logical_coerce=logical_coerce,
             widen_types=widen_types,
             declared_shapes=self._declared_nested_shapes(scan, read_scs),
-            hash_key_columns=hash_key_columns,
             length_only_columns=length_only_columns,
             # Gap #3 Phase 2b Step 2: the query's exec pool is SHARED with this scan's
             # decode work (one CPU budget, decode tagged high-priority). The reentrant-
@@ -5031,7 +5027,6 @@ class _Compiler:
                                for sc in scs],
                 logical_coerce=coerce,
                 declared_shapes=self._declared_nested_shapes(scan, scs),
-                hash_key_columns=[0] * len(scs),   # E39: no key reads the E37 seed
                 length_only_columns=[
                     1 if sc.identity in (scan._length_only_columns
                                          or frozenset()) else 0 for sc in scs],
