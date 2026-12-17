@@ -8285,8 +8285,49 @@ def compile_to_native(plan, pool=None, warnings=None, write_spec=None):
             compiler.footer_fetch_ns, compiler.runtime_bounds_wired)
 
 
+def compile_materialized_to_native(morsels, columns, write_spec):
+    """Compile an already-materialized result into the parquet result writer: the
+    rows of a statement that is not a native data pipeline (EXPLAIN, SHOW, a
+    statistics-only answer) or a receipt's none (SET, DDL, INSERT, MERGE,
+    OPTIMIZE). Same return shape as ``compile_to_native`` with ``write_spec``.
+
+    The rows are a plan constant by now, as a virtual dataset's are
+    (``_Compiler._compile_materialized_source``): they cross into a native buffer
+    once, here, and the same sink that writes every SELECT writes them - one
+    writer, so files, chunks and manifest.parquet cannot differ by statement kind.
+    No rows means no file opens and Done carries a manifest of no files, exactly
+    as a SELECT that returns nothing does.
+
+    ``columns``: the result's (name, ColumnType) pairs, in order. DOP 1: the rows'
+    order is the result's order, and one writer keeps it."""
+    from opteryx.compiled.morsel_queue import PyChunkQueue
+    from opteryx.operators._operators import NativePlan
+
+    nplan = NativePlan()
+    buf = nplan.new_buffer()
+    for morsel in morsels:
+        nplan.add_buffer_morsel(buf, morsel)
+    p = nplan.new_pipeline()
+    nplan.set_buffer_source(p, buf)
+    nplan.set_pipeline_dop(p, 1)
+    names = [name for name, _ in columns]
+    nplan.set_final_schema(
+        names,
+        [column_type.physical.value for _, column_type in columns],
+        [_logical_tuple(column_type) for _, column_type in columns],
+    )
+    out_q = PyChunkQueue(_QUEUE_DEPTH)
+    nplan.set_parquet_sink(
+        p, out_q, write_spec.path_prefix, write_spec.path_suffix, write_spec.id_width,
+        write_spec.row_group_rows, write_spec.row_group_bytes, write_spec.file_bytes,
+        write_spec.chunk_bytes,
+    )
+    return nplan, out_q, {}, {}, 0, 0
+
+
 def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=True,
-                   measure_operator_cpu=False, *, cancel, write_spec=None):
+                   measure_operator_cpu=False, *, cancel, write_spec=None,
+                   materialized=None):
     """THE data executor: compile to the native pipeline graph and run it. Returns the
     ``(generator, ResultType)`` contract the cursor consumes. The generator drains the
     engine's output queue; the engine runs on its own native driver + worker pool.
@@ -8311,7 +8352,12 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
     the generator raises QueryCancelledError.
 
     ``write_spec``: write the result as parquet (compile_to_native); the generator
-    then yields PyChunkQueue items instead of morsels."""
+    then yields PyChunkQueue items instead of morsels.
+
+    ``materialized``: ``(morsels, columns)`` of a result that is already built
+    (compile_materialized_to_native) - written in place of compiling ``plan``,
+    which then supplies only the statement's session variables. Needs
+    ``write_spec``."""
     from opteryx import config
     from opteryx.exceptions import QueryCancelledError
 
@@ -8386,9 +8432,16 @@ def execute_native(plan, telemetry=None, trace_sink=None, admit_to_chunk_cache=T
     # cold scan of many files, so it answers to the same token at its own checkpoints.
     _compile_warnings: list = []
     with cancellable(cancel):
-        (nplan, out_q, scan_sources, scan_facts,
-         _footer_fetch_ns, _runtime_bounds_wired) = compile_to_native(
-            plan, pool=pool, warnings=_compile_warnings, write_spec=write_spec)
+        if materialized is not None:
+            if write_spec is None:
+                raise InvalidInternalStateError("a materialized result is written, never streamed")
+            (nplan, out_q, scan_sources, scan_facts,
+             _footer_fetch_ns, _runtime_bounds_wired) = compile_materialized_to_native(
+                *materialized, write_spec)
+        else:
+            (nplan, out_q, scan_sources, scan_facts,
+             _footer_fetch_ns, _runtime_bounds_wired) = compile_to_native(
+                plan, pool=pool, warnings=_compile_warnings, write_spec=write_spec)
     if telemetry is not None:
         for _warning in _compile_warnings:
             telemetry.add_message(_warning)

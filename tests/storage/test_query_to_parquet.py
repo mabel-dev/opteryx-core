@@ -14,7 +14,6 @@ import opteryx
 from opteryx.compiled.planner.native_manifest import FileStats
 from opteryx.compiled.planner.native_manifest import decode_manifest_parquet
 from opteryx.exceptions import ParameterError
-from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.models.result_write import Chunk
 from opteryx.models.result_write import Done
 from opteryx.models.result_write import FileEnd
@@ -179,11 +178,64 @@ def test_path_template_literals():
     assert list(files) == ["gs://b/{job}/p000.parquet"]
 
 
-def test_not_a_query():
-    with pytest.raises(UnsupportedSyntaxError):
-        list(opteryx.session().query_to_parquet("EXPLAIN SELECT * FROM $planets", "x/{file_id}.parquet"))
-    with pytest.raises(UnsupportedSyntaxError):
-        list(opteryx.session().query_to_parquet("SELECT 1; SELECT 2", "x/{file_id}.parquet"))
+# query_to_parquet takes every statement kind (ruled 2026-12-17): a worker runs
+# whatever a caller sends - dbt sends SET, SHOW and DDL - through this one call.
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SHOW COLUMNS FROM $planets", "EXPLAIN SELECT * FROM $planets"],
+)
+def test_show_and_explain_are_written(sql):
+    """Their rows are built in Python (serial_engine); the native writer writes them."""
+    _, files, done = _write(sql)
+    session = opteryx.session()
+    expected = _expected(sql)
+    list(session.execute_to_morsels(sql))
+    assert [name for name, _ in done.schema] == session.column_names
+    assert [row for data in files.values() for row in _rows(data)] == expected
+    assert done.rows == len(expected) and len(_manifest(done)) == len(done.files) == len(files)
+
+
+@pytest.mark.parametrize("sql", ["SET chunk_cache_admit = false", "SET @answer = 42"])
+def test_a_receipt_writes_no_files(sql):
+    events, files, done = _write(sql)
+    assert events == [done]
+    assert files == {} and done.files == [] and done.schema == []
+    assert len(decode_manifest_parquet(bytes(done.manifest), (), (), {}, True, True)) == 0
+
+
+def test_ddl_and_insert_are_receipts(tmp_path):
+    from opteryx.connectors import register_workspace
+    from opteryx.connectors.local_store_connector import LocalStoreConnector
+
+    register_workspace("ws", LocalStoreConnector, store_root=str(tmp_path))
+    session = opteryx.session()
+
+    def receipt(sql):
+        events = list(session.query_to_parquet(sql, "x/{file_id}.parquet"))
+        assert len(events) == 1 and isinstance(events[0], Done)
+        assert events[0].files == [] and events[0].schema == []
+        return events[0]
+
+    receipt("CREATE TABLE ws.written AS SELECT id, name FROM $planets")
+    inserted = receipt("INSERT INTO ws.written SELECT id, name FROM $planets WHERE id < 4")
+    assert inserted.rows == session.rowcount == 3
+    assert session.messages, "the receipt's message joins the telemetry"
+    _, _, done = _write("SELECT COUNT(*) AS n FROM ws.written")
+    receipt("DROP TABLE ws.written")
+
+
+def test_a_batch_writes_its_last_statement():
+    sql = "SET @wanted = 3; SELECT id FROM $planets WHERE id <= @wanted ORDER BY id"
+    _, files, done = _write(sql)
+    assert [row for data in files.values() for row in _rows(data)] == [(1,), (2,), (3,)]
+    assert done.rows == 3
+
+
+def test_a_batch_ending_in_a_receipt_writes_none():
+    events, files, done = _write("SELECT * FROM $planets; SET @answer = 42")
+    assert events == [done] and files == {}
 
 
 if __name__ == "__main__":  # pragma: no cover

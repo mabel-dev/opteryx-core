@@ -34,10 +34,16 @@ def execute(plan, telemetry, trace_sink=None, *, cancel, write_spec=None):
     # TraceBundle's docstring for why); only execute_native's data pipeline path
     # produces spans, so it is the only branch below that receives it.
     # write_spec: a ResultWriteSpec (opteryx/models/result_write.py) - write the
-    # result as parquet natively (Session.query_to_parquet); a data pipeline only.
+    # result as parquet natively (Session.query_to_parquet). Every statement kind
+    # is written: a data pipeline by its own compiled plan, anything else through
+    # `_write_materialized`.
 
     # Check if this plan has a statistics-only result (no execution needed)
     stats_result = getattr(plan, "_statistics_only_result", None)
+    if stats_result is not None and write_spec is not None:
+        return _write_materialized(
+            plan, [stats_result], ResultType.TABULAR, telemetry, trace_sink, cancel, write_spec
+        )
     if stats_result is not None:
         # Return a generator that yields just the result (no EOS)
         def statistics_only_generator():
@@ -63,14 +69,11 @@ def execute(plan, telemetry, trace_sink=None, *, cancel, write_spec=None):
     # no operator for raises NotSupportedError at compile time (hard-cutover posture;
     # see the engine_cutover_decisions memory).
     if is_special_op(plan[plan.exit_point()]):
-        if write_spec is not None:
-            from opteryx.exceptions import UnsupportedSyntaxError
-
-            raise UnsupportedSyntaxError(
-                "query_to_parquet writes the result of a query; EXPLAIN, SHOW, SET, "
-                "INSERT and DDL statements cannot be written."
-            )
         results, result_type = serial_execute(plan, telemetry=telemetry, cancel=cancel)
+        if write_spec is not None:
+            return _write_materialized(
+                plan, results, result_type, telemetry, trace_sink, cancel, write_spec
+            )
     else:
         from .compiler import execute_native
 
@@ -95,3 +98,67 @@ def execute(plan, telemetry, trace_sink=None, *, cancel, write_spec=None):
     if results.message is not None:
         telemetry.add_message(results.message)
     return results, result_type
+
+
+def _write_materialized(plan, results, result_type, telemetry, trace_sink, cancel, write_spec):
+    """Write a result that is not a native data pipeline's through the parquet
+    result writer (compiler.compile_materialized_to_native), so query_to_parquet
+    takes every statement kind (ruled 2026-12-17).
+
+    EXPLAIN and SHOW have run by now and their rows are built: they are written
+    as any result is. A receipt (SET, DDL, INSERT, MERGE, OPTIMIZE) has no rows:
+    nothing is written but the empty manifest, its message joins the telemetry as
+    a streamed statement's does, and its count is the statement's row count.
+
+    What the session needs and the engine's Done does not carry - the columns,
+    and a receipt's count - is left on the plan as `materialized_write`, beside
+    `_statistics_only_result`, for Session._stream_parquet."""
+    from draken.morsels.morsel import Morsel
+
+    from opteryx import EOS
+    from opteryx.models import NonTabularResult
+    from opteryx.types.logical_type import column_type_from_vector
+
+    from .compiler import execute_native
+
+    morsels = []
+    columns = []
+    receipt_rows = None
+    if result_type == ResultType.NON_TABULAR:
+        if not isinstance(results, NonTabularResult):
+            raise InvalidInternalStateError(
+                f"a non-tabular statement returned {type(results).__name__}, not a receipt"
+            )
+        if results.message is not None:
+            telemetry.add_message(results.message)
+        receipt_rows = results.record_count
+    else:
+        for item in results:
+            if item is None or item is EOS:
+                continue
+            if not isinstance(item, Morsel):
+                raise InvalidInternalStateError(
+                    f"a tabular statement yielded {type(item).__name__}, not a morsel"
+                )
+            item.materialize()
+            morsels.append(item)
+        if morsels:
+            first = morsels[0]
+            for name in first.column_names:
+                columns.append(
+                    (
+                        name.decode("utf-8") if isinstance(name, bytes) else name,
+                        column_type_from_vector(first.column(name)),
+                    )
+                )
+
+    plan.materialized_write = (columns, receipt_rows)
+    generator, _ = execute_native(
+        plan,
+        telemetry=telemetry,
+        trace_sink=trace_sink,
+        cancel=cancel,
+        write_spec=write_spec,
+        materialized=(morsels, columns),
+    )
+    return _with_optional_gc_disabled(generator), ResultType.TABULAR

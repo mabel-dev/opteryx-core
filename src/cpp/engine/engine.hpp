@@ -333,6 +333,10 @@ public:
     // The parquet result writer's edge (set_parquet_sink), in place of out_q.
     std::shared_ptr<ChunkQueue> chunk_q;
     std::vector<std::string> final_names;   // terminal schema, for the empty-result morsel
+    // Set by set_final_schema, which may legitimately name no columns: a receipt
+    // (SET, DDL, INSERT) written by query_to_parquet has none. Empty final_names
+    // therefore cannot mean "unset".
+    bool final_schema_set = false;
     std::vector<DrakenType>  final_types;
     std::vector<const LogicalType*> final_logical;  // parallel to final_types; nullptr = none
 
@@ -1842,7 +1846,7 @@ public:
     }
     // After set_final_schema: the files' columns are the query's output columns.
     void set_parquet_sink(size_t p, std::shared_ptr<ChunkQueue> q, ParquetWriteSpec spec) {
-        if (final_names.empty()) throw std::logic_error("set_parquet_sink before set_final_schema");
+        if (!final_schema_set) throw std::logic_error("set_parquet_sink before set_final_schema");
         set_sink_(p, std::make_unique<ParquetChunkSink>(q, std::move(spec), final_names, final_types));
         chunk_q = std::move(q);
     }
@@ -1966,6 +1970,7 @@ public:
                           std::vector<int> lt_dimension) {
         final_names = std::move(names);
         final_types = std::move(types);
+        final_schema_set = true;
         final_logical = intern_logical_vec(lt_kind, lt_unit, lt_precision, lt_scale,
                                            lt_dimension);
     }

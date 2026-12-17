@@ -369,9 +369,6 @@ class Session(DataFrame):
         if len(statements) == 0:
             raise MissingSqlStatement("No statement found. Provide a statement to run.")
 
-        if write_spec is not None and len(statements) > 1:
-            raise UnsupportedSyntaxError("query_to_parquet runs one statement; this is a batch.")
-
         if len(statements) > 1 and params is not None and not isinstance(params, dict) and params:
             raise UnsupportedSyntaxError(
                 "Batched queries cannot be parameterized with parameter lists, use named parameters."
@@ -385,7 +382,9 @@ class Session(DataFrame):
                 visibility_filters,
                 source=operation,
                 source_offset=statement.offset,
-                write_spec=write_spec,
+                # A batch writes its LAST statement's result, as execute() returns
+                # only the last; the ones before it run as they always have.
+                write_spec=write_spec if index == len(statements) - 1 else None,
             )
             if index < len(statements) - 1:
                 for _ in results:
@@ -913,7 +912,12 @@ class Session(DataFrame):
         `{file_id}` (optionally `{file_id:04d}`) set to `i`; the manifest lists those
         paths. Lazy, as execute_to_morsels: nothing runs until iterated. An engine
         error raises from the iteration; files already closed are the caller's to
-        remove."""
+        remove.
+
+        Every statement kind is written. EXPLAIN and SHOW are written as any
+        result is. A receipt (SET, DDL, INSERT, MERGE, OPTIMIZE) yields only Done,
+        with no files, `schema` [] and `rows` its record count. A batch writes its
+        last statement's result."""
         from opteryx.models.result_write import ResultWriteSpec
 
         self._ensure_open()
@@ -959,9 +963,19 @@ class Session(DataFrame):
         if done is None:
             raise InvalidInternalStateError("query_to_parquet: the engine finished without a manifest")
 
-        exit_node = self._plan[self._plan.exit_point()]
-        schema = [(column.alias, column.schema_column.column_type) for column in exit_node.columns]
-        self._rowcount = done[2]
+        # A result written from materialized rows (EXPLAIN, SHOW, a receipt) has
+        # no Exit to read its columns from; execute() left them, and a receipt's
+        # count, on the plan (managers/execution._write_materialized).
+        materialized = getattr(self._plan, "materialized_write", None)
+        rows = done[2]
+        if materialized is not None:
+            schema, receipt_rows = materialized
+            if receipt_rows is not None:
+                rows = receipt_rows
+        else:
+            exit_node = self._plan[self._plan.exit_point()]
+            schema = [(column.alias, column.schema_column.column_type) for column in exit_node.columns]
+        self._rowcount = rows
         self._executed = True
         self._query_status = QueryStatus.SQL_SUCCESS
         elapsed = time.time_ns() - start
@@ -970,7 +984,7 @@ class Session(DataFrame):
         # in the manifest's order (close order, R8)
         order = {file_id: k for k, file_id in enumerate(done[3])}
         files.sort(key=lambda f: order[f.file_id])
-        yield Done(memoryview(done[1]), files, schema, done[2], self.telemetry)
+        yield Done(memoryview(done[1]), files, schema, rows, self.telemetry)
 
     @property
     def messages(self) -> List[str]:
