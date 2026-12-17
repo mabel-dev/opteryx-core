@@ -11,6 +11,11 @@ on:
 jobs:
 
   secrets-scanning:
+    # secrets_scanning.yaml's job asks for id-token: write (to save the scan
+    # to Opteryx), and a called workflow gets no more than this grants.
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/secrets_scanning.yaml
 
   code-form:
