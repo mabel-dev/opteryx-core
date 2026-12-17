@@ -438,12 +438,14 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
         # even though none of them are in node.columns (which holds only the
         # emitted window outputs). They must not be pruned from the input.
         if node.node_type == LogicalPlanStepType.Window:
-            for col in node.partition_by or []:
-                if col.schema_column:
-                    identities.add(col.schema_column.identity)
-            for col, _asc, _nf in node.order_by or []:
-                if col.schema_column:
-                    identities.add(col.schema_column.identity)
+            # Every node of a key, not just its root: `ORDER BY COALESCE(epss, 0)`
+            # reads `epss`, and collecting only the root's identity pruned it.
+            for col in [*(node.partition_by or []), *(o[0] for o in node.order_by or [])]:
+                identities.update(
+                    n.schema_column.identity
+                    for n in get_all_nodes_of_type(col, ("*",))
+                    if n.schema_column
+                )
             for _kind, _identity, arg_node, _offset in node.window_functions or []:
                 if arg_node is None:
                     continue
@@ -456,12 +458,12 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
         # node.columns — same reasoning as the ranking Window node above, and the
         # same trap: harvest ONLY here misses them and the scan prunes them away.
         if node.node_type == LogicalPlanStepType.FramedWindow:
-            for col in node.partition_by or []:
-                if col.schema_column:
-                    identities.add(col.schema_column.identity)
-            for col, _asc, _nf in node.order_by or []:
-                if col.schema_column:
-                    identities.add(col.schema_column.identity)
+            for col in [*(node.partition_by or []), *(o[0] for o in node.order_by or [])]:
+                identities.update(
+                    n.schema_column.identity
+                    for n in get_all_nodes_of_type(col, ("*",))
+                    if n.schema_column
+                )
             for _kind, _identity, arg_node, _frame in node.window_functions or []:
                 if arg_node is None:
                     continue

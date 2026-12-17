@@ -1082,14 +1082,18 @@ class PredicatePushdownStrategy(OptimizationStrategy):
                     context.optimized_plan.insert_node_after(
                         predicate, context.node_id
                     )
-                elif id(predicate) in context.predicate_paths:
+                else:
                     self.telemetry.optimization_predicate_pushdown_unplaced += 1
-                    _restore_at_original_position(
+                    if not _restore_at_original_position(
                         context.optimized_plan,
                         predicate,
                         context.collected_nids[id(predicate)],
                         context.predicate_paths[id(predicate)],
-                    )
+                    ):
+                        raise InvalidInternalStateError(
+                            "a collected predicate could not be placed or restored to its "
+                            "original position: none of the nodes it sat below are still in the plan."
+                        )
             context.collected_predicates = retained_predicates
 
         elif node.node_type == LogicalPlanStepType.Filter:
@@ -1540,6 +1544,11 @@ class PredicatePushdownStrategy(OptimizationStrategy):
                     # Pre-minted: this predicate has no Filter node yet; the id is
                     # the one it gets if it is inserted.
                     context.collected_nids[id(on_filter)] = context.plan_context.node_ids.mint()
+                    # Restore point if the leg cannot place it (a computed column, a
+                    # Window barrier): this join, on the leg carrying its columns. With
+                    # no path it was silently dropped (`ON k = k AND rn = 1` ignored).
+                    # The join only: above it, a LEFT join's ON filter becomes a WHERE.
+                    context.predicate_paths[id(on_filter)] = [context.node_id]
                 context.collected_predicates.extend(on_filters)
 
             if context.collected_predicates:
@@ -1662,6 +1671,7 @@ class PredicatePushdownStrategy(OptimizationStrategy):
                                     implied = _make_implied_filter(op, target_col, lit)
                                     implied.from_join_on = True
                                     context.collected_nids[id(implied)] = context.plan_context.node_ids.mint()
+                                    context.predicate_paths[id(implied)] = [context.node_id]
                                     derived.append(implied)
                                     self.telemetry.optimization_predicate_pullup_implied += 1
                             on_clause_build_filters = on_clause_build_filters + derived
@@ -1939,6 +1949,7 @@ class PredicatePushdownStrategy(OptimizationStrategy):
                                 implied = _make_implied_filter(op, target_col, lit)
                                 # Pre-minted, as for a join's ON filters above.
                                 context.collected_nids[id(implied)] = context.plan_context.node_ids.mint()
+                                context.predicate_paths[id(implied)] = [context.node_id]
                                 derived.append(implied)
                                 self.telemetry.optimization_predicate_pullup_implied += 1
                         context.collected_predicates.extend(derived)
@@ -1989,20 +2000,21 @@ class PredicatePushdownStrategy(OptimizationStrategy):
             if _revert_inlined_predicate(predicate):
                 self.telemetry.optimization_predicate_pushdown_inline_reverted += 1
 
-            if id(predicate) in context.predicate_paths:
-                if not _restore_at_original_position(
-                    context.optimized_plan,
-                    predicate,
-                    context.collected_nids[id(predicate)],
-                    context.predicate_paths[id(predicate)],
-                ):
-                    # A user's predicate that is neither placed nor restored is a
-                    # dropped WHERE/HAVING: a wrong answer, never a skipped optimization.
-                    raise InvalidInternalStateError(
-                        "a collected predicate could not be placed or restored to its "
-                        "original position: none of the nodes it sat below are still in the plan."
-                    )
-                self.telemetry.optimization_predicate_pushdown_unplaced += 1
+            # Every collected predicate records a restore point; a missing one used to
+            # drop the predicate silently (a wrong answer), so a KeyError here is a defect.
+            if not _restore_at_original_position(
+                context.optimized_plan,
+                predicate,
+                context.collected_nids[id(predicate)],
+                context.predicate_paths[id(predicate)],
+            ):
+                # A user's predicate that is neither placed nor restored is a
+                # dropped WHERE/HAVING: a wrong answer, never a skipped optimization.
+                raise InvalidInternalStateError(
+                    "a collected predicate could not be placed or restored to its "
+                    "original position: none of the nodes it sat below are still in the plan."
+                )
+            self.telemetry.optimization_predicate_pushdown_unplaced += 1
         return context.optimized_plan
 
     def _handle_predicates(
