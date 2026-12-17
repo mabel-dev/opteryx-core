@@ -91,7 +91,15 @@ class ShowCreateNode(BasePlanNode):
             self.connector.relation_schema(self.object_name),
             relationships=self.connector.list_relationships(self.object_name),
             cluster_columns=self.connector.cluster_by_columns(self.object_name),
+            properties=self._table_properties(),
         )
+
+    def _table_properties(self):
+        """The table's properties, or none when its connector keeps none."""
+        try:
+            return self.connector.relation_properties(self.object_name)
+        except NotImplementedError:
+            return {}
 
     def _materialized_view_statement(self):
         from opteryx.models.create_statement import render_create_materialized_view

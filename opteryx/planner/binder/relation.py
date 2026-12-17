@@ -1668,12 +1668,36 @@ def visit_drop_tag(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
     return _bind_snapshot_ddl(self, node, context, "**ALTER TABLE ... DROP TAG**")
 
 
+# The longest snapshot retention SQL may set, in days: ten years. Retention is a
+# promise to keep every snapshot's files, so an unbounded value is storage that is
+# never reclaimed; anything longer is a decision for the catalog's own API, not a
+# template line.
+SNAPSHOT_RETENTION_DAYS_MAX = 3650
+
+
+def _snapshot_retention_days(value: str) -> str:
+    """`snapshot_retention_days` is a whole number of days, 1 to
+    SNAPSHOT_RETENTION_DAYS_MAX. Returned in canonical form (`'060'` is `'60'`)."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    text = value.strip()
+    if not text.isdigit() or not 1 <= int(text) <= SNAPSHOT_RETENTION_DAYS_MAX:
+        raise UnsupportedSyntaxError(
+            f"'snapshot_retention_days' is a whole number of days from 1 to "
+            f"{SNAPSHOT_RETENTION_DAYS_MAX}, not '{value}'. To keep only the current "
+            "snapshot, write `ALTER TABLE <table> UNSET TBLPROPERTIES ('snapshot_retention_days')`."
+        )
+    return str(int(text))
+
+
 def visit_set_property(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
-    """Bind ALTER TABLE ... SET TBLPROPERTIES ('search_column' = '<column>').
+    """Bind ALTER TABLE ... SET TBLPROPERTIES ('<property>' = '<value>').
 
     Same tier as CLUSTER BY: a property changes how the relation is served, not its rows.
     `search_column` names the column text search (OData `$search`) matches against, so it
     must exist and hold text; it is stored with the column's canonical spelling.
+    `snapshot_retention_days` is how many days of snapshots the catalog keeps for time
+    travel; the owner tier holds it because shortening it gives history away for good.
     """
     from opteryx.connectors import connector_factory
     from opteryx.connectors.capabilities import Writable
@@ -1688,8 +1712,11 @@ def visit_set_property(self, node: PlanStep, context: BindingContext) -> Tuple[P
         raise PermissionError(f"User does not have permission to alter table {node.relation_name}")
     # Allowed on a materialized view: see `_reject_materialized_view_target`.
 
-    schema = node.connector.relation_schema(node.relation_name)
-    node.property_value = _text_column(node, schema, node.property_value, "search").name
+    if node.property_name == "snapshot_retention_days":
+        node.property_value = _snapshot_retention_days(node.property_value)
+    else:
+        schema = node.connector.relation_schema(node.relation_name)
+        node.property_value = _text_column(node, schema, node.property_value, "search").name
 
     node.columns = []
     return node, context

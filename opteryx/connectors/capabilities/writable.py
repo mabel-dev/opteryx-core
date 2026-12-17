@@ -679,8 +679,12 @@ class Writable:
     ) -> None:
         """Set one named property of a relation (``ALTER TABLE ... SET TBLPROPERTIES``).
 
-        The planner admits only the properties Opteryx reads (today `search_column`),
-        and the binder has validated the value against the relation's schema.
+        The planner admits only the properties Opteryx reads (`search_column`,
+        `snapshot_retention_days`), and the binder has validated the value:
+        `search_column` against the relation's schema, `snapshot_retention_days` as a
+        whole number of days. A catalog that keeps snapshot retention elsewhere (the
+        Opteryx catalog's maintenance policy) writes it there, and reports it back
+        through `relation_properties`.
 
         Args:
             relation_name: Fully-qualified relation name
@@ -708,8 +712,8 @@ class Writable:
 
     def relation_properties(self, relation_name: str) -> Dict[str, str]:
         """The relation's table properties (``ALTER TABLE ... SET TBLPROPERTIES``):
-        `search_column`, `embedding_column`, `embedding_identity`. Empty when none
-        are set."""
+        `search_column`, `snapshot_retention_days`, `embedding_column`,
+        `embedding_identity`. Empty when none are set."""
         raise NotImplementedError(
             f"{self.__class__.__name__} does not keep table properties"
         )

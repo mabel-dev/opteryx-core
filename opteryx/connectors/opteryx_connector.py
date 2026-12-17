@@ -1123,6 +1123,23 @@ def _empty_manifest(schema, bounds_are_ordinal: bool):
     ).build({})
 
 
+# `ALTER TABLE ... SET TBLPROPERTIES ('snapshot_retention_days' = 'N')` is the
+# catalog's maintenance-policy key, not a property-map entry.
+_SNAPSHOT_RETENTION_PROPERTY = "snapshot_retention_days"
+_SNAPSHOT_RETENTION_POLICY_KEY = "retained-snapshot-age-days"
+
+
+def _snapshot_retention(metadata) -> Optional[int]:
+    """The dataset's snapshot retention in days, or None when it keeps only the
+    current snapshot. Expiry reads None and 0 alike as current-only, and a negative
+    value (set from Python) as unlimited, which is shown as it is stored."""
+    policy = getattr(metadata, "maintenance_policy", None) or {}
+    days = policy.get(_SNAPSHOT_RETENTION_POLICY_KEY)
+    if days is None or days == 0:
+        return None
+    return int(days)
+
+
 def _collection_and_name(relative_id: str) -> Tuple[str, str]:
     """`collection.name` -> (collection, name), name-last, as the catalog addresses
     views and property graphs (a collection may itself be dotted)."""
@@ -1964,17 +1981,38 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
     def set_relation_property(
         self, relation_name: str, name: str, value: str, author: Optional[str] = None
     ) -> None:
-        """Set one dataset property in the catalog - see Writable.set_relation_property."""
+        """Set one dataset property in the catalog - see Writable.set_relation_property.
+
+        `snapshot_retention_days` is the catalog's maintenance-policy key
+        `retained-snapshot-age-days`, the one snapshot expiry reads, not an entry of
+        the property map: written there, it is the same setting
+        `update_dataset_maintenance_policy` makes from Python."""
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
+        if name == _SNAPSHOT_RETENTION_PROPERTY:
+            catalog.update_dataset_maintenance_policy(
+                relative_id, {_SNAPSHOT_RETENTION_POLICY_KEY: int(value)}, author=author
+            )
+            return
         catalog.set_dataset_property(relative_id, name, value, author=author)
 
     def unset_relation_property(
         self, relation_name: str, name: str, author: Optional[str] = None
     ) -> bool:
-        """Remove one dataset property in the catalog - see Writable.unset_relation_property."""
+        """Remove one dataset property in the catalog - see Writable.unset_relation_property.
+
+        Unsetting `snapshot_retention_days` puts the catalog's default back
+        (`retained-snapshot-age-days: None`, keep only the current snapshot); it was
+        "set" when the policy held any other retention."""
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
+        if name == _SNAPSHOT_RETENTION_PROPERTY:
+            if _snapshot_retention(catalog.load_dataset(relative_id).metadata) is None:
+                return False
+            catalog.update_dataset_maintenance_policy(
+                relative_id, {_SNAPSHOT_RETENTION_POLICY_KEY: None}, author=author
+            )
+            return True
         return catalog.unset_dataset_property(relative_id, name, author=author)
 
     def rename_relation(
@@ -2435,10 +2473,17 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog.drop_embedding_column(relative_id, column_name, author=author)
 
     def relation_properties(self, relation_name: str) -> Dict[str, str]:
-        """The dataset's table properties - see Writable.relation_properties."""
+        """The dataset's table properties - see Writable.relation_properties. Includes
+        `snapshot_retention_days` when the maintenance policy retains more than the
+        current snapshot."""
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
-        return dict(catalog.load_dataset(relative_id).metadata.properties)
+        metadata = catalog.load_dataset(relative_id).metadata
+        properties = dict(metadata.properties or {})
+        retention = _snapshot_retention(metadata)
+        if retention is not None:
+            properties[_SNAPSHOT_RETENTION_PROPERTY] = str(retention)
+        return properties
 
     def list_relationships(self, relation_name: str) -> List[dict]:
         """Relationships declared ON this dataset - see Writable.list_relationships.

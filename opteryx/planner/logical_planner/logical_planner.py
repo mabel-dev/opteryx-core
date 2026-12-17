@@ -5401,7 +5401,12 @@ _EMBEDDING_INDEX_COLUMN_KEY = "__opteryx.embedding_index.column"
 # The table properties a reader may set, each named here on purpose: a property
 # store that took any key would be one nothing reads and every typo lands in.
 # `embedding_column` / `embedding_identity` are written only by CREATE EMBEDDING INDEX.
-_SETTABLE_PROPERTIES = ("search_column",)
+# `snapshot_retention_days` is not kept in the property map at all: the catalog keeps
+# it in the dataset's maintenance policy (`retained-snapshot-age-days`), which is what
+# snapshot expiry reads; the connector routes it there.
+_SETTABLE_PROPERTIES = ("search_column", "snapshot_retention_days")
+# Properties whose value is a whole number, so `= 60` is as good as `= '60'`.
+_NUMERIC_PROPERTIES = ("snapshot_retention_days",)
 
 
 def _refuse_embedding_property(name: str) -> None:
@@ -5470,10 +5475,21 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
                 + "."
             )
         literal = value.get("Value", {}).get("value") if isinstance(value, dict) else None
+        if (
+            name.lower() in _NUMERIC_PROPERTIES
+            and isinstance(literal, dict)
+            and "Number" in literal
+        ):
+            # sqlparser carries a number as its source text (with a "long" flag), so
+            # it reaches the binder as the same string the quoted form would.
+            number = literal["Number"]
+            literal = {"SingleQuotedString": str(number[0] if isinstance(number, (list, tuple)) else number)}
         if not isinstance(literal, dict) or "SingleQuotedString" not in literal:
             raise UnsupportedSyntaxError(
                 f"The value of '{name}' is a quoted string, for example "
-                f"`SET TBLPROPERTIES ('{name}' = 'body')`."
+                f"`SET TBLPROPERTIES ('{name}' = "
+                + ("'60'" if name.lower() in _NUMERIC_PROPERTIES else "'body'")
+                + ")`."
             )
         node = SetPropertyStep()
         node.relation_name = relation_name

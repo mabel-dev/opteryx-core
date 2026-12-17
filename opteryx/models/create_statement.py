@@ -96,18 +96,27 @@ def _render_constraint(relationship: Dict) -> str:
     )
 
 
+# The table properties SHOW CREATE TABLE re-issues, in this order: the ones
+# `SET TBLPROPERTIES` takes. The embedding properties are rendered by
+# CREATE EMBEDDING INDEX instead.
+_RENDERED_PROPERTIES = ("search_column", "snapshot_retention_days")
+
+
 def render_create_table(
     relation_name: str,
     schema,
     relationships: Optional[List[Dict]] = None,
     cluster_columns: Optional[List[str]] = None,
+    properties: Optional[Dict[str, str]] = None,
 ) -> str:
     """The DDL that recreates a table's shape.
 
     One statement, then an ALTER when the table is clustered - see the module
-    docstring for why clustering cannot ride along in the CREATE - and a CREATE
-    EMBEDDING INDEX for the embedding column, which the system fills and so is
-    never declared as a column.
+    docstring for why clustering cannot ride along in the CREATE - an ALTER per
+    settable table property (`SET TBLPROPERTIES`, which CREATE TABLE has no clause
+    for either), and a CREATE EMBEDDING INDEX for the embedding column, which the
+    system fills and so is never declared as a column. The embedding properties are
+    the index's, so its statement carries them.
     """
     from opteryx.types.schema import is_vector_index
 
@@ -121,6 +130,12 @@ def render_create_table(
     if cluster_columns:
         columns = ", ".join(quote_identifier(column) for column in cluster_columns)
         statements.append(f"ALTER TABLE {name} CLUSTER BY ({columns})")
+
+    for key in _RENDERED_PROPERTIES:
+        value = (properties or {}).get(key)
+        if value is not None:
+            quoted = str(value).replace("'", "''")
+            statements.append(f"ALTER TABLE {name} SET TBLPROPERTIES ('{key}' = '{quoted}')")
 
     statements.extend(_embedding_index_statements(name, schema))
 
