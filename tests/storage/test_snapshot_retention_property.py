@@ -34,7 +34,6 @@ from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.models.create_statement import render_create_table
 
 _OWNER_POLICY = [{"pattern": "*", "role": "owner"}]
-_WRITER_POLICY = [{"pattern": "*", "role": "writer"}]
 
 
 class _FakeCatalog:
@@ -81,8 +80,8 @@ def catalog():
     return _FakeCatalog
 
 
-def _run(sql, user="alice", policies=_OWNER_POLICY):
-    session = opteryx.session(user=user, access_policies=policies)
+def _run(sql, user="alice"):
+    session = opteryx.session(user=user, access_policies=_OWNER_POLICY)
     return list(session.execute_to_morsels(sql))
 
 
@@ -115,13 +114,22 @@ def test_a_value_that_is_not_1_to_3650_days_reaches_no_catalog(catalog, value):
     assert catalog.calls == []
 
 
-def test_a_writer_may_not_set_it(catalog):
-    # Shortening retention gives history away for good: the owner's call, as ALTER is.
+def test_it_asks_for_alter_and_a_refusal_reaches_no_catalog(catalog, monkeypatch):
+    # The engine names the action; the deployment's capability decides who holds it
+    # (opteryx-access gives ALTER to `owner` only). Shortening retention gives history
+    # away for good, so it is the same ALTER as CLUSTER BY, not a writer's WRITE.
+    from opteryx import managers
+
+    asked = []
+
+    def refuse_alter(execution_context, table, action="READ"):
+        asked.append((table, action))
+        return action != "ALTER"
+
+    monkeypatch.setattr(managers.permissions, "can_perform_action", refuse_alter)
     with pytest.raises(PermissionError):
-        _run(
-            "ALTER TABLE cat.coll.tbl SET TBLPROPERTIES ('snapshot_retention_days' = '60')",
-            policies=_WRITER_POLICY,
-        )
+        _run("ALTER TABLE cat.coll.tbl SET TBLPROPERTIES ('snapshot_retention_days' = '60')")
+    assert ("cat.coll.tbl", "ALTER") in asked
     assert catalog.calls == []
 
 
