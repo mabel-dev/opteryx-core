@@ -1135,7 +1135,12 @@ class _Compiler:
         self._types: dict = {}
         self._cts: dict = {}
         self._names: dict = {}
-        self._hash_key_ids_cache = None
+        # E39 §8.4: identities PROVEN never NULL - a scan column declared non-null or
+        # with a recorded NULL count of 0, carried only through operators that cannot
+        # add a NULL (_track_non_null). A single fixed-width grouping key outside it
+        # takes the 128-bit id, whose NULL id no value can have.
+        self._non_null: set = set()
+        self._out_layouts: dict = {}
         # GROUP BY sinks by plan-node identity -> (sink pipeline, [aggregate output
         # identity per spec], [spec fn per spec], rows-preserving?). Read by the
         # HeapSort branch to arm the GROUP BY -> ORDER BY/LIMIT top-k fusion.
@@ -1284,34 +1289,6 @@ class _Compiler:
     # compute instructions carry C kernel fn pointers, then resolved against the
     # stream layout (column indices, bind-time literal vectors). Only all-c-native
     # programs are admitted — anything else fails loud here, before execution.
-
-    def _hash_key_identities(self):
-        """E37: the set of column IDENTITIES consumed as a GROUP BY / JOIN / DISTINCT
-        key ANYWHERE in the plan. A scan column whose identity is in this set has its
-        hash seed carried (keyhash_buf) for hash-once-use-many reuse; every other
-        string column builds no sidecar (the pay-for-use default). Computed once per
-        compile over the whole plan graph, then cached.
-
-        A TRANSFORMED key (e.g. GROUP BY UPPER(url)) keys on the UPPER *output*
-        identity, not the scan column — so the scan column is correctly NOT marked;
-        carrying the seed for computed keys is the string-kernel step (E37 step 2).
-        A bare `SELECT DISTINCT` (no ON list, dedup over all columns) is
-        left unmarked here — correct but unoptimized, refined later."""
-        ids = self._hash_key_ids_cache
-        if ids is not None:
-            return ids
-        ids = set()
-        for _, node in self.plan.nodes(True):
-            kind = node.kind
-            if kind == "GroupedAggregateHashedNode":
-                ids.update(_group_by_identities(node.step))
-            elif kind == "DistinctNode":
-                ids.update(_distinct_on_identities(node.step) or [])
-            elif node.is_join and kind != "UnnestJoinNode":
-                ids.update(node.step.left_columns or [])
-                ids.update(node.step.right_columns or [])
-        self._hash_key_ids_cache = ids
-        return ids
 
     def _rewrite_between(self, expr):
         """PLAN-TIME tree rewrite: BETWEEN(operand; lower, upper) becomes
@@ -2122,15 +2099,21 @@ class _Compiler:
     # E39 key identity width: a single fixed-width key is its 64-bit draken hash (a
     # bijection of the value, so exact); a string key or any multi-column key is the
     # 128-bit id. A single key of unknown type takes the 128-bit id, which is exact
-    # for every type — the 64-bit path refuses a string key at run time.
+    # for every type — the 64-bit path refuses a string key at run time. Where NULL
+    # keys meet each other (grouping, DISTINCT, set operations) a single key not
+    # proven non-null (_non_null) is 128-bit too: the 64-bit NULL hash is also some
+    # value's hash (§8.4). An equi-join never matches a NULL key: null_keys=False.
     _KEY_ID_STRING_TYPES = (
         DrakenType.VARCHAR, DrakenType.NVARCHAR, DrakenType.VARBINARY, DrakenType.VARIANT,
     )
 
-    def _key_id_wide(self, key_types):
+    def _key_id_wide(self, key_ids, null_keys=True):
         # No key (an unkeyed band join) is one group: the 64-bit path, as before.
-        return len(key_types) > 1 or (len(key_types) == 1 and (
-            key_types[0] is None or key_types[0] in self._KEY_ID_STRING_TYPES))
+        if len(key_ids) != 1:
+            return len(key_ids) > 1
+        key_type = self._layout_type(None, key_ids[0])
+        return (key_type is None or key_type in self._KEY_ID_STRING_TYPES
+                or (null_keys and key_ids[0] not in self._non_null))
 
     # WindowTopKSink's ORDER BY key: sort_num_key()'s fixed-width numeric path
     # (native_group_sinks.hpp) — _KEY_COLUMN_TYPES minus the string family and
@@ -2319,7 +2302,7 @@ class _Compiler:
                         self._check_key_type(
                             "COUNT(DISTINCT *)", self._layout_name(identity),
                             self._layout_type(None, identity))
-                    wide = self._key_id_wide([self._layout_type(None, i) for i in layout])
+                    wide = self._key_id_wide(list(layout))
                     specs.append((sc.identity, "CountDistinct", self._AGG_WHOLE_ROW,
                                   {"value_wide": wide}))
                     continue
@@ -2414,7 +2397,7 @@ class _Compiler:
                 if distinct:
                     # E39: a string operand dedups on 128-bit value ids.
                     specs.append((sc.identity, "CountDistinct", idx,
-                                  {"value_wide": self._key_id_wide([pt])}))
+                                  {"value_wide": self._key_id_wide([layout[idx]], null_keys=False)}))
                 else:
                     specs.append((sc.identity, "Count", idx))
                 continue
@@ -2516,6 +2499,49 @@ class _Compiler:
     def compile_node(self, nid):
         """Compile the subplan rooted at ``nid``. Returns ``(pipeline_idx, layout)``
         where layout is the identity list of the pipeline's stream, in column order."""
+        p, layout = self._compile_node_kind(nid)
+        self._track_non_null(nid, layout)
+        self._out_layouts[nid] = list(layout)
+        return p, layout
+
+    # Joins whose output rows never carry a NULL the inputs did not: a row is a match,
+    # or a probe row kept or dropped whole.
+    _NULL_PRESERVING_JOINS = frozenset((
+        "inner", "cross", "nested_loop", "inner not-distinct", "left semi", "left anti",
+        "left anti null-aware", "left semi not-distinct", "left anti not-distinct",
+        "left existence", "left existence anti",
+    ))
+
+    def _track_non_null(self, nid, layout):
+        node = self.plan[nid]
+        if node.is_scan:
+            manifest = node.manifest
+            for col in node.columns or []:
+                sc = col.schema_column
+                if not sc.nullable or (manifest is not None
+                                       and manifest.get_total_null_count(sc.name) == 0):
+                    self._non_null.add(sc.identity)
+            return
+        if node.kind == "UnionNode":
+            legs = [self._out_layouts[provider] for provider, _t, _l in self.plan.ingoing_edges(nid)]
+            for i, identity in enumerate(layout):
+                if all(leg[i] in self._non_null for leg in legs):
+                    self._non_null.add(identity)
+            return
+        if node.kind == "ScalarGuardNode":
+            # no row in -> one all-NULL row out
+            self._non_null.difference_update(layout)
+            return
+        # UNNEST pads only its own new element column, never an input column.
+        if (node.is_join and node.kind != "UnnestJoinNode"
+                and node.join_type not in self._NULL_PRESERVING_JOINS):
+            # An outer (or asof/band) join pads with NULLs: only the LEFT leg of a
+            # "left outer" is preserved; any other padding join preserves no leg.
+            left_leg, _right_leg = self.plan.legs(nid)
+            kept = set(self._out_layouts[left_leg]) if node.join_type == "left outer" else set()
+            self._non_null.difference_update(i for i in layout if i not in kept)
+
+    def _compile_node_kind(self, nid):
         raise_if_cancelled()
         node = self.plan[nid]
         if len(list(self.plan.outgoing_edges(nid))) > 1:
@@ -2807,7 +2833,7 @@ class _Compiler:
                 self.nplan.set_distinct_sink(
                     p, key_idx, buf,
                     _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
-                    self._key_id_wide([self._layout_type(None, layout[i]) for i in key_idx]))
+                    self._key_id_wide([layout[i] for i in key_idx]))
                 p2 = self.nplan.new_pipeline()
                 self.nplan.set_buffer_source(p2, buf)
                 # Registered with no aggregate specs: a HeapSort above finds nothing
@@ -2833,6 +2859,8 @@ class _Compiler:
                 # index into `layout`, and the expand only APPENDS grouping_id, so every
                 # index resolved above stays valid.
                 self.nplan.add_grouping_expand(p, key_idx, set_masks, _GROUPING_ID_IDENTITY)
+                # a rolled-up key is NULL in its subtotal rows
+                self._non_null.difference_update(layout[i] for i in key_idx)
                 layout = list(layout) + [_GROUPING_ID_IDENTITY]
                 key_idx = list(key_idx) + [len(layout) - 1]
                 # grouping_id is a KEY, not a passenger: without it the rolled-up NULLs
@@ -2851,7 +2879,7 @@ class _Compiler:
             self.nplan.set_groupby_sink(
                 p, key_idx, group_cols, key_emit, specs, buf,
                 _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
-                self._key_id_wide([self._layout_type(None, layout[i]) for i in key_idx]))
+                self._key_id_wide([layout[i] for i in key_idx]))
             if node.group_key_ranges is not None and not set_masks:
                 # Manifest bounds per key: the sink's direct-array layout hint (it
                 # range-checks every morsel, so a bound is never trusted for results).
@@ -2958,7 +2986,7 @@ class _Compiler:
             self.nplan.set_distinct_sink(
                 p, on_idx, buf,
                 _estimate_to_int64(ndv_estimate, "distinct-count estimate for DISTINCT"),
-                self._key_id_wide([self._layout_type(None, i) for i in key_ids]))
+                self._key_id_wide(key_ids))
             p2 = self.nplan.new_pipeline()
             self.nplan.set_buffer_source(p2, buf)
             return p2, layout
@@ -3103,7 +3131,7 @@ class _Compiler:
             if use_topk_sink:
                 part_idx = [idx for idx, _asc, _nf in sort_spec[: len(part_cols)]]
                 order_idx, order_asc0, _order_nf0 = sort_spec[len(part_cols)]
-                wide = self._key_id_wide([self._layout_type(None, c) for c in part_cols])
+                wide = self._key_id_wide(list(part_cols))
                 self.nplan.set_window_topk_sink(
                     p, part_idx, order_idx, bool(order_asc0), top_k, fn_names[0], buf, wide)
                 p2 = self.nplan.new_pipeline()
@@ -4472,11 +4500,9 @@ class _Compiler:
         if bad_type is not None:
             self.scan_residual_reasons[scan.identity] = "non_admissible_kind:" + bad_type
             return None
-        # E37: mark which read columns are consumed as a GROUP BY/JOIN/DISTINCT key
-        # downstream — only those carry the hash seed (keyhash_buf). Parallel to
-        # read_scs; all-zero when nothing keys (SELECT */LIKE) → no sidecar built.
-        _key_ids = self._hash_key_identities()
-        hash_key_columns = [1 if sc.identity in _key_ids else 0 for sc in read_scs]
+        # E37's hash seed (keyhash_buf) is built for no column: every string key is
+        # a 128-bit id (E39), which never reads the 64-bit seed.
+        hash_key_columns = [0] * len(read_scs)
         # R6: which read columns are ARRAY (parquet LIST). Parallel to read_scs, and
         # exactly the columns the loop above classified kind "array" — the native
         # Source needs the positional flag because all three pool shapes (decimal /
@@ -4992,8 +5018,6 @@ class _Compiler:
         # only the row groups pass 1 leaves standing, so its own work-item list is
         # unused at run time; its footer map and pipeline are what matter.
         pruning = extract_predicate_stats(predicates) or None
-        _key_ids = self._hash_key_identities()
-
         def _open(names, scs, string_types, decimals, coerce, preds):
             return open_native_scan_plan(
                 paths,
@@ -5007,7 +5031,7 @@ class _Compiler:
                                for sc in scs],
                 logical_coerce=coerce,
                 declared_shapes=self._declared_nested_shapes(scan, scs),
-                hash_key_columns=[1 if sc.identity in _key_ids else 0 for sc in scs],
+                hash_key_columns=[0] * len(scs),   # E39: no key reads the E37 seed
                 length_only_columns=[
                     1 if sc.identity in (scan._length_only_columns
                                          or frozenset()) else 0 for sc in scs],
@@ -5709,7 +5733,7 @@ class _Compiler:
             if identity not in bkeyout:
                 _unsupported("a build-side join key the engine could not resolve here")
             build_key_idx.append(bkeyout.index(identity))
-        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in build_keys]))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(build_keys, null_keys=mode in (6, 7, 9)))
         # A join KEY column's purpose is spent the moment it is hashed. The build sink
         # reads its keys off the input morsel at sink time and retains only
         # `payload_col_idx` (equality downstream is 64-bit hash identity, never a value
@@ -5954,7 +5978,7 @@ class _Compiler:
                 _unsupported("a groupjoin build column the engine could not resolve here")
         build_payload = [blayout.index(identity) for identity in payload_ids]
         types, logical, element = self._payload_types(build_id, list(payload_ids))
-        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in bkeys]))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(bkeys, null_keys=null_equal))
         # track_matches retains the NULL-keyed build rows a LEFT form must still emit.
         # `null_equal`: an "inner not-distinct" join (an aggregate window's partition
         # join) — NULL keys enter the table and match; the stream sink and the SEMI
@@ -6067,7 +6091,7 @@ class _Compiler:
         self.nplan.set_groupby_sink(
             ep, key_idx, group_ids, [True] * len(group_ids), specs, buf,
             _estimate_to_int64(node.group_count_estimate, "group-count estimate for GROUP BY"),
-            self._key_id_wide([self._layout_type(None, gid) for gid in group_ids]))
+            self._key_id_wide(list(group_ids)))
         p2 = self.nplan.new_pipeline()
         self.nplan.set_buffer_source(p2, buf)
         out_layout = list(group_ids) + [spec[0] for spec in specs]
@@ -6158,7 +6182,7 @@ class _Compiler:
             if identity not in bkeyout:
                 _unsupported("a build-side join key the engine could not resolve here")
             build_key_idx.append(bkeyout.index(identity))
-        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in build_keys]))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(build_keys, null_keys=mode in (6, 7, 9)))
 
         # Both payloads stay FULL WIDTH, the same call the LEFT form makes whenever a
         # correlated residual exists and for the same reason: the residual is lowered
@@ -6763,7 +6787,7 @@ class _Compiler:
         pmatchout, (asof_left,) = self._coerce_join_keys(
             pp, playout, [asof_left], [coercions.get(asof_left)])
 
-        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in left_cols]))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(left_cols, null_keys=False))
         self.nplan.set_current_identity(node.identity)  # own the asof build sink + probe
         self.nplan.set_current_display_name(node.kind)
         # `blayout` is the leg's REAL output; `bmatchout` may carry a synthetic cast
@@ -6867,7 +6891,7 @@ class _Compiler:
         if band_type is None:
             _unsupported("a band column whose type the compiler cannot resolve")
 
-        ref = self.nplan.new_join2_ref(self._key_id_wide([self._layout_type(None, k) for k in left_cols]))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(left_cols, null_keys=False))
         self.nplan.set_current_identity(node.identity)  # own the build sink + probe
         self.nplan.set_current_display_name(node.kind)
         build_types, build_logical, build_element = self._payload_types(
@@ -8204,8 +8228,7 @@ def compile_to_native(plan, pool=None, warnings=None, write_spec=None):
                 bool(meta.get("distinct")),
                 int(_config.MAX_RECURSION_ITERATIONS),
                 meta.get("name") or rkey,
-                body_compiler._key_id_wide(
-                    [body_compiler._layout_type(None, i) for i in body_layout]),
+                body_compiler._key_id_wide(list(body_layout)),
             )
             compiler.cte_buffers[rkey] = (state["result"], state["layout"])
         # fold the body's plan-time facts into the facts this compile returns

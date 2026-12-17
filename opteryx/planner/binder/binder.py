@@ -1301,7 +1301,7 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
                         column_type=adopted,
                         aliases=list(_old_sc.aliases) if _old_sc.aliases else [],
                         value=None,
-                        nullable=False,
+                        nullable=True,
                     )
                     break
 

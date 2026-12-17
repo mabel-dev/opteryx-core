@@ -25,6 +25,8 @@
 #include "core/vector_owner.h" // VectorOwner, OwnedBuffer
 #include "morsels/cxx_hash.h"  // cxx_hash_c — draken owns the join-key hash
 #include "core/type_width.h"  // draken_is_string_family
+#include "core/tracked_allocator.h" // TrackedUninitAllocator
+#include "core/vector_alloc.h" // draken_identity_sel
 
 namespace opteryx::engine {
 
@@ -126,8 +128,9 @@ inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_
                             std::vector<uint64_t>& out, ErrCtx& err) {
     return key_id64_admitted(in, key_idx, err) && compute_row_hashes(in, key_idx, out, err);
 }
+template <class Alloc>
 inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_idx,
-                            std::vector<KeyId128>& out, ErrCtx& err) {
+                            std::vector<KeyId128, Alloc>& out, ErrCtx& err) {
     std::vector<int32_t> col_idxs(key_idx.size());
     for (size_t k = 0; k < key_idx.size(); ++k)
         col_idxs[k] = static_cast<int32_t>(key_idx[k]);
@@ -154,8 +157,9 @@ struct KeyIdHash {
 
 struct ShapedKeyId128 {
     CxxMorsel*      owner = nullptr;   // always nullptr: the ids are owned below
-    std::vector<KeyId128> ids;
-    std::vector<uint32_t> codevec;
+    // Filled before read: no zero-fill per morsel.
+    std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>> ids;
+    std::vector<uint32_t, draken::TrackedUninitAllocator<uint32_t>> codevec;
     const KeyId128* hashes = nullptr;
     const uint32_t* codes = nullptr;
     uint32_t        data_length = 0;
@@ -176,25 +180,25 @@ inline bool compute_key_ids_shaped(const MorselPtr& in, const std::vector<size_t
         const DrakenVector& v = in->columns[key_idx[0]].view;
         if (draken_is_string_family(v.type) && draken_is_compressed(&v)) {
             out.ids.resize(static_cast<size_t>(v.data_length) + 1u);
-            out.codevec.resize(n);
-            if (draken_key_id128_shaped(in.get(), static_cast<int32_t>(key_idx[0]),
-                                        out.ids.data(), out.codevec.data()) != 0) {
+            // No NULL rows: the codes ARE the vector's selection.
+            const bool alias = v.validity == nullptr;
+            if (!alias) out.codevec.resize(n);
+            if (draken_key_id128_shaped(in.get(), static_cast<int32_t>(key_idx[0]), out.ids.data(),
+                                        alias ? nullptr : out.codevec.data()) != 0) {
                 err.code = 1;
                 err.msg = "native keyed operator: a string key's bytes were not materialized, "
                           "so it has no 128-bit key id";
                 return false;
             }
             out.hashes = out.ids.data();
-            out.codes = out.codevec.data();
+            out.codes = alias ? v.selection : out.codevec.data();
             out.data_length = v.data_length + 1u;
             return true;
         }
     }
     if (!compute_key_ids(in, key_idx, out.ids, err)) return false;
-    out.codevec.resize(n);
-    for (uint32_t i = 0; i < n; ++i) out.codevec[i] = i;
     out.hashes = out.ids.data();
-    out.codes = out.codevec.data();
+    out.codes = draken_identity_sel(n);   // one id per row
     out.data_length = n;
     return true;
 }

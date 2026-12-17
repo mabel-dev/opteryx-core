@@ -38,6 +38,13 @@ class BasicCarcharSet {
         }
     }
 
+    // Every key held, in slot order: a set that is its own list of distinct keys.
+    template <class F>
+    void for_each(F&& f) const {
+        for (std::size_t slot = 0; slot < capacity_; ++slot)
+            if (control_[slot] != kEmpty) f(hashes_[slot]);
+    }
+
     bool contains(const K& key) const noexcept {
         return find_slot(key).found;
     }

@@ -2821,36 +2821,30 @@ inline CxxColumn gb_spill_i64_column(uint32_t n, int64_t*& data) {
 // for that merge. Ungrouped has no group id, so this is a plain value-hash set.
 struct UCDPartition {
     opteryx::carchar::CarcharSet seen;
-    // E39, AggSpec2::value_wide: the set of 128-bit value ids; `distinct` keeps
-    // each one's lo word and distinct_hi its hi word. A spec uses one width only.
+    // E39, AggSpec2::value_wide: the set of 128-bit value ids, which is also their
+    // only list (for_each walks it); `distinct` stays empty. A spec uses one width only.
     opteryx::carchar::BasicCarcharSet<draken::ops::KeyId128> seen_w;
     std::vector<uint64_t> distinct;
-    std::vector<uint64_t> distinct_hi;
     // AggSpec2::distinct_operand only — parallel to `distinct`, one filled (see
     // GBCountDistinct::pair_raw).
     std::vector<int64_t>  raw;
     std::vector<__int128> raw128;
-    size_t size() const { return distinct.size(); }
+    size_t size() const { return distinct.size() + seen_w.size(); }
     // Bytes this set holds: the CarcharSet's control byte + hash per slot, and the
     // distinct list's capacity. What the COUNT(DISTINCT) spill budget counts.
     int64_t bytes() const {
         return static_cast<int64_t>(seen.capacity() * 9 + seen_w.capacity() * 17
-                                    + (distinct.capacity() + distinct_hi.capacity()) * 8);
+                                    + distinct.capacity() * 8);
     }
     bool insert(uint64_t h) {
         if (seen.insert_or_ignore(h)) { distinct.push_back(h); return true; }
         return false;
     }
     bool insert(const draken::ops::KeyId128& h) {
-        if (!seen_w.insert_or_ignore(h)) return false;
-        distinct.push_back(h.lo);
-        distinct_hi.push_back(h.hi);
-        return true;
+        return seen_w.insert_or_ignore(h);
     }
     void insert_run(const draken::ops::KeyId128* keys, uint8_t* nb, size_t n) {
         seen_w.mark_new(keys, nb, n);
-        for (size_t k = 0; k < n; ++k)
-            if (nb[k]) { distinct.push_back(keys[k].lo); distinct_hi.push_back(keys[k].hi); }
     }
     // Batched insert of a key run (CarcharSet::mark_new); verdicts in nb[0, n).
     void insert_run(const uint64_t* keys, uint8_t* nb, size_t n) {
@@ -2873,9 +2867,8 @@ struct UCDPartition {
         int64_t added = 0;
         const bool has128 = !src.raw128.empty();
         const bool has64 = !src.raw.empty();
-        if (!src.distinct_hi.empty()) {   // value_wide: COUNT(DISTINCT) only, no values
-            for (size_t k = 0; k < src.distinct.size(); ++k)
-                if (insert(draken::ops::KeyId128{src.distinct[k], src.distinct_hi[k]})) added += 1;
+        if (src.seen_w.size() != 0) {   // value_wide: COUNT(DISTINCT) only, no values
+            src.seen_w.for_each([&](const draken::ops::KeyId128& h) { added += insert(h); });
             return added;
         }
         for (size_t k = 0; k < src.distinct.size(); ++k) {
@@ -3250,11 +3243,17 @@ struct UngroupedAggSink : Sink {
                 m->zero_col_rows = static_cast<uint32_t>(n);
                 m->columns.push_back(gb_spill_i64_column(static_cast<uint32_t>(n), dst));
                 m->names.emplace_back();
-                std::memcpy(dst, d.distinct.data(), n * 8u);
-                if (specs[s].value_wide) {   // the ids' hi words, a second column
-                    m->columns.push_back(gb_spill_i64_column(static_cast<uint32_t>(n), dst));
+                if (specs[s].value_wide) {   // lo words, then the hi words as a second column
+                    int64_t* hi;
+                    m->columns.push_back(gb_spill_i64_column(static_cast<uint32_t>(n), hi));
                     m->names.emplace_back();
-                    std::memcpy(dst, d.distinct_hi.data(), n * 8u);
+                    size_t k = 0;
+                    d.seen_w.for_each([&](const draken::ops::KeyId128& h) {
+                        dst[k] = static_cast<int64_t>(h.lo);
+                        hi[k++] = static_cast<int64_t>(h.hi);
+                    });
+                } else {
+                    std::memcpy(dst, d.distinct.data(), n * 8u);
                 }
                 d = UCDPartition();
                 pile.push_back(std::move(m));
@@ -3715,11 +3714,10 @@ struct UngroupedAggSink : Sink {
                             // spilled runs: their sum counts every repeat across spills.
                             if (specs[sp].value_wide) {
                                 merged.seen_w.reserve(total);
-                                merged.distinct_hi.reserve(total);
                             } else {
                                 merged.seen.reserve(total);
+                                merged.distinct.reserve(total);
                             }
-                            merged.distinct.reserve(total);
                         }
                         int64_t cnt = static_cast<int64_t>(merged.size());
                         for (size_t i = 1; i < list.size(); ++i) {
@@ -6324,7 +6322,16 @@ struct GroupBySink : GroupBySinkBase {
         else if (l.ticket_mode == 0) ticket_decide(g_, l);
         ShapedKeyIdOf<K> skh;
         bool dict_path = false;
-        if (gb_dict_on && key_idx.size() == 1 && l.ticket_mode != 1) {
+        // A K128 key has a dictionary shape only as one compressed string column; any
+        // other K128 key is one id per row, written straight into mk_hash below.
+        bool shapeable = true;
+        if constexpr (kWide) {
+            if (key_idx.size() == 1) {
+                const DrakenVector& kv = in->columns[key_idx[0]].view;
+                shapeable = draken_is_string_family(kv.type) && draken_is_compressed(&kv);
+            }
+        }
+        if (gb_dict_on && key_idx.size() == 1 && l.ticket_mode != 1 && shapeable) {
             GROUPBY_TEL_START(_gbA_t0);
             if (!compute_key_ids_shaped(in, key_idx, skh, err))
                 return SinkResult::CONTINUE;

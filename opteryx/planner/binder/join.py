@@ -342,6 +342,28 @@ def visit_join(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
             name="#".join(f"^{o}" for o in origins) + "#", columns=columns
         )
 
+    # The side an outer join pads with NULLs is nullable from here up, whatever its
+    # source declared (E39 §8.4; CREATE TABLE AS reads the flag too).
+    padded = {
+        "left outer": node.right_relation_names,
+        "right outer": node.left_relation_names,
+        "full outer": list(node.left_relation_names or []) + list(node.right_relation_names or []),
+    }.get(node.type, ())
+    # A leg's columns live in the schemas named on it (a name with no schema here -
+    # a CTE body's inner relation - holds none) and in the `$shared-*` schema of a
+    # USING join lower down it (locate_using_column's rule).
+    leg = set(padded or ())
+    columns_table = context.plan_context.columns
+    for key, schema in list(context.schemas.items()):
+        if key not in leg and not (key.startswith("$shared-") and all(
+                column.origin and set(column.origin) <= leg for column in schema.columns)):
+            continue
+        context.rebind_schema(schema, schema.with_columns(
+            column if column.nullable else columns_table.alias(
+                column, column.name, aliases=column.aliases, origin=column.origin, nullable=True)
+            for column in schema.columns
+        ))
+
     # SEMI and ANTI joins only return columns from one table
     if node.type in (
         "left anti",

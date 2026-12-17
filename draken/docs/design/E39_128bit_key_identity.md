@@ -109,12 +109,39 @@ RISC-V gap (E38 §9.1) are the same.
 
 ### 2.4 NULL
 
-Today NULL rows hash to the `NULL_HASH` sentinel. Under exact identities a sentinel
-must be outside the value domain, or it equals some real value's identity:
-- **Strings:** an impossible slot (length 0 with non-zero padding) gives a NULL
-  identity no value can have.
-- **UUID and DECIMAL128:** every 128-bit pattern is a value, so there is no spare
-  encoding, and NULL needs its own flag. See §8.4.
+**NULL policy (architect, 2026-12-16; §8.10).** NULL has come up again and again
+(the 64-bit `NULL_HASH`, the NULL ordinal that equalled INT64's minimum, §8.4).
+One rule now covers every place a NULL is encoded:
+
+1. **In a 128-bit key identity, NULL is one random identity per process.**
+   `NULL_ID` is drawn once at process start from the OS random source and shared
+   by every thread. It is the same for every key type and every K128 operator. It
+   replaces the per-type sentinels: the string "impossible slot", the `{0, 1}`
+   multi-column component, and a NULL flag for UUID and DECIMAL128.
+   - A NULL collides with a given value only if that value's id equals `NULL_ID`:
+     2⁻¹²⁸ per distinct value, about n · 2⁻¹²⁸ per query (≈ 4·10⁻²⁹ at 1.4·10¹⁰
+     distinct keys). This is the same class E39 already accepts for two hashed
+     values (§2.3). The architect accepted this chance.
+   - Nobody can construct the colliding value. With a fixed public NULL id, a
+     full-domain exact type (UUID, DECIMAL128) has exactly one value whose `P`
+     equals it, and `P` inverts; that is the 5494274599518006474 bug at 128 bits.
+     A random `NULL_ID` (with the §8.9 secret keys) leaves that value unknown.
+   - Where an encoding had a spare value (short strings, ≤8 B components), the
+     reserved sentinel gave exactly zero chance. Using one random id for all
+     types trades that zero for 2⁻¹²⁸ in return for one mechanism.
+2. **An identity never leaves the process that made it.** Spill, cross-worker merge
+   and repartition within one process are fine. Anything persisted or exchanged
+   between processes (catalog statistics, cached partial aggregates, partial
+   results merged across workers) must carry values and validity, never ids: two
+   processes have different `NULL_ID`s (and §8.9 keys), so their ids do not match.
+   `OPTERYX_KEY_SEED` pins `NULL_ID` with the keys, for tests and debugging.
+3. **Everywhere else, NULL lives in validity, never inside the value's range.**
+   64-bit hashes, ordinals used for min/max pruning, sort keys, dictionary codes
+   and runtime join filters have no spare encoding and no 128-bit id. A NULL there
+   is carried by the validity bitmap (or an explicit flag); a code that means both
+   a value and NULL is a bug. These sites are to be audited against this rule.
+4. **K64 keys never see NULL.** A single fixed-width key stays K64 only when the
+   plan proves it non-null (§8.4); otherwise it is K128 and rule 1 applies.
 
 **The NULL-sentinel collision is folded into E39 (architect, 2026-12-16).** Today
 `NULL_HASH` is also the hash of a real value, so a NULL key can merge with that
@@ -132,13 +159,16 @@ value. Two cases:
   - window top-K and `COUNT(DISTINCT *)`.
 
   That was not built. Under E39:
-  - **K128 key sets:** a NULL identity outside the value domain (above) removes
-    the collision.
-  - **Exact K64 key sets** (single integer-like keys): still need a decision.
-    Their every 64-bit value is a real value, so they need the separate NULL
-    group or a move to K128 when the key column is nullable. See §8.4.
-  - **Acceptance:** the 5 single-key tests in `tests/sql/test_null_key_sentinel_collisions.py`
-    join E39's acceptance tests (§7).
+  - **K128 key sets:** the random per-process `NULL_ID` (rule 1 above) removes
+    the constructible collision.
+  - **Exact K64 key sets** (single integer-like keys): every 64-bit value is a
+    real value, so a key that can be NULL moves to K128 (§8.4, decided). Where
+    NULL keys meet each other (GROUP BY, DISTINCT, COUNT(DISTINCT *), window
+    PARTITION BY, the set operations, not-distinct joins), a single fixed-width
+    key stays K64 only when the plan proves it never NULL. Equi-joins and
+    IN-subqueries stay K64: a NULL key never matches there.
+  - **Acceptance:** the 10 single-key tests in `tests/sql/test_null_key_sentinel_collisions.py`
+    join E39's acceptance tests (§7), with the outer-join test beside them.
 
 ## 3. Where it changes
 
@@ -210,7 +240,7 @@ value. Two cases:
 
 ## 7. Acceptance criteria
 
-1. The 5 single-key NULL tests in `tests/sql/test_null_key_sentinel_collisions.py` pass.
+1. The 10 single-key NULL tests in `tests/sql/test_null_key_sentinel_collisions.py` pass.
 2. The §1.1 queries return the correct results (2 rows, `(a,1),(b,1)`, 2, 0 rows,
    0 rows) under the new identity.
 3. `scratch/hashbench ./bench resist` shows 0 failing rows for every identity
@@ -240,10 +270,19 @@ value. Two cases:
    - (b) a 16-byte typed vector. Reusing the UUID or DECIMAL128 physical layout
      still changes what `cxx_hash_c` returns.
    Either way, the `DrakenVector` layout itself is untouched.
-4. **NULL where there is no spare encoding:** UUID and DECIMAL128 keys, and
-   nullable single-column K64 keys (§2.4). Options: a separate null flag in the
-   identity, a NULL group outside the hash path, or promoting nullable K64 key
-   sets to K128.
+4. **DECIDED 2026-12-16: nullable single-column K64 keys use 128-bit ids**
+   (architect: "Use 128-bit ids"), with no separate NULL group and no null flag. A key is
+   non-null, and stays K64, when its scan column is declared non-null or its recorded
+   NULL count is 0 (the manifest: parquet footer statistics, or ANALYZE), and no
+   operator between the scan and the key can add a NULL (architect: "Use NULL
+   counts"). The compiler tracks this (`_Compiler._non_null`): an outer, asof or band
+   join drops its padded legs' columns, a scalar guard drops its row, ROLLUP drops
+   its keys, a UNION keeps a column only when every leg's is non-null, and computed
+   columns start nullable. A file with no NULL count for the column leaves it
+   nullable. The binder now marks the padded side of an outer join nullable, and a
+   typed NULL literal nullable. Equi-joins and IN-subqueries stay K64. Was: **NULL
+   where there is no spare encoding** (UUID and DECIMAL128 keys, and nullable
+   single-column K64 keys): a null flag, a NULL group, or promotion to K128.
 5. **Performance budget.** What slowdown is acceptable in exchange for exact
    answers? This is the gate for phase 1.
 6. **DECIDED 2026-12-16: E38 lands with E39**, as phase 0's 128-bit string set
@@ -261,6 +300,13 @@ value. Two cases:
    engine-only, so nothing needs them stable across runs; `OPTERYX_KEY_SEED` pins
    the keys for tests and debugging. Strings of 15 B or less, and fixed 16 B values (UUID, DECIMAL128), stay exact either way.
 
+10. **DECIDED 2026-12-16: the NULL policy (§2.4).** In a 128-bit identity NULL is
+   one random `NULL_ID` per process, for every type, with the 2⁻¹²⁸ chance of
+   matching a value accepted (architect: "accept the 1 in 2^128 chance of
+   collision", "randomly select the null identity per engine instance"). Ids never
+   leave the process. Everywhere else NULL lives in validity, never inside a
+   value's range. Was: NULL recorded in a second structure, or given an identity.
+
 ## 9. Phase 1 build plan (2026-12-16)
 
 Each stage leaves the engine correct and green: an operator switched to K128
@@ -269,10 +315,10 @@ gives right answers on its own.
 - **A. Draken.** `draken/simd/aes128.h`: one AES round, x86 `aesenc` semantics,
   on NEON+AES, AES-NI and portable scalar (byte-identical). `draken/ops/key_id128.h`:
   `KeyId128 {lo, hi}`; the string id (P4 ≤12 B on the slot, gxM 13–16 B (P4 on the 13–15 B slot, `Q` for 16 B), gxS4
-  17–63 B, gxB ≥64 B); the string NULL id (the impossible slot: length 0, non-zero
-  padding); per-column components for a multi-column key (a ≤8 B value is today's
-  64-bit seed zero-extended and NULL is `{0, 1}`, outside that domain; a 16 B
-  value is its two words); the combine `acc = P_k(acc ^ c_k)` with a key per
+  17–63 B, gxB ≥64 B); `NULL_ID`, drawn at random once per process (§2.4 rule 1),
+  for a NULL single key and a NULL multi-column component alike; per-column
+  components for a multi-column key (a ≤8 B value is today's 64-bit seed
+  zero-extended; a 16 B value is its two words); the combine `acc = P_k(acc ^ c_k)` with a key per
   column position. A native entry fills an engine-owned interleaved `{lo, hi}`
   array, with a shaped variant (one id per distinct value plus codes) for a single
   string key. The 64-bit `cxx_hash_c`, `Morsel.hash` and the sketches do not change.
@@ -283,8 +329,10 @@ gives right answers on its own.
   GROUPJOIN, set operations); window top-K, `COUNT(DISTINCT *)`, UNNEST distinct,
   the recursive UNION, string IN (subquery). CarcharSet/CarcharIndex get a 128-bit
   variant in `third_party/mabel`.
-- **D. Clean-up.** For K128 the single-key NULL group is not needed (the NULL id
-  is outside the value domain); it stays for K64. E37's carried 64-bit seed no
+- **D. Clean-up.** There is no single-key NULL group: K128 keys use `NULL_ID`, and
+  a K64 key is proven non-null (§2.4 rule 4). Audit the other NULL encodings
+  (64-bit hashes, pruning ordinals, sort keys, dictionary codes, runtime join
+  filters) against §2.4 rule 3. E37's carried 64-bit seed no
   longer feeds a keyed operator once strings are K128: extend it to 128 bits or
   delete it (to decide when C is done).
 - **E. Sign-off.** §6 phase 2 and §7.

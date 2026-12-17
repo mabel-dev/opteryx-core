@@ -33,10 +33,11 @@
 #include "simd/aes128.h"
 
 extern "C" {
-// Raw key material: four round keys and the NULL component of a multi-column key.
+// Raw key material: four round keys and NULL_ID, the one id of NULL for every key
+// type, single key or multi-column component (E39 §2.4 rule 1).
 typedef struct {
     uint64_t k[4][2];
-    uint64_t null_comp[2];
+    uint64_t null_id[2];
 } DrakenKeyId128Keys;
 // The process's keys (defined in draken/morsels/cxx_morsel_ops.cpp only).
 const DrakenKeyId128Keys* draken_key_id128_keys(void);
@@ -60,8 +61,7 @@ struct KeyId128Ctx {
     // gxM per-length tables, index len - 13: the byte shuffle from the loads at 0 and
     // len-8 to the block, the whitening (length byte folded in), the round keys.
     aes::v128 gxm_sh[4], gxm_w[4], gxm_r1[4], gxm_r2[4];
-    KeyId128 null_comp;
-    KeyId128 null_string;
+    KeyId128 null_id;
 
     KeyId128Ctx() {
         const DrakenKeyId128Keys* k = draken_key_id128_keys();
@@ -69,7 +69,7 @@ struct KeyId128Ctx {
         K1 = aes::words(k->k[1][0], k->k[1][1]);
         K2 = aes::words(k->k[2][0], k->k[2][1]);
         K3 = aes::words(k->k[3][0], k->k[3][1]);
-        null_comp = {k->null_comp[0], k->null_comp[1]};
+        null_id = {k->null_id[0], k->null_id[1]};
         for (uint32_t L = 13; L <= 16; ++L) {
             const bool s16 = L == 16;
             uint8_t m[16];   // 13-15 B: byte 0 left for the length, s[0..6] at 1..7, s[7..L-1] at 8..
@@ -83,8 +83,6 @@ struct KeyId128Ctx {
             gxm_r1[L - 13] = s16 ? K2 : K1;
             gxm_r2[L - 13] = s16 ? K1 : K2;
         }
-        // length 0 with non-zero padding: no DrakenStringSlot holds it
-        null_string = out(p4(aes::words(0xFFFFFFFF00000000ull, ~0ull)));
     }
 
     static KeyId128 out(aes::v128 v) { return {aes::lo64(v), aes::hi64(v)}; }
@@ -157,11 +155,17 @@ struct KeyId128Ctx {
         return out(gxB(p, len));
     }
 
-    // One column of a multi-column key folded into the running id.
+    // The whitening of column `position`'s combine, hoisted out of a row loop.
+    aes::v128 combine_key(uint32_t position) const { return aes::add32(K2, position + 1u); }
+    // One column of a multi-column key folded into the running id, on registers.
+    __attribute__((always_inline)) aes::v128 combine_v(aes::v128 acc, aes::v128 comp,
+                                                       aes::v128 w) const {
+        const aes::v128 x = aes::vxor(acc, comp);
+        return aes::round(aes::round(aes::round(aes::round(aes::vxor(x, w), K1), K3), K0), K1);
+    }
     KeyId128 combine(KeyId128 acc, KeyId128 comp, uint32_t position) const {
-        const aes::v128 x = aes::vxor(aes::words(acc.lo, acc.hi), aes::words(comp.lo, comp.hi));
-        const aes::v128 w = aes::add32(K2, position + 1u);
-        return out(aes::round(aes::round(aes::round(aes::round(aes::vxor(x, w), K1), K3), K0), K1));
+        return out(combine_v(aes::words(acc.lo, acc.hi), aes::words(comp.lo, comp.hi),
+                             combine_key(position)));
     }
 };
 

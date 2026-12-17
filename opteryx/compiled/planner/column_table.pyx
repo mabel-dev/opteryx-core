@@ -275,19 +275,23 @@ cdef class ColumnTable:
             type(column), column.name, mint_column_identity(relation, column.name), merged, kNoSlot
         )
 
-    def alias(self, SchemaColumn column not None, str name not None, *, aliases=(), origin=None, column_type=_KEEP):
+    def alias(self, SchemaColumn column not None, str name not None, *, aliases=(), origin=None, column_type=_KEEP,
+              nullable=_KEEP):
         """`column` seen under another name in another scope: a NEW slot with its
         own name set, the same identity (the stream key), kind and type facts, and
         `alias_of` pointing at `column`'s slot.
 
         `column_type` retypes the alias - a set operation's output settled to the
         type its legs were coerced to (a retype is a retyped alias row, so each
-        slot keeps one type)."""
+        slot keeps one type). `nullable=True` is the column past an outer join that
+        pads its side with NULLs."""
         fields = _fields_of(column)
         fields["aliases"] = aliases
         fields["origin"] = origin
         if column_type is not _KEEP:
             fields["column_type"] = column_type
+        if nullable is not _KEEP:
+            fields["nullable"] = nullable
         return self._mint(type(column), name, column.identity, fields, column.slot)
 
     def retype(self, SchemaColumn column not None, column_type):

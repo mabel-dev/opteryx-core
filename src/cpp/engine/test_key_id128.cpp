@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
     std::unordered_set<KeyId128, IdHash> seen;
     for (const std::string& s : strs) {
         const KeyId128 id = id_of(ctx, s);
-        check(id != ctx.null_string, "a string has the NULL string id");
+        check(id != ctx.null_id, "a string has NULL_ID");
         if (!seen.insert(id).second) {
             check(false, "two strings share an id");
             break;
