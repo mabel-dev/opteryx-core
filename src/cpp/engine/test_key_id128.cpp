@@ -3,8 +3,8 @@
 // `digest` mode prints a digest of chained AES rounds; make key-id128-test builds
 // this file twice (hardware rounds, and DRAKEN_AES_FORCE_SCALAR) and requires the
 // two digests to match. The default mode checks the identity's properties: distinct
-// strings (including the 64-bit seed's constructed collisions and sparse keys across
-// the 13-20 B lengths) get distinct ids, the
+// strings (including the 64-bit seed's constructed collisions, sparse keys across
+// the 13-20 B lengths and TwoBytes pairs the long tiers once merged) get distinct ids, the
 // NULL string id is no string's id, and a multi-column combine depends on position.
 //
 // Build/run: make key-id128-test (ASan + UBSan).
@@ -82,6 +82,20 @@ int main(int argc, char** argv) {
                               {"olvrjeakbawg", "wexqjeakzrhx"},
                               {"gckftqemtwbp", "xivutqemgbap"}};
     for (auto& p : pairs) check(id_of(ctx, p[0]) != id_of(ctx, p[1]), "an E39 1.1 pair collides");
+
+    // Zero keys with two set bytes that shared an id under these keys before grypMix and
+    // grypL's tail round (SMHasher3 TwoBytes, 2026-12-17): {len, pos, val, pos, val} x 2.
+    // 48 B: the lane combine (two one-round lanes cancelled); 79 B: the tail overlap.
+    const uint8_t twobytes[][9] = {{48, 16, 0x16, 21, 0xe3, 21, 0xa5, 31, 0xbe},
+                                   {48, 17, 0xe0, 22, 0xb4, 27, 0xea, 28, 0x37},
+                                   {79, 5, 0x8d, 15, 0x01, 0, 0xcf, 10, 0xbc},
+                                   {79, 64, 0xf9, 66, 0xe9, 63, 0xf9, 65, 0x10}};
+    for (auto& t : twobytes) {
+        std::string a(t[0], '\0'), b(t[0], '\0');
+        a[t[1]] = static_cast<char>(t[2]), a[t[3]] = static_cast<char>(t[4]);
+        b[t[5]] = static_cast<char>(t[6]), b[t[7]] = static_cast<char>(t[8]);
+        check(id_of(ctx, a) != id_of(ctx, b), "a TwoBytes pair from SMHasher3 collides");
+    }
 
     // Every string of <= 2 bytes, plus low-entropy strings of every length class up
     // to 200 B: no id repeats, and none is the NULL string id.

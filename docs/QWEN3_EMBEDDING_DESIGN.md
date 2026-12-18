@@ -358,8 +358,8 @@ relevant score and the irrelevant prompts' best scores. Until then, the eval's l
 4. **Images:** worker and OData Dockerfiles and install calls. The L4 refresh image (§4).
    - ✅ Built 2026-12-16, not deployed. Core 0.10.19 (published 2026-12-16 18:54) names the
      function `install_qwen3_capability`; it was renamed `load_qwen3_capability` after that
-     release. Both apps now pin 0.10.20, which carries the rename; commit them only once
-     0.10.20 is in Artifact Registry. ⛔ Both repos release on every push to `main`
+     release. 0.10.20 carried the rename but had a bug; both apps now pin 0.10.21
+     (in Artifact Registry). ⛔ Both repos release on every push to `main`
      (worker: release.yaml canary then promote; OData: deploy.yaml canary then gate), so
      committing these edits IS the cutover of step 5: commit both together, and only when the
      tarchia rebuild can follow.

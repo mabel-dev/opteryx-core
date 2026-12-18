@@ -1,6 +1,6 @@
 # E39 — 128-bit key identity
 
-The AES string hash it uses (gxM, gxS4, gxB; E38) is named **Gryponyx** (architect, 2026-12-17).
+The AES string hash it uses is named **Gryponyx** (architect, 2026-12-17); its functions in `draken/ops/key_id128.h` are `gryp4` (≤12 B), `grypM` (13–16 B), `grypS` (17–63 B), `grypL` (≥64 B), `grypMix` and `grypFin` (were P4, gxM, gxS4, gxB, combine4 and finish; renamed 2026-12-18). Standalone: mabel-dev/gryponyx.
 
 Status: **PROPOSED**, not implemented and not measured. 2026-12-16: the architect
 chose 128-bit identity as the leading solution for the §1.1 bug (§8.1); the other
@@ -96,7 +96,7 @@ bijection, so `P` is too: a value of 16 bytes or less, encoded uniquely, gets an
 | string ≤ 12 B | `P(slot)`; the 16-byte slot is the length plus 12 zero-padded bytes | yes |
 | string 13–15 B | `P` of a second slot encoding: byte 0 = length (13–15), bytes 1–15 the string zero-padded. A ≤12 B slot has byte 0 ≤ 12 and bytes 1–3 zero, so the two encodings never meet | yes |
 | string 16 B | `Q`, the 16 bytes through 4 rounds on a key schedule of its own. Exact among 16 B strings; 16 B strings alone fill all 2¹²⁸ ids, so no 128-bit id is exact over all strings ≤16 B | 2⁻¹²⁸ class vs shorter |
-| string > 16 B | the full 128-bit state of gxS (17–63 B) or gxB (≥ 64 B). E38 currently keeps only lane 0 | 2⁻¹²⁸ class |
+| string > 16 B | the full 128-bit state of grypS (17–63 B) or grypL (≥ 64 B), its four chains absorbed in sequence by `grypMix`, two rounds each; grypL gives each chain one more round before its tail, which overlaps the chain's previous block. E38 currently keeps only lane 0 | 2⁻¹²⁸ class |
 | UUID, DECIMAL128 | `P(value)` | yes |
 | fixed-width ≤ 8 B, as part of a multi-column key | the value zero-extended to 128 bits | yes, before combining |
 | two fixed-width ≤ 8 B columns | `P(a ‖ b)`, packed | yes |
@@ -230,8 +230,8 @@ value. Two cases:
    - Microbenchmarks of the `RadixJoinTable` build and probe and the GROUP BY
      table with 8-byte vs 16-byte identities, at 1M–1B keys.
    - The A/B on TPC-H SF10 and ClickBench, on ARM and x86.
-   - The `scratch/hashbench` collision battery extended to `P`, the 128-bit gxS
-     and gxB outputs, and the multi-column combine, checking spread on `lo`.
+   - The `scratch/hashbench` collision battery extended to `P`, the 128-bit grypS
+     and grypL outputs, and the multi-column combine, checking spread on `lo`.
    - Confirm the exact type list (§1.3), the spill and runtime-filter paths, and NULL (§2.4).
 1. **Build it.** `KeyId128`; the width chosen at plan time; every site in §3.
 2. **Sign-off.**
@@ -288,7 +288,7 @@ value. Two cases:
 5. **Performance budget.** What slowdown is acceptable in exchange for exact
    answers? This is the gate for phase 1.
 6. **DECIDED 2026-12-16: E38 lands with E39**, as phase 0's 128-bit string set
-   (P4 ≤12 B, gxM 13–16 B, gxS4 17–63 B, gxB ≥64 B). gxM as first proposed (one block XOR `K3 + len`, one permutation for all four lengths) gave every 13–15 B string a 16 B string with the same 128 bits (SMHasher TwoBytes, 2026-12-16); it is now P4 on a second slot encoding for 13–15 B and its own permutation `Q` for 16 B (§2.3). Was: **ordering with E38.** Landing them together means one seed rewrite and one
+   (P4 ≤12 B, grypM 13–16 B, grypS 17–63 B, grypL ≥64 B). grypM as first proposed (one block XOR `K3 + len`, one permutation for all four lengths) gave every 13–15 B string a 16 B string with the same 128 bits (SMHasher TwoBytes, 2026-12-16); it is now P4 on a second slot encoding for 13–15 B and its own permutation `Q` for 16 B (§2.3). The long tiers first combined the chains as `R(R(c0, c1), R(c2, c3))`: two chains whose last blocks had one round each met after one S-box layer, and two-byte differences in one column cancelled at 2⁻³², so SMHasher3 TwoBytes merged 48 B keys and a 135M-row table of 128 B strings with two one-letter fields merged 12 pairs (2026-12-17); grypL's tail, one round after the overlapping block before it, cancelled at about 2⁻⁴² (74–79 B). Now `grypMix` and the tail round (§2.3): SMHasher3 `--extra` 252/252 at 128 and 64 bits, about 10% on strings over 16 B, still faster than XXH3-128 at every length (2026-12-18). Was: **ordering with E38.** Landing them together means one seed rewrite and one
    sketch drift. E38 alone (64-bit, lane 0) still leaves §1.1 broken.
 7. **The §1.1 bug before E39.** Should it be fixed on its own first, for example by
    routing strings of 5–12 B through `P` and storing 128 bits only for strings,
@@ -296,8 +296,8 @@ value. Two cases:
 
 9. **DECIDED 2026-12-16: the AES keys are secret, drawn at random once per
    process.** With fixed public keys the rounds invert, so anyone can solve for a
-   collision on a string of 16 B or more or a multi-column key (for example gxS4's
-   `R(R(c0) ^ c1)`: any `c0'` with `c1' = c1 ^ R(c0) ^ R(c0')`). With secret keys,
+   collision on a string of 16 B or more or a multi-column key (for example grypS's
+   `grypMix`, `R(R(R(R(c0)) ^ c1) ...)`: any `c0'` with `c1' = c1 ^ RR(c0) ^ RR(c0')`). With secret keys,
    building a collision needs keys that never leave the process. The ids are
    engine-only, so nothing needs them stable across runs; `OPTERYX_KEY_SEED` pins
    the keys for tests and debugging. Strings of 15 B or less, and fixed 16 B values (UUID, DECIMAL128), stay exact either way.
@@ -316,8 +316,8 @@ gives right answers on its own.
 
 - **A. Draken.** `draken/simd/aes128.h`: one AES round, x86 `aesenc` semantics,
   on NEON+AES, AES-NI and portable scalar (byte-identical). `draken/ops/key_id128.h`:
-  `KeyId128 {lo, hi}`; the string id (P4 ≤12 B on the slot, gxM 13–16 B (P4 on the 13–15 B slot, `Q` for 16 B), gxS4
-  17–63 B, gxB ≥64 B); `NULL_ID`, drawn at random once per process (§2.4 rule 1),
+  `KeyId128 {lo, hi}`; the string id (P4 ≤12 B on the slot, grypM 13–16 B (P4 on the 13–15 B slot, `Q` for 16 B), grypS
+  17–63 B, grypL ≥64 B); `NULL_ID`, drawn at random once per process (§2.4 rule 1),
   for a NULL single key and a NULL multi-column component alike; per-column
   components for a multi-column key (a ≤8 B value is today's 64-bit seed
   zero-extended; a 16 B value is its two words); the combine `acc = P_k(acc ^ c_k)` with a key per
