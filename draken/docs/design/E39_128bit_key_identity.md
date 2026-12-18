@@ -309,6 +309,106 @@ value. Two cases:
    leave the process. Everywhere else NULL lives in validity, never inside a
    value's range. Was: NULL recorded in a second structure, or given an identity.
 
+11. **OPEN (2026-12-18): packed ids for fixed-width key sets of 16 B or less (§10).**
+   A fixed-width key set whose packed width fits in 16 B gets `P4(pack(key))`: the
+   column values packed exactly into one block, then gryp4's 4 rounds. This replaces
+   a `draken_hash` pass and a 4-round combine per column. Key sets over 16 B, and
+   any key set with a string, keep today's path (§8.15). Options:
+   - (a) adopt §10;
+   - (b) keep today's fold for every K128 key set.
+
+   **Recommended: (a).** It changes no answer (§10.4), and it costs 0.25–0.37× today's
+   ids (§10.5). A non-null single INT64 stays K64 either way: 0.24 ns/row, against
+   0.47 packed.
+12. **OPEN: integer widths in a packed key.** `draken_hash` sign-extends signed and
+   zero-extends unsigned integers to 64 bits, so INT32 7 and INT64 7 have one id.
+   `_join_key_coercions` (compiler) relies on this: it skips every INTEGER×INTEGER
+   pair, pinned by `test_join_key_integer_widths_interoperate`. Packed at their own
+   widths, the two would differ. Only joins meet two key types:
+   - GROUP BY, DISTINCT, window PARTITION BY and COUNT(DISTINCT *) see one input;
+   - set operations have their legs cast to one type by the binder (`set_ops.py`,
+     `_coerce_branch_to`);
+   - an IN-subquery is decorrelated to a semi join, so it is a join here.
+
+   Options:
+   - (a) **Pair width at plan time.** The compiler picks each join key pair's width
+     from both sides' types:
+     - signed × signed: the wider, sign-extended;
+     - unsigned × unsigned: the wider, zero-extended;
+     - signed × unsigned: the narrowest signed width that holds both
+       (UINT32 × INT32 packs at 8 B);
+     - UINT64 × signed: no exact 8 B form, so the key set is not packed.
+
+     Both sides widen in the pack load, with no CAST column. Cost: plan-time code
+     only. The join call sites must pass both key lists, not just the build's.
+   - (b) **Every integer at 8 B**, as `draken_hash` does. No pair logic. Cost: at most
+     two integers pack. 3×INT32 (24 B) no longer fits, and neither does INT64 + INT32
+     + INT16.
+   - (c) **CAST the narrow side**, as FLOAT pairs are cast today, dropping the
+     INTEGER×INTEGER exception. Cost: a copied column on that side, per row: the copy
+     the exception exists to avoid.
+   - (d) **Pack only pairs of one type.** A join with any mixed-width pair keeps
+     today's fold. Least code, but mixed-width joins gain nothing.
+
+   **Recommended: (a).** GROUP BY and DISTINCT keep their own widths, so 3×INT32
+   packs, and joins stay exact across widths without a copy. Found while checking,
+   and not verified: UINT64 2⁶⁴−1 and INT64 −1 have the same `draken_hash` seed, so a
+   UINT64 × INT64 join may match them today. That is a separate issue.
+13. **OPEN: NULL in a packed key.** (NULL, 1) and (NULL, 2) are two groups; two
+   (NULL, 1) rows are one. Options:
+   - (a) **Rows with a NULL component take today's fold** (NULL_ID components, §2.4
+     rule 1). Rows with none take the packed id.
+     - Equal keys have the same NULL pattern, so they always take the same path.
+     - A packed id and a fold id are equal only by chance: the 2⁻¹²⁸ class,
+       with secret keys, that rule 1 already accepts.
+     - It runs as a second, sparse pass over rows whose validity word has a zero
+       bit. When no component has a validity bitmap there is no second pass.
+     - A single nullable key is NULL_ID when NULL, as today.
+   - (b) **A null mask in the block.** One byte, a bit per nullable component, if it
+     fits; a NULL component's bytes are zero. Exact, with zero chance. Cost: a byte of
+     the 16. WatchID + ClientIP (13 B) still fits, but a nullable 2×INT64 does not.
+     It is also a per-key NULL encoding, which rule 1 replaced with one mechanism, so
+     it needs a ruling against §2.4.
+   - (c) **NULL_ID for the whole key when any component is NULL.** Wrong: it merges
+     (NULL, 1) and (NULL, 2) in GROUP BY, DISTINCT, set operations and not-distinct
+     joins. Rejected. (Equi-joins never make an id for a NULL key; NULL build rows
+     are staged apart.)
+   - (d) **Don't pack a key set with any component outside `_non_null`.** Simplest.
+     Packing does nothing where the manifest has no NULL count (§8.4), which may
+     include ClickBench rugo (not checked).
+
+   **Recommended: (a).** It keeps §2.4 as written, and every eligible key set packs.
+14. **OPEN: which fixed-width types pack, and at what width** (table in §10.2).
+   Within one operator a column has one type, so equal values pack equally.
+   Normalisation matters only where two types meet, at a join. Options:
+   - (a) Pack a join pair only when both sides' whole `ColumnType` match (physical,
+     and logical: DECIMAL scale, TIMESTAMP and TIME unit and offset) after today's
+     coercions, with integers per §8.12. Any other pair keeps today's path.
+   - (b) The planner first casts mismatched pairs to one scale or unit, as the binder
+     does for set-operation legs, then packs.
+
+   **Recommended: (a)** for packing. (b) is a correctness question for today's path
+   too, and is separate from packing. `_join_key_coercions` skips pairs of one
+   physical type, so DECIMAL(10,2) × DECIMAL(10,4) and TIMESTAMP[ms] ×
+   TIMESTAMP[us] join keys seem to hash their raw payloads today. The binder hit the
+   same class for set operations (SUM 100× wrong, mismatched unit). Not verified.
+   Floats pack their stored bits, the same bits `draken_hash` seeds today, so 0.0
+   and −0.0 stay apart as they do now; whether to canonicalise them is not a
+   packing question. Strings, and every type outside `_KEY_COLUMN_TYPES`, stay out.
+15. **OPEN: key sets over 16 B.** Options:
+   - (a) **Keep today's fold:** a `draken_hash` per column, then `acc = P_k(acc ^ c_k)`,
+     4 rounds per column.
+   - (b) **Pack, then fold the blocks:** the fixed-width columns are packed into
+     16 B blocks, then the blocks (and each string's id) are folded with today's
+     combine. That is 4 rounds per block instead of per column, and no `draken_hash`
+     pass. 3×INT64 is 2 blocks (8 rounds) instead of 12 rounds and 3 hash passes.
+     Q18's key (UserID, minute, SearchPhrase) would be one block plus one string id.
+
+   The combine has never been through a spread battery: phase 0 listed it (§6), but
+   `packmix` tested only ≤16 B. §10.4 item 7 proposes that test. **Recommended: (a)
+   now, (b) after** the battery passes and a leave-one-out shows (b) is faster. Both
+   use the same combine, so the battery gates both.
+
 ## 9. Phase 1 build plan (2026-12-16)
 
 Each stage leaves the engine correct and green: an operator switched to K128
@@ -338,3 +438,192 @@ gives right answers on its own.
   longer fed a keyed operator once strings were K128: **deleted 2026-12-17**
   (architect), the scan builds no seed and the plumbing is gone.
 - **E. Sign-off.** §6 phase 2 and §7.
+
+## 10. Packed ids for fixed-width key sets of 16 B or less (PROPOSED 2026-12-18)
+
+Status: **PROPOSED**, not built. The decisions are §8.11–8.15. The architect's
+direction (2026-12-18): the id must be spread, not merely unique, so "pack exactly,
+then one mix". The `packmix` microbenchmark (§10.5) found 4 rounds to be the
+minimum mix.
+
+### 10.1 The id
+
+- **Block.** The key's columns are written into one 16-byte block: sorted by packed
+  width, widest first, ties in key position order, laid end to end from byte 0, with
+  the rest zero. The layout depends only on the key's types. So every column is
+  naturally aligned, the packed width is the sum of the column widths, and two sides
+  with the same types (after §8.12) build the same layout. With equal types, (a, b)
+  and (b, a) put different bytes at each offset, so they differ.
+- **Mix.** `id = P4(block)`: XOR K0, then the 4 rounds of gryp4 (K1 K2 K0 K1), the
+  same rounds and the same secret per-process keys as `string_id`
+  (`draken/ops/key_id128.h`). P4 is a bijection, so packing exactly gives an exact
+  id. One operator has one layout, so a packed block never meets a string slot or
+  another layout.
+- **NULL.** Per §8.13.
+- **Replaces:** for these key sets, `draken_key_id128_rows`' fold (a `draken_hash`
+  per column, then `combine_v`, 4 rounds per column). Strings, and key sets over
+  16 B, are unchanged (§8.15).
+
+### 10.2 Eligibility, decided at plan time
+
+A K128 key set packs when every component has a packed width below and the widths
+sum to 16 B or less. Per §2.2:
+- a non-null single fixed-width key stays **K64** (0.24 ns/row, against 0.47
+  packed);
+- a nullable single fixed-width key, K128 today only because of NULL (§8.4), packs
+  as `(v, 0)`: 1.30–1.38 ns/row today, 0.47 packed.
+
+| type | packed width | what is packed |
+|---|---|---|
+| BOOL | 1 B | 0 or 1 |
+| INT8 / 16 / 32 / 64 | 1 / 2 / 4 / 8 B | the value; at a join, the pair width (§8.12) |
+| UINT8 / 16 / 32 / 64 | 1 / 2 / 4 / 8 B | as above |
+| FLOAT32 / 64 | 4 / 8 B | the stored bits, as `draken_hash` seeds them (§8.14) |
+| DATE32 | 4 B | days |
+| TIME32 / TIME64 | 4 / 8 B | the stored value; the unit comes from the type |
+| TIMESTAMP64 | 8 B | the stored value; unit and offset come from the type |
+| DECIMAL (p ≤ 18) | 8 B | the unscaled int64; the scale comes from the type |
+| DECIMAL128, UUID | 16 B | the value; it fills the block, so it packs only alone |
+| strings, and anything outside `_KEY_COLUMN_TYPES` | — | not packed |
+
+Fits: WatchID + ClientIP (12 B), 2×INT64 (16 B), 3×INT32 (12 B). Doesn't fit:
+3×INT64, or any key set with a string. A single DECIMAL128 or UUID key could become
+exact K128 this way; §8.2 left those lossy K64 for now, and this section does not
+propose changing that.
+
+**Where the compiler decides.** `_key_id_wide(key_ids, null_keys)`
+(`opteryx/managers/execution/compiler.py`) returns a bool today, from the key types
+(`_layout_type`) and `_non_null` (filled by `_track_non_null`). It becomes a function
+that returns a key-id spec: K64; K128 packed, with per column the position, the
+offset, the source width, the pack width and sign- or zero-extension; or K128 fold.
+The spec replaces the bool at every call site (line numbers as of 2026-12-18):
+- COUNT(DISTINCT *) (~2305);
+- COUNT(DISTINCT col) (~2400): a single key with `null_keys=False`, so K64 or a
+  string; not affected;
+- GROUP BY with no aggregate, which runs as DISTINCT (~2836), and GROUP BY (~2882);
+- DISTINCT (~2989);
+- window top-K PARTITION BY (~3134);
+- the join refs (`new_join2_ref`, ~5731, ~5976, ~6180, ~6785, ~6889);
+- GROUPJOIN (~6089);
+- the recursive UNION's visited set (~8226).
+
+At a join, the spec is built from both sides' key types (§8.12, §8.14). Today it is
+built from `build_keys` alone, after `_coerce_join_keys`.
+
+**Native.** `draken_key_id128_rows` (`draken/morsels/cxx_morsel_ops.cpp`) takes the
+spec. It checks each key column's physical type against the spec's source type and
+fails loud on a mismatch, naming the column; it never repacks. For parquet the plan
+and vector widths agree: `_rugo_schema.py` declares each integer and float column's
+real width. A connector that hands over a different width fails, instead of packing
+wrongly. The pack loop is one fused pass per row: loads at the source widths,
+extension, stores into the block, 4 rounds, store. No per-row type dispatch (§2 of the
+contract): the spec is fixed per operator, so the loop is specialised on it.
+
+### 10.3 Consumers that have to agree
+
+An id is compared only with ids from the same spec. The places where two producers'
+ids meet, and must use one spec object:
+
+| consumer | where the ids meet | rule |
+|---|---|---|
+| joins: inner, outer, semi, anti, null-aware anti, not-distinct, ASOF and band keys, GROUPJOIN | build vs probe (`native_join2.hpp`, `compute_row_hashes` in `native_key_hash.hpp`) | one spec on the join ref, used by both sides; pair widths per §8.12 |
+| IN-subquery | decorrelated to a semi join | as joins |
+| INTERSECT, EXCEPT | rewritten to semi and anti joins (`_set_op_join_common.py`); legs already cast to one type | as joins |
+| UNION DISTINCT, DISTINCT | one DistinctSink (CarcharSet 128) | one spec |
+| GROUP BY: tables, the six modes, partitions, cross-worker merge, spill | one producer per row; ids spill in-process (§2.4 rule 2) | one spec per sink |
+| COUNT(DISTINCT *) | `GBDedup` | one spec |
+| window top-K | PARTITION BY keys | one spec |
+| recursive UNION | anchor vs every iteration (`engine.hpp`, `L.wide`) | one spec, from the body layout |
+| UNNEST DISTINCT | one element column (`native_unnest.hpp`) | a single key: a string is unchanged; a fixed-width element follows §10.2 |
+| runtime key filter | build ids' `lo` vs `key_filter_hash` recomputed on the probe column (`runtime_key_filter.hpp`) | single keys only. `key_filter_hash` knows the string id and the 64-bit hash. A packed single key (nullable, which only meets NULLs in the not-distinct join modes 6, 7 and 9) must not be filtered unless `key_filter_hash` computes the same packed `lo`. To check: whether a filter is armed on a non-string K128 key today; if it is, today's fold already disagrees with it |
+
+Not affected: the COUNT(DISTINCT) `(group id, value id)` pair, the 64-bit
+`cxx_hash_c` and `Morsel.hash`, and the sketches.
+
+### 10.4 Acceptance tests
+
+1. **Unit** (`src/cpp/engine/test_key_id128.cpp`): for every layout §10.2 can emit,
+   the block round-trips to the values (exact packing). Equal values at different
+   source widths pack equally under §8.12.
+2. **Integer widths:** `test_join_key_integer_widths_interoperate` (all 64 width
+   mixes) passes with packing, plus a two-column variant, (INT32, INT16) ×
+   (INT64, INT64).
+3. **NULL:** GROUP BY over (NULL,1), (NULL,2), (NULL,1), (1,NULL), (NULL,NULL),
+   (NULL,NULL) gives 4 groups with counts 2, 1, 1, 2. The same rows through
+   DISTINCT, COUNT(DISTINCT *), INTERSECT, EXCEPT and an `IS NOT DISTINCT FROM` join
+   give the matching answers. `tests/sql/test_null_key_sentinel_collisions.py` passes.
+4. **Order:** (a, b) and (b, a) of one type are two groups.
+5. **Packed vs fold:** every keyed SQL test runs with packing and with the fold
+   forced, and gets identical results. This is a third arm beside §6 phase 2's
+   forced K64/K128 pair.
+6. **Fail loud:** a morsel whose key column type differs from the spec errors and
+   names the column.
+7. **Spread battery** (`scratch/hashbench/packmix`, R = 4, two independent seeds,
+   0 failing rows):
+   - every layout §10.2 can emit, including INT16, BOOL and DATE32 columns, and a
+     packed + fold mix with NULL rows (§8.13 (a));
+   - for §8.15, the fold battery: 3–4 columns; (int, string) pairs; equal columns
+     (a, a); correlated (a, a + 1); permuted (a, b) / (b, a); all-but-one constant;
+     and the block-fold arm of §8.15 (b).
+
+   It checks what `packmix spread` checks: zero full-128 collisions; `lo` and `hi`
+   low 10/16/20 bits and top 6 bits; 32-bit pair counts. For the fold, it also runs
+   SMHasher3 TwoBytes over the concatenated key bytes.
+8. `make q`, `slt`, `ci`, `dt`, `st`, `rt`.
+
+### 10.5 Evidence
+
+From `scratch/hashbench/README.md`, section "Pack + one AES mix" (2026-12-18), and
+its notes. Mac M-series, mains, idle; two runs with independent random keys;
+65,536-row morsels; median ns/row.
+- **4 rounds is the minimum.**
+  - R = 1 and R = 2 fail outright, by orders of magnitude.
+  - R = 3 passes every bucket-bit and partition-bit test (worst z 3.76). It fails
+    the 32-bit birthday pair count in both runs: 10 and 8 dataset rows, z 5.3–15.7,
+    on different datasets each run. That is structure, not chance, and it matches
+    `resist128`'s earlier P3 result.
+  - Cutting rounds saves nothing on the Mac anyway: P2, P3 and P4 cost the same to
+    within 1%, because the loop is bound by loads, packing and stores.
+- **Packing is 0.25–0.37× today's ids**, with the same spread (PASS, worst z
+  2.6–3.1) and zero full-128 collisions:
+
+  | key | today (ns/row) | packed P4 (ns/row) |
+  |---|---|---|
+  | INT64 + INT32 (WatchID, ClientIP) | 2.22–2.43 | 0.64 |
+  | 2×INT64 | 2.13–2.31 | 0.59 |
+  | 3×INT32 | 3.04–3.47 | 0.84 |
+  | nullable single INT64 (K128 fold) | 1.30–1.38 | 0.47 |
+  | non-null single INT64 (K64) | 0.24 | — (stays K64) |
+
+- **ClickBench, estimated, not measured.**
+  - Q32 (WatchID, ClientIP): about 2–3% faster on the Mac. Ids are about 3–4% of
+    its time, and packing removes about 70–75% of that. That is about a fifth of its
+    13% gap to pre-E39; the rest is the 16 B table strides.
+  - Q30 and Q31 are also eligible.
+  - Q16, Q18 and Q33: about 0. Their keys include strings, and the string rounds
+    cannot be cut (R = 3 fails). §8.15 (b) would give them a little.
+  - x86 should gain more. It is bound by rounds, so a two-column key goes from 8
+    rounds to 4. x86 multi-column integer-key queries are still 1.16–1.24× pre-E39
+    after AES-NI was enabled (tarchia `e39_x86_aesni_maes_ab_2026_12_17`). Not
+    measured with packing: the x86 box was not used.
+
+### 10.6 Measurement plan
+
+Build every part the architect accepts, then leave one out at a time:
+- **L1:** packed multi-column ids, 16 B or less;
+- **L2:** packed nullable single keys;
+- **L3:** the NULL path of §8.13 (a). Its leave-one-out arm is §8.13 (d) (pack
+  only non-null key sets), which shows what (a) buys;
+- **L4:** the block fold over 16 B, if §8.15 (b) is accepted.
+
+The arms are all-on and all-on-minus-one-part, against main before the change.
+Workloads: ClickBench rugo (FULL_SPLIT_RUGO_262K) and TPC-H SF10, on ARM (the Mac:
+mains, idle per `top`, `KVSTORE_LOCATION=` unset, interleaved A/B with the arm order
+rotated) and on the x86 box (a `-maes` build, confirmed first). Read per query:
+- Q30, Q31 and Q32 should gain;
+- Q16, Q18 and Q33 should stay flat unless L4 is on;
+- queries with K64 keys must stay flat.
+
+TPC-H's multi-column keys show which of its joins and GROUP BYs pack. A part that
+is slower in its own leave-one-out is removed. Each report also gives the total
+against pre-E39, so it shows how much of the 7–14% gap packing closes.

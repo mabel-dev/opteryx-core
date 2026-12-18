@@ -722,6 +722,33 @@ cdef int _count_remote_fetch_blocks_native(list work_items,
     return _fetch_block_units(rows_per_block)
 
 
+def _pool_column_bytes(logical_type, int64_t footer_bytes, int64_t num_rows):
+    """Bytes one column of one row group takes in the scan's MemoryPool.
+
+    The footer's ``total_uncompressed_size`` is a fair estimate for most columns,
+    but not for a FINITE_VECTOR(n) of FLOAT16 (``vector_fp16(n)``): the pool holds
+    it as draken VECTOR_FP16, n half-floats for EVERY row, null rows included
+    (``serialize_vector_fp16`` in rugo's ipc_serialize.hpp), plus a validity
+    bitmap. A null vector costs the file only its levels, so a mostly-null
+    embedding column reports a few KB in the footer and decodes to rows x n x 2
+    bytes - 2 KiB a row at n=1024 - which exhausted the pool on
+    public.security.nvd_vulnerabilities.description_embedding (Dec 2026).
+    """
+    cdef int64_t size = footer_bytes if footer_bytes > 0 else 0
+    cdef int64_t dim, dense
+    if isinstance(logical_type, bytes):
+        logical_type = (<bytes>logical_type).decode("utf-8", "replace")
+    if logical_type and logical_type.startswith("vector_fp16(") and num_rows > 0:
+        try:
+            dim = int(logical_type[12:logical_type.index(")")])
+        except ValueError:
+            return size
+        dense = num_rows * dim * 2 + (num_rows + 7) // 8
+        if dense > size:
+            size = dense
+    return size
+
+
 cdef int _gated_fetch_ahead(int fetch_ahead, int gate, int remote_blocks) except -1:
     """The depth this scan actually runs: the configured depth once the scan has
     at least ``gate`` remote fetch blocks to fetch — counted in the gate's
@@ -3552,16 +3579,19 @@ cpdef IpcRowGroupSource open_ipc_source(
             rg_meta = prefetched_footers[path]["row_groups"][rg_idx]
             for col_meta in rg_meta["columns"]:
                 if col_meta["name"] in proj_set:
-                    cm_sz = col_meta.get("total_uncompressed_size", 0)
-                    if cm_sz and cm_sz > 0:
-                        rg_bytes += cm_sz
+                    rg_bytes += _pool_column_bytes(
+                        col_meta.get("logical_type"),
+                        col_meta.get("total_uncompressed_size") or 0,
+                        rg_meta.get("num_rows") or 0)
         else:
             path_bytes_cpp = path.encode('utf-8')
             rgp = &deref(src.footer_map[0][path_bytes_cpp]).row_groups[rg_idx]
             for ci in range(rgp.columns.size()):
-                if rgp.columns[ci].total_uncompressed_size > 0 and \
-                        bytes(rgp.columns[ci].name) in proj_set_bytes:
-                    rg_bytes += rgp.columns[ci].total_uncompressed_size
+                if bytes(rgp.columns[ci].name) in proj_set_bytes:
+                    rg_bytes += _pool_column_bytes(
+                        rgp.columns[ci].logical_type,
+                        rgp.columns[ci].total_uncompressed_size,
+                        rgp.num_rows)
         if rg_bytes > max_rg_bytes:
             max_rg_bytes = rg_bytes
 
@@ -4399,8 +4429,10 @@ cpdef NativeScanPlan open_native_scan_plan(
             rgp = &fsp.row_groups[rg_i]
             rg_bytes = 0
             for ci in proj_idx:
-                if rgp.columns[ci].total_uncompressed_size > 0:
-                    rg_bytes += rgp.columns[ci].total_uncompressed_size
+                rg_bytes += _pool_column_bytes(
+                    rgp.columns[ci].logical_type,
+                    rgp.columns[ci].total_uncompressed_size,
+                    rgp.num_rows)
             if rg_bytes > max_rg_bytes:
                 max_rg_bytes = rg_bytes
             if scan_remote:

@@ -76,6 +76,37 @@ def test_engine_refuses_a_file_of_another_dimension(tmp_path):
         _engine(f"SELECT id, v FROM '{tmp_path}'")
 
 
+def test_mostly_null_wide_vector_fits_the_scan_pool(tmp_path):
+    # A null vector costs the file only its levels, but the scan's MemoryPool
+    # holds VECTOR_FP16 dense: n half-floats for every row, null rows included.
+    # Sizing the pool from the footer's total_uncompressed_size alone left it at
+    # the 256 MiB floor and failed "MemoryPool exhausted serializing column"
+    # (public.security.nvd_vulnerabilities.description_embedding, Dec 2026).
+    # 200,000 rows x 1024 x 2 bytes is ~400 MB decoded.
+    rows, dim = 200_000, 1024
+    filled = [0.5] * dim
+    values = [filled if i % 1000 == 0 else None for i in range(rows)]
+    _write(tmp_path / "a.parquet", {"id": _ids(0, rows), "v": _vectors(values, dim)})
+    session = opteryx.session()
+    sql = f"SELECT COUNT(v IS NOT NULL) AS c, COUNT(v) AS n, COUNT(*) AS t FROM '{tmp_path}'"
+    morsel = next(m for m in session.execute_to_morsels(sql) if m.num_rows)
+    out = [{k: morsel.column(k).to_pylist()[0] for k in ("c", "n", "t")}]
+    assert out[0]["c"] == rows
+    assert out[0]["n"] == rows // 1000
+    assert out[0]["t"] == rows
+
+
+def test_pool_column_bytes_counts_vector_fp16_dense():
+    from opteryx.connectors.parquet_io.pool_reader import _pool_column_bytes
+
+    # Ordinary columns keep the footer's figure.
+    assert _pool_column_bytes(b"STRING", 1234, 10_000) == 1234
+    assert _pool_column_bytes("int64", -1, 10_000) == 0
+    # vector_fp16(n): rows x n x 2 bytes plus a validity bitmap, whatever the footer says.
+    assert _pool_column_bytes(b"vector_fp16(1024)", 4096, 100_000) == 100_000 * 1024 * 2 + 12_500
+    assert _pool_column_bytes("vector_fp16(3)", 10**9, 10) == 10**9
+
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 
