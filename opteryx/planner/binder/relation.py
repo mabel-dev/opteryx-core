@@ -1829,11 +1829,11 @@ def _check_embedding_declaration(node: PlanStep, schema, column_name: str) -> No
         )
     if active_embedding_capability().identity == CORE_EMBEDDING_IDENTITY:
         raise MissingDependencyError(
-            "all-MiniLM-L6-v2",
-            hint="creating an embedding index pins the embedder installed in this "
-            "process, and only the static-hash core is installed - call "
-            "opteryx.types.vectors.embedding_capability.install_minilm_capability() at "
-            "startup (see OPTERYX_MINILM_MODEL_DIR).",
+            "Qwen3-Embedding-0.6B",
+            hint="creating an embedding index pins the embedder loaded in this "
+            "process, and only the static-hash core is loaded - call "
+            "opteryx.types.vectors.embedding_capability.load_qwen3_capability() at "
+            "startup (see OPTERYX_QWEN3_MODEL_DIR).",
         )
 
 
@@ -3076,8 +3076,8 @@ def _embedding_fill(
                 pinned,
                 hint=f"{node.relation_name} embeds `{embedding.purpose['describes']}` with "
                 f"`{pinned}`, and this process has `{installed.identity}` installed. A write "
-                "to it needs the same embedder: install it at startup "
-                "(install_minilm_capability, OPTERYX_MINILM_MODEL_DIR).",
+                "to it needs the same embedder: load it at startup "
+                "(load_qwen3_capability, OPTERYX_QWEN3_MODEL_DIR).",
             )
         if dimensions != installed.dimensions:
             raise UnsupportedSyntaxError(

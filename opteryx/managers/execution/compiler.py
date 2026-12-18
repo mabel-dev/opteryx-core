@@ -5288,7 +5288,7 @@ class _Compiler:
                     pinned,
                     hint=f"{scan.relation}'s embedding index was made by `{pinned}`, and this "
                     f"process has `{installed}` installed. Searching it needs the same embedder: "
-                    "install it at startup (install_minilm_capability, OPTERYX_MINILM_MODEL_DIR).",
+                    "load it at startup (load_qwen3_capability, OPTERYX_QWEN3_MODEL_DIR).",
                 )
         _scan_manifest = scan.manifest
         _scan_has_deletes = _scan_manifest is not None and _scan_manifest.has_deletes()
