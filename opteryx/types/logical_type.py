@@ -703,6 +703,22 @@ def is_legal_widen(old: "ColumnType", new: "ColumnType") -> bool:
     return False
 
 
+def uint64_signed_key_type(left: Optional["ColumnType"], right: Optional["ColumnType"]) -> Optional["ColumnType"]:
+    """DECIMAL(38, 0) when one of two key types is UINT64 and the other a signed
+    integer, else None: THE common type for such a key pair, wherever keys meet
+    (join keys of every kind, set-operation legs, ASOF).
+
+    No 64-bit type holds both ranges, and the 64-bit key hash, which extends each
+    integer to 64 bits, makes UINT64 v >= 2^63 the same key as v - 2^64.
+    draken/docs/design/UINT64_SIGNED_KEY_EQUALITY.md (architect, 2026-12-18)."""
+    if left is None or right is None:
+        return None
+    pair = (left.physical, right.physical)
+    if DrakenType.UINT64 in pair and (pair[0] in _SIGNED_INT_LADDER or pair[1] in _SIGNED_INT_LADDER):
+        return DECIMAL(38, 0)
+    return None
+
+
 def find_compatible_type(types: list) -> Optional["ColumnType"]:
     """Find a ColumnType that can represent all types in the list (promotion rules).
 

@@ -432,6 +432,19 @@ inline bool file_bounds(const NativeManifest& m, size_t row, size_t position, Cm
 
 }  // namespace prune_detail
 
+// A strict comparison as the op the bounds can decide: string ordinals are
+// monotonic but not injective (8-byte prefix, low bit dropped), so an ordinal
+// EQUAL to the literal's proves nothing and `<` / `>` widen to `<=` / `>=`.
+inline TermOp ordinal_safe_op(const NativeManifest& m, const PruneColumns& cols, const std::string& column,
+                              TermOp op) {
+    if (!m.bounds_are_ordinal() || (op != OP_LT && op != OP_GT)) return op;
+    const ColumnTypeEntry* type = cols.live_type(column);
+    if (type == nullptr) return op;   // compare_value cannot ordinalize: nothing prunes
+    const DrakenType p = type->physical;
+    if (p != DRAKEN_VARCHAR && p != DRAKEN_NVARCHAR && p != DRAKEN_VARBINARY && p != DRAKEN_VARIANT) return op;
+    return op == OP_LT ? OP_LTEQ : OP_GTEQ;
+}
+
 // Whether one term proves file `row` holds no matching row.
 inline bool term_prunes(const NativeManifest& m, const PruneColumns& cols, const BoundTerm& t, size_t row) {
     using namespace prune_detail;
@@ -459,7 +472,7 @@ inline bool term_prunes(const NativeManifest& m, const PruneColumns& cols, const
     auto value = compare_value(m, cols, t.column, t.value);
     if (!value) return false;
     if (!comparable_literal(*value, lo)) return false;
-    return handler_prunes(t.op, *value, lo, hi);
+    return handler_prunes(ordinal_safe_op(m, cols, t.column, t.op), *value, lo, hi);
 }
 
 // `_membership_keep_masks`: for `int_col = <int>`, the files whose unsaturated
@@ -781,7 +794,7 @@ inline std::vector<ZoneTerm> zone_map_terms(const NativeManifest& m, const Prune
     };
     for (const BoundTerm& t : terms) {
         uint8_t code;
-        switch (t.op) {
+        switch (ordinal_safe_op(m, cols, t.column, t.op)) {
             case OP_EQ: code = 0; break;
             case OP_GT: code = 1; break;
             case OP_GTEQ: code = 2; break;

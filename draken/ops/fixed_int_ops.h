@@ -1614,7 +1614,9 @@ static inline VecResult u32_dictionary_encode(const DrakenVector& v) { return fi
 // reinterprets the bit pattern, which is fine for hashing (only same-type
 // equal-key-hashes-equal matters) — unlike sum/min/max/compare, where the
 // VALUE reported to Python must be correct, hashing never needs to interpret
-// the bits as a number at all.
+// the bits as a number at all. Across types it is NOT fine: UINT64 v >= 2^63 and
+// INT64 v - 2^64 hash alike, so a UINT64 x signed key pair is cast to
+// DECIMAL(38,0) at plan time (draken/docs/design/UINT64_SIGNED_KEY_EQUALITY.md).
 static inline void      hash_uint64(const DrakenVector& v, uint64_t* o, uint32_t n) { fixed_int_hash<uint64_t, DRAKEN_UINT64>(v, o, n); }
 // in_list is hash-only membership (same §1 exception as the signed family) —
 // safe to reuse fixed_int_in_list directly even at 64-bit width: the

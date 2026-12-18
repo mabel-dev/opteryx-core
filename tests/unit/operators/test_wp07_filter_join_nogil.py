@@ -226,22 +226,46 @@ def test_implicit_numeric_key_cast_inner_join(tmp_path):
                                         "uint8", "uint16", "uint32", "uint64"])
 @pytest.mark.parametrize("probe_type", ["int8", "int16", "int32", "int64",
                                         "uint8", "uint16", "uint32", "uint64"])
-def test_join_key_integer_widths_interoperate(tmp_path, build_type, probe_type):
-    """INTEGER x INTEGER join keys match across every signed/unsigned width WITHOUT
-    a coercion — the native key hash canonicalises integer width.
+def test_join_key_integer_widths_interoperate(tmp_path, monkeypatch, build_type, probe_type):
+    """INTEGER x INTEGER join keys match by VALUE across every signed/unsigned width,
+    at each type's boundary values (its min, -1, 0, 5, its max).
 
-    `_join_key_coercions` relies on exactly this to skip INTEGER x INTEGER pairs
-    (it coerces on physical-type mismatch otherwise). If the native hash ever stops
-    canonicalising, this goes red instead of the skip quietly becoming a silent
-    wrong answer.
+    The native key hash extends every integer to 64 bits, so `_key_pair_target`
+    leaves integer pairs uncast - except UINT64 x signed, where UINT64 v >= 2^63
+    hashes as v - 2^64 (2^64-1 met -1). That pair is cast to DECIMAL(38, 0). Small
+    values alone (1-4, as this test once used) never reached the aliasing range.
     """
+    from opteryx.managers.execution.compiler import _Compiler
+
     types = {
         "int8": pa.int8(), "int16": pa.int16(), "int32": pa.int32(), "int64": pa.int64(),
         "uint8": pa.uint8(), "uint16": pa.uint16(), "uint32": pa.uint32(), "uint64": pa.uint64(),
     }
-    left = _write(str(tmp_path / "l"), {"k": (types[build_type], [1, 2, 3])})
-    right = _write(str(tmp_path / "r"), {"k": (types[probe_type], [2, 3, 4])})
-    assert _ids(f"SELECT k FROM '{left}' WHERE k IN (SELECT k FROM '{right}')") == [2, 3]
+
+    def boundaries(name):
+        bits = int(name.lstrip("uint")) - (0 if name.startswith("u") else 1)
+        if name.startswith("u"):
+            return [0, 5, 2**bits - 1]
+        return [-(2**bits), -1, 0, 5, 2**bits - 1]
+
+    left_values, right_values = boundaries(build_type), boundaries(probe_type)
+    left = _write(str(tmp_path / "l"), {"k": (types[build_type], left_values)})
+    right = _write(str(tmp_path / "r"), {"k": (types[probe_type], right_values)})
+
+    targets = []
+    original = _Compiler._key_pair_target
+
+    def spy(self, *args):
+        result = original(self, *args)
+        targets.append(None if result is None else str(result[1]))
+        return result
+
+    monkeypatch.setattr(_Compiler, "_key_pair_target", spy)
+    assert _ids(f"SELECT k FROM '{left}' WHERE k IN (SELECT k FROM '{right}')") == sorted(
+        set(left_values) & set(right_values))
+    pair = {build_type, probe_type}
+    uint64_signed = "uint64" in pair and any(not t.startswith("u") for t in pair)
+    assert targets == (["DECIMAL(38, 0)"] if uint64_signed else [None])
 
 
 if __name__ == "__main__":

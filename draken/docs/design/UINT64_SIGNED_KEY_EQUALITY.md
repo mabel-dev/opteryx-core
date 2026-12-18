@@ -1,6 +1,29 @@
 # UINT64 × signed key equality
 
-Status: **PROPOSED 2026-12-18**, not built. Decisions for the architect are in §6.
+Status: **BUILT 2026-12-18** (option A + DECIMAL128 → K128; decisions in §6, all
+DECIDED by the architect 2026-12-18). Acceptance tests:
+`tests/sql/test_uint64_signed_key_equality.py` (§7) and the boundary-value
+`test_join_key_integer_widths_interoperate`.
+
+As built:
+- One rule, `uint64_signed_key_type` (`opteryx/types/logical_type.py`): UINT64 ×
+  INT8/16/32/64 → DECIMAL(38,0). Used by `_key_pair_target` (compiler; every equi-join
+  kind, semi/anti, set-op joins, GROUPJOIN, and now ASOF `ON` keys via
+  `_asof_key_coercions`), `_asof_match_coercions`, and `_set_op_common_type` (binder).
+- UINT64 × DECIMAL already took the DECIMAL128 join target (DECIMAL(38,18)) and the
+  set-op target (e.g. DECIMAL(23,2)); B makes those exact. Forcing DECIMAL(38,0) onto a
+  scaled DECIMAL side would truncate its fraction, so that pair keeps its target.
+- Statistics gate (§4 B2, accepted as part of A): a join key pair stays uncast when the
+  UINT64 side is a scan column whose authoritative manifest `min_max` max is < 2⁶³
+  (`_below_sign_bit`). No statistics, stale statistics, a computed column, or a UNION
+  output identity (it reuses the left leg's identity but carries every leg's values):
+  cast. Set operations take no gate: their output type must not depend on data.
+- `_key_id_wide`: a single DECIMAL128 key is K128.
+- ASOF MATCH_CONDITION signed × unsigned (§3.4.2): cast to DECIMAL(38,0) for UINT64,
+  else INT64 (holds every narrower signed/unsigned value).
+- The UnionNode compile now records the union's own (coerced) column types: the output
+  reuses the left leg's identities, so the type map still held the left scan's UINT64
+  and chose K64 for COUNT(DISTINCT) over a DECIMAL(38,0) union.
 Companion to `E39_128bit_key_identity.md` (§8.12, §10). `docs/design/` does not
 exist, so this sits beside E39.
 
@@ -134,6 +157,19 @@ answers DECIMAL128(38, 0) for UINT64 × signed. The two disagree.
    key probably has the bug `cross_type_join_key_silent_wrong_answer` fixed for
    equi-joins.
 
+### 3.5 Found while building (2026-12-18, NOT fixed, reported)
+
+1. **`_non_null` and the UNION identity reuse (verified wrong).** A UNION's output keeps
+   the left leg's identities. `_track_non_null` adds a scan's non-null column at the
+   scan and the UnionNode branch only ever adds, so a non-null left leg keeps the union
+   output "non-null" when the right leg has NULLs. `SELECT DISTINCT v FROM (non-null
+   {5494274599518006474} UNION ALL {NULL})` returns 1 row (NULL merged with the
+   sentinel; K64); GROUP BY gives one group of 2. Answer: 2.
+2. **Band-join equality keys are never coerced (verified wrong).** `_compile_band_join`
+   hashes `left_columns`/`right_columns` as they are: INT32 {1,2} × FLOAT64 {1.0,2.0}
+   `ON a.k = b.k AND b.t BETWEEN a.t - 1 AND a.t + 1` returns 0 rows; answer 2. The
+   ASOF ON-key fix here (`_asof_key_coercions`) is the shape it needs.
+
 ## 4. Options
 
 ### A. The planner casts UINT64 × signed pairs to DECIMAL(38,0), and DECIMAL128 keys are always K128
@@ -237,25 +273,30 @@ invariant and get corrected in the same change. The `_key_id_wide` / E39 §1.3 t
 ("a bijection of the value, so exact") is false for DECIMAL128 and gets corrected
 too.
 
-## 6. Decisions for the architect (OPEN)
+## 6. Decisions for the architect (DECIDED, architect, 2026-12-18)
 
-1. **OPEN: how UINT64 × signed join keys are made exact.** A (cast to DECIMAL(38,0)
+The architect said "do the fix": A with the entry criterion UINT64 × any signed
+integer or DECIMAL, one rule wherever a key common type is chosen, a provably safe
+statistics gate (no statistics means cast), and B.
+
+1. **DECIDED: A (cast to DECIMAL(38,0) + K128), with the §4 B2 statistics gate.** Was:
+   **how UINT64 × signed join keys are made exact.** A (cast to DECIMAL(38,0)
    + K128), A′ (no-copy pair width, native), B1 (unmatched-row class, K64), or C
    (refuse). **Recommended: A now, A′ with E39 §10.**
-2. **OPEN: reopen E39 §8.2 for DECIMAL128.** A single DECIMAL128 key was left
+2. **DECIDED: (a), DECIMAL128 keys always K128.** Was: **reopen E39 §8.2 for DECIMAL128.** A single DECIMAL128 key was left
    "lossy K64". It collides systematically and constructibly (§3.4.1, verified).
    Options: (a) DECIMAL128 keys always K128; (b) keep K64 and accept it.
    **Recommended: (a).** A depends on it. UUID is not covered by this finding:
    `uuid_hash` was not examined for a constructible collision.
-3. **OPEN: set-operation common type for UINT64 × signed.** (a) DECIMAL(38,0) in
+3. **DECIDED: (a), `_set_op_common_type` only.** Was: **set-operation common type for UINT64 × signed.** (a) DECIMAL(38,0) in
    `_set_op_common_type` only; (b) DECIMAL(38,0) in `find_compatible_type` for every
    caller; (c) keep INT64 and the run-time cast error. **Recommended: (a).**
-4. **OPEN: ASOF MATCH_CONDITION signed × unsigned (§3.4.2, verified wrong at every
+4. **DECIDED: (a), reproduced and fixed by the same cast** (INT64 target below UINT64). Was: **ASOF MATCH_CONDITION signed × unsigned (§3.4.2, verified wrong at every
    width).** (a) drop the INTEGER×INTEGER skip in `_asof_match_coercions` for
    signed × unsigned pairs and cast to the type_unification target (next-wider
    signed type; DECIMAL(38,0) for UINT64); (b) refuse. **Recommended: (a).** It is
    the same coercion. Separate change, same root cause.
-5. **OPEN: ASOF `USING` keys get no coercion at all (§3.4.3, read, not run).**
+5. **DECIDED: repro first, fix if it fails. It failed (ASOF equality keys are written in `ON`; `USING` is refused) and they now take `_key_pair_target`.** Was: **ASOF `USING` keys get no coercion at all (§3.4.3, read, not run).**
    Route them through `_join_key_coercions` like every other join. Needs a repro
    first.
 

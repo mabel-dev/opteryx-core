@@ -1140,6 +1140,8 @@ class _Compiler:
         # add a NULL (_track_non_null). A single fixed-width grouping key outside it
         # takes the 128-bit id, whose NULL id no value can have.
         self._non_null: set = set()
+        # UINT64 scan columns whose statistics prove every value < 2^63 (_below_sign_bit)
+        self._below_sign_bit_ids = None
         self._out_layouts: dict = {}
         # GROUP BY sinks by plan-node identity -> (sink pipeline, [aggregate output
         # identity per spec], [spec fn per spec], rows-preserving?). Read by the
@@ -2096,15 +2098,17 @@ class _Compiler:
         DrakenType.VARCHAR, DrakenType.NVARCHAR, DrakenType.VARBINARY,
         DrakenType.UUID,
     )
-    # E39 key identity width: a single fixed-width key is its 64-bit draken hash (a
-    # bijection of the value, so exact); a string key or any multi-column key is the
-    # 128-bit id. A single key of unknown type takes the 128-bit id, which is exact
+    # E39 key identity width: a single fixed-width key of 8 B or less is its 64-bit
+    # draken hash (a bijection of the value, so exact); a string key, a DECIMAL128 key
+    # (its 64-bit hash folds 128 bits: 2^64-1 and -1 collide; architect 2026-12-18,
+    # reopening E39 §8.2) or any multi-column key is the 128-bit id. A single key of unknown type takes the 128-bit id, which is exact
     # for every type — the 64-bit path refuses a string key at run time. Where NULL
     # keys meet each other (grouping, DISTINCT, set operations) a single key not
     # proven non-null (_non_null) is 128-bit too: the 64-bit NULL hash is also some
     # value's hash (§8.4). An equi-join never matches a NULL key: null_keys=False.
-    _KEY_ID_STRING_TYPES = (
+    _KEY_ID_WIDE_TYPES = (
         DrakenType.VARCHAR, DrakenType.NVARCHAR, DrakenType.VARBINARY, DrakenType.VARIANT,
+        DrakenType.DECIMAL128,
     )
 
     def _key_id_wide(self, key_ids, null_keys=True):
@@ -2112,7 +2116,7 @@ class _Compiler:
         if len(key_ids) != 1:
             return len(key_ids) > 1
         key_type = self._layout_type(None, key_ids[0])
-        return (key_type is None or key_type in self._KEY_ID_STRING_TYPES
+        return (key_type is None or key_type in self._KEY_ID_WIDE_TYPES
                 or (null_keys and key_ids[0] not in self._non_null))
 
     # WindowTopKSink's ORDER BY key: sort_num_key()'s fixed-width numeric path
@@ -3367,6 +3371,8 @@ class _Compiler:
             self.nplan.set_current_display_name(node.kind)
             p2 = self.nplan.new_pipeline()
             self.nplan.set_concat_buffer_source(p2, leg_buffers)
+            # The output keeps the left leg's identities but carries the coerced type.
+            self._remember_types(node.columns)
             return p2, ids
 
         if kind == "UnnestJoinNode":
@@ -6283,8 +6289,6 @@ class _Compiler:
         leaked onto the INT-vs-INT pair too, which then hashed FLOAT64 against INT64,
         matched nothing, and returned zero rows."""
         from opteryx.expression import NodeType, get_all_nodes_of_type
-        from opteryx.types.logical_type import LogicalCategory
-        from opteryx.types.logical_type import find_compatible_type as _lt_find_compatible
 
         build_coercions = [None] * len(build_keys)
         probe_coercions = [None] * len(probe_keys)
@@ -6303,7 +6307,6 @@ class _Compiler:
                 if schema_column is not None:
                     by_identity[schema_column.identity] = side
 
-        numeric = (LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)
         for position, (build_identity, probe_identity) in enumerate(zip(build_keys, probe_keys)):
             build_node = by_identity.get(build_identity)
             probe_node = by_identity.get(probe_identity)
@@ -6311,34 +6314,82 @@ class _Compiler:
                 continue
             build_ct = build_node.schema_column.column_type
             probe_ct = probe_node.schema_column.column_type
-            if build_ct is None or probe_ct is None:
+            pair = self._key_pair_target(build_identity, build_ct, probe_identity, probe_ct)
+            if pair is None:
                 continue
-            if build_ct.physical == probe_ct.physical:
-                continue                                  # already hash-compatible
-            build_category, probe_category = build_ct.category, probe_ct.category
-            if build_category not in numeric or probe_category not in numeric:
-                continue                                  # out of scope, unchanged
-            if build_category == LogicalCategory.INTEGER == probe_category:
-                continue                                  # verified interoperable
-
-            if build_category == probe_category:
-                # Same category, different width — only FLOAT reaches here (INTEGER
-                # returned above). Widen both sides to the category's widest so the
-                # narrow side is promoted rather than the wide one truncated.
-                target = _lt_find_compatible([build_category, probe_category])
-            else:
-                target = _join_numeric_target_type(build_category, probe_category)
-            if target is None:
-                continue
-            target_name = self._JOIN_CAST_TARGETS.get(target.category.name)
-            if target_name is None:
-                _unsupported(
-                    "a join between %s and %s keys" % (build_category.name, probe_category.name))
+            target_name, target = pair
             if build_ct.physical != target.physical:
                 build_coercions[position] = (build_node, target_name, target)
             if probe_ct.physical != target.physical:
                 probe_coercions[position] = (probe_node, target_name, target)
         return build_coercions, probe_coercions
+
+    def _key_pair_target(self, build_identity, build_ct, probe_identity, probe_ct):
+        """``(cast target name, target type)`` both sides of one equality key pair
+        are hashed as, or None when the pair already hashes the same values alike.
+
+        Integer pairs need no cast - the 64-bit key hash extends every integer to
+        64 bits - except UINT64 against a signed integer, where UINT64 v >= 2^63
+        hashes as v - 2^64: that pair is cast to DECIMAL(38, 0)
+        (`uint64_signed_key_type`), unless the scan statistics prove the UINT64
+        side never reaches 2^63 (`_below_sign_bit`)."""
+        from opteryx.types.logical_type import LogicalCategory
+        from opteryx.types.logical_type import find_compatible_type as _lt_find_compatible
+        from opteryx.types.logical_type import uint64_signed_key_type
+
+        if build_ct is None or probe_ct is None:
+            return None
+        if build_ct.physical == probe_ct.physical:
+            return None                                   # already hash-compatible
+        numeric = (LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)
+        build_category, probe_category = build_ct.category, probe_ct.category
+        if build_category not in numeric or probe_category not in numeric:
+            return None                                   # out of scope, unchanged
+        if build_category == LogicalCategory.INTEGER == probe_category:
+            target = uint64_signed_key_type(build_ct, probe_ct)
+            unsigned = build_identity if build_ct.physical == DrakenType.UINT64 else probe_identity
+            if target is None or self._below_sign_bit(unsigned):
+                return None
+        elif build_category == probe_category:
+            # Same category, different width — only FLOAT reaches here. Widen both
+            # sides to the category's widest so the narrow side is promoted rather
+            # than the wide one truncated.
+            target = _lt_find_compatible([build_category, probe_category])
+        else:
+            target = _join_numeric_target_type(build_category, probe_category)
+        if target is None:
+            return None
+        target_name = self._JOIN_CAST_TARGETS.get(target.category.name)
+        if target_name is None:
+            _unsupported(
+                "a join between %s and %s keys" % (build_category.name, probe_category.name))
+        return target_name, target
+
+    def _below_sign_bit(self, identity):
+        """True when authoritative scan statistics prove the UINT64 column
+        ``identity`` holds no value >= 2^63 - so its 64-bit key hash cannot meet a
+        negative signed value's. No statistics, stale statistics, or a column no scan
+        of this plan produces (a computed or renamed column): False. A UNION's output
+        reuses its left leg's identities while carrying every leg's values, so no
+        UNION output identity qualifies."""
+        if self._below_sign_bit_ids is None:
+            self._below_sign_bit_ids = set()
+            union_ids = set()
+            for _nid, step in self.plan.nodes(data=True):
+                if step.kind == "UnionNode":
+                    union_ids.update(col.schema_column.identity for col in step.columns or [])
+                manifest = step.manifest if step.is_scan else None
+                if manifest is None or not manifest.stats_are_authoritative:
+                    continue
+                for col in step.columns or []:
+                    sc = col.schema_column
+                    if sc.column_type is None or sc.column_type.physical != DrakenType.UINT64:
+                        continue
+                    bounds = manifest.min_max(sc.name)
+                    if bounds is not None and bounds[1] is not None and bounds[1] < 2**63:
+                        self._below_sign_bit_ids.add(sc.identity)
+            self._below_sign_bit_ids -= union_ids
+        return identity in self._below_sign_bit_ids
 
     def _asof_match_coercions(self, node):
         """Key-coercion entries for an ASOF MATCH_CONDITION whose two sides differ.
@@ -6366,8 +6417,7 @@ class _Compiler:
         (`node.on` is None for ASOF) — but they carry the real identity and the real
         ColumnType, which is all the lowering resolves against.
         """
-        from opteryx.compiled.structures.expressions import LogicalColumn
-        from opteryx.expression import NodeType
+        from opteryx.types.logical_type import INT64
         from opteryx.types.logical_type import LogicalCategory
 
         left_identity = node.step.asof_left_column
@@ -6396,14 +6446,18 @@ class _Compiler:
                 "match columns are coerced; CAST one side explicitly)"
                 % (left_category.name, right_category.name)
             )
-        if left_category == LogicalCategory.INTEGER == right_category:
-            # Integer widths interoperate: the ASOF key normalisation canonicalises
-            # them, exactly as the equi-key hash does.
-            return {}
-
         from opteryx.types.logical_type import find_compatible_type as _lt_find_compatible
+        from opteryx.types.logical_type import uint64_signed_key_type
 
-        if left_category == right_category:
+        if left_category == LogicalCategory.INTEGER == right_category:
+            # sort_num_key orders signed integers as v ^ 2^63 and unsigned ones raw,
+            # so a signed x unsigned pair orders through two encodings at every
+            # width. Same-signedness pairs share one and need no cast.
+            unsigned = (DrakenType.UINT8, DrakenType.UINT16, DrakenType.UINT32, DrakenType.UINT64)
+            if (left_ct.physical in unsigned) == (right_ct.physical in unsigned):
+                return {}
+            target = uint64_signed_key_type(left_ct, right_ct) or INT64
+        elif left_category == right_category:
             target = _lt_find_compatible([left_category, right_category])
         else:
             target = _join_numeric_target_type(left_category, right_category)
@@ -6416,22 +6470,46 @@ class _Compiler:
                 % (left_category.name, right_category.name)
             )
 
-        names = self._names
         coercions = {}
         for identity, column_type in ((left_identity, left_ct), (right_identity, right_ct)):
             if column_type.physical == target.physical:
                 continue
-            key_node = LogicalColumn(
-                NodeType.IDENTIFIER,
-                names.get(identity),
-                # the match key the plan already bound, read under its stream type
-                schema_column=self.plan_context.columns.reference(
-                    identity, names.get(identity, "asof key"), column_type
-                ),
-                arena=self.plan_context.expressions,
-            )
-            coercions[identity] = (key_node, target_name, target)
+            coercions[identity] = (self._key_node(identity, column_type), target_name, target)
         return coercions
+
+    def _asof_key_coercions(self, build_keys, probe_keys):
+        """`_join_key_coercions` for an ASOF join's ON keys: the same per-pair rule
+        (`_key_pair_target`), with the operands synthesised from the compiled legs'
+        types, because an ASOF node keeps only the key identities. Both legs must
+        have compiled."""
+        build_coercions = [None] * len(build_keys)
+        probe_coercions = [None] * len(probe_keys)
+        for position, (build_identity, probe_identity) in enumerate(zip(build_keys, probe_keys)):
+            build_ct, probe_ct = self._cts.get(build_identity), self._cts.get(probe_identity)
+            pair = self._key_pair_target(build_identity, build_ct, probe_identity, probe_ct)
+            if pair is None:
+                continue
+            target_name, target = pair
+            if build_ct.physical != target.physical:
+                build_coercions[position] = (self._key_node(build_identity, build_ct), target_name, target)
+            if probe_ct.physical != target.physical:
+                probe_coercions[position] = (self._key_node(probe_identity, probe_ct), target_name, target)
+        return build_coercions, probe_coercions
+
+    def _key_node(self, identity, column_type):
+        """An IDENTIFIER for a key the plan already bound, read under its stream type."""
+        from opteryx.compiled.structures.expressions import LogicalColumn
+        from opteryx.expression import NodeType
+
+        name = self._names.get(identity)
+        return LogicalColumn(
+            NodeType.IDENTIFIER,
+            name,
+            schema_column=self.plan_context.columns.reference(
+                identity, name if name is not None else "join key", column_type
+            ),
+            arena=self.plan_context.expressions,
+        )
 
     def _coerce_join_keys(self, p, layout, keys, coercions):
         """Append a CAST column for every key in ``keys`` that needs coercing.
@@ -6754,20 +6832,16 @@ class _Compiler:
         # which is populated as a node compiles — computing it any earlier saw an
         # empty map and silently coerced nothing.
         bp, blayout = self.compile_node(legs["right"])
-        build_key_idx = []
         for identity in right_cols:
             if identity not in blayout:
                 _unsupported("an ASOF build-side key the engine could not resolve here")
-            build_key_idx.append(blayout.index(identity))
         if asof_right not in blayout:
             _unsupported("an ASOF match column the build stream does not carry")
 
         pp, playout = self.compile_node(legs["left"])
-        probe_key_idx = []
         for identity in left_cols:
             if identity not in playout:
                 _unsupported("an ASOF probe-side key the engine could not resolve here")
-            probe_key_idx.append(playout.index(identity))
         if asof_left not in playout:
             _unsupported("an ASOF match column the probe stream does not carry")
 
@@ -6776,13 +6850,19 @@ class _Compiler:
         # _asof_match_coercions. The CAST columns are appended AFTER each leg's real
         # columns, so `blayout`/`playout` (payload and output) stay untouched and only
         # the match-column index moves onto the coerced column.
+        # The ON keys take the equi-join key rule (_key_pair_target), cast the same way.
+        build_co, probe_co = self._asof_key_coercions(right_cols, left_cols)
+        bkeyout, build_keys = self._coerce_join_keys(bp, blayout, right_cols, build_co)
+        pkeyout, probe_keys = self._coerce_join_keys(pp, playout, left_cols, probe_co)
+        build_key_idx = [bkeyout.index(identity) for identity in build_keys]
+        probe_key_idx = [pkeyout.index(identity) for identity in probe_keys]
         coercions = self._asof_match_coercions(node)
         bmatchout, (asof_right,) = self._coerce_join_keys(
-            bp, blayout, [asof_right], [coercions.get(asof_right)])
+            bp, bkeyout, [asof_right], [coercions.get(asof_right)])
         pmatchout, (asof_left,) = self._coerce_join_keys(
-            pp, playout, [asof_left], [coercions.get(asof_left)])
+            pp, pkeyout, [asof_left], [coercions.get(asof_left)])
 
-        ref = self.nplan.new_join2_ref(self._key_id_wide(left_cols, null_keys=False))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(probe_keys, null_keys=False))
         self.nplan.set_current_identity(node.identity)  # own the asof build sink + probe
         self.nplan.set_current_display_name(node.kind)
         # `blayout` is the leg's REAL output; `bmatchout` may carry a synthetic cast

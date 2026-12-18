@@ -61,7 +61,9 @@ not been measured.
 - **Exact (cannot collide):** a single key of a fixed-width type of at most 8 bytes
   whose seed is the value. The final mix (`v·C + 1; v ^ v>>32`) is a bijection.
   This covers the integer, date, time, timestamp and DECIMAL(≤18) types. Phase 0
-  confirms it type by type (§7).
+  confirms it type by type (§7). Exact within ONE type: across a join, UINT64 v ≥ 2⁶³
+  and INT64 v − 2⁶⁴ share a seed, so that pair is cast to DECIMAL(38,0)
+  (`UINT64_SIGNED_KEY_EQUALITY.md`, decided 2026-12-18).
 - **Lossy:**
   - strings of every length (VARCHAR, NVARCHAR, VARBINARY, VARIANT);
   - DECIMAL128 and UUID ("wider values mix both 64-bit halves", `draken/ops/hash.h:231`);
@@ -261,6 +263,9 @@ value. Two cases:
 2. **DECIDED 2026-12-16: per key set, and phase 1 covers strings and multi-column
    keys.** A single string key and every multi-column key set are K128; every
    other single key stays K64 (a single DECIMAL128 or UUID key stays lossy for now).
+   **Reopened for DECIMAL128 (architect, 2026-12-18):** its 64-bit hash is not
+   one-to-one (2⁶⁴−1 and −1 collide, constructibly), so a single DECIMAL128 key is
+   K128 (`UINT64_SIGNED_KEY_EQUALITY.md` §6.2). UUID unchanged.
    Was: **width per key set or always 128?** Per key set keeps integer keys as they
    are, at the cost of two code paths per operator.
 3. **DECIDED 2026-12-16: an engine-only 16-byte buffer.** `cxx_hash_c` and

@@ -20,6 +20,7 @@ from opteryx.planner.binder.binder import (
 from opteryx.planner.binder.binding_context import BindingContext
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.types.logical_type import LogicalCategory, ColumnType, find_compatible_type
+from opteryx.types.logical_type import uint64_signed_key_type
 from opteryx.types import logical_type as _lt
 from opteryx.types.schema import RelationSchema
 from opteryx.compiled.structures.expressions import And
@@ -886,10 +887,14 @@ def _set_op_common_type(left_type, right_type):
     Only the identical case short-circuits — any genuine disagreement still goes to
     `find_compatible_type` and gets its ladder (FLOAT > DECIMAL > INTEGER > BOOLEAN,
     narrow ints to INT64).
+
+    UINT64 against a signed integer is DECIMAL(38, 0) (`uint64_signed_key_type`):
+    INT64 cannot hold UINT64's top half. Here only - COALESCE and CASE share
+    `find_compatible_type`, and their blend kernel refuses the pair.
     """
     if left_type is not None and left_type == right_type:
         return left_type
-    return find_compatible_type([left_type, right_type])
+    return uint64_signed_key_type(left_type, right_type) or find_compatible_type([left_type, right_type])
 
 
 def _validate_set_operation_types(

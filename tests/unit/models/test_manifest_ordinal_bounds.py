@@ -323,6 +323,29 @@ def test_varchar_ordinal_bounds_gt_prunes_correctly():
     assert manifest.get_file_count() == 0
 
 
+def test_varchar_ordinal_strict_comparisons_keep_colliding_keys():
+    """'CVE-2000' and 'CVE-2001' share an ordinal key (the low bit of byte 8 is
+    dropped), so an EQUAL key proves nothing: `< 'CVE-2001'` (what LIKE
+    'CVE-2000%' lowers to) and `> 'CVE-2008'` must keep a file whose rows match.
+    Regression: public.security.nvd_vulnerabilities LIKE 'CVE-2000%' returned 0."""
+    assert VARCHAR.ordinalize("CVE-2000") == VARCHAR.ordinalize("CVE-2001")
+
+    for op, literal in (("Lt", b"CVE-2001"), ("Gt", b"CVE-2008")):
+        plan_context = PlanContext()
+        manifest = _manifest(
+            plan_context,
+            VARCHAR,
+            VARCHAR.ordinalize("CVE-2000-0001"),
+            VARCHAR.ordinalize("CVE-2009-9999"),
+            bounds_are_ordinal=True,
+        )
+        predicate = _comparison(plan_context, "value", op, literal, VARCHAR)
+        assert manifest.prune_files([predicate], plan_context=plan_context).get_file_count() == 1, op
+        # row-group zone maps compare the same lossy keys: the strict op widens
+        (term,) = manifest.ordinal_zone_map_terms([predicate], plan_context=plan_context)
+        assert term[1] == {"Lt": manifest.ZONE_OP_LTEQ, "Gt": manifest.ZONE_OP_GTEQ}[op], op
+
+
 # ---------------------------------------------------------------------------
 # bounds_are_ordinal=False: real-value comparison path must be completely
 # unaffected — this is LocalStoreConnector's path (parquet-footer bounds),

@@ -510,7 +510,10 @@ struct OpsTable {
         // in_list are the one exception: safe to reuse the existing templates
         // even at 64-bit width, because they only need bit-pattern consistency
         // (same value hashes/matches the same way), not a correctly-ordered
-        // numeric interpretation. NOT registered (stays null, fails loud via
+        // numeric interpretation. That holds within ONE type only: UINT64
+        // v >= 2^63 hashes as the INT64 v - 2^64, so the planner casts a UINT64 x
+        // signed key pair to DECIMAL(38,0) (`uint64_signed_key_type`,
+        // draken/docs/design/UINT64_SIGNED_KEY_EQUALITY.md). NOT registered (stays null, fails loud via
         // the kSize/nullptr guard rather than silently miscomputing):
         //   - neg: unsigned has no negation.
         // UINT64 sum/min/max ARE registered — see u64_sum/min/max in

@@ -1320,6 +1320,9 @@ extensions = [
             "rugo/src/vortex/scan.hpp",
             "src/cpp/engine/native_vortex_scan_source.hpp",
             "src/cpp/engine/skene_footer_stats.hpp",
+            # Generated from the same string as -DRUGO_PARQUET_CREATED_BY above;
+            # rewritten only on change (write_rugo_build_identity).
+            "rugo/_build_identity.py",
             # ManifestCell's layout is shared across extensions (a NativeManifest
             # is filled in place across them): a change to it must rebuild them all.
             "src/cpp/planner/native_manifest.hpp",
