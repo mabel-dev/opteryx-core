@@ -1061,6 +1061,10 @@ def _create_call_procedure_node(logical_node, query_properties, registry):
     return registry.create("Relation Management", query_properties, logical_node, action="call_procedure")
 
 
+def _create_service_account_node(logical_node, query_properties, registry):
+    return registry.create("Service Account", query_properties, logical_node)
+
+
 def _create_show_grants_on_node(logical_node, query_properties, registry):
     # Both listings, attached and effective: one operator, told which question
     # to ask by the `effective` property the logical plan carries.
@@ -1148,6 +1152,7 @@ _DISPATCH = {
     LogicalPlanStepType.RevokeAccess:     _create_revoke_access_node,
     LogicalPlanStepType.CallProcedure:    _create_call_procedure_node,
     LogicalPlanStepType.ShowGrantsOn:     _create_show_grants_on_node,
+    LogicalPlanStepType.ServiceAccount:   _create_service_account_node,
     LogicalPlanStepType.ShowEffectiveGrantsOn: _create_show_grants_on_node,
 }
 

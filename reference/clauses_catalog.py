@@ -154,6 +154,47 @@ CLAUSE_DEFINITIONS = {
         ),
         "notes": "Synthesized by the planner's pre-parse interception (no native sqlparser grammar).",
     },
+    "alter_service_account": {
+        "canonical_name": "ALTER SERVICE ACCOUNT",
+        "planner_entry": "plan_service_account",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "ALTER SERVICE ACCOUNT account_name ADD FEDERATED CREDENTIAL PROVIDER 'provider' SUBJECT 'subject' [LABEL 'label'] [WITH (key = 'value', ...)]",
+            "ALTER SERVICE ACCOUNT account_name DROP CREDENTIAL 'credential_id'",
+        ],
+        "summary": "Add or remove a credential on a service account.",
+        "documentation": (
+            "ADD FEDERATED CREDENTIAL trusts a workload identity: a GitHub Actions "
+            "workflow or a Google service account exchanges the token its platform "
+            "mints for an Opteryx token as this account, with no stored secret. "
+            "PROVIDER 'github' takes a numeric repository id as SUBJECT, 'github-org' "
+            "a numeric organization id (the repository_owner_id claim), 'google' the "
+            "service account's numeric sub. LABEL is a readable name, never matched. "
+            "WITH pins claims exactly: ref, job_workflow_ref and environment for GitHub, "
+            "email for Google. Two spellings are translated: branch = 'main' is "
+            "ref = 'refs/heads/main', and workflow = '<owner>/<repo>/<path>@main' is "
+            "job_workflow_ref = '<owner>/<repo>/<path>@refs/heads/main' (a full "
+            "@refs/... is kept). They are different claims: on a reusable workflow, "
+            "workflow pins the called file, branch the calling repository's ref - "
+            "which for a pull request is refs/pull/<n>/merge. Returns the new "
+            "credential_id. DROP CREDENTIAL revokes one credential, federated or "
+            "PAT, by the id SHOW CREDENTIALS FOR SERVICE ACCOUNT lists."
+        ),
+        "notes": (
+            "Available only where the deployment registers a service-accounts "
+            "capability (opteryx.register_service_accounts_capability); embedded and "
+            "CLI sessions refuse the statement. On the Opteryx platform jobs.opteryx "
+            "performs it at submission with the caller's own credentials against "
+            "authenticate.opteryx.app, which holds every rule: the account is created "
+            "on the caller's billing account (none is refused), and only its creator "
+            "or a billing admin may manage it or its credentials."
+            " A workflow without @<branch>, branch with a full ref, branch or "
+            "workflow on a non-GitHub credential, and a translated key beside the "
+            "claim it translates to are refused at planning. Creating PATs is not "
+            "offered: a secret would land in a query result."
+        ),
+    },
     "alter_task": {
         "canonical_name": "ALTER TASK ... AS",
         "planner_entry": "plan_alter_task",
@@ -289,6 +330,30 @@ CLAUSE_DEFINITIONS = {
             "deleted, and the planner now rejects EXTENSION outright."
         ),
     },
+    "comment_on_service_account": {
+        "canonical_name": "COMMENT ON SERVICE ACCOUNT",
+        "planner_entry": "plan_service_account",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "COMMENT ON SERVICE ACCOUNT account_name IS 'comment'",
+            "COMMENT ON SERVICE ACCOUNT account_name IS NULL",
+        ],
+        "summary": "Set or clear a service account's description.",
+        "documentation": (
+            "Replaces the description; IS NULL clears it. Any member of the "
+            "account's billing account may change it: it grants nothing."
+        ),
+        "notes": (
+            "Available only where the deployment registers a service-accounts "
+            "capability (opteryx.register_service_accounts_capability); embedded and "
+            "CLI sessions refuse the statement. On the Opteryx platform jobs.opteryx "
+            "performs it at submission with the caller's own credentials against "
+            "authenticate.opteryx.app, which holds every rule: the account is created "
+            "on the caller's billing account (none is refused), and only its creator "
+            "or a billing admin may manage it or its credentials."
+        ),
+    },
     "create_collection": {
         "canonical_name": "CREATE COLLECTION",
         "planner_entry": "plan_create_collection",
@@ -349,6 +414,34 @@ CLAUSE_DEFINITIONS = {
             "workspace. SCOPE is a prefix on a bucket boundary, not a glob. OR REPLACE and "
             "IF NOT EXISTS are alternatives, never combined. Must be the only statement "
             "in its request."
+        ),
+    },
+    "create_service_account": {
+        "canonical_name": "CREATE SERVICE ACCOUNT",
+        "planner_entry": "plan_service_account",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "CREATE SERVICE ACCOUNT [IF NOT EXISTS] account_name [COMMENT 'description']",
+        ],
+        "summary": "Create a machine identity on the caller's billing account.",
+        "documentation": (
+            "Creates a service account: a principal that GRANT ... TO USER can name and "
+            "that a federated credential can authenticate as. The name is one "
+            "identifier - shared with every other account, first-come, "
+            "case-insensitive, 4-64 characters starting with a letter - and is stored "
+            "lowercase. IF NOT EXISTS succeeds quietly only when the account already "
+            "exists on the caller's own billing account; a name held elsewhere is "
+            "still refused. Returns client_id and status (created or exists)."
+        ),
+        "notes": (
+            "Available only where the deployment registers a service-accounts "
+            "capability (opteryx.register_service_accounts_capability); embedded and "
+            "CLI sessions refuse the statement. On the Opteryx platform jobs.opteryx "
+            "performs it at submission with the caller's own credentials against "
+            "authenticate.opteryx.app, which holds every rule: the account is created "
+            "on the caller's billing account (none is refused), and only its creator "
+            "or a billing admin may manage it or its credentials."
         ),
     },
     "create_table": {
@@ -533,6 +626,31 @@ CLAUSE_DEFINITIONS = {
         "notes": (
             "Requires ALTER on the whole workspace. Dropping a secret does not revoke the "
             "credential at its source."
+        ),
+    },
+    "drop_service_account": {
+        "canonical_name": "DROP SERVICE ACCOUNT",
+        "planner_entry": "plan_service_account",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "DROP SERVICE ACCOUNT [IF EXISTS] account_name",
+        ],
+        "summary": "Delete a service account and every credential on it.",
+        "documentation": (
+            "Deletes the account and all its credentials, so nothing can "
+            "authenticate as it again. Its grants are NOT removed: they are policies "
+            "written against the name, and a new account taking the name would "
+            "inherit them. REVOKE them first."
+        ),
+        "notes": (
+            "Available only where the deployment registers a service-accounts "
+            "capability (opteryx.register_service_accounts_capability); embedded and "
+            "CLI sessions refuse the statement. On the Opteryx platform jobs.opteryx "
+            "performs it at submission with the caller's own credentials against "
+            "authenticate.opteryx.app, which holds every rule: the account is created "
+            "on the caller's billing account (none is refused), and only its creator "
+            "or a billing admin may manage it or its credentials."
         ),
     },
     "drop_statistics": {
@@ -1036,6 +1154,31 @@ CLAUSE_DEFINITIONS = {
         "documentation": "The logical planner has a dedicated SET node for variable assignment.",
         "notes": "This is a statement-level capability, not a clause.",
     },
+    "show_service_account_credentials": {
+        "canonical_name": "SHOW CREDENTIALS",
+        "planner_entry": "plan_service_account",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "SHOW CREDENTIALS FOR SERVICE ACCOUNT account_name",
+        ],
+        "summary": "List a service account's credentials, never their secrets.",
+        "documentation": (
+            "One row per credential, federated and PAT alike: credential_id, type, "
+            "provider, subject, label, constraints (key=value pairs), description, "
+            "created_at, expires_at, last_used_at. The credential_id is what DROP "
+            "CREDENTIAL takes."
+        ),
+        "notes": (
+            "Available only where the deployment registers a service-accounts "
+            "capability (opteryx.register_service_accounts_capability); embedded and "
+            "CLI sessions refuse the statement. On the Opteryx platform jobs.opteryx "
+            "performs it at submission with the caller's own credentials against "
+            "authenticate.opteryx.app, which holds every rule: the account is created "
+            "on the caller's billing account (none is refused), and only its creator "
+            "or a billing admin may manage it or its credentials."
+        ),
+    },
     "show_columns": {
         "canonical_name": "SHOW COLUMNS",
         "planner_entry": "plan_show_columns",
@@ -1222,6 +1365,30 @@ CLAUSE_DEFINITIONS = {
         "notes": (
             "Requires ALTER on the whole workspace; without it the statement is refused "
             "rather than returning no rows."
+        ),
+    },
+    "show_service_accounts": {
+        "canonical_name": "SHOW SERVICE ACCOUNTS",
+        "planner_entry": "plan_service_account",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "SHOW SERVICE ACCOUNTS",
+        ],
+        "summary": "List the service accounts on the caller's billing account.",
+        "documentation": (
+            "One row per account: client_id, description, contact, contact_stale, "
+            "created_by, status, created_at. contact_stale marks a contact no longer "
+            "on the billing account."
+        ),
+        "notes": (
+            "Available only where the deployment registers a service-accounts "
+            "capability (opteryx.register_service_accounts_capability); embedded and "
+            "CLI sessions refuse the statement. On the Opteryx platform jobs.opteryx "
+            "performs it at submission with the caller's own credentials against "
+            "authenticate.opteryx.app, which holds every rule: the account is created "
+            "on the caller's billing account (none is refused), and only its creator "
+            "or a billing admin may manage it or its credentials."
         ),
     },
     "show_snapshots": {

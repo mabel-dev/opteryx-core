@@ -151,6 +151,18 @@ _SYNTHESIZED_STATEMENTS = {
     # honest answer; the binder holds the real gate.
     "Listen": (False, False, "reader"),
     "Unlisten": (False, False, "reader"),
+    # Service accounts (opteryx.managers.service_accounts). Identities, not data:
+    # nothing here names a relation, so none has a `_SYNTHESIZED_TARGETS` entry,
+    # and the role is "owner" only as the closest tier for administering an
+    # identity - the identity service holds the real rule (creator or billing
+    # admin). The mutations are DDL; the two listings change nothing.
+    "CreateServiceAccount": (False, True, "owner"),
+    "DropServiceAccount": (False, True, "owner"),
+    "CommentOnServiceAccount": (False, True, "owner"),
+    "AddFederatedCredential": (False, True, "owner"),
+    "DropServiceAccountCredential": (False, True, "owner"),
+    "ShowServiceAccounts": (False, False, "owner"),
+    "ShowServiceAccountCredentials": (False, False, "owner"),
 }
 
 

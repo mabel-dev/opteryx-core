@@ -39,6 +39,7 @@ mod grant;
 mod graph;
 mod listen;
 mod secret;
+mod service_account;
 mod task;
 mod trigger;
 mod view;
@@ -105,6 +106,13 @@ pub enum OpteryxOnly {
     ShowSecrets(secret::ShowSecrets),
     CreatePropertyGraph(graph::CreatePropertyGraph),
     DropPropertyGraph(graph::DropPropertyGraph),
+    CreateServiceAccount(service_account::CreateServiceAccount),
+    DropServiceAccount(service_account::DropServiceAccount),
+    CommentOnServiceAccount(service_account::CommentOnServiceAccount),
+    AddFederatedCredential(service_account::AddFederatedCredential),
+    DropServiceAccountCredential(service_account::DropServiceAccountCredential),
+    ShowServiceAccounts(service_account::ShowServiceAccounts),
+    ShowServiceAccountCredentials(service_account::ShowServiceAccountCredentials),
 }
 
 /// Tokenize `sql`, then run each statement through the aside productions before
@@ -163,6 +171,9 @@ pub fn parse_statements(
         }
         if recognised.is_none() {
             recognised = graph::parse(&mut cursor)?;
+        }
+        if recognised.is_none() {
+            recognised = service_account::parse(&mut cursor)?;
         }
         match recognised {
             Some(statement) => out.push(OpteryxStatement::Opteryx(statement)),

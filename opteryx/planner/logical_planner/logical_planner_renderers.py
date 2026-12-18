@@ -427,6 +427,13 @@ def render_drop_secret(node: PlanStep) -> str:
     return f"DROP SECRET {if_exists}({node.workspace_name}.{node.secret_name})"
 
 
+@register_render(LogicalPlanStepType.ServiceAccount)
+def render_service_account(node: PlanStep) -> str:
+    arguments = (node.request or {}).get("arguments") or {}
+    account = arguments.get("name")
+    return f"SERVICE ACCOUNT {node.operation}" + (f" ({account})" if account else "")
+
+
 @register_render(LogicalPlanStepType.DropWorkspace)
 def render_drop_workspace(node: PlanStep) -> str:
     if_exists = "IF EXISTS " if node.if_exists else ""

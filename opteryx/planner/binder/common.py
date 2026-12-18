@@ -83,6 +83,7 @@ from opteryx.planner.binder.relation import (
     visit_revoke_access,
     visit_show_grants_on,
     visit_show_effective_grants_on,
+    visit_service_account,
 )
 from opteryx.planner.logical_planner import LogicalPlan
 
@@ -434,6 +435,11 @@ class BinderVisitor:
         self, node: PlanStep, context: BindingContext
     ) -> Tuple[PlanStep, BindingContext]:
         return visit_show_effective_grants_on(self, node, context)
+
+    def visit_service_account(
+        self, node: PlanStep, context: BindingContext
+    ) -> Tuple[PlanStep, BindingContext]:
+        return visit_service_account(self, node, context)
 
     def visit_truncate_relation(
         self, node: PlanStep, context: BindingContext

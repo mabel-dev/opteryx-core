@@ -3328,6 +3328,22 @@ def visit_show_grants_on(self, node: PlanStep, context: BindingContext) -> Tuple
     return _bind_grant_administration(node, context, "GRANT"), context
 
 
+def visit_service_account(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    """Bind a service-account statement.
+
+    Nothing to resolve and no gate here: a service account is not a relation
+    and no workspace policy covers it. Who may create one, manage one, or see
+    one is the identity service's rule, held by the registered capability at
+    execution - asking the permissions capability here would answer a question
+    about data for a statement that touches none. The execution context is
+    stashed because the capability needs the acting identity and the operator
+    has no BindingContext.
+    """
+    node.execution_context = context.execution_context
+    node.columns = []
+    return node, context
+
+
 def visit_show_effective_grants_on(
     self, node: PlanStep, context: BindingContext
 ) -> Tuple[PlanStep, BindingContext]:

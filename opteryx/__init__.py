@@ -128,6 +128,7 @@ from opteryx.connectors import register_workspace
 from opteryx.connectors import set_default_connector
 from opteryx.managers.permissions import register_permissions_capability
 from opteryx.managers.secrets import register_secret_resolver
+from opteryx.managers.service_accounts import register_service_accounts_capability
 # The host process's hook for exposing a Python callable to SQL as CALL <name>(...).
 # A plain module-level registry - no planner state, nothing to import lazily.
 from opteryx.procedures import register_procedure
@@ -318,6 +319,10 @@ __all__ = [
     # credential. Absent one, the option is refused - never answered with this
     # process's own credentials. See opteryx.managers.secrets.
     "register_secret_resolver",
+    # Installs what performs CREATE / DROP / ALTER SERVICE ACCOUNT and their
+    # listings. Absent one, they are refused: an engine holds no identities.
+    # See opteryx.managers.service_accounts.
+    "register_service_accounts_capability",
     # Exposes a host Python callable as `CALL <name>(...)`. Statement-only and
     # side-effecting by design; see opteryx.procedures for why it is not a function.
     "register_procedure",

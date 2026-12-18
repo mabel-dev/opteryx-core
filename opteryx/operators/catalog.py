@@ -172,6 +172,7 @@ def _build_registry() -> OperatorRegistry:
     from opteryx.operators.set_variable import SetVariableNode
     from opteryx.operators.show_columns import ShowColumnsNode
     from opteryx.operators.show_grants import ShowGrantsNode
+    from opteryx.operators.service_account import ServiceAccountNode
     from opteryx.operators.show_manifest import ShowManifestNode
     from opteryx.operators.show_snapshots import ShowSnapshotsNode
     from opteryx.operators.show_lineage import ShowLineageNode
@@ -427,6 +428,12 @@ def _build_registry() -> OperatorRegistry:
     r.register(
         ShowGrantsNode,
         name="Show Grants",
+        category=OperatorCategory.DDL,
+        is_not_explained=True,
+    )
+    r.register(
+        ServiceAccountNode,
+        name="Service Account",
         category=OperatorCategory.DDL,
         is_not_explained=True,
     )

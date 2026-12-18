@@ -91,6 +91,7 @@ from opteryx.compiled.structures.plan_steps import DropColumnStep
 from opteryx.compiled.structures.plan_steps import DropRelationStep
 from opteryx.compiled.structures.plan_steps import DropRelationshipStep
 from opteryx.compiled.structures.plan_steps import DropSecretStep
+from opteryx.compiled.structures.plan_steps import ServiceAccountStep
 from opteryx.compiled.structures.plan_steps import DropTagStep
 from opteryx.compiled.structures.plan_steps import SetPropertyStep
 from opteryx.compiled.structures.plan_steps import CreateEmbeddingIndexStep
@@ -238,6 +239,7 @@ class LogicalPlanStepType(int, Enum):
     UnsetProperty = auto()  # ALTER TABLE <t> UNSET TBLPROPERTIES [IF EXISTS] ('<settable property>')
     CreateEmbeddingIndex = auto()  # CREATE EMBEDDING INDEX <name> ON <t> (<text column>)
     DropEmbeddingIndex = auto()  # DROP [EMBEDDING] INDEX <name> ON <t>
+    ServiceAccount = auto()  # CREATE/DROP/ALTER/COMMENT ON SERVICE ACCOUNT, SHOW SERVICE ACCOUNTS, SHOW CREDENTIALS FOR
 
 
 # The native plan graph counts steps per kind in a fixed number of slots
@@ -7883,6 +7885,30 @@ def plan_show_secrets(statement, *, plan_context, **kwargs) -> LogicalPlan:
     return plan_query(parsed[0], plan_context=plan_context)
 
 
+def plan_service_account(statement, *, plan_context, **kwargs) -> LogicalPlan:
+    """The service-account statements - synthesized pre-parse (src/aside/service_account.rs).
+
+    CREATE / DROP / COMMENT ON SERVICE ACCOUNT, ALTER SERVICE ACCOUNT ... ADD
+    FEDERATED CREDENTIAL | DROP CREDENTIAL, SHOW SERVICE ACCOUNTS and SHOW
+    CREDENTIALS FOR SERVICE ACCOUNT all plan to one step carrying the request
+    the service-accounts capability is handed. The translation of `branch` and
+    `workflow` into the claims an identity service matches happens HERE, at
+    planning, so a statement the translation refuses never reaches execution -
+    and so a deployment that performs the statement outside the engine (from
+    `request_for`) is refused identically.
+    """
+    from opteryx.managers.service_accounts import request_for
+
+    request = request_for(statement)
+    node = ServiceAccountStep()
+    node.operation = request["operation"]
+    node.request = request
+
+    plan = LogicalPlan(plan_context)
+    plan.add_node(node)
+    return plan
+
+
 QUERY_BUILDERS = {
     "Analyze": plan_analyze_query,
     # synthesized pre-parse, like DropTrigger and RefreshMaterializedView
@@ -7892,6 +7918,13 @@ QUERY_BUILDERS = {
     "DropTrigger": plan_drop_trigger,
     # CREATE SECRET is deliberately absent - see do_logical_planning_phase.
     "DropSecret": plan_drop_secret,
+    "CreateServiceAccount": plan_service_account,
+    "DropServiceAccount": plan_service_account,
+    "CommentOnServiceAccount": plan_service_account,
+    "AddFederatedCredential": plan_service_account,
+    "DropServiceAccountCredential": plan_service_account,
+    "ShowServiceAccounts": plan_service_account,
+    "ShowServiceAccountCredentials": plan_service_account,
     "ShowSecrets": plan_show_secrets,
     # CREATE/DROP TASK — synthesized pre-parse; sqlparser has no TASK object
     # type, unlike EXECUTE which it parses natively.
