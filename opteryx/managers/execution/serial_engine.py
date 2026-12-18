@@ -29,6 +29,7 @@ def _special_op_types():
     from opteryx.operators.set_variable import SetVariableNode
     from opteryx.operators.show_columns import ShowColumnsNode
     from opteryx.operators.show_grants import ShowGrantsNode
+    from opteryx.operators.service_account import ServiceAccountNode
     from opteryx.operators.show_manifest import ShowManifestNode
     from opteryx.operators.show_snapshots import ShowSnapshotsNode
     from opteryx.operators.show_lineage import ShowLineageNode
@@ -47,6 +48,7 @@ def _special_op_types():
         SetVariableNode,
         ShowColumnsNode,
         ShowGrantsNode,
+        ServiceAccountNode,
         ShowManifestNode,
         ShowSnapshotsNode,
         ShowLineageNode,
@@ -77,6 +79,7 @@ def execute(
     from opteryx.operators.set_variable import SetVariableNode
     from opteryx.operators.show_columns import ShowColumnsNode
     from opteryx.operators.show_grants import ShowGrantsNode
+    from opteryx.operators.service_account import ServiceAccountNode
     from opteryx.operators.show_manifest import ShowManifestNode
     from opteryx.operators.show_snapshots import ShowSnapshotsNode
     from opteryx.operators.show_lineage import ShowLineageNode
@@ -186,13 +189,15 @@ def execute(
     # visit_show_sources) — the Scan below any of them in the plan is never
     # read. No pipeline, no native engine.
     # SHOW GRANTS ON is answered from the permissions capability (stashed
-    # execution context), not from a Scan — same no-pipeline shape.
+    # execution context), not from a Scan — same no-pipeline shape. So are the
+    # service-account statements, from the service-accounts capability.
     if isinstance(
         head_node,
         (
             ShowCreateNode,
             ShowColumnsNode,
             ShowGrantsNode,
+            ServiceAccountNode,
             ShowManifestNode,
             ShowSnapshotsNode,
             ShowLineageNode,
