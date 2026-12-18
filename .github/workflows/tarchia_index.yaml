@@ -63,4 +63,9 @@ jobs:
           REF: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
           OPTERYX_CLIENT_ID: ${{ vars.TARCHIA_OPTERYX_CLIENT }}
-        run: python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc --quality opteryx.ops.code_quality
+        run: |
+          if [ -z "$OPTERYX_CLIENT_ID" ]; then
+            echo "::error::repository variable TARCHIA_OPTERYX_CLIENT is not set; the OIDC exchange is ambiguous without it"
+            exit 1
+          fi
+          python -m tarchia sync opteryx_core "$GITHUB_WORKSPACE/opteryx-core" "$REF" "$COMMIT" --oidc --quality opteryx.ops.code_quality
