@@ -2111,6 +2111,14 @@ class _Compiler:
         DrakenType.DECIMAL128,
     )
 
+    def _key_pack_types(self, key_ids):
+        # E39 section 10: the key columns' types, from which draken lays out a packed id
+        # for a fixed-width key set of 16 B or less (it folds anything else). Empty when
+        # a type is unknown: the sink folds. Single-input sinks only; joins keep the fold
+        # until their pair widths are set at plan time (section 8.12).
+        types = [self._layout_type(None, identity) for identity in key_ids]
+        return [] if any(t is None for t in types) else [int(t.value) for t in types]
+
     def _key_id_wide(self, key_ids, null_keys=True):
         # No key (an unkeyed band join) is one group: the 64-bit path, as before.
         if len(key_ids) != 1:
@@ -2837,7 +2845,8 @@ class _Compiler:
                 self.nplan.set_distinct_sink(
                     p, key_idx, buf,
                     _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
-                    self._key_id_wide([layout[i] for i in key_idx]))
+                    self._key_id_wide([layout[i] for i in key_idx]),
+                    self._key_pack_types([layout[i] for i in key_idx]))
                 p2 = self.nplan.new_pipeline()
                 self.nplan.set_buffer_source(p2, buf)
                 # Registered with no aggregate specs: a HeapSort above finds nothing
@@ -2883,7 +2892,8 @@ class _Compiler:
             self.nplan.set_groupby_sink(
                 p, key_idx, group_cols, key_emit, specs, buf,
                 _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
-                self._key_id_wide([layout[i] for i in key_idx]))
+                self._key_id_wide([layout[i] for i in key_idx]),
+                self._key_pack_types([layout[i] for i in key_idx]))
             if node.group_key_ranges is not None and not set_masks:
                 # Manifest bounds per key: the sink's direct-array layout hint (it
                 # range-checks every morsel, so a bound is never trusted for results).
@@ -2990,7 +3000,7 @@ class _Compiler:
             self.nplan.set_distinct_sink(
                 p, on_idx, buf,
                 _estimate_to_int64(ndv_estimate, "distinct-count estimate for DISTINCT"),
-                self._key_id_wide(key_ids))
+                self._key_id_wide(key_ids), self._key_pack_types(key_ids))
             p2 = self.nplan.new_pipeline()
             self.nplan.set_buffer_source(p2, buf)
             return p2, layout
@@ -3137,7 +3147,8 @@ class _Compiler:
                 order_idx, order_asc0, _order_nf0 = sort_spec[len(part_cols)]
                 wide = self._key_id_wide(list(part_cols))
                 self.nplan.set_window_topk_sink(
-                    p, part_idx, order_idx, bool(order_asc0), top_k, fn_names[0], buf, wide)
+                    p, part_idx, order_idx, bool(order_asc0), top_k, fn_names[0], buf, wide,
+                    self._key_pack_types(list(part_cols)))
                 p2 = self.nplan.new_pipeline()
                 self.nplan.set_buffer_source(p2, buf)
                 # No dop=1 pin: WindowTopKSink never produces a globally sorted
@@ -6092,7 +6103,7 @@ class _Compiler:
         self.nplan.set_groupby_sink(
             ep, key_idx, group_ids, [True] * len(group_ids), specs, buf,
             _estimate_to_int64(node.group_count_estimate, "group-count estimate for GROUP BY"),
-            self._key_id_wide(list(group_ids)))
+            self._key_id_wide(list(group_ids)), self._key_pack_types(list(group_ids)))
         p2 = self.nplan.new_pipeline()
         self.nplan.set_buffer_source(p2, buf)
         out_layout = list(group_ids) + [spec[0] for spec in specs]

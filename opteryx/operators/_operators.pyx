@@ -819,7 +819,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                               cppvector[string] key_names,
                               cppvector[uint8_t] key_emit,
                               cppvector[AggSpec2] specs, size_t buf,
-                              int64_t ndv_estimate, bint wide)
+                              int64_t ndv_estimate, bint wide, cppvector[int32_t] pack_types)
         void set_groupby_topk(size_t p, cppvector[SortKeySpec] keys, size_t k,
                               bint ties) except +
         void set_groupby_having(size_t p, void* instrs, int count, cppvector[int] col_idx,
@@ -830,7 +830,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_groupby_key_ranges(size_t p, cppvector[int64_t] lo, cppvector[int64_t] hi,
                                     cppvector[uint8_t] known, int64_t rows) except +
         void set_distinct_sink(size_t p, cppvector[size_t] on_idx, size_t buf,
-                               int64_t ndv_estimate, bint wide)
+                               int64_t ndv_estimate, bint wide, cppvector[int32_t] pack_types)
         void set_buffer_append_sink(size_t p, size_t buf)
         size_t new_join2_ref(bint wide)
         void set_join2_build_sink(size_t p, cppvector[size_t] key_idx,
@@ -905,7 +905,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                              bint emit_prune, cppvector[uint32_t] emit_cols)
         void set_window_topk_sink(size_t p, cppvector[size_t] part_idx, size_t order_idx,
                                   bint ascending, size_t k, string out_name, size_t buf,
-                                  bint wide)
+                                  bint wide, cppvector[int32_t] pack_types)
         void set_framed_window_sink(size_t p, cppvector[SortKeySpec] sort_spec, size_t n_part,
                                     cppvector[int] fn_kinds, cppvector[string] fn_names,
                                     cppvector[int] fn_args,
@@ -2495,6 +2495,15 @@ cdef class AvroScanPlan:
         return self.spec.batches_read
 
 
+cdef cppvector[int32_t] _pack_types(list types):
+    # E39 section 10: the plan's key column types for a sink's packed ids (draken lays
+    # out the block).
+    cdef cppvector[int32_t] out
+    for t in types:
+        out.push_back(<int32_t>int(t))
+    return out
+
+
 cdef class NativePlan:
     """The compiled-native execution plan: owns the C++ ``Engine`` pipeline graph plus
     the Python references (scan plan nodes, compiled expression programs) whose
@@ -3193,11 +3202,14 @@ cdef class NativePlan:
         self._e.set_agg_sink(p, _agg_spec_from_list(specs), buf, seeds, zero_key_group)
 
     def set_groupby_sink(self, size_t p, list key_idx, list key_names, list key_emit,
-                         list specs, size_t buf, int64_t ndv_estimate, bint wide):
+                         list specs, size_t buf, int64_t ndv_estimate, bint wide,
+                         list pack_types):
         """``key_emit`` is one flag per key: False means hash the key to separate the
         groups but never store or emit its values (the sink's group identity is the
         key id, so a key nothing above reads costs only its id). ``wide`` = the
         128-bit key identity (E39: a string key or a multi-column key).
+        ``pack_types`` = the key columns' DrakenTypes, for E39 section 10 packed ids
+        (empty: a key type the plan could not name; the sink folds).
 
         ``ndv_estimate`` is the planner's distinct-group-count estimate for the
         GROUP BY keys (-1 = unknown). At or below the native gate the sink fronts
@@ -3219,7 +3231,7 @@ cdef class NativePlan:
         for e in key_emit:
             kemit.push_back(<uint8_t>(1 if e else 0))
         self._e.set_groupby_sink(p, keys, knames, kemit, _agg_spec_from_list(specs), buf,
-                                 ndv_estimate, wide)
+                                 ndv_estimate, wide, _pack_types(pack_types))
 
     def set_groupby_seed(self, size_t p, list key_types, list groups, list operand_types):
         """The planner's GROUP BY statistics seed (P4, docs/MANIFEST_SUM_STATISTIC_DESIGN.md
@@ -3302,16 +3314,17 @@ cdef class NativePlan:
                                    _expr_filter_tramp, no_const_col_idx, no_const_scalar_dv)
 
     def set_distinct_sink(self, size_t p, list on_idx, size_t buf, int64_t ndv_estimate,
-                          bint wide):
+                          bint wide, list pack_types):
         """``on_idx`` = dedup key column indices; empty list = every column.
         ``ndv_estimate`` is the planner's distinct-count estimate (-1 = unknown);
         at or below kDistinctParviGateNDV the sink fronts its per-worker dedup
         set with a 16-slot parvi set (native_group_sinks.hpp). ``wide`` = the
-        128-bit key identity (E39: a string key or a multi-column key)."""
+        128-bit key identity (E39: a string key or a multi-column key).
+        ``pack_types`` as set_groupby_sink's."""
         cdef cppvector[size_t] on
         for i in on_idx:
             on.push_back(<size_t>i)
-        self._e.set_distinct_sink(p, on, buf, ndv_estimate, wide)
+        self._e.set_distinct_sink(p, on, buf, ndv_estimate, wide, _pack_types(pack_types))
 
     def set_buffer_append_sink(self, size_t p, size_t buf):
         """Stream this pipeline into a (possibly shared) buffer — UNION ALL legs."""
@@ -4111,7 +4124,8 @@ cdef class NativePlan:
                                 emit is not None, _emit_cols_from_list(emit))
 
     def set_window_topk_sink(self, size_t p, list part_idx, size_t order_idx,
-                             bint ascending, size_t k, out_name, size_t buf, bint wide):
+                             bint ascending, size_t k, out_name, size_t buf, bint wide,
+                             list pack_types):
         """Streaming ROW_NUMBER top-K per partition (WindowTopKFusionStrategy) — no
         full sort. ``part_idx`` = partition-key column indices (hashed); ``order_idx``/
         ``ascending`` = the single ORDER BY column and its direction; ``k`` = the
@@ -4123,7 +4137,8 @@ cdef class NativePlan:
             idx.push_back(<size_t>i)
         cdef string nm = <string>(out_name if isinstance(out_name, bytes)
                                   else (<str>out_name).encode("utf-8"))
-        self._e.set_window_topk_sink(p, idx, order_idx, ascending, k, nm, buf, wide)
+        self._e.set_window_topk_sink(p, idx, order_idx, ascending, k, nm, buf, wide,
+                                     _pack_types(pack_types))
 
     def set_framed_window_sink(self, size_t p, list sort_spec, size_t n_part,
                                list funcs, size_t buf, list emit=None):

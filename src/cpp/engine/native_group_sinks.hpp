@@ -5107,6 +5107,9 @@ struct GroupBySinkBase : Sink {
     // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
     mutable groupby_tel::GroupByStatsTotal gb_stats;
     std::vector<size_t> key_idx;   // EVERY grouping key — all of them are hashed
+    // E39 §10: the plan-time pack of a K128 fixed-width key set of 16 B or less
+    // (n_cols == 0: the fold). Every id this sink makes from its keys goes through it.
+    DrakenKeyPack key_pack{};
     // The EMIT subset of key_idx, in output order. A grouping key's purpose is spent
     // the moment it has been hashed: group identity here is the 64-bit key hash
     // (compute_row_hashes), never a value comparison, so a key that nothing above the
@@ -5589,7 +5592,7 @@ struct GroupBySink : GroupBySinkBase {
                 km->names.push_back("k");
                 kidx[k] = k;
             }
-            if (!compute_key_ids(km, kidx, l.mk_hash, err)) return;
+            if (!compute_key_ids(km, kidx, l.mk_hash, err, key_pack)) return;
             std::vector<uint32_t> ge(l.da_slots);
             std::array<std::vector<uint32_t>, kGBParts> psel;
             for (uint32_t j = 0; j < n; ++j) {
@@ -6350,7 +6353,7 @@ struct GroupBySink : GroupBySinkBase {
             }
         } else {
             GROUPBY_TEL_START(_gbA_t0);
-            if (!compute_key_ids(in, key_idx, l.mk_hash, err))
+            if (!compute_key_ids(in, key_idx, l.mk_hash, err, key_pack))
                 return SinkResult::CONTINUE;
             GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _gbA_t0);
         }
@@ -7891,7 +7894,7 @@ struct GroupBySink : GroupBySinkBase {
         }
         keys->zero_col_rows = static_cast<uint32_t>(G);
         std::vector<K> hashes;
-        if (!compute_key_ids(keys, cols, hashes, err)) return false;
+        if (!compute_key_ids(keys, cols, hashes, err, key_pack)) return false;
 
         std::array<GBPartition, kGBParts> parts;
         std::array<bool, kGBParts> touched{};
@@ -8746,6 +8749,7 @@ struct DistinctSinkBase : Sink {
     // This operator's counters (groupby_tel.hpp); workers add, collect_groupby_stats reads.
     mutable groupby_tel::GroupByStatsTotal gb_stats;
     std::vector<size_t> on_idx;   // dedup key columns; empty = all columns
+    DrakenKeyPack key_pack{};     // E39 §10 plan-time pack (n_cols == 0: the fold)
     MorselBuffer* out;
     size_t chunk_rows;
     bool low_card;   // planner NDV estimate <= kDistinctParviGateNDV → parvi front set
@@ -8802,12 +8806,8 @@ struct DistinctSink : DistinctSinkBase {
         if constexpr (kWide) {
             // Draken owns the id (E39): one KeyId128 per row. A NULL string and a NULL
             // column component are ids no value has, so NULL keys need no side path.
-            if (draken_key_id128_rows(in.get(), col_idxs.data(), static_cast<uint32_t>(nkey),
-                                      l.rowh.data()) != 0) {
-                err.code = 1;
-                err.msg = "native DISTINCT: a string key's bytes were not materialized";
-                return SinkResult::CONTINUE;
-            }
+            const std::vector<size_t> keys(col_idxs.begin(), col_idxs.end());
+            if (!compute_key_ids(in, keys, l.rowh, err, key_pack)) return SinkResult::CONTINUE;
         } else {
         {
             const std::vector<size_t> keys(col_idxs.begin(), col_idxs.end());
@@ -9062,6 +9062,7 @@ struct WindowTopKGlobal : GlobalSinkState {
 template <class K>
 struct WindowTopKSink : Sink {
     std::vector<size_t> part_idx;   // partition-key column indices (hashed, not sorted)
+    DrakenKeyPack key_pack{};       // E39 §10 plan-time pack (n_cols == 0: the fold)
     size_t order_idx;               // single ORDER BY column index
     bool ascending;
     size_t k;                       // WindowTopKFusionStrategy's fused K (>= 1)
@@ -9088,7 +9089,7 @@ struct WindowTopKSink : Sink {
         auto& l = static_cast<WindowTopKLocal<K>&>(ls);
 
         std::vector<K> phashes;
-        if (!compute_key_ids(in, part_idx, phashes, err)) return SinkResult::CONTINUE;
+        if (!compute_key_ids(in, part_idx, phashes, err, key_pack)) return SinkResult::CONTINUE;
 
         const DrakenVector& ov = in->columns[order_idx].view;
         uint32_t mi = static_cast<uint32_t>(l.morsels.size());

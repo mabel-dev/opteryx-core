@@ -145,6 +145,47 @@ inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_
     return true;
 }
 
+// E39 §10: a single-input sink's key ids under its plan-time pack (`pack.n_cols == 0`:
+// not packable, the fold above). A 64-bit sink never packs.
+inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                            std::vector<uint64_t>& out, ErrCtx& err, const DrakenKeyPack&) {
+    return compute_key_ids(in, key_idx, out, err);
+}
+template <class Alloc>
+inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_idx,
+                            std::vector<KeyId128, Alloc>& out, ErrCtx& err,
+                            const DrakenKeyPack& pack) {
+    if (pack.n_cols == 0) return compute_key_ids(in, key_idx, out, err);
+    if (key_idx.size() != pack.n_cols) {
+        err.code = 1;
+        err.msg = "native keyed operator: the key has a different column count from its "
+                  "plan-time pack (E39 §10)";
+        return false;
+    }
+    std::vector<int32_t> col_idxs(key_idx.size());
+    for (size_t k = 0; k < key_idx.size(); ++k)
+        col_idxs[k] = static_cast<int32_t>(key_idx[k]);
+    out.resize(in->num_rows());
+    uint32_t bad = 0;
+    const int rc = draken_key_id128_rows_packed(in.get(), col_idxs.data(), &pack, out.data(), &bad);
+    if (rc == 0) return true;
+    thread_local std::string t_msg;
+    if (rc == 2) {
+        const size_t col = key_idx[bad];
+        t_msg = "native keyed operator: key column '"
+                + (col < in->names.size() ? in->names[col] : std::string("?"))
+                + "' arrived as DrakenType " + std::to_string(in->columns[col].view.type)
+                + ", not the plan's type " + std::to_string(pack.types[bad])
+                + " (E39 §10 packed key ids are never repacked)";
+    } else {
+        t_msg = "native keyed operator: a string key's bytes were not materialized, so "
+                "it has no 128-bit key id";
+    }
+    err.code = 1;
+    err.msg = t_msg.c_str();
+    return false;
+}
+
 // The 128-bit ShapedKeyHash: a single dictionary-shaped string key gets one id per
 // distinct value plus the NULL id at index data_length - 1 (draken_key_id128_shaped);
 // any other key set one id per row, addressed through the identity codes.

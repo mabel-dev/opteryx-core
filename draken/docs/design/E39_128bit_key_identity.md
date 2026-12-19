@@ -314,7 +314,9 @@ value. Two cases:
    leave the process. Everywhere else NULL lives in validity, never inside a
    value's range. Was: NULL recorded in a second structure, or given an identity.
 
-11. **OPEN (2026-12-18): packed ids for fixed-width key sets of 16 B or less (§10).**
+11. **DECIDED (2026-12-18): (a), packed ids for fixed-width key sets of 16 B or less (§10).**
+   First cut: the single-input operators (GROUP BY, DISTINCT, COUNT(DISTINCT *) through
+   the DISTINCT sink, window PARTITION BY). Joins keep the fold until they are packed.
    A fixed-width key set whose packed width fits in 16 B gets `P4(pack(key))`: the
    column values packed exactly into one block, then gryp4's 4 rounds. This replaces
    a `draken_hash` pass and a 4-round combine per column. Key sets over 16 B, and
@@ -325,7 +327,8 @@ value. Two cases:
    **Recommended: (a).** It changes no answer (§10.4), and it costs 0.25–0.37× today's
    ids (§10.5). A non-null single INT64 stays K64 either way: 0.24 ns/row, against
    0.47 packed.
-12. **OPEN: integer widths in a packed key.** `draken_hash` sign-extends signed and
+12. **DECIDED (2026-12-18): (a), pair widths at plan time** (for joins, when they pack).
+   **Integer widths in a packed key.** `draken_hash` sign-extends signed and
    zero-extends unsigned integers to 64 bits, so INT32 7 and INT64 7 have one id.
    `_join_key_coercions` (compiler) relies on this: it skips every INTEGER×INTEGER
    pair, pinned by `test_join_key_integer_widths_interoperate`. Packed at their own
@@ -359,7 +362,8 @@ value. Two cases:
    packs, and joins stay exact across widths without a copy. Found while checking,
    and not verified: UINT64 2⁶⁴−1 and INT64 −1 have the same `draken_hash` seed, so a
    UINT64 × INT64 join may match them today. That is a separate issue.
-13. **OPEN: NULL in a packed key.** (NULL, 1) and (NULL, 2) are two groups; two
+13. **DECIDED (2026-12-18): (a), rows with a NULL component take the fold.**
+   **NULL in a packed key.** (NULL, 1) and (NULL, 2) are two groups; two
    (NULL, 1) rows are one. Options:
    - (a) **Rows with a NULL component take today's fold** (NULL_ID components, §2.4
      rule 1). Rows with none take the packed id.
@@ -400,7 +404,7 @@ value. Two cases:
    Floats pack their stored bits, the same bits `draken_hash` seeds today, so 0.0
    and −0.0 stay apart as they do now; whether to canonicalise them is not a
    packing question. Strings, and every type outside `_KEY_COLUMN_TYPES`, stay out.
-15. **OPEN: key sets over 16 B.** Options:
+15. **DECIDED (2026-12-18): (a), keep today's fold.** **Key sets over 16 B.** Options:
    - (a) **Keep today's fold:** a `draken_hash` per column, then `acc = P_k(acc ^ c_k)`,
      4 rounds per column.
    - (b) **Pack, then fold the blocks:** the fixed-width columns are packed into
@@ -446,7 +450,10 @@ gives right answers on its own.
 
 ## 10. Packed ids for fixed-width key sets of 16 B or less (PROPOSED 2026-12-18)
 
-Status: **PROPOSED**, not built. The decisions are §8.11–8.15. The architect's
+Status: **BUILT for the single-input operators (2026-12-18)**: `draken_key_pack_layout` and
+`draken_key_id128_rows_packed` (`draken/morsels/cxx_morsel_ops.cpp`), the sinks' `key_pack`,
+the compiler's `_key_pack_types`; tests `tests/sql/test_packed_key_ids.py`. Joins are not
+packed yet. §8.14 is still open; the first cut packs the §10.2 table as written. The decisions are §8.11–8.15. The architect's
 direction (2026-12-18): the id must be spread, not merely unique, so "pack exactly,
 then one mix". The `packmix` microbenchmark (§10.5) found 4 rounds to be the
 minimum mix.

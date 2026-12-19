@@ -1763,18 +1763,30 @@ public:
             std::move(sort_spec), n_part, std::move(funcs), sink_buffer_(buf), top_k,
             131072, emit_prune, std::move(emit_cols)));
     }
+    // E39 §10: a K128 single-input sink's pack, from the plan's key column types (one
+    // DrakenType per key, empty = a type the plan could not name). Not packable (a
+    // string, another type, or over 16 B): n_cols == 0, the sink folds.
+    static DrakenKeyPack key_pack_for(const std::vector<int32_t>& types) {
+        DrakenKeyPack pack{};
+        if (!types.empty())
+            draken_key_pack_layout(types.data(), static_cast<uint32_t>(types.size()), &pack);
+        return pack;
+    }
     // Streaming ROW_NUMBER top-K per partition (WindowTopKFusionStrategy) — no full
     // sort. See native_group_sinks.hpp's WindowTopKSink for the eligibility scope
     // the compiler enforces before routing here instead of set_window_sink.
     // wide: the partition key's 128-bit identity (E39: a string or multi-column key).
+    // pack_types: the key columns' plan types (E39 §10); see key_pack_for.
     void set_window_topk_sink(size_t p, std::vector<size_t> part_idx, size_t order_idx,
                               bool ascending, size_t k, std::string out_name, size_t buf,
-                              bool wide) {
-        if (wide)
-            set_sink_(p, std::make_unique<WindowTopKSink<draken::ops::KeyId128>>(
+                              bool wide, std::vector<int32_t> pack_types) {
+        if (wide) {
+            auto sink = std::make_unique<WindowTopKSink<draken::ops::KeyId128>>(
                 std::move(part_idx), order_idx, ascending, k, std::move(out_name),
-                sink_buffer_(buf)));
-        else
+                sink_buffer_(buf));
+            sink->key_pack = key_pack_for(pack_types);
+            set_sink_(p, std::move(sink));
+        } else
             set_sink_(p, std::make_unique<WindowTopKSink<uint64_t>>(
                 std::move(part_idx), order_idx, ascending, k, std::move(out_name),
                 sink_buffer_(buf)));
@@ -1862,7 +1874,7 @@ public:
                           std::vector<std::string> key_names,
                           std::vector<uint8_t> key_emit,
                           std::vector<AggSpec2> specs, size_t buf, int64_t ndv_estimate,
-                          bool wide) {
+                          bool wide, std::vector<int32_t> pack_types) {
         // wide: the plan's key-identity width (E39), as set_distinct_sink.
         std::unique_ptr<GroupBySinkBase> sink;
         if (wide)
@@ -1873,6 +1885,7 @@ public:
             sink = std::make_unique<GroupBySink<uint64_t>>(
                 std::move(key_idx), std::move(key_names), std::move(key_emit),
                 std::move(specs), sink_buffer_(buf), ndv_estimate);
+        if (wide) sink->key_pack = key_pack_for(pack_types);
         sink->spill_env = &spill_env;
         sink->spill_bytes = groupby_spill_bytes_;
         groupby_sinks_[p] = sink.get();
@@ -1945,7 +1958,7 @@ public:
     // wide: the plan's key-identity width (E39) — true = 128-bit (a string key or a
     // multi-column key), false = the 64-bit draken hash (a single fixed-width key).
     void set_distinct_sink(size_t p, std::vector<size_t> on_idx, size_t buf,
-                           int64_t ndv_estimate, bool wide) {
+                           int64_t ndv_estimate, bool wide, std::vector<int32_t> pack_types) {
         std::unique_ptr<DistinctSinkBase> sink;
         if (wide)
             sink = std::make_unique<DistinctSink<draken::ops::KeyId128>>(
@@ -1953,6 +1966,7 @@ public:
         else
             sink = std::make_unique<DistinctSink<uint64_t>>(
                 std::move(on_idx), sink_buffer_(buf), ndv_estimate);
+        if (wide) sink->key_pack = key_pack_for(pack_types);
         distinct_sinks_[p] = sink.get();
         set_sink_(p, std::move(sink));
     }

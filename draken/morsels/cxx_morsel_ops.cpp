@@ -38,6 +38,7 @@
 #include "morsels/cxx_morsel_ops.h"
 #include "ops/hash.h"                  // take/slice/hash/ordinalize kernels, g_ops_table, simd_hash_i64/simd_mix_hash
 #include "ops/key_id128.h"             // E39 KeyId128: keys, string id, multi-column combine
+#include "morsels/cxx_hash.h"          // E39 §10 DrakenKeyPack and the key-id entry points
 #include "core/type_width.h"           // draken_is_string_family
 #include "ops/kernels/cast_kernels.h"  // WP-07: nogil join-key cast (to_float64/to_int64)
 
@@ -2011,6 +2012,123 @@ extern "C" int draken_key_id128_shaped(const CxxMorsel* m, int32_t col,
     ids[v.data_length] = ctx.null_id;
     if (codes != nullptr)
         for (uint32_t i = 0; i < v.length; ++i) codes[i] = kid_valid(v, i) ? v.selection[i] : v.data_length;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// E39 §10: packed ids for fixed-width key sets of 16 B or less. The key's values
+// are written exactly into one 16 B block (layout from the plan's types alone:
+// widest first, ties in key order, end to end from byte 0, rest zero), then
+// gryp4's 4 rounds. Exact (P4 is a bijection) and spread (packmix, 2026-12-18).
+// ---------------------------------------------------------------------------
+namespace {
+
+uint32_t key_pack_width(int32_t t) {
+    switch (t) {
+        case DRAKEN_BOOL: case DRAKEN_INT8: case DRAKEN_UINT8: return 1;
+        case DRAKEN_INT16: case DRAKEN_UINT16: return 2;
+        case DRAKEN_INT32: case DRAKEN_UINT32: case DRAKEN_FLOAT32: case DRAKEN_DATE32:
+        case DRAKEN_TIME32: return 4;
+        case DRAKEN_INT64: case DRAKEN_UINT64: case DRAKEN_FLOAT64: case DRAKEN_DECIMAL:
+        case DRAKEN_TIMESTAMP64: case DRAKEN_TIME64: return 8;
+        case DRAKEN_DECIMAL128: case DRAKEN_UUID: return 16;
+        default: return 0;   // strings, INTERVAL, everything else: not packed
+    }
+}
+
+constexpr uint32_t kPackChunk = 1024;   // rows per block buffer: 16 KB, stays in L1
+
+// Column c's bytes of rows [i0, i0 + cnt) into the chunk's blocks at `off`, read
+// through the selection (the uniform access path). One loop per column per chunk:
+// no per-row type dispatch.
+template <uint32_t W>
+void pack_put(const DrakenVector& v, uint32_t i0, uint32_t cnt, uint8_t* blk, uint32_t off) {
+    const uint8_t* d = static_cast<const uint8_t*>(v.data);
+    for (uint32_t j = 0; j < cnt; ++j)
+        std::memcpy(blk + 16u * j + off, d + static_cast<size_t>(v.selection[i0 + j]) * W, W);
+}
+void pack_put_bool(const DrakenVector& v, uint32_t i0, uint32_t cnt, uint8_t* blk, uint32_t off) {
+    const uint8_t* d = static_cast<const uint8_t*>(v.data);   // bit-packed (buffers.h)
+    for (uint32_t j = 0; j < cnt; ++j) {
+        const uint32_t r = v.selection[i0 + j];
+        blk[16u * j + off] = static_cast<uint8_t>((d[r >> 3] >> (r & 7u)) & 1u);
+    }
+}
+
+}  // namespace
+
+extern "C" int draken_key_pack_layout(const int32_t* types, uint32_t n_cols, DrakenKeyPack* out) {
+    std::memset(out, 0, sizeof(*out));
+    if (n_cols == 0 || n_cols > DRAKEN_KEY_PACK_MAX_COLS) return 0;
+    uint32_t total = 0;
+    for (uint32_t c = 0; c < n_cols; ++c) {
+        const uint32_t w = key_pack_width(types[c]);
+        if (w == 0) return 0;
+        total += w;
+        out->types[c] = types[c];
+        out->width[c] = static_cast<uint8_t>(w);
+    }
+    if (total > 16) return 0;
+    uint32_t off = 0;   // widest first, ties in key order: every column naturally aligned
+    for (uint32_t w = 16; w >= 1; w /= 2)
+        for (uint32_t c = 0; c < n_cols; ++c)
+            if (out->width[c] == w) { out->offset[c] = static_cast<uint8_t>(off); off += w; }
+    out->n_cols = n_cols;
+    return 1;
+}
+
+extern "C" int draken_key_id128_rows_packed(const CxxMorsel* m, const int32_t* col_idxs,
+                                            const DrakenKeyPack* pack, KeyId128* out,
+                                            uint32_t* bad_col) {
+    const uint32_t n = m->num_rows();
+    const uint32_t nc = pack->n_cols;
+    bool any_validity = false;
+    for (uint32_t c = 0; c < nc; ++c) {
+        const DrakenVector& v = m->columns[col_idxs[c]].view;
+        // An all-NULL column arrives as DRAKEN_NULL: every row takes the fold below.
+        if (v.type != pack->types[c] && v.type != DRAKEN_NULL) { *bad_col = c; return 2; }
+        any_validity |= v.validity != nullptr;
+    }
+    const KeyId128Ctx ctx;
+    alignas(16) uint8_t blk[kPackChunk * 16];
+    for (uint32_t i0 = 0; i0 < n; i0 += kPackChunk) {
+        const uint32_t cnt = n - i0 < kPackChunk ? n - i0 : kPackChunk;
+        std::memset(blk, 0, static_cast<size_t>(cnt) * 16u);
+        for (uint32_t c = 0; c < nc; ++c) {
+            const DrakenVector& v = m->columns[col_idxs[c]].view;
+            const uint32_t off = pack->offset[c];
+            if (v.type == DRAKEN_NULL) continue;
+            if (v.type == DRAKEN_BOOL) { pack_put_bool(v, i0, cnt, blk, off); continue; }
+            switch (pack->width[c]) {
+                case 1: pack_put<1>(v, i0, cnt, blk, off); break;
+                case 2: pack_put<2>(v, i0, cnt, blk, off); break;
+                case 4: pack_put<4>(v, i0, cnt, blk, off); break;
+                case 8: pack_put<8>(v, i0, cnt, blk, off); break;
+                default: pack_put<16>(v, i0, cnt, blk, off); break;
+            }
+        }
+        for (uint32_t j = 0; j < cnt; ++j)
+            aes::store(out + i0 + j, ctx.gryp4(aes::load(blk + 16u * j)));
+    }
+    if (!any_validity) return 0;
+    // E39 §8.13 (a): a row with a NULL component takes the fold (NULL_ID components).
+    // shortcut: the fold runs over the whole morsel once any key row is NULL; upgrade
+    // to a sparse fold over the NULL rows if nullable keys with few NULLs show in profiles.
+    bool any_null = false;
+    for (uint32_t c = 0; c < nc && !any_null; ++c) {
+        const DrakenVector& v = m->columns[col_idxs[c]].view;
+        if (v.validity == nullptr) continue;
+        for (uint32_t i = 0; i < n && !any_null; ++i) any_null = !kid_valid(v, i);
+    }
+    if (!any_null) return 0;
+    thread_local std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>> t_fold;
+    KeyId128* fold = kid_scratch(t_fold, n);
+    if (draken_key_id128_rows(m, col_idxs, nc, fold) != 0) return 1;
+    for (uint32_t i = 0; i < n; ++i) {
+        bool row_null = false;
+        for (uint32_t c = 0; c < nc; ++c) row_null |= !kid_valid(m->columns[col_idxs[c]].view, i);
+        if (row_null) out[i] = fold[i];
+    }
     return 0;
 }
 
