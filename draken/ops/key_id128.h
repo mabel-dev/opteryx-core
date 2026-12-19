@@ -161,8 +161,11 @@ struct KeyId128Ctx {
         return grypMix(c0, c1, c2, c3, len);
     }
 
-    // Inlined into the row loops so the keys stay in registers across rows; left to the
-    // compiler it was one out-of-line call per row that reloaded the keys.
+    // Inlined into the row loops; left to the compiler it was one out-of-line call per row.
+    // The round keys still reload from the stack every row: the loop also calls
+    // string_id_ext, and AArch64 calls keep only the low 64 bits of v8-v15. A two-pass
+    // split (a <= 12 B loop with no call, the keys in registers) measured no gain on
+    // ClickBench Q05/Q13/Q16/Q18/Q33/Q34 (2026-12-19) and was deleted.
     __attribute__((always_inline)) KeyId128 string_id(const DrakenStringSlot* s,
                                                       const uint8_t* arena) const {
         if (s->inl.length <= STR_INLINE_MAX) return out(gryp4(aes::load(s)));
