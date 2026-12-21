@@ -125,16 +125,22 @@ jobs:
       # suites_passed. Same action and OIDC path as the fleet's security scans
       # (mabel-dev/.github security_scan.yaml); this repository must be registered
       # in authenticate.opteryx against a client that may append to opteryx.coverage.
+      # ⛔ NAME THE CLIENT. The mabel-dev org binding (another client) also matches
+      # this job, and since authenticate.opteryx ef82f35 an exchange matching
+      # bindings on two clients with none named is refused with a bare 401: the
+      # action reports exit 5, "not signed in". Every nightly upload failed that
+      # way from 2026-12-19 until client-id was set (needs opteryx-upload 0.7.1).
       # The columns are declared so nothing is catalogued from inference.
       - name: Upload coverage rows to Opteryx
         if: always() && hashFiles('.native-coverage/coverage_components.parquet') != ''
-        uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+        uses: mabel-dev/opteryx-upload@91776d0d54b7fed9fc19d00e0dd46acfdda346f9 # version-0.7.1
         with:
           files: .native-coverage/coverage_components.parquet
           to: opteryx.coverage.native
           mode: append
           auth: oidc
-          version: "0.7.0"
+          client-id: opteryx_github_actions_test
+          version: "0.7.1"
           declare: |
             run_id:VARCHAR
             run_date:TIMESTAMP
@@ -163,12 +169,13 @@ jobs:
       # dataset, later runs append to it.
       - name: Upload per-file coverage rows to Opteryx
         if: always() && hashFiles('.native-coverage/coverage_files.parquet') != ''
-        uses: mabel-dev/opteryx-upload@5f07d9545910c6e643e95b07141d719886326e9e # v1
+        uses: mabel-dev/opteryx-upload@91776d0d54b7fed9fc19d00e0dd46acfdda346f9 # version-0.7.1
         with:
           files: .native-coverage/coverage_files.parquet
           to: opteryx.coverage.native_files
           auth: oidc
-          version: "0.7.0"
+          client-id: opteryx_github_actions_test
+          version: "0.7.1"
           declare: |
             run_id:VARCHAR
             run_date:TIMESTAMP
