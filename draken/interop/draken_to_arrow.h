@@ -12,7 +12,8 @@
 //       // fall back to to_pylist()
 //
 // Supported types (dense identity selection):
-//   INT8/16/32/64, FLOAT32/64, DATE32, TIMESTAMP64 (µs), BOOL,
+//   INT8/16/32/64, UINT32 (incl. IPv4 → uint32), FLOAT32/64, DATE32,
+//   TIMESTAMP64 (µs), BOOL, UUID (→ fixed_size_binary(16)),
 //   VARCHAR/NVARCHAR/VARIANT (→ utf8), VARBINARY (→ binary), INTERVAL, NULL
 //
 // Dict-encoded and constant vectors return false — caller falls back.
@@ -223,11 +224,15 @@ static bool draken_export_to_arrow(const DrakenVector* dv,
         case DRAKEN_INT16:       fmt = "s";    isize = 2; break;
         case DRAKEN_INT32:       fmt = "i";    isize = 4; break;
         case DRAKEN_INT64:       fmt = "l";    isize = 8; break;
+        // UINT32 also carries IPv4 (descriptor only): the raw value IS the address.
+        case DRAKEN_UINT32:      fmt = "I";    isize = 4; break;
         case DRAKEN_FLOAT32:     fmt = "f";    isize = 4; break;
         case DRAKEN_FLOAT64:     fmt = "g";    isize = 8; break;
         case DRAKEN_DATE32:      fmt = "tdD";  isize = 4; break;
         case DRAKEN_TIMESTAMP64: fmt = "tsu:"; isize = 8; break;  // µs UTC
         case DRAKEN_BOOL:        fmt = "b";    isize = 0; break;  // bit-packed special case
+        // RFC network byte order — the arrow.uuid storage layout; the caller wraps it.
+        case DRAKEN_UUID:        fmt = "w:16"; isize = 16; break;
         default: break;
     }
 

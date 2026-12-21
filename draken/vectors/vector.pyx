@@ -13,6 +13,7 @@ from draken.core.buffers cimport DrakenVector, DrakenType
 from draken.core.buffers cimport (
     DRAKEN_ARRAY, DRAKEN_NULL, DRAKEN_VECTOR_FP16,
     DRAKEN_TIME32, DRAKEN_TIME64, DRAKEN_DECIMAL, DRAKEN_DECIMAL128,
+    DRAKEN_UINT32, DRAKEN_UUID,
 )
 
 # Shared native value renderer (draken/interop/value_format.hpp) — the SAME
@@ -194,6 +195,7 @@ def build_arrow_type_for(nb_desc, pa):
     if dt in (_DT.VARCHAR, _DT.NVARCHAR, _DT.VARIANT):
         return pa.string()
     if dt == _DT.VARBINARY:     return pa.binary()
+    if dt == _DT.UUID:          return pa.uuid()
     if dt == _DT.INTERVAL:      return pa.month_day_nano_interval()
     if dt == _DT.NULL:          return pa.null()
     if dt in (_DT.DECIMAL, _DT.DECIMAL128):
@@ -515,6 +517,8 @@ cdef class Vector:
         the explicit pyarrow type from the vector's own descriptor
         (build_arrow_type_for) -- never value inference, which widens every
         integer to int64 and collapses an empty or all-NULL list to pa.null().
+        UINT32 (incl. IPv4 → uint32) and UUID (→ arrow.uuid) never fall back:
+        any shape is materialized and exported from the raw values.
         """
         try:
             import pyarrow as pa
@@ -525,6 +529,18 @@ cdef class Vector:
             return pa.array([], type=pa.null())
         cdef ArrowArray  arr
         cdef ArrowSchema schema
+        cdef Vector dense
+        if dv.type == DRAKEN_UINT32 or dv.type == DRAKEN_UUID:
+            # to_pylist() renders IPv4 as dotted text and UUID as uuid.UUID, neither
+            # the raw value — so these never take the fallback: dict/constant are
+            # expanded to dense and exported from the raw buffer.
+            dense = Vector(self._nb.materialize())
+            if not draken_export_to_arrow(dense._dv, &arr, &schema):
+                raise RuntimeError(f"to_arrow: materialized {self._nb.type} not exportable")
+            out = pa.Array._import_from_c(<size_t>&arr, <size_t>&schema)
+            if dv.type == DRAKEN_UUID:
+                return pa.ExtensionArray.from_storage(pa.uuid(), out)
+            return out
         if draken_export_to_arrow(dv, &arr, &schema):
             return pa.Array._import_from_c(<size_t>&arr, <size_t>&schema)
         # Fallback: types not supported by the C++ exporter (dict, constant,
