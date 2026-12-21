@@ -90,6 +90,10 @@ class GroupKeyReductionStrategy(OptimizationStrategy):
         groups = node.groups
         if not groups or len(groups) < 2:
             return context
+        # ROLLUP: a rolled-up key must stay NULL, and the Project this inserts cannot
+        # tell which rows had it rolled up.
+        if node.grouping_set_identities is not None:
+            return context
 
         bare_keys = [g for g in groups if g.node_type == NodeType.IDENTIFIER]
         bare_key_names = {g.qualified_name for g in bare_keys if g.qualified_name is not None}

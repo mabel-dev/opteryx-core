@@ -2101,14 +2101,16 @@ class _Compiler:
     # E39 key identity width: a single fixed-width key of 8 B or less is its 64-bit
     # draken hash (a bijection of the value, so exact); a string key, a DECIMAL128 key
     # (its 64-bit hash folds 128 bits: 2^64-1 and -1 collide; architect 2026-12-18,
-    # reopening E39 §8.2) or any multi-column key is the 128-bit id. A single key of unknown type takes the 128-bit id, which is exact
-    # for every type — the 64-bit path refuses a string key at run time. Where NULL
+    # reopening E39 §8.2), a UUID key (uuid_fold is not injective) or any multi-column
+    # key is the 128-bit id. A single key of unknown type takes the 128-bit id, which is
+    # exact for every type — the 64-bit path refuses a string, UUID or DECIMAL128 key at
+    # run time. Where NULL
     # keys meet each other (grouping, DISTINCT, set operations) a single key not
     # proven non-null (_non_null) is 128-bit too: the 64-bit NULL hash is also some
     # value's hash (§8.4). An equi-join never matches a NULL key: null_keys=False.
     _KEY_ID_WIDE_TYPES = (
         DrakenType.VARCHAR, DrakenType.NVARCHAR, DrakenType.VARBINARY, DrakenType.VARIANT,
-        DrakenType.DECIMAL128,
+        DrakenType.DECIMAL128, DrakenType.UUID,
     )
 
     def _key_pack_types(self, key_ids):

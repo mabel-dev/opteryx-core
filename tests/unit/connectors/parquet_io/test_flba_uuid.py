@@ -105,3 +105,17 @@ def test_min_max_match_duckdb(plain):
     assert sorted(got) == sorted(want)
     assert _engine(f"SELECT MIN(id), MAX(id) FROM READ_PARQUET('{plain}')") == \
         duckdb.sql(f"SELECT MIN(id), MAX(id) FROM '{plain}'").fetchall()
+
+
+def test_uuid_fold_collision_keeps_groups_apart(tmp_path):
+    # uuid_fold(p) = hi ^ (lo * 0x9E3779B97F4A7C15) over the little-endian words:
+    # both of these fold to 0. A non-null UUID key on the 64-bit identity merged them.
+    a = "00000000-0000-0000-0000-000000000000"
+    b = "157c4a7f-b979-379e-0100-000000000000"
+    path = _write(str(tmp_path / "collide.parquet"),
+                  f"SELECT (CASE WHEN i % 2 = 0 THEN '{a}' ELSE '{b}' END)::UUID AS id FROM range(10) t(i)")
+    source = f"READ_PARQUET('{path}')"
+    assert sorted(_engine(f"SELECT id, COUNT(*) FROM {source} GROUP BY id")) == [
+        (uuid.UUID(a), 5), (uuid.UUID(b), 5)]
+    assert _engine(f"SELECT COUNT(DISTINCT id) FROM {source}") == [(2,)]
+    assert len(_engine(f"SELECT DISTINCT id FROM {source}")) == 2

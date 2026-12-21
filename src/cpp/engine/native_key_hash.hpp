@@ -112,16 +112,20 @@ using draken::ops::KeyId128;
 inline uint64_t key_route(uint64_t h) { return h; }
 inline uint64_t key_route(const KeyId128& h) { return h.lo; }
 
-// The plan gives a 64-bit key id only to one fixed-width column (E39); a string or a
-// multi-column key reaching it would key on a hash that collides, so it fails loud.
+// The plan gives a 64-bit key id only to one fixed-width column of 8 B or less (E39); a
+// string, 16 B (UUID, DECIMAL128) or multi-column key reaching it would key on a hash
+// that collides, so it fails loud.
 inline bool key_id64_admitted(const MorselPtr& in, const std::vector<size_t>& key_idx,
                               ErrCtx& err) {
-    if (key_idx.size() <= 1
-            && (key_idx.empty() || !draken_is_string_family(in->columns[key_idx[0]].view.type)))
-        return true;
+    if (key_idx.empty()) return true;
+    if (key_idx.size() == 1) {
+        const DrakenType t = in->columns[key_idx[0]].view.type;
+        if (!draken_is_string_family(t) && t != DRAKEN_UUID && t != DRAKEN_DECIMAL128)
+            return true;
+    }
     err.code = 1;
-    err.msg = "the plan chose a 64-bit key identity for a string or multi-column key "
-              "(E39: those are 128-bit)";
+    err.msg = "the plan chose a 64-bit key identity for a string, UUID, DECIMAL128 or "
+              "multi-column key (E39: those are 128-bit)";
     return false;
 }
 inline bool compute_key_ids(const MorselPtr& in, const std::vector<size_t>& key_idx,

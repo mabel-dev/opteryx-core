@@ -1,0 +1,24 @@
+# GROUP BY ROLLUP under the key-dropping optimizers (2026-12-21).
+#
+# GroupKeyReductionStrategy and FilterImpliedGroupKeyReductionStrategy drop a key
+# and repaint it in a Project above the aggregate. Under ROLLUP that Project cannot
+# know which rows had the key rolled up, so it painted a value where the answer is
+# NULL. Both now leave a grouping-set aggregate alone.
+
+# derived key: the (id) subtotal must carry id + 1 as NULL
+query III
+SELECT id, id + 1 AS n, COUNT(*) FROM $planets WHERE id < 3 GROUP BY ROLLUP(id, id + 1) ORDER BY id, n
+----
+NULL NULL 2
+1 NULL 1
+1 2 1
+2 NULL 1
+2 3 1
+
+# WHERE equality pushed into the scan: the rolled-up rows must carry id as NULL
+query ITI
+SELECT id, name, COUNT(*) FROM testdata.planets WHERE id = 1 GROUP BY ROLLUP(name, id) ORDER BY name, id
+----
+NULL NULL 1
+NULL Mercury 1
+1 Mercury 1

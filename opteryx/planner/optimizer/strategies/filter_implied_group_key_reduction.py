@@ -170,6 +170,10 @@ class FilterImpliedGroupKeyReductionStrategy(OptimizationStrategy):
         groups = node.groups
         if not groups:
             return context
+        # ROLLUP: a rolled-up key must stay NULL, and the Project this inserts cannot
+        # tell which rows had it rolled up.
+        if node.grouping_set_identities is not None:
+            return context
 
         bare_keys = [g for g in groups if g.node_type == NodeType.IDENTIFIER]
         if not bare_keys:

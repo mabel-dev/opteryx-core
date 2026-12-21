@@ -3851,8 +3851,9 @@ struct UngroupedAggSink : Sink {
 //     the spec's GBKind needs — update, merge, and emit are per-COLUMN passes
 //     that dispatch on the kind once, never per row.
 //   • keys live in per-column row stores (GroupKeyColumn), appended once per NEW
-//     group and read in place at emit. Identity is 64-bit hash identity
-//     (CarcharIndex) — no key bytes are compared, string keys included.
+//     group and read in place at emit. Identity is the key id K (CarcharIndex):
+//     the 64-bit hash for one fixed-width key of 8 B or less, else the 128-bit
+//     KeyId128, compared whole (both words). Key bytes are never compared.
 //   • sink: rows hash-partition (gb_part over the 64-bit draken row hash)
 //     into kGBParts flat open-addressing tables per worker; the 64-bit hash is
 //     STORED so no later phase re-hashes.
