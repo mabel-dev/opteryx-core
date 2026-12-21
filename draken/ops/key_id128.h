@@ -9,7 +9,9 @@
 //   string, len <= 12   gryp4(slot): the 16-byte slot (length, then 12 zero-padded
 //                       bytes) through a 4-round keyed AES permutation. Exact.
 //   string, 13-15 B     grypM: gryp4's rounds on a second slot encoding: byte 0 =
-//                       length (13..15), bytes 1-15 the string zero-padded. Disjoint
+//                       length (13..15; the shuffle zeroes byte 0 and the length enters
+//                       through the whitening, K0 ^ len, which is the same block),
+//                       bytes 1-15 the string zero-padded. Disjoint
 //                       from every gryp4 slot (byte 0 <= 12, bytes 1-3 zero), so
 //                       EXACT for <= 15 B.
 //   string, 16 B        grypM: the 16 bytes through 4 rounds on a key schedule of its
@@ -17,12 +19,14 @@
 //                       ids, so 16 B vs shorter is the 2^-128 class.
 //   string, 17-63 B     grypS: four overlapping 16-byte loads, four whitened chains.
 //   string, >= 64 B     grypL: four chains over 64-byte groups, the last 64 B as tail
-//                       (one more round on each chain before it, as the tail overlaps).
+//                       (one more round on each chain before it, for when the tail
+//                       overlaps, i.e. len not a multiple of 64; harmless otherwise).
 //                       Both tiers end in grypMix: the chains absorbed in sequence,
 //                       two rounds each, so two chains' differences cannot cancel.
 //   NULL                NULL_ID, one random id per process for every key type (E39 §2.4).
 //   multi-column        acc = P_c(acc ^ comp_c) per column position c, where comp is
-//                       the column's component (key_id128_components) and P_c is 4 rounds
+//                       the column's component (key_column / KeyColumn in
+//                       draken/morsels/cxx_morsel_ops.cpp) and P_c is 4 rounds
 //                       with a whitening key of its own per position.
 //
 // The keys are secret, drawn at random once per process (draken_key_id128_keys, one
@@ -127,7 +131,8 @@ struct KeyId128Ctx {
         const aes::v128 x = aes::vxor(aes::shuffle(ld8x2(p, p + len - 8), grypm_sh[i]), grypm_w[i]);
         return aes::round(aes::round(aes::round(aes::round(x, grypm_r1[i]), grypm_r2[i]), K0), grypm_r1[i]);
     }
-    // 16-63 B: loads at 0, min(16, len-16), max(len-32, 0), len-16 cover [0, len).
+    // 17-63 B (string_id_ext sends <= 16 B to grypM): loads at 0, min(16, len-16),
+    // max(len-32, 0), len-16 cover [0, len).
     aes::v128 grypS(const uint8_t* p, uint32_t len) const {
         const uint32_t o1 = len - 16 < 16 ? len - 16 : 16;
         const uint32_t o2 = len < 32 ? 0 : len - 32;
@@ -151,8 +156,9 @@ struct KeyId128Ctx {
             c2 = aes::round(aes::vxor(c2, aes::load(q + 32)), K1);
             c3 = aes::round(aes::vxor(c3, aes::load(q + 48)), K1);
         }
-        // The tail overlaps each chain's previous block: one more round first, so a byte
-        // in both is not cancelled one round apart (TwoBytes 74-79 B, 2026-12-18).
+        // When len is not a multiple of 64 the tail overlaps each chain's previous block:
+        // one more round first, so a byte in both is not cancelled one round apart
+        // (TwoBytes 74-79 B, 2026-12-18). Applied always: no branch, harmless otherwise.
         const uint8_t* t = p + len - 64;
         c0 = aes::round(aes::vxor(aes::round(c0, K3), aes::load(t)), K1);
         c1 = aes::round(aes::vxor(aes::round(c1, K3), aes::load(t + 16)), K1);
