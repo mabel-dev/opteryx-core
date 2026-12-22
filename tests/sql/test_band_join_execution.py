@@ -325,3 +325,25 @@ def test_a_probe_side_band_declines_and_still_answers(unoptimized):
     # change is the answer.
     assert "Band Join" not in plan(PROBE_SIDE_BAND), plan(PROBE_SIDE_BAND)
     assert rows(PROBE_SIDE_BAND) == unoptimized(PROBE_SIDE_BAND)
+
+
+@pytest.mark.parametrize("build_type,probe_type", [
+    ("INT64", "FLOAT64"), ("INT32", "FLOAT64"), ("FLOAT64", "INT64"), ("FLOAT32", "FLOAT64"),
+    ("FLOAT32", "INT64"), ("UINT64", "FLOAT64"), ("DECIMAL(10,2)", "DECIMAL(10,4)"),
+    ("INT64", "INT64"),
+])
+def test_equality_keys_of_two_types(unoptimized, build_type, probe_type):
+    # The band hashed its equality keys raw, so two numeric types never matched and the
+    # join returned nothing. The computed bound also pins the layout: it is appended
+    # after the key's CAST column.
+    sql = f"""
+    SELECT a.t, p.lo
+      FROM (SELECT CAST(k AS {build_type}) AS k, t
+              FROM (VALUES (1, 10), (1, 20), (2, 30)) AS a0(k, t)) AS a
+     INNER JOIN (SELECT CAST(k AS {probe_type}) AS k, lo, hi
+                   FROM (VALUES (1, 5, 15), (1, 5, 25), (2, 0, 99), (3, 0, 99)) AS p0(k, lo, hi)) AS p
+        ON a.k = p.k AND a.t >= p.lo AND a.t <= p.hi + 0
+     ORDER BY a.t, p.lo
+    """
+    assert "Band Join" in plan(sql), plan(sql)
+    assert rows(sql) == unoptimized(sql) == [(10, 5), (10, 5), (20, 5), (30, 0)]

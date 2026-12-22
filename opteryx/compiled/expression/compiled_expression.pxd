@@ -2,7 +2,7 @@
 
 # Shared cdef extern declarations for the C++ CompiledExpression arena, plus
 # the typed bytecode container produced by build_bytecode() and consumed by
-# execute_bytecode() in the evaluator package.
+# the DV* VM (c_execute_dv_inner) in the evaluator package.
 #
 # All bytecode hot-path types are C structs or typed cdef class instances —
 # no `object` fields, no Python list iteration, no method dispatch through
@@ -142,6 +142,12 @@ cdef enum BCOpcode:
     # executed ONLY on the rows the guard admits; excluded rows come back NULL, so
     # the ordinary blend / Kleene op that follows combines it unchanged.
     BC_LAZY              = 20
+    # Stack shuffles for an operand computed once and read twice (an expanded
+    # BETWEEN, compiled_expression._linearize): DUP pushes a copy of the top
+    # slot's header, SWAP exchanges the top two. Header copies, never pointer
+    # copies — every op writes its result into the slot it pops into.
+    BC_DUP               = 21
+    BC_SWAP              = 22
 
 
 # Compare-time flag bits (instr.flags).
@@ -223,10 +229,6 @@ cdef class CompiledBytecode:
     # for the bytecode's lifetime. The executor never touches this list; it
     # exists purely for refcount/lifetime correctness.
     cdef list _held_refs
-    # True if every opcode in this bytecode is GIL-free (only bool algebra
-    # and column loads — no comparisons, functions, or legacy nodes).
-    # Enables the raw-bitmap nogil execution path in evaluate_bitmap().
-    cdef bint is_pure_bitmap
     # S2: True if every opcode runs on the C-native DV* operand stack with a
     # fixed-width result (loads, bool algebra, ordinal compare, C-native fixed
     # binop/cast) and the final op is a compute op (arena result). Enables the

@@ -362,8 +362,8 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
         constant_only=True,
         documentation="The string to split on; must not be empty.",
     )
-    # REGEXP_REPLACE runs on tyran (docs/TYRAN_REGEX_ENGINE_DESIGN.md): the optimizer
-    # compiles the constant pattern and replacement and rewrites the call to
+    # REGEXP_REPLACE runs on tyran (docs/TYRAN_REGEX_ENGINE_DESIGN.md): the binder
+    # compiles the constant pattern and replacement and lowers the call to
     # _TYRAN_REPLACE.
     _pattern = ParameterSpec(
         name="pattern",
@@ -619,7 +619,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
             summary="Replace regex matches using a compiled tyran program.",
-            documentation="Internal: REGEXP_REPLACE calls the optimizer compiled to a tyran program.",
+            documentation="Internal: REGEXP_REPLACE calls the binder compiled to a tyran program.",
             overloads=(
                 FunctionOverload(
                     id="_TYRAN_REPLACE_2",
@@ -672,7 +672,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
             summary="Extract a regex match using a compiled tyran program.",
-            documentation="Internal: REGEXP_EXTRACT calls the optimizer compiled to a tyran program.",
+            documentation="Internal: REGEXP_EXTRACT calls the binder compiled to a tyran program.",
             overloads=(
                 FunctionOverload(
                     id="_TYRAN_EXTRACT_3",
@@ -711,7 +711,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             deterministic=True,
             lifecycle=LifecycleSpec(status="active"),
             summary="Count regex matches using a compiled tyran program.",
-            documentation="Internal: REGEXP_COUNT calls the optimizer compiled to a tyran program.",
+            documentation="Internal: REGEXP_COUNT calls the binder compiled to a tyran program.",
             overloads=(
                 FunctionOverload(
                     id="_TYRAN_COUNT_2",

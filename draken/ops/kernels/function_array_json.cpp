@@ -40,8 +40,8 @@
 //
 // GREATEST/LEAST (array_reduce) READ their array via the same BC_C_NATIVE_CHILD
 // child and return an element SCALAR — the mirror of the READ half without an
-// ARRAY result. SPLIT does the opposite: it reads a VARCHAR and RETURNS an
-// ARRAY<VARIANT>, so its child rides out on VecResult::child exactly like
+// ARRAY result. SPLIT does the opposite: it reads a string and RETURNS an
+// ARRAY of that string type, so its child rides out on VecResult::child exactly like
 // JSONB_OBJECT_KEYS.
 //
 // The single-item test `item = ANY(arr)` (AnyOpEq) IS in this file
@@ -986,7 +986,7 @@ VecResult array_reduce(void* ctx, const DrakenVector* const* args, uint32_t narg
 }
 
 // ---------------------------------------------------------------------------
-// SPLIT support — VARCHAR -> ARRAY<VARIANT> by literal delimiter.
+// SPLIT support — string -> ARRAY of the same string type, by literal delimiter.
 // ---------------------------------------------------------------------------
 inline bool sp_is_string(DrakenType t) {
     return t == DRAKEN_VARCHAR || t == DRAKEN_NVARCHAR ||
@@ -1855,7 +1855,7 @@ VecResult draken_least(void* ctx, const DrakenVector* const* args, uint32_t narg
     }
 }
 
-// SPLIT(string, delimiter[, limit]) -> ARRAY<VARIANT>. Splits each string by a
+// SPLIT(string, delimiter[, limit]) -> ARRAY<type of string>. Splits each string by a
 // scalar (literal) delimiter with Python str.split(sep, maxsplit) semantics:
 // separators are not collapsed, an empty string yields one empty part, and after
 // `limit` splits the remainder is one trailing part. A NULL string row (or a

@@ -17,6 +17,7 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
 import opteryx
+from opteryx.exceptions import NotSupportedError
 from opteryx.planner.binder.pattern_compile import like_to_regex
 
 
@@ -89,3 +90,8 @@ def test_like_over_varbinary_matches_reference(pattern):
     p = pattern.encode()
     got = _rows("CAST(s AS VARBINARY) LIKE '%s'" % _q(pattern), VALUES)
     assert got == _expected(VALUES, lambda v: _reference(p, v))
+
+
+def test_pattern_too_large_is_a_sql_error():
+    with pytest.raises(NotSupportedError, match="pattern too large"):
+        _rows("s LIKE 'a%sb%%c'" % ("_" * 120_000), ["abc"])

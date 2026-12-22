@@ -1,19 +1,31 @@
 """
-Bind-time compilation of RLIKE / NOT RLIKE patterns.
+Bind-time compilation of RLIKE / NOT RLIKE patterns and of REGEXP_REPLACE /
+REGEXP_EXTRACT / REGEXP_COUNT calls.
 
-The draken RLIKE kernel accepts only a pre-compiled blob as its pattern; there is
+The draken regex kernels accept only a pre-compiled blob as their pattern; there is
 no runtime regex interpreter to fall back to. Compiling the pattern is therefore a
 LOWERING, not an optimization, and it lives in the binder, which every query
 passes through. It used to live in PredicateRewriteStrategy, and turning that
 strategy off (`disable_predicate_rewrite`) handed the raw regex text to the scan's
-predicate kernel, so every RLIKE failed with a kernel error.
+predicate kernel, so every RLIKE failed with a kernel error. The REGEXP_* functions
+were compiled there too, which also left them without a kernel in the steps that
+rewrite never visits (ORDER BY, JOIN ... ON, PARTITION BY).
 """
 
 import re
 
+from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import NotSupportedError
 from opteryx.expression import NodeType
 from opteryx.types import logical_type as _lt
+
+
+# Each regex function, and the internal function whose kernel takes its compiled program.
+TYRAN_FUNCTIONS = {
+    "REGEXP_REPLACE": "_TYRAN_REPLACE",
+    "REGEXP_EXTRACT": "_TYRAN_EXTRACT",
+    "REGEXP_COUNT": "_TYRAN_COUNT",
+}
 
 
 def fresh_literal(literal, *, plan_context):
@@ -121,3 +133,87 @@ def compile_rlike_pattern(predicate, *, plan_context) -> None:
     )
     blob.rlike_compiled = True
     predicate.right = blob
+
+
+def _utf8_bytes(value):
+    return value.encode("utf8") if isinstance(value, str) else value
+
+
+def compile_regexp_call(function, resolved, *, telemetry, plan_context) -> None:
+    """REGEXP_REPLACE / REGEXP_EXTRACT / REGEXP_COUNT, its operands bound: compile
+    the constant pattern (and replacement template) with tyran and make the node a
+    call to its _TYRAN_* function. Updated IN PLACE, for compile_rlike_pattern's
+    reason. A NULL operand becomes a NULL program, which answers NULL for every row.
+    """
+    from opteryx.planner import build_literal_node
+    from opteryx.planner.optimizer.strategies.constant_folding import fold_constants
+
+    name = resolved.function_definition.name
+    subject = function.parameters[0]
+    # Folded here because the optimizer's folding runs after binding: `'a' || 'b'`
+    # is a constant pattern.
+    operands = [
+        fold_constants(operand, telemetry, plan_context=plan_context)
+        for operand in function.parameters[1:]
+    ]
+    for i, operand in enumerate(operands, start=1):
+        if operand.node_type != NodeType.LITERAL:
+            raise InvalidFunctionParameterError(
+                f"**{name}** argument {i + 1} (`{resolved.selected_overload.parameters[i].name}`) "
+                "must be a constant, but a column or an expression was given. It is consumed "
+                "when the query is compiled, once for the whole column, so it cannot vary per row."
+            )
+
+    values = [operand.value for operand in operands]
+    program = None
+    group = 0
+    if None not in values:
+        import tyran
+
+        template = None
+        if name == "REGEXP_REPLACE":
+            # `\\1` is read as `\1`
+            template = re.sub(rb"\\\\([0-9])", rb"\\\1", _utf8_bytes(values[1]))
+        try:
+            program = tyran.compile(_utf8_bytes(values[0]), template)
+        except ValueError as err:
+            raise InvalidFunctionParameterError(str(err), function=name) from err
+        regex = tyran.Regex(program)
+
+        if name == "REGEXP_EXTRACT":
+            telemetry.optimization_regex_extract_to_tyran += 1
+            # no group named: the first capture group, else the whole match
+            group = values[1] if len(values) == 2 else min(regex.group_count, 1)
+            if type(group) is not int or not 0 <= group <= regex.group_count:
+                raise InvalidFunctionParameterError(
+                    f"group must be an integer from 0 to {regex.group_count}, the pattern's "
+                    f"capture groups; got {group!r}",
+                    function=name,
+                )
+        elif name == "REGEXP_COUNT":
+            telemetry.optimization_regex_count_to_tyran += 1
+        # one counter per tier, so EXPLAIN says when the slow path runs
+        elif regex.tier == "literal":
+            telemetry.optimization_regex_replace_to_tyran_literal += 1
+        elif regex.tier == "class-run":
+            telemetry.optimization_regex_replace_to_tyran_class_run += 1
+        elif regex.tier == "steps":
+            telemetry.optimization_regex_replace_to_tyran_steps += 1
+        else:
+            telemetry.optimization_regex_replace_to_tyran_general += 1
+
+    parameters = [
+        subject,
+        build_literal_node(
+            program,
+            identity_of=fresh_literal(operands[0], plan_context=plan_context),
+            suggested_type=_lt.VARBINARY,
+            plan_context=plan_context,
+        ),
+    ]
+    if name == "REGEXP_EXTRACT":
+        parameters.append(
+            build_literal_node(group, suggested_type=_lt.INT64, plan_context=plan_context)
+        )
+    function.value = TYRAN_FUNCTIONS[name]
+    function.parameters = parameters

@@ -58,6 +58,8 @@
 #include "thread_pool.hpp"
 #include "page_index.hpp"
 #include "ipc_serialize.hpp"
+#include "column_materialize.hpp"  // logical_is_string
+#include "list_column.hpp"
 #include "metadata.hpp"
 #include "nested_json.hpp"   // STRUCT/MAP leaves folded back into one JSON-text column
 #include "core/string_slot.h"   // Stage 4b: build Draken string slots in the worker
@@ -218,6 +220,10 @@ static inline DirectKind direct_kind_for(const DecodedColumn& d) {
     if (d.int128_values.empty() && !d.dict_int128_values.empty() && d.rle_run_lengths.empty() &&
         (!d.dict_indices.empty() || !d.dict_codes_array.empty()))
         return d.is_uuid ? DK_UUID_DICT : d.is_interval ? DK_INTERVAL_DICT : DK_DECIMAL128_DICT;
+    // Codes with no dictionary: an all-null string column, which is plain with no values.
+    if ((t == "string" || t == "byte_array") && d.dict_indices.empty() && d.string_dict_lens.empty() &&
+        d.rle_str_lens.empty() && d.string_lens.empty() && !d.valid_bits.empty())
+        return DK_VARCHAR;
     if (!d.dict_indices.empty() || !d.dict_codes_array.empty()) return DK_POOL;
     // RLE skip-dense NUMERIC → §11 Dict-shaped direct, rebuilt from the run table
     // by build_direct_rle_dict. Previously this fell to DK_POOL below, and the
@@ -288,9 +294,9 @@ static inline DirectKind direct_kind_for(const DecodedColumn& d) {
     if (t == "float64" && _fixed_eligible(d.float64_values.size(), n, nullable)) return DK_FLOAT64;
     if (t == "boolean" && _fixed_eligible(d.boolean_values.size(), n, nullable)) return DK_BOOL;
     // Stage 4b: plain (non-dict, non-RLE, non-list) byte_array → direct dense
-    // VARCHAR. The string arena triple is one entry per row (incl null rows);
-    // only take the positional case so the per-row slot build below is exact.
-    if ((t == "string" || t == "byte_array") && d.string_lens.size() == n)
+    // VARCHAR. One entry per row, or present values only, which the slot build
+    // places by the validity bitmap.
+    if ((t == "string" || t == "byte_array") && _fixed_eligible(d.string_lens.size(), n, nullable))
         return DK_VARCHAR;
     return DK_POOL;
 }
@@ -309,11 +315,11 @@ static inline bool str_any_long(const int32_t* lens, size_t count) {
 }
 
 // Build a positional DrakenStringSlot array (+ long-string arena + validity) for a
-// plain byte_array column, mirroring the Cython _build_string_plain EXACTLY: one
-// slot per row; strings > STR_INLINE_MAX live in the arena (hash from the bytes),
+// plain byte_array column, one slot per row; strings > STR_INLINE_MAX live in the
+// arena (hash from the bytes),
 // inline strings live in the slot; null rows get an init-null slot. The string
-// arena triple has one entry per row. Allocates via `alloc`; frees what it took
-// on failure.
+// arena triple has one entry per row, or per present row. Allocates via
+// `alloc`; frees what it took on failure.
 // `length_only`: the planner proved every read of this column is
 // length-answerable, so long-form payload bytes are never read. Each value's
 // true length (and its free 4-byte prefix) is still recorded; only the payload
@@ -361,23 +367,27 @@ static inline bool build_direct_string_plain(DecodedColumn& d,
             std::memcpy(validity, d.valid_bits.data(), d.valid_bits.size());
         }
     }
+    // One entry per row (rendered JSON text keeps its null rows), or present values only.
+    const bool positional = vcount == n;
+    size_t present = 0;
     for (uint32_t i = 0; i < n; ++i) {
         DrakenStringSlot* slot = &slots[i];
         if (nullable && !((nb[i >> 3] >> (i & 7)) & 1)) {
             str_init_null(slot);
             continue;
         }
-        if (i >= vcount) {   // fewer values than present rows: a decoder bug
+        const size_t vi = positional ? i : present++;
+        if (vi >= vcount) {   // fewer values than present rows: a decoder bug
             if (validity) freefn(validity);
             freefn(arena); freefn(slots);
             return false;
         }
-        const uint8_t* sp = vbytes + voffs[i];
-        const uint32_t slen = static_cast<uint32_t>(vlens[i]);
+        const uint8_t* sp = vbytes + voffs[vi];
+        const uint32_t slen = static_cast<uint32_t>(vlens[vi]);
         // A long value's payload lives at its decoder offset, or nowhere when
         // elided (STR_ELIDED_PAYLOAD_OFFSET makes any misuse fault).
         const uint32_t slot_off = (length_only && slen > STR_INLINE_MAX)
-            ? STR_ELIDED_PAYLOAD_OFFSET : voffs[i];
+            ? STR_ELIDED_PAYLOAD_OFFSET : voffs[vi];
         draken_build_string_slot(slot, sp, slen, slot_off);
     }
 
@@ -453,8 +463,7 @@ static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
                                                 void* (*alloc)(size_t), void (*freefn)(void*),
                                                 ColumnOut& out, bool length_only);
 
-// Build the DICT-VARCHAR direct buffers for a dict-encoded byte_array column,
-// mirroring _build_string_dict (consumer) + serialize_string_dict (source): a
+// Build the DICT-VARCHAR direct buffers for a dict-encoded byte_array column: a
 // compact value array of `dict_size` unique slots over a verbatim copy of
 // string_dict_arena (slot k references offset string_dict_offsets[k], length
 // string_dict_lens[k] — the arena is not packed, see DecodedColumn), plus a per-row uint32 `codes`
@@ -1027,6 +1036,27 @@ static inline bool build_direct_int128_dict(const DecodedColumn& d,
     return true;
 }
 
+// Place the compact present values at their row positions, 64 rows per validity word.
+template <size_t W>
+static inline void scatter_present(uint8_t* dst, const uint8_t* src, size_t count,
+                                   const uint8_t* valid, uint32_t n) {
+    size_t ci = 0;
+    for (uint32_t base = 0; base < n; base += 64u) {
+        const uint32_t rows = std::min<uint32_t>(64u, n - base);
+        uint64_t word = 0;
+        std::memcpy(&word, valid + (base >> 3), (rows + 7u) >> 3);
+        if (rows < 64u) word &= (uint64_t{1} << rows) - 1u;
+        uint8_t* out = dst + static_cast<size_t>(base) * W;
+        if (word == ~uint64_t{0} && ci + 64u <= count) {
+            std::memcpy(out, src + ci * W, 64u * W);
+            ci += 64u;
+            continue;
+        }
+        for (; word != 0 && ci < count; word &= word - 1u, ++ci)
+            std::memcpy(out + static_cast<size_t>(__builtin_ctzll(word)) * W, src + ci * W, W);
+    }
+}
+
 // Build a positional Draken buffer (+ validity) for a byte-granular fixed-width
 // column, mirroring the Cython _wrap_decoded_fixed scatter EXACTLY: when the
 // value array is compact (K < N) and a validity bitmap is present, allocate a
@@ -1139,15 +1169,14 @@ static inline bool build_direct_fixed(DecodedColumn& d, DirectKind dk,
         // the decoded buffer is the column: nothing to copy
     } else if (nullable && compact_count < n) {
         std::memset(pos, 0, full_bytes);
-        const uint8_t* nb = d.valid_bits.data();
         uint8_t* dst = static_cast<uint8_t*>(pos);
-        size_t ci = 0;
-        for (uint32_t r = 0; r < n; ++r) {
-            if ((nb[r >> 3] >> (r & 7)) & 1) {
-                if (ci < compact_count)
-                    std::memcpy(dst + static_cast<size_t>(r) * elem, csrc + ci * elem, elem);
-                ++ci;
-            }
+        const uint8_t* nb = d.valid_bits.data();
+        switch (elem) {
+            case 1:  scatter_present<1>(dst, csrc, compact_count, nb, n); break;
+            case 2:  scatter_present<2>(dst, csrc, compact_count, nb, n); break;
+            case 4:  scatter_present<4>(dst, csrc, compact_count, nb, n); break;
+            case 8:  scatter_present<8>(dst, csrc, compact_count, nb, n); break;
+            default: scatter_present<16>(dst, csrc, compact_count, nb, n); break;
         }
     } else if (full_bytes) {
         std::memcpy(pos, csrc, full_bytes);
@@ -2991,7 +3020,7 @@ class ParquetIOPipeline {
                 // (tpch Q01 dec_mul type error — the historic decimal trap).
                 //
                 // Stage 4b: PLAIN byte_array → direct dense VARCHAR. Dict and RLE
-                // strings go direct as DK_VARCHAR_DICT; only lists stay pool. A
+                // strings go direct as DK_VARCHAR_DICT; lists go direct as DK_LIST. A
                 // dense VARCHAR is concat/CASE-compatible with a pool dict VARCHAR
                 // (§11 uniform access — proven by test_string_dense_dict_concat_compat).
 
@@ -3029,6 +3058,9 @@ class ParquetIOPipeline {
                 // reinterpret, so it bypasses the gate.
                 if (dk != DK_POOL && dk != DK_VARCHAR && dk != DK_VARCHAR_DICT && !safe_logical)
                     dk = DK_POOL;
+                // Routed on the schema: a zero-row chunk decodes no levels at all.
+                if (decoded.max_rep_level > 0)
+                    dk = lt.rfind("vector_fp16(", 0) == 0 ? DK_POOL : DK_LIST;
 
                 // A length-only decode stubbed this column's payload bytes. Only the direct
                 // string builders know to read lengths instead of bytes; a pool-path
@@ -3056,7 +3088,10 @@ class ParquetIOPipeline {
                     // self-zeroing across every arena constructor in the tree, so an
                     // uninitialised one could misread as elided — see buffers.h).
                     const bool length_only = (slot_orig < length_only_columns_.size()) && (length_only_columns_[slot_orig] != 0);
-                    if (dk == DK_BOOL)
+                    if (dk == DK_LIST) {
+                        cout.nested = build_list_column(decoded, _parquet::logical_is_string(decoded.logical_type));
+                        ok = true;
+                    } else if (dk == DK_BOOL)
                         ok = build_direct_bool(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout);
                     else if (dk == DK_VARCHAR)
                         ok = build_direct_string_plain(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout, length_only,

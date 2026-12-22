@@ -1413,7 +1413,7 @@ public:
         // here rather than threaded through the Cython/Python construction path.
         auto src = std::make_unique<NativeParquetScanSource>(
             pipeline, footer_map, work_items, column_names, in_flight_limit,
-            pool, decimal_columns, /*varchar_columns=*/nullptr, string_types, logical_coerce,
+            pool, decimal_columns, string_types, logical_coerce,
             array_columns, widen_types, row_limit, declared_shapes);
         src->window_bytes = window_bytes;
         uint32_t node_id = set_source_(p, std::move(src));
@@ -1780,16 +1780,24 @@ public:
     void set_window_topk_sink(size_t p, std::vector<size_t> part_idx, size_t order_idx,
                               bool ascending, size_t k, std::string out_name, size_t buf,
                               bool wide, std::vector<int32_t> pack_types) {
-        if (wide) {
-            auto sink = std::make_unique<WindowTopKSink<draken::ops::KeyId128>>(
-                std::move(part_idx), order_idx, ascending, k, std::move(out_name),
-                sink_buffer_(buf));
-            sink->key_pack = key_pack_for(pack_types);
-            set_sink_(p, std::move(sink));
-        } else
-            set_sink_(p, std::make_unique<WindowTopKSink<uint64_t>>(
-                std::move(part_idx), order_idx, ascending, k, std::move(out_name),
-                sink_buffer_(buf)));
+        // The per-partition heap lives in the map entry when k is small. Not past 4: with
+        // mostly one-row partitions an 8-row entry measured 1.13x slower at 2.4x the
+        // memory (15M unique keys, 2026-12-22).
+        auto make = [&]<size_t N>() {
+            if (wide) {
+                auto sink = std::make_unique<WindowTopKSink<draken::ops::KeyId128, N>>(
+                    std::move(part_idx), order_idx, ascending, k, std::move(out_name),
+                    sink_buffer_(buf));
+                sink->key_pack = key_pack_for(pack_types);
+                set_sink_(p, std::move(sink));
+            } else
+                set_sink_(p, std::make_unique<WindowTopKSink<uint64_t, N>>(
+                    std::move(part_idx), order_idx, ascending, k, std::move(out_name),
+                    sink_buffer_(buf)));
+        };
+        if (k <= 2) make.template operator()<2>();
+        else if (k <= 4) make.template operator()<4>();
+        else make.template operator()<0>();
     }
     // Framed aggregate window functions: SUM/COUNT/AVG/MIN/MAX OVER (... ROWS/RANGE
     // BETWEEN ...) — see native_window_frame.hpp. `sort_spec`/`n_part` are the same

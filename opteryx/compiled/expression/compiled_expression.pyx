@@ -12,7 +12,7 @@ Two public entry points:
   lower(node)            — lower an expression tree into a CompiledExpressionHandle
   build_bytecode(handle) — linearise the arena tree into a typed CompiledBytecode
 
-CompiledBytecode is consumed by execute_bytecode() in the evaluator package.
+CompiledBytecode is consumed by the DV* VM (c_execute_dv_inner) in the evaluator package.
 Hot-path types (BytecodeInstr, CompiledBytecode internals) live in the .pxd
 so the executor can read C struct fields directly with no Python protocol.
 
@@ -1272,7 +1272,7 @@ cdef class CompiledBytecode:
     """Owns a contiguous C array of BytecodeInstr and the Python refs the
     instructions point at.
 
-    The executor (execute_bytecode in evaluation.pyx) reads instrs[i].opcode
+    The executor (c_execute_dv_inner in evaluation.pyx) reads instrs[i].opcode
     and the typed PyObject* slots directly. CompiledBytecode never INCREFs
     during execution; all owning refs live in _held_refs.
     """
@@ -1407,8 +1407,12 @@ cdef Py_ssize_t _linearize_lazy(
     int kind,
     int back,
     int nguards,
+    CompiledExpression* pair = NULL,
+    int pair_combine = 0,
 ) except -1:
     """Emit `child` as a guarded branch region and return the stack height after it.
+    With `pair`, the region is `child <pair_combine> pair` over their shared operand
+    (_linearize_shared_range).
 
     `back` is how far below the stack top (at the moment the region starts) the first
     guard sits and `nguards` how many consecutive guards there are. An untyped NULL
@@ -1417,7 +1421,9 @@ cdef Py_ssize_t _linearize_lazy(
     cdef Py_ssize_t lazy_idx, sub_depth
     cdef BytecodeInstr* slot
     cdef object null_lit
-    if _cannot_raise(child):
+    if _cannot_raise(child) and (pair == NULL or _cannot_raise(pair)):
+        if pair != NULL:
+            return _linearize_shared_range(child, pair, bc, depth, pair_combine)
         return _linearize(child, bc, depth)
     # The VM's lazy region holds at most 16 guards (guards[16] in evaluation.pyx) and
     # fails every morsel past that; refuse here, while it is still a planning error.
@@ -1436,7 +1442,10 @@ cdef Py_ssize_t _linearize_lazy(
     slot.opcode = BC_LOAD_LIT_CONST
     bc._hold(null_lit)
     slot.literal_obj = <PyObject*>null_lit
-    sub_depth = _linearize(child, bc, depth)
+    if pair != NULL:
+        sub_depth = _linearize_shared_range(child, pair, bc, depth, pair_combine)
+    else:
+        sub_depth = _linearize(child, bc, depth)
     bc.instrs[lazy_idx].arity = <int>(bc.count - lazy_idx - 1)
     return sub_depth
 
@@ -1615,6 +1624,59 @@ cdef Py_ssize_t _linearize_array_lambda(
     return sub_depth - slot.arity + 1
 
 
+# The one operand a BETWEEN's compare finds already on the stack (see the AND/OR
+# arm of _linearize). Set immediately before that compare is linearized, consumed by
+# the generic compare path when it reaches exactly this left operand.
+cdef CompiledExpression* _operand_on_stack = NULL
+
+_RANGE_OPS = frozenset(("Gt", "GtEq", "Lt", "LtEq"))
+
+
+cdef bint _is_shared_range(CompiledExpression* a, CompiledExpression* b):
+    """Two range compares over ONE operand node — an expanded BETWEEN (AND, or adjacent
+    DNF terms) or NOT BETWEEN (OR, or adjacent CNF terms) — whose operand is worth
+    computing once: not a column load or a literal."""
+    if (a == NULL or b == NULL
+            or a.node_type != _NT_COMPARISON_OPERATOR
+            or b.node_type != _NT_COMPARISON_OPERATOR
+            or a.left == NULL or b.left == NULL or a.value == NULL or b.value == NULL):
+        return False
+    if a.left.source_node != b.left.source_node:
+        return False
+    if a.left.node_type == _NT_IDENTIFIER or a.left.node_type == _NT_LITERAL:
+        return False
+    return <object>a.value in _RANGE_OPS and <object>b.value in _RANGE_OPS
+
+
+cdef Py_ssize_t _linearize_shared_range(
+        CompiledExpression* a, CompiledExpression* b, CompiledBytecode bc,
+        Py_ssize_t depth, int combine) except -1:
+    """x; DUP; <x op lo>; SWAP; <x op hi>; combine (BC_AND or BC_OR) — the operand
+    runs once. The second compare needs no lazy guard: it reads a value already
+    computed for every row."""
+    global _operand_on_stack
+    cdef BytecodeInstr* slot
+    cdef Py_ssize_t sub_depth = _linearize(a.left, bc, depth)
+    slot = bc._push_instr()
+    slot.opcode = BC_DUP
+    if sub_depth + 1 > bc.max_stack_depth:
+        bc.max_stack_depth = sub_depth + 1
+    # Each compare starts one below the stack top, where its left operand sits.
+    _operand_on_stack = a.left
+    sub_depth = _linearize(a, bc, sub_depth)
+    if _operand_on_stack != NULL:
+        raise ValueError("compiled_expression: BETWEEN compare did not take its shared operand")
+    slot = bc._push_instr()
+    slot.opcode = BC_SWAP
+    _operand_on_stack = b.left
+    sub_depth = _linearize(b, bc, sub_depth - 1)
+    if _operand_on_stack != NULL:
+        raise ValueError("compiled_expression: BETWEEN compare did not take its shared operand")
+    slot = bc._push_instr()
+    slot.opcode = combine
+    return sub_depth - 1
+
+
 cdef Py_ssize_t _linearize(
     CompiledExpression* node,
     CompiledBytecode bc,
@@ -1629,9 +1691,11 @@ cdef Py_ssize_t _linearize(
     after the instruction). Legacy opcodes are arity=0 (no children
     traversed) and also push one result.
     """
+    global _operand_on_stack
     cdef int nt = node.node_type
     cdef BytecodeInstr* slot
-    cdef Py_ssize_t n, i, sub_depth
+    cdef Py_ssize_t n, i, k, sub_depth
+    cdef CompiledExpression* pair
     cdef object value_obj
     cdef object schema_col
     cdef object identity_obj
@@ -1787,6 +1851,9 @@ cdef Py_ssize_t _linearize(
     if nt == _NT_AND or nt == _NT_OR or nt == _NT_XOR:
         if node.left == NULL or node.right == NULL:
             raise ValueError("compiled_expression: binary boolean op missing operand")
+        if nt != _NT_XOR and _is_shared_range(node.left, node.right):
+            return _linearize_shared_range(
+                node.left, node.right, bc, depth, BC_AND if nt == _NT_AND else BC_OR)
         sub_depth = _linearize(node.left, bc, depth)
         if nt == _NT_AND:
             sub_depth = _linearize_lazy(node.right, bc, sub_depth, _LZ_NOT_FALSE, 1, 1)
@@ -1822,22 +1889,37 @@ cdef Py_ssize_t _linearize(
         if n == 0:
             raise ValueError("compiled_expression: DNF/CNF with no parameters")
         sub_depth = depth
-        for i in range(n):
+        i = 0
+        k = 0      # terms emitted (a shared-range pair is one)
+        while i < n:
             if node.parameters[i] == NULL:
                 raise ValueError("compiled_expression: DNF/CNF parameter NULL")
-            if i == 0:
-                sub_depth = _linearize(node.parameters[i], bc, sub_depth)
+            pair = NULL
+            if i + 1 < n and _is_shared_range(node.parameters[i], node.parameters[i + 1]):
+                pair = node.parameters[i + 1]
+            if k == 0:
+                if pair != NULL:
+                    sub_depth = _linearize_shared_range(
+                        node.parameters[i], pair, bc, sub_depth,
+                        BC_AND if nt == _NT_DNF else BC_OR)
+                else:
+                    sub_depth = _linearize(node.parameters[i], bc, sub_depth)
             else:
-                # Term i runs only where no earlier term already decided the row
+                # Term k runs only where no earlier term already decided the row
                 # (DNF: an earlier FALSE; CNF: an earlier TRUE). The earlier terms
-                # are the i values sitting below the stack top.
+                # are the k values sitting below the stack top.
                 sub_depth = _linearize_lazy(
                     node.parameters[i], bc, sub_depth,
-                    _LZ_NOT_FALSE if nt == _NT_DNF else _LZ_NOT_TRUE, <int>i, <int>i)
+                    _LZ_NOT_FALSE if nt == _NT_DNF else _LZ_NOT_TRUE, <int>k, <int>k, pair,
+                    BC_AND if nt == _NT_DNF else BC_OR)
+            i += 2 if pair != NULL else 1
+            k += 1
+        if k == 1:
+            return sub_depth       # the whole DNF/CNF was one shared-range pair
         slot = bc._push_instr()
         slot.opcode = BC_DNF if nt == _NT_DNF else BC_CNF
-        slot.arity = <int>n
-        return sub_depth - n + 1   # pop n, push 1
+        slot.arity = <int>k
+        return sub_depth - k + 1   # pop k, push 1
 
     # ------------------------------------------------------------------
     # NT_COMPARISON_OPERATOR — resolve op string to integer code,
@@ -1989,7 +2071,7 @@ cdef Py_ssize_t _linearize(
         #     draken_in_list directly: no new kernel, no new blob kind, and a
         #     fully-literal expression (both sides) now constant-folds through
         #     THIS same native instruction (fold_constants calls
-        #     execute_bytecode on the compiled bytecode) instead of the old
+        #     evaluate_c_native on the compiled bytecode) instead of the old
         #     GIL AnyOpEq fallback that could only see materialised Vectors,
         #     not bare Python lists.
         #
@@ -2266,7 +2348,11 @@ cdef Py_ssize_t _linearize(
                     node.left.physical_type = coerce_phys
                     left_type = _column_type_for_physical(coerce_phys)
 
-        sub_depth = _linearize(node.left, bc, depth)
+        if _operand_on_stack == node.left:
+            _operand_on_stack = NULL       # pushed once by the BETWEEN's DUP/SWAP
+            sub_depth = depth + 1
+        else:
+            sub_depth = _linearize(node.left, bc, depth)
         if not right_is_inlist_literal:
             sub_depth = _linearize(node.right, bc, sub_depth)
 
@@ -4110,7 +4196,7 @@ cdef class CompiledExpressionHandle:
         return self._root
 
 
-def expand_between(node):
+def _expand_between_node(node, recurse):
     """PLAN-TIME tree rewrite: BETWEEN(operand; lower, upper) becomes
     AND(operand >= lower, operand <= upper), honouring each bound's inclusivity.
 
@@ -4136,7 +4222,7 @@ def expand_between(node):
         return node
     if node.node_type == NodeType.BETWEEN:
         lower_incl, upper_incl = node.value
-        operand = expand_between(node.left)
+        operand = recurse(node.left)
         # right = the lower-bound literal node, centre = the upper; reused as-is.
         lo = Comparison(value=("GtEq" if lower_incl else "Gt"), left=operand, right=node.right, arena=node.arena)
         hi = Comparison(value=("LtEq" if upper_incl else "Lt"), left=operand, right=node.centre, arena=node.arena)
@@ -4146,10 +4232,18 @@ def expand_between(node):
                    schema_column=node.schema_column, relations=node.relations,
                    arena=node.arena)
 
-    return rewrite_children(node, expand_between)
+    return rewrite_children(node, recurse)
 
 
-def expand_case(node):
+def expand_between(node):
+    """PLAN-TIME tree rewrite: BETWEEN(operand; lower, upper) becomes
+    AND(operand >= lower, operand <= upper) — see `_expand_between_node`. A node the
+    input tree shares comes out shared (one rewrite per input node), so an operand
+    read twice stays ONE node the compiler can evaluate once."""
+    return _memoized_rewrite(node, _expand_between_node)
+
+
+def _expand_case_node(node, recurse):
     """PLAN-TIME tree rewrite: CASE becomes a right-folded IF_THEN_ELSE function
     chain over the c-native blend kernel (draken_if_then_else).
 
@@ -4172,12 +4266,12 @@ def expand_case(node):
     if not is_expression(node):
         return node
     if node.node_type != NodeType.CASE:
-        return rewrite_children(node, expand_case)
+        return rewrite_children(node, recurse)
 
     arena = node.arena
-    conditions = [expand_case(c) for c in node.conditions]
-    results = [expand_case(r) for r in node.results]
-    els = expand_case(node.else_result) if node.else_result is not None else None
+    conditions = [recurse(c) for c in node.conditions]
+    results = [recurse(r) for r in node.results]
+    els = recurse(node.else_result) if node.else_result is not None else None
     sc = node.schema_column
     out_ct = sc.column_type if sc is not None else None
     if out_ct is None and all(
@@ -4244,6 +4338,30 @@ def expand_case(node):
     return acc.with_fields(schema_column=sc, alias=node.alias)
 
 
+def expand_case(node):
+    """PLAN-TIME tree rewrite: CASE becomes a right-folded IF_THEN_ELSE chain — see
+    `_expand_case_node`. A node the input tree shares comes out shared."""
+    return _memoized_rewrite(node, _expand_case_node)
+
+
+def _memoized_rewrite(node, rewrite_node):
+    """Run a recursive tree rewrite with ONE result per input node. A plain
+    rewrite_children walk rebuilds a shared subtree once per parent that reads it
+    (a BETWEEN's operand is read by both compares), handing the compiler two equal
+    copies it must evaluate twice."""
+    memo = {}
+
+    def recurse(n):
+        hit = memo.get(id(n))
+        if hit is not None:
+            return hit[1]
+        out = rewrite_node(n, recurse)
+        memo[id(n)] = (n, out)   # holding `n` keeps its id unique for the walk
+        return out
+
+    return recurse(node)
+
+
 def lower(node):
     """Lower an expression tree into a CompiledExpressionHandle.
 
@@ -4255,15 +4373,12 @@ def lower(node):
     return handle
 
 
-_PURE_BITMAP_OPCODES = frozenset({
-    BC_LOAD_COL, BC_LOAD_LIT_BOOL,
-    BC_AND, BC_OR, BC_XOR, BC_NOT, BC_DNF, BC_CNF,
-})
 
 # S2: opcodes that run on the nogil DV* operand stack. Loads place operands;
 # compute ops produce an arena-owned result (so a bytecode ending in a compute
 # op has anchor-free result → the nogil path needs no Python anchor tracking).
-_C_NATIVE_LOAD_OPCODES = frozenset({BC_LOAD_COL, BC_LOAD_LIT_CONST, BC_LOAD_LIT_BOOL})
+_C_NATIVE_LOAD_OPCODES = frozenset({BC_LOAD_COL, BC_LOAD_LIT_CONST, BC_LOAD_LIT_BOOL,
+                                    BC_DUP, BC_SWAP})
 _C_NATIVE_BOOL_OPCODES = frozenset({BC_AND, BC_OR, BC_XOR, BC_NOT, BC_DNF, BC_CNF})
 _C_NATIVE_COMPUTE_OPCODES = frozenset(
     _C_NATIVE_BOOL_OPCODES | {BC_COMPARE, BC_BINARY_OP, BC_CAST, BC_UNARY_OP,
@@ -4273,17 +4388,12 @@ def build_bytecode(CompiledExpressionHandle handle):
     """Linearise the lowered tree into a typed CompiledBytecode container."""
     if handle._root == NULL:
         raise ValueError("build_bytecode: handle has no lowered root")
+    global _operand_on_stack
     cdef CompiledBytecode bc = CompiledBytecode()
+    _operand_on_stack = NULL   # a compile that raised mid-BETWEEN cannot leak its marker
     _linearize(handle._root, bc, 0)
 
-    # Scan opcodes: is_pure_bitmap is True when every instruction is GIL-free.
-    # BC_LOAD_COL is included; the runtime pre-pass verifies the column type.
     cdef Py_ssize_t k
-    bc.is_pure_bitmap = True
-    for k in range(bc.count):
-        if bc.instrs[k].opcode not in _PURE_BITMAP_OPCODES:
-            bc.is_pure_bitmap = False
-            break
 
     # S2: is_all_c_native — every op runs nogil on the DV* stack with a fixed-width
     # result, and the LAST op is a compute op (arena result → no anchor tracking).

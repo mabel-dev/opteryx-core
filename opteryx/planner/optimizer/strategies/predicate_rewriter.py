@@ -67,6 +67,7 @@ from typing import Callable, Dict, Optional
 
 from draken.draken_native import DrakenType as _DrakenType
 
+from opteryx.exceptions import NotSupportedError
 from opteryx.expression import ExpressionColumn, NodeType, format_expression, get_all_nodes_of_type
 from opteryx.models import QueryTelemetry
 from opteryx.planner import build_literal_node
@@ -496,8 +497,12 @@ def rewrite_like_to_tyran(predicate, *, plan_context):
     import tyran
 
     regex = b"(?s)" + b"|".join(like_to_regex(p) for p in patterns)
+    try:
+        compiled = tyran.compile(regex, match_only=True)
+    except ValueError as err:
+        raise NotSupportedError(f"**LIKE** pattern is refused: {err}") from err
     program = build_literal_node(
-        tyran.compile(regex, match_only=True),
+        compiled,
         identity_of=fresh_literal(predicate.right, plan_context=plan_context),
         suggested_type=_lt.VARBINARY,
         plan_context=plan_context,
@@ -1920,7 +1925,7 @@ def _rewrite_predicate(predicate, telemetry: QueryTelemetry, *, plan_context):
         return _rewrite_case_node(predicate, telemetry)
     if predicate.node_type == NodeType.FUNCTION:
         # the arguments first: a call nested in another function's arguments
-        # (LENGTH(REGEXP_EXTRACT(..)), CONCAT(CONCAT(a, b), c)) is rewritten too
+        # (CONCAT(CONCAT(a, b), c)) is rewritten too
         predicate = rewrite_children(
             predicate,
             lambda child: _rewrite_predicate(child, telemetry, plan_context=plan_context),
@@ -2390,124 +2395,6 @@ def _rewrite_function(function, telemetry: QueryTelemetry, *, plan_context):
                 schema_column, resolved.inferred_return_type
             )
         return rewritten.with_fields(function_ref=resolved, schema_column=schema_column)
-
-    def _normalise_replacement(value):
-        if isinstance(value, bytes):
-            return re.sub(rb"\\\\([0-9])", rb"\\\1", value)
-        if isinstance(value, str):
-            return re.sub(r"\\\\([0-9])", r"\\\1", value)
-        return value
-
-    def _utf8_bytes(value):
-        return value.encode("utf8") if isinstance(value, str) else value
-
-    def _program_literal(compiled_program, *, plan_context):
-        return build_literal_node(
-            compiled_program,
-            identity_of=fresh_literal(function.parameters[1], plan_context=plan_context),
-            suggested_type=_lt.VARBINARY, plan_context=plan_context)
-
-    def _rewrite_regexp_to_tyran(*, plan_context):
-        # REGEXP_REPLACE / REGEXP_EXTRACT / REGEXP_COUNT with constant operands run
-        # on a tyran program compiled here (docs/TYRAN_REGEX_ENGINE_DESIGN.md).
-        name = function.value
-        arity = len(function.parameters)
-        if name in ("REGEXP_REPLACE", "REGEX_REPLACE"):
-            if arity != 3:
-                return None
-            name = "REGEXP_REPLACE"
-        elif name == "REGEXP_EXTRACT":
-            if arity not in (2, 3):
-                return None
-        elif name == "REGEXP_COUNT":
-            if arity != 2:
-                return None
-        else:
-            return None
-        if any(p.node_type != NodeType.LITERAL for p in function.parameters[1:]):
-            return None
-        pattern_value = function.parameters[1].value
-        if pattern_value is None:
-            return None
-        replacement_value = None
-        if name == "REGEXP_REPLACE":
-            replacement_value = _normalise_replacement(function.parameters[2].value)
-            if replacement_value is None:
-                return None
-            replacement_value = _utf8_bytes(replacement_value)
-        import tyran
-        from opteryx.exceptions import InvalidFunctionParameterError
-
-        try:
-            compiled_program = tyran.compile(_utf8_bytes(pattern_value), replacement_value)
-        except ValueError as err:
-            raise InvalidFunctionParameterError(str(err), function=name) from err
-        regex = tyran.Regex(compiled_program)
-
-        if name == "REGEXP_EXTRACT":
-            group_count = regex.group_count
-            if arity == 3:
-                group = function.parameters[2].value
-                if type(group) is not int or not 0 <= group <= group_count:
-                    raise InvalidFunctionParameterError(
-                        f"group must be an integer from 0 to {group_count}, the pattern's "
-                        f"capture groups; got {group!r}",
-                        function=name,
-                    )
-                group_node = build_literal_node(
-                    group,
-                    identity_of=fresh_literal(function.parameters[2], plan_context=plan_context),
-                    suggested_type=_lt.INT64, plan_context=plan_context)
-            else:
-                # no group named: the first capture group, else the whole match
-                group_node = build_literal_node(
-                    1 if group_count > 0 else 0, suggested_type=_lt.INT64, plan_context=plan_context)
-            telemetry.optimization_predicate_rewriter_regex_extract_to_tyran += 1
-            return _rebound(
-                function.with_fields(
-                    value="_TYRAN_EXTRACT",
-                    parameters=[
-                        function.parameters[0],
-                        _program_literal(compiled_program, plan_context=plan_context),
-                        group_node,
-                    ],
-                )
-            )
-        if name == "REGEXP_COUNT":
-            telemetry.optimization_predicate_rewriter_regex_count_to_tyran += 1
-            return _rebound(
-                function.with_fields(
-                    value="_TYRAN_COUNT",
-                    parameters=[
-                        function.parameters[0],
-                        _program_literal(compiled_program, plan_context=plan_context),
-                    ],
-                )
-            )
-
-        # one counter per tier, so EXPLAIN says when the slow path runs
-        tier = regex.tier
-        if tier == "literal":
-            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_literal += 1
-        elif tier == "class-run":
-            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_class_run += 1
-        elif tier == "steps":
-            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_steps += 1
-        else:
-            telemetry.optimization_predicate_rewriter_regex_replace_to_tyran_general += 1
-        return _rebound(
-            function.with_fields(
-                value="_TYRAN_REPLACE",
-                parameters=[
-                    function.parameters[0],
-                    _program_literal(compiled_program, plan_context=plan_context),
-                ],
-            )
-        )
-
-    rewritten = _rewrite_regexp_to_tyran(plan_context=plan_context)
-    if rewritten is not None:
-        return rewritten
 
     # COALESCE(x, y) → IFNULL(x, y)
     if function.value == "COALESCE":

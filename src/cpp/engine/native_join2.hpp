@@ -418,6 +418,9 @@ struct Join2BuildGlobalBase : GlobalSinkState {
     // probe (ensure_sorted). CarcharJoinIndex stores each key's rows unsorted, so the
     // bisect needs this sorted view — keyed on the same 64-bit hash via a CarcharIndex.
     std::vector<std::vector<int64_t>> asof_sorted;
+    // Guards that materialization. On the build, not on Join2Ref: a recursive CTE's
+    // loop makes a fresh build every pass, and each one needs its own sort.
+    std::once_flag asof_sort_once;
     uint32_t total_rows = 0;
     bool saw_null_key = false;
 
@@ -1476,7 +1479,6 @@ struct Join2BuildSink : Join2BuildSinkBase {
 struct Join2Ref {
     bool wide = false;   // the plan's key-id width (E39): every operator on this ref uses it
     const Join2BuildGlobalBase* g = nullptr;
-    std::once_flag asof_sorted;   // ASOF probe: per-group rows sorted by asof key
 };
 
 // ---- INNER / LEFT_OUTER probe: fan-out matches, build payload first ----------------
@@ -1824,13 +1826,12 @@ struct SortedGroupProbeOperator : Join2ProbeOperator<K> {
     using Join2ProbeOperator<K>::Join2ProbeOperator;
 
     // Sort every equi group's row list by asof key, once, before the first probe.
-    // Runs under the ref's once_flag: exactly one thread mutates; the rest wait.
+    // Runs under the build's once_flag: exactly one thread mutates; the rest wait.
     // Materialize, once, a hash → build-rows-sorted-by-asof-key view. CarcharJoinIndex
     // stores each key's rows unsorted; the bisect below needs them ordered.
     void ensure_sorted() {
-        auto* mref = const_cast<Join2Ref*>(ref);
-        std::call_once(mref->asof_sorted, [&]() {
-            auto* g = const_cast<Join2BuildGlobal<K>*>(static_cast<const Join2BuildGlobal<K>*>(ref->g));
+        auto* g = const_cast<Join2BuildGlobal<K>*>(static_cast<const Join2BuildGlobal<K>*>(ref->g));
+        std::call_once(g->asof_sort_once, [&]() {
             auto items = g->index.items();
             g->asof_sorted.reserve(items.size());
             g->asof_index.reserve(items.size());

@@ -133,7 +133,7 @@ def test_raising_mid_render_releases_the_cast_buffers():
     # from the string column's emitter unwinds with a cast block still live.
     m = _morsel(
         ["i", "s"],
-        [dn.vector_int32_from_dict([1, 2, 1, 2], [10, 20]), _text("x" * 40000, 4)],
+        [dn.vector_int32_from_dict([10, 20], [0, 1, 0, 1]), _text("x" * 40000, 4)],
     )
     for _ in range(50):
         with pytest.raises(ValueError):

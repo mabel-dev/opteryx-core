@@ -23,37 +23,6 @@ cdef class BoolVector(Vector):
 # Bitmap operation exports (implemented in C/C++, linked into draken_native.so).
 
 cdef extern from "core/bitmap_ops.h" nogil:
-    # AND two bitmaps: out = left & right.
-    int c_and_bitmap(
-        uint8_t* out, uint8_t* out_null,
-        const uint8_t* left, const uint8_t* left_null,
-        const uint8_t* right, const uint8_t* right_null,
-        size_t nbytes, uint32_t num_rows
-    ) nogil
-
-    # OR two bitmaps: out = left | right.
-    int c_or_bitmap(
-        uint8_t* out, uint8_t* out_null,
-        const uint8_t* left, const uint8_t* left_null,
-        const uint8_t* right, const uint8_t* right_null,
-        size_t nbytes, uint32_t num_rows
-    ) nogil
-
-    # XOR two bitmaps: out = left ^ right.
-    int c_xor_bitmap(
-        uint8_t* out, uint8_t* out_null,
-        const uint8_t* left, const uint8_t* left_null,
-        const uint8_t* right, const uint8_t* right_null,
-        size_t nbytes, uint32_t num_rows
-    ) nogil
-
-    # NOT a bitmap: out = ~src.
-    int c_not_bitmap(
-        uint8_t* out, uint8_t* out_null,
-        const uint8_t* src, const uint8_t* src_null,
-        size_t nbytes, uint32_t num_rows
-    ) nogil
-
     # In-place AND: dst &= src over nbytes bytes (word-wide).
     void c_bitmap_and_inplace(uint8_t* dst, const uint8_t* src, size_t nbytes) nogil
 

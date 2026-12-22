@@ -48,6 +48,24 @@ int direct_kind(DrakenType t) {
     }
 }
 
+// The dictionary form of a direct kind decode_dictionary_column can give.
+int dictionary_kind(int dk) {
+    switch (dk) {
+        case DK_INT8: return DK_INT8_DICT;
+        case DK_INT16: return DK_INT16_DICT;
+        case DK_INT32: return DK_INT32_DICT;
+        case DK_INT64: return DK_INT64_DICT;
+        case DK_UINT8: return DK_UINT8_DICT;
+        case DK_UINT16: return DK_UINT16_DICT;
+        case DK_UINT32: return DK_UINT32_DICT;
+        case DK_UINT64: return DK_UINT64_DICT;
+        case DK_FLOAT32: return DK_FLOAT32_DICT;
+        case DK_FLOAT64: return DK_FLOAT64_DICT;
+        case DK_VARCHAR: return DK_VARCHAR_DICT;
+        default: return -1;
+    }
+}
+
 // Whether zone z may hold a value passing `t`. A zone with no non-null value passes no comparison.
 bool zone_may_match(const ZoneBounds& zb, uint64_t z, const PruneTerm& t) {
     if (!zb.has_value[z]) return false;
@@ -221,7 +239,12 @@ VortexScan::VortexScan(std::vector<std::string> paths, ScanSources sources, std:
         uint64_t kept = 0;
         for (const auto& [kb, ke] : keep) {
             kept += ke - kb;
-            for (uint64_t b = kb; b < ke; b += unit_rows) units_.push_back(ScanUnit{fi, b, std::min(ke, b + unit_rows)});
+            // cut on the file's unit_rows grid, not from kb: our writer's chunks sit on it, and a unit
+            // straddling two chunks decodes both chunks' whole dictionaries
+            for (uint64_t b = kb, e; b < ke; b = e) {
+                e = std::min(ke, (b / unit_rows + 1) * unit_rows);
+                units_.push_back(ScanUnit{fi, b, e});
+            }
         }
         rows_pruned_ += rows - kept;
     }
@@ -336,12 +359,13 @@ void VortexScan::decode_rows(uint32_t file, uint64_t begin, uint64_t end, Morsel
     for (size_t c = 0; c < columns_.size(); ++c) {
         avro::AvroColumn col;
         try {
-            col = decode_column(*f.tail, table, f.fields[c], u.begin, u.end);
+            if (!decode_dictionary_column(*f.tail, table, f.fields[c], u.begin, u.end, col))
+                col = decode_column(*f.tail, table, f.fields[c], u.begin, u.end);
         } catch (const std::runtime_error& e) {
             fail(f.path + ", column '" + columns_[c] + "': " + e.what());
         }
         ColumnOut& o = out.columns[c];
-        const int dk = direct_kind(col.type);
+        const int dk = col.codes == nullptr ? direct_kind(col.type) : dictionary_kind(direct_kind(col.type));
         if (dk < 0) fail(f.path + ", column '" + columns_[c] + "': no scan output for its Draken type");
         o.direct_kind = dk;
         o.length = col.length;
@@ -352,7 +376,9 @@ void VortexScan::decode_rows(uint32_t file, uint64_t begin, uint64_t end, Morsel
             continue;
         }
         o.validity = col.validity;
-        if (dk == DK_VARCHAR) {
+        o.codes = col.codes;
+        o.data_length = col.dict_len;
+        if (dk == DK_VARCHAR || dk == DK_VARCHAR_DICT) {
             o.data = col.slots;
             o.arena = col.arena;
             o.arena_len = col.arena_len;

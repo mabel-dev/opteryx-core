@@ -355,7 +355,8 @@ constexpr int kDecodedColumnVectorMembers = 30;
 constexpr int kDecodedColumnStdVectorMembers = 1;  // list_def_thresholds
 constexpr int kDecodedColumnStringMembers = 3;  // type, logical_type, error_message
 
-static_assert(sizeof(DecodedColumn) ==
+// wasm32 (4-byte pointers) is exempt: the members no longer pack without padding there.
+static_assert(sizeof(void*) != 8 || sizeof(DecodedColumn) ==
                   sizeof(DecodedColumnMeta)
                   + kDecodedColumnStdVectorMembers * sizeof(std::vector<int32_t>)
                   + (kDecodedColumnVectorMembers - kDecodedColumnStdVectorMembers)

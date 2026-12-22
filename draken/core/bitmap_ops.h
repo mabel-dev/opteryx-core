@@ -31,56 +31,14 @@ void c_bitmap_and_inplace(uint8_t* dst, const uint8_t* src, size_t nbytes);
  * CPython headers (CLAUDE.md §2/§5).
  */
 
-/* AND two bitmaps: out = left & right.
- *
- * Parameters:
- *   out, out_null : output bitmap buffers (must be pre-allocated; assumed disjoint from inputs)
- *   left, left_null : left operand bitmap(s)
- *   right, right_null : right operand bitmap(s)
- *   nbytes : size of each bitmap in bytes
- *   num_rows : logical row count (for partial byte handling)
- *
- * Returns 1 if result has any nulls (from left_null | right_null), 0 otherwise.
- * out_null is filled with (left_null | right_null) regardless of AND result.
- */
-int c_and_bitmap(
-    uint8_t* out, uint8_t* out_null,
-    const uint8_t* left, const uint8_t* left_null,
-    const uint8_t* right, const uint8_t* right_null,
-    size_t nbytes, uint32_t num_rows
-);
-
-/* OR two bitmaps: out = left | right. */
-int c_or_bitmap(
-    uint8_t* out, uint8_t* out_null,
-    const uint8_t* left, const uint8_t* left_null,
-    const uint8_t* right, const uint8_t* right_null,
-    size_t nbytes, uint32_t num_rows
-);
-
-/* XOR two bitmaps: out = left ^ right. */
-int c_xor_bitmap(
-    uint8_t* out, uint8_t* out_null,
-    const uint8_t* left, const uint8_t* left_null,
-    const uint8_t* right, const uint8_t* right_null,
-    size_t nbytes, uint32_t num_rows
-);
-
-/* NOT a bitmap: out = ~src (within num_rows bits). */
-int c_not_bitmap(
-    uint8_t* out, uint8_t* out_null,
-    const uint8_t* src, const uint8_t* src_null,
-    size_t nbytes, uint32_t num_rows
-);
-
 #ifdef __cplusplus
 }
 #endif
 
 #ifdef __cplusplus
 // Kleene boolean ops for the bytecode VM — value-aware three-valued logic via
-// draken::ops::bool_*. Unlike the c_*_bitmap family above (value-blind null
-// merge), these produce correct SQL NULL semantics and safely accept a bare
+// draken::ops::bool_*. Unlike a value-blind null-mask OR (which cannot express
+// Kleene logic), these produce correct SQL NULL semantics and safely accept a bare
 // DRAKEN_NULL literal operand. op: 0 = AND, 1 = OR, 2 = XOR.
 #include "ops/vec_result.h"
 #include "buffers.h"

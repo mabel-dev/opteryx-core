@@ -199,10 +199,8 @@ HAND_SET: Dict[str, str] = {
     # test_bool_predicate_input_now_native. Same convention as R2 / R5b above.)
     # (R6 `non_admissible_kind` is RETIRED — it has no reachable SQL trigger left,
     # so it has no hand-set entry. ARRAY was the only kind the reason code was ever
-    # observed with, and ARRAY is now decoded natively: a parquet LIST column always
-    # lands DK_POOL (repetition levels ⇒ no direct kind) and serializes as TAG_ARRAY,
-    # which src/cpp/engine/native_array_pool_decode.hpp now parses in C++ — a
-    # faithful port of the trampoline's Cython `_build_array_vector*`, nested
+    # observed with, and ARRAY is now decoded natively: the decode worker finishes a
+    # parquet LIST column (DK_LIST) and src/cpp/engine/native_list_column.hpp takes it, nested
     # list<list<...>> and the ARRAY<TIMESTAMP> child retag included. See
     # test_array_column_now_native. The two OTHER nested kinds stay fail-closed but
     # do NOT reach this guard: STRUCT binds as json/VARCHAR and MAP is refused by

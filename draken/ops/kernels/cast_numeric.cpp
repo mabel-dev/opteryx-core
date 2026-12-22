@@ -748,6 +748,8 @@ VecResult draken_cast_uint_to_int64(void* ctx, const DrakenVector* v) {
         const bool is_safe = kernel_cast_is_safe(ctx);
         std::vector<uint8_t> bad(k > 0u ? k : 1u, 0u);
         bool any_bad = false;
+        std::vector<uint8_t> live;  /* slots no valid row reads are never judged */
+        const uint8_t* lv = kernel_live_slots(v, live);
         for (uint32_t j = 0u; j < k; ++j) {
             if (st == DRAKEN_UINT8)
                 out[j] = static_cast<int64_t>(static_cast<const uint8_t*>(v->data)[j]);
@@ -758,6 +760,7 @@ VecResult draken_cast_uint_to_int64(void* ctx, const DrakenVector* v) {
             else {
                 const uint64_t uv = static_cast<const uint64_t*>(v->data)[j];
                 if (uv > 0x7FFFFFFFFFFFFFFFull) {
+                    if (lv && !lv[j]) { out[j] = 0; continue; }
                     if (!is_safe) {
                         draken_free(out);
                         return draken_error_sentinel_fmt(
@@ -781,7 +784,8 @@ VecResult draken_cast_uint_to_int64(void* ctx, const DrakenVector* v) {
 // (including NaN, which fails every comparison) and magnitudes exceeding the
 // target width both raise (fail loud — CLAUDE.md §1 — never silently
 // truncate/wrap), mirroring DRAKEN_CAST_SIGNED_TO_UINT above. Truncates
-// toward zero otherwise, matching draken_cast_float64_to_int64's convention.
+// toward zero FIRST, matching draken_cast_float64_to_int64's convention, so -0.5
+// is 0 and 255.9 is 255 for UINT8.
 #define DRAKEN_CAST_FLOAT_TO_UINT(fn_name, UT, TAG, UMAX)                                \
 VecResult fn_name(void* ctx, const DrakenVector* v) {                                     \
     DRAKEN_KERNEL_TRY({                                                                  \
@@ -802,7 +806,8 @@ VecResult fn_name(void* ctx, const DrakenVector* v) {                           
             const double d = is64 ? static_cast<const double*>(v->data)[j]               \
                                   : static_cast<double>(static_cast<const float*>(v->data)[j]); \
             /* (double)UINT64_MAX rounds up to 2^64, so `d > UMAX` lets 2^64 through */   \
-            if (!(d >= 0.0) || d > static_cast<double>(UMAX) || d >= 18446744073709551616.0) { \
+            const double t = std::trunc(d);   /* -0.5 is 0; NaN stays NaN and fails */      \
+            if (!(t >= 0.0) || t > static_cast<double>(UMAX) || t >= 18446744073709551616.0) { \
                 if (lv && !lv[j]) { out[j] = 0; continue; }                              \
                 if (!is_safe) {                                                          \
                     draken_free(out);                                                         \
@@ -811,7 +816,7 @@ VecResult fn_name(void* ctx, const DrakenVector* v) {                           
                 }                                                                        \
                 out[j] = 0; bad[j] = 1u; any_bad = true; continue;                       \
             }                                                                             \
-            out[j] = static_cast<UT>(d);                                                  \
+            out[j] = static_cast<UT>(t);                                                  \
         }                                                                                 \
         VecResult r;                                                                     \
         r.data = out; r.type = TAG; r.validity_embedded = 0u; r.ts_unit = 0xFFu;          \
@@ -1738,7 +1743,8 @@ VecResult fn_name(void* ctx, const DrakenVector* v) {                           
         for (uint32_t j = 0u; j < k; ++j) {                                             \
             const double d = is64 ? static_cast<const double*>(v->data)[j]              \
                                   : static_cast<double>(static_cast<const float*>(v->data)[j]); \
-            if (!(d >= static_cast<double>(IMIN)) || d > static_cast<double>(IMAX)) {    \
+            const double t = std::trunc(d);   /* NaN stays NaN and fails the check */ \
+            if (!(t >= static_cast<double>(IMIN)) || t > static_cast<double>(IMAX)) {    \
                 if (lv && !lv[j]) { out[j] = 0; continue; }                              \
                 if (!is_safe) {                                                          \
                     draken_free(out);                                                    \
@@ -1747,7 +1753,7 @@ VecResult fn_name(void* ctx, const DrakenVector* v) {                           
                 }                                                                        \
                 out[j] = 0; bad[j] = 1u; any_bad = true; continue;                       \
             }                                                                            \
-            out[j] = static_cast<IT>(d);                                                \
+            out[j] = static_cast<IT>(t);                                                \
         }                                                                                \
         VecResult r;                                                                    \
         r.data = out; r.type = TAG; r.validity_embedded = 0u; r.ts_unit = 0xFFu;         \
@@ -1944,10 +1950,13 @@ VecResult draken_cast_float_to_float32(void* ctx, const DrakenVector* v) {
         const bool is_safe = kernel_cast_is_safe(ctx);
         std::vector<uint8_t> bad(k > 0u ? k : 1u, 0u);
         bool any_bad = false;
+        std::vector<uint8_t> live;  /* slots no valid row reads are never judged */
+        const uint8_t* lv = kernel_live_slots(v, live);
         for (uint32_t j = 0u; j < k; ++j) {
             const double d = is64 ? static_cast<const double*>(v->data)[j]
                                   : static_cast<double>(static_cast<const float*>(v->data)[j]);
             if (!f32_representable(d)) {
+                if (lv && !lv[j]) { out[j] = 0.0f; continue; }
                 if (!is_safe) {
                     draken_free(out);
                     return draken_error_sentinel_fmt(

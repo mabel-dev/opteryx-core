@@ -349,14 +349,9 @@ def test_bool_is_predicate_survivor_count_matches_eq_form(predicate, expected):
 # CLOSED — R6 `non_admissible_kind:ARRAY`. Was the strict-xfail frontier; now
 # real passing assertions.
 #
-# A parquet LIST column always lands DK_POOL — rugo's direct_kind_for routes any
-# column with repetition levels to the pool, regardless of encoding — and is
-# serialized as TAG_ARRAY by ipc_serialize.hpp. Both scan paths share that
-# producer; only the consumer differed. `src/cpp/engine/native_array_pool_decode.hpp`
-# is the PyObject-free port of the trampoline's Cython `_build_array_vector*`
-# (column_deserializer.pyx), and `array_columns` (plan-time, parallel to
-# column_names — the same mechanism as decimal_columns / varchar_columns) is what
-# tells the Source that a given pool blob is a list rather than a decimal/varchar.
+# The decode worker finishes a parquet LIST column (DK_LIST) and
+# `src/cpp/engine/native_list_column.hpp` takes its buffers; `array_columns` (plan-time,
+# parallel to column_names) marks the columns that must arrive that way.
 #
 # Value parity against the trampoline is asserted in
 # tests/unit/operators/test_wp_r6_array_scan.py (the A/B harness: native vs

@@ -689,7 +689,9 @@ Status build_string_data(const ChunkNode& parsed,
     uint8_t* block = static_cast<uint8_t*>(draken_malloc(total));
     if (block == nullptr)
         return fail(Code::kOutOfMemory, "failed to allocate %zu string bytes", total);
-    std::memset(block, 0, total);
+    // The slots and arena are overwritten below; only the header (and the one
+    // placeholder slot of an empty column) needs clearing.
+    std::memset(block, 0, struct_end + (slots_bytes > 0 ? 0u : sizeof(DrakenStringSlot)));
     OwnedBuffer<uint8_t> guard(block);
 
     DrakenStringSlot* dst_slots =

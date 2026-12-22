@@ -16,39 +16,15 @@ from opteryx.types.logical_type import TIMESTAMP as _TIMESTAMP_factory
 
 
 # Imports from draken are safe at module level — draken does not import opteryx.expression.
-from draken.vectors.bool_vector import BoolVector as _BoolVector
-from draken.morsels.morsel import Morsel as _Morsel
 import draken.draken_native as _draken_native
 
-# ---------------------------------------------------------------------------
-# C-level imports needed by the native bitmap helpers and unary operators.
-# Must appear before any cdef/cpdef that uses these types.
-# The execute_bytecode section at the bottom of this file repeats some of
-# these; duplicates are harmless (Cython deduplicates internally).
-# ---------------------------------------------------------------------------
 from libc.stdint cimport uint8_t, uint32_t, uint64_t
 from libc.stdlib cimport malloc, free
 from libc.string cimport memset
 from libc.stddef cimport size_t
 from draken.core.buffers cimport DrakenVector, DRAKEN_SEL_IDENTITY, DRAKEN_NULL
-from draken.vectors.bool_vector cimport (
-    BoolVector,
-    c_and_bitmap,
-    c_bitmap_and_inplace,
-    c_not_bitmap,
-    c_or_bitmap,
-    c_xor_bitmap,
-    bool_vector_from_bits,
-)
-from draken.vectors.vector cimport simd_popcount
+from draken.vectors.bool_vector cimport c_bitmap_and_inplace
 from cpython.object cimport PyObject
-
-# bool_vector_from_bits returns a NEW reference (PyObject*, never `object`, in the
-# extern — CLAUDE.md §3); `<object>raw` takes its own reference, this drops the
-# bridge's. Cython 3's cpython.ref.Py_DECREF takes `object`, hence the C shim.
-cdef extern from *:
-    """static inline void _eval_decref(PyObject* op) { Py_DECREF(op); }"""
-    void _eval_decref(PyObject* op)
 
 # Canonical shape predicates (core/buffers.h) — never open-code data_length tests.
 cdef extern from "core/buffers.h" nogil:
@@ -80,7 +56,7 @@ DEF NT_CAST = 45
 DEF NT_EXTRACTION_OPERATOR = 46
 DEF NT_BETWEEN = 47
 
-# Truth-test op codes for _bv_truth_test_native.
+# Truth-test op codes for draken_vm_bool_truth_test (bool_logical.h's bool_truth_test).
 DEF _BV_IS_TRUE = 0
 DEF _BV_IS_FALSE = 1
 DEF _BV_IS_NOT_TRUE = 2
@@ -91,148 +67,6 @@ DEF _BV_IS_NOT_FALSE = 3
 _CT_TIMESTAMP = _TIMESTAMP_factory()
 
 DEF _HASH_DISPATCH_MIN_ROWS = 1024
-
-# ---------------------------------------------------------------------------
-# Native bitmap helpers — replace Python BoolVector method dispatch
-# ---------------------------------------------------------------------------
-
-cdef inline const uint8_t* _bv_bitmap_ptr(
-    BoolVector bv,
-    Py_ssize_t nbytes,
-    uint32_t num_rows,
-    uint8_t** scratch_out,
-) except NULL:
-    """Return a dense uint8_t* bitmap for `bv`.
-
-    Dense-identity vectors: returns dv.data directly; *scratch_out = NULL.
-    Constant-shape (data_length == 1): expands into a malloc'd buffer; *scratch_out = that buffer.
-
-    Caller must free(*scratch_out) if it is non-NULL.
-    Raises NotImplementedError for unexpected encoding shapes (§1: no silent fallback).
-    """
-    cdef DrakenVector* dv = bv.unified()
-    cdef uint8_t fill
-    cdef uint8_t* out
-    scratch_out[0] = NULL
-    # Returning dv.data directly is valid ONLY when selection is identity.
-    # data_length == length also admits a PERMUTATION, whose bits sit in physical
-    # (not logical) order — returning dv.data would silently reorder them.
-    if draken_is_dense(dv) and (dv.flags & DRAKEN_SEL_IDENTITY):
-        return <const uint8_t*>dv.data
-    if draken_is_constant(dv):
-        out = <uint8_t*>malloc(<size_t>nbytes)
-        if out == NULL:
-            raise MemoryError("_bv_bitmap_ptr: malloc failed")
-        fill = 0xFF if ((<const uint8_t*>dv.data)[0] & 1u) else 0x00
-        memset(out, fill, <size_t>nbytes)
-        if num_rows & 7u:
-            out[nbytes - 1] = fill & <uint8_t>((1u << (num_rows & 7u)) - 1u)
-        scratch_out[0] = out
-        return out
-    raise NotImplementedError(
-        f"_bv_bitmap_ptr: unexpected BoolVector encoding "
-        f"data_length={dv.data_length} length={dv.length} (CLAUDE.md §1: no silent fallback)"
-    )
-
-
-cdef BoolVector _bv_op2_native(
-    BoolVector lbv,
-    BoolVector rbv,
-    Py_ssize_t nbytes,
-    uint32_t num_rows,
-    int op,
-):
-    """Apply a binary boolean bitmap operation with no Python method dispatch.
-
-    op: 0 = AND, 1 = OR, 2 = XOR
-    Returns a new dense BoolVector owning its own draken_malloc'd bitmap.
-    """
-    cdef const uint8_t* l_data
-    cdef const uint8_t* r_data
-    cdef uint8_t* l_scratch = NULL
-    cdef uint8_t* r_scratch = NULL
-    cdef uint8_t* out_data
-    cdef uint8_t* out_null
-    cdef DrakenVector* lv = lbv.unified()
-    cdef DrakenVector* rv = rbv.unified()
-    cdef bint had_null
-    cdef object result_obj
-
-    l_data = _bv_bitmap_ptr(lbv, nbytes, num_rows, &l_scratch)
-    r_data = _bv_bitmap_ptr(rbv, nbytes, num_rows, &r_scratch)
-
-    out_data = <uint8_t*>malloc(<size_t>nbytes)
-    out_null = <uint8_t*>malloc(<size_t>nbytes)
-    if out_data == NULL or out_null == NULL:
-        if l_scratch != NULL: free(l_scratch)
-        if r_scratch != NULL: free(r_scratch)
-        free(out_data)
-        free(out_null)
-        raise MemoryError("_bv_op2_native: malloc failed")
-
-    if op == 0:
-        had_null = c_and_bitmap(out_data, out_null, l_data, lv.validity, r_data, rv.validity, <size_t>nbytes, num_rows)
-    elif op == 1:
-        had_null = c_or_bitmap(out_data, out_null, l_data, lv.validity, r_data, rv.validity, <size_t>nbytes, num_rows)
-    else:
-        had_null = c_xor_bitmap(out_data, out_null, l_data, lv.validity, r_data, rv.validity, <size_t>nbytes, num_rows)
-
-    cdef PyObject* raw
-    try:
-        raw = bool_vector_from_bits(out_data, out_null if had_null else NULL, num_rows)
-    finally:
-        free(out_data)
-        free(out_null)
-        if l_scratch != NULL: free(l_scratch)
-        if r_scratch != NULL: free(r_scratch)
-
-    result_obj = <object>raw
-    _eval_decref(raw)
-    # bool_vector_from_bits returns a nanobind Vector (not a cdef BoolVector);
-    # wrap in _BoolVector so callers get a proper typed BoolVector instance.
-    return _BoolVector(result_obj)
-
-
-cdef BoolVector _bv_not_native(
-    BoolVector bv,
-    Py_ssize_t nbytes,
-    uint32_t num_rows,
-):
-    """Apply NOT to a BoolVector with no Python method dispatch."""
-    cdef const uint8_t* src_data
-    cdef uint8_t* src_scratch = NULL
-    cdef uint8_t* out_data
-    cdef uint8_t* out_null
-    cdef DrakenVector* dv
-    cdef bint had_null
-    cdef object result_obj
-
-    dv = bv.unified()
-    src_data = _bv_bitmap_ptr(bv, nbytes, num_rows, &src_scratch)
-
-    out_data = <uint8_t*>malloc(<size_t>nbytes)
-    out_null = <uint8_t*>malloc(<size_t>nbytes)
-    if out_data == NULL or out_null == NULL:
-        if src_scratch != NULL: free(src_scratch)
-        free(out_data)
-        free(out_null)
-        raise MemoryError("_bv_not_native: malloc failed")
-
-    had_null = c_not_bitmap(out_data, out_null, src_data, dv.validity, <size_t>nbytes, num_rows)
-
-    cdef PyObject* raw
-    try:
-        raw = bool_vector_from_bits(out_data, out_null if had_null else NULL, num_rows)
-    finally:
-        free(out_data)
-        free(out_null)
-        if src_scratch != NULL: free(src_scratch)
-
-    result_obj = <object>raw
-    _eval_decref(raw)
-    # bool_vector_from_bits returns a nanobind Vector (not a cdef BoolVector);
-    # wrap in _BoolVector so callers get a proper typed BoolVector instance.
-    return _BoolVector(result_obj)
 
 
 cdef inline void _fill_is_null_bits(
@@ -265,141 +99,8 @@ cdef inline void _fill_is_null_bits(
         out[nbytes - 1] &= <uint8_t>((1u << (num_rows & 7u)) - 1u)
 
 
-cdef BoolVector _bv_truth_test_native(
-    BoolVector bv, int op, Py_ssize_t nbytes, uint32_t num_rows,
-):
-    """Apply IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE with no Python dispatch.
-
-    SQL three-value logic (validity bitmap: 1=valid, 0=null):
-      IS TRUE      : data & validity
-      IS FALSE     : ~data & validity
-      IS NOT TRUE  : ~data | ~validity
-      IS NOT FALSE : data | ~validity
-    Result is always null-free (IS TRUE/FALSE always yield a definite boolean).
-    """
-    cdef DrakenVector* dv = bv.unified()
-    cdef const uint8_t* data
-    cdef uint8_t* scratch = NULL
-    cdef const uint8_t* validity = dv.validity
-    cdef uint8_t* out_data = <uint8_t*>malloc(<size_t>nbytes)
-    cdef object result_obj
-    cdef PyObject* raw
-    cdef Py_ssize_t k
-    cdef uint8_t tail_mask
-
-    if out_data == NULL:
-        raise MemoryError("_bv_truth_test_native: malloc failed")
-
-    data = _bv_bitmap_ptr(bv, nbytes, num_rows, &scratch)
-
-    try:
-        if validity == NULL:
-            # No nulls: IS TRUE == IS NOT FALSE == data;
-            #            IS FALSE == IS NOT TRUE == ~data
-            if op == _BV_IS_TRUE or op == _BV_IS_NOT_FALSE:
-                for k in range(nbytes):
-                    out_data[k] = data[k]
-            else:
-                for k in range(nbytes):
-                    out_data[k] = ~data[k]
-        else:
-            if op == _BV_IS_TRUE:
-                for k in range(nbytes):
-                    out_data[k] = data[k] & validity[k]
-            elif op == _BV_IS_FALSE:
-                for k in range(nbytes):
-                    out_data[k] = (~data[k]) & validity[k]
-            elif op == _BV_IS_NOT_TRUE:
-                for k in range(nbytes):
-                    out_data[k] = (~data[k]) | (~validity[k])
-            else:  # _BV_IS_NOT_FALSE
-                for k in range(nbytes):
-                    out_data[k] = data[k] | (~validity[k])
-
-        # Mask tail bits beyond num_rows
-        if num_rows & 7u:
-            tail_mask = <uint8_t>((1u << (num_rows & 7u)) - 1u)
-            out_data[nbytes - 1] &= tail_mask
-
-        # Result has no nulls — IS TRUE/FALSE always yields a definite answer
-        raw = bool_vector_from_bits(out_data, NULL, num_rows)
-    finally:
-        free(out_data)
-        if scratch != NULL:
-            free(scratch)
-
-    result_obj = <object>raw
-    _eval_decref(raw)
-    return _BoolVector(result_obj)
-
-
-cpdef execute_and_append(list compiled_evals, morsel):
-    """Execute pre-compiled (identity, CompiledBytecode) pairs and append results.
-
-    Successor to the tree-walker evaluate_and_append_draken.  Filtering
-    (should_evaluate) and ordering (prioritize_evaluation) must
-    have been applied at bind time by compile_eval_nodes().
-
-    The identity-already-present check is still performed at runtime because
-    upstream operators may have materialised the column before this call.
-    """
-    cdef set existing = None
-    cdef list col_names = None
-    cdef list col_vecs = None
-    cdef bint appended = False
-
-    if not compiled_evals:
-        return morsel
-
-    for entry in compiled_evals:
-        identity = entry[0]
-
-        if existing is None:
-            existing = set()
-            for _n in morsel.column_names:
-                if isinstance(_n, bytes):
-                    existing.add(_n.decode())
-                else:
-                    existing.add(_n)
-
-        if identity in existing:
-            continue
-
-        if col_names is None:
-            col_names = list(morsel.column_names)
-            col_vecs = []
-            for _n in col_names:
-                if isinstance(_n, bytes):
-                    col_vecs.append(morsel._cxx_column(_n))
-                else:
-                    col_vecs.append(morsel._cxx_column(_n.encode()))
-
-        result = execute_bytecode(entry[1], morsel)
-        col_names.append(identity)
-        col_vecs.append(result)
-        existing.add(identity)
-        appended = True
-
-    if not appended:
-        return morsel
-
-    # Preserve the input's representation: a Cxx-backed input stays on the
-    # substrate (cursor is the sole shim); a PyObject input stays PyObject.
-    if morsel._cxx is not None:
-        return _Morsel.from_cxx_vectors(col_names, col_vecs)
-    return _Morsel.from_vectors(col_names, col_vecs)
-
-
 # ---------------------------------------------------------------------------
-# Bytecode VM executor
-#
-# execute_bytecode() consumes the flat postfix instruction list produced by
-# build_bytecode() at bind time.  It maintains a small operand stack of
-# Draken vectors and dispatches on CompiledInstruction.node_type using a
-# chain of C-level integer compares (Cython optimize.use_switch folds these
-# into a switch statement in the generated C).
-#
-# Each node pops `arity` vectors and pushes one result.
+# DV* bytecode VM (c_execute_dv_inner) and the engine's span entry points
 # ---------------------------------------------------------------------------
 
 from opteryx.compiled.expression.compiled_expression cimport (
@@ -409,6 +110,7 @@ from opteryx.compiled.expression.compiled_expression cimport (
     BC_CNF,
     BC_COMPARE,
     BC_DNF,
+    BC_DUP,
     BC_EXTRACTION,
     BC_FUNCTION,
     BC_LAZY,
@@ -437,6 +139,7 @@ from opteryx.compiled.expression.compiled_expression cimport (
     # Extraction op codes — only arr[i] is discriminated here; every other
     # sub-op runs its bind-time-resolved kernel without the VM naming it.
     BC_EXTR_MAP_ARRAY,
+    BC_SWAP,
 )
 from libc.stdint cimport uint8_t, int8_t, int16_t, int32_t, int64_t, uintptr_t, uint32_t
 
@@ -463,16 +166,8 @@ cdef extern from "core/alloc.h":
 from draken.morsels.morsel cimport Morsel, cxx_to_morsel
 from draken.morsels.cxx_morsel cimport CxxMorsel, cxx_mask_c, cxx_mask_with_consts_c, cxx_column_child_vec
 from libcpp.memory cimport shared_ptr
-from draken.vectors.bool_vector cimport (
-    BoolVector,
-    from_decoded,
-    c_and_bitmap,
-    c_not_bitmap,
-    c_or_bitmap,
-    c_xor_bitmap,
-    bool_vector_from_bits,
-)
-from draken.vectors.vector cimport Vector, simd_popcount, from_decoded as vec_from_decoded
+from draken.vectors.bool_vector cimport from_decoded
+from draken.vectors.vector cimport Vector, from_decoded as vec_from_decoded
 from draken.vectors.vector cimport from_decoded_with_arena as vec_from_decoded_with_arena
 from draken.core.frame_arena cimport (
     DrakenFrameArena,
@@ -540,522 +235,6 @@ cdef extern from "core/draken_capi.h":
     void draken_vecresult_discard_c(VecResult* res) noexcept nogil
 
 
-# ---------------------------------------------------------------------------
-# C-callable interface — worker item and global function pointer.
-# Declared extern here; the global and setter are defined in bytecode_worker.cpp.
-# ---------------------------------------------------------------------------
-
-cdef extern from "bytecode_worker.h" nogil:
-    ctypedef struct BytecodeWorkerItem:
-        const void*  instrs
-        size_t       n_instrs
-        const void*  col_cache
-        uint8_t**    bitmaps
-        uint8_t**    null_bitmaps
-        int8_t*      slot_has_null
-        size_t       n_slots
-        size_t       nbytes
-        size_t       n_rows
-        int          error_code
-
-    ctypedef int (*opteryx_worker_fn_t)(BytecodeWorkerItem*)
-    opteryx_worker_fn_t opteryx_worker_fn
-    void opteryx_set_worker_fn(opteryx_worker_fn_t fn)
-
-
-# ---------------------------------------------------------------------------
-# Bitmap VM — three-phase GIL-free predicate evaluation
-#
-# Phase 1 (_execute_bytecode_prepass): GIL held.
-#   Resolves BC_LOAD_COL columns; mallocs scratch bitmap buffers.
-# Phase 2 (c_execute_bytecode_inner): noexcept nogil.
-#   Operates entirely on uint8_t* scratch bitmaps; no Python objects.
-# Phase 3 (_execute_bytecode_postpass): GIL held.
-#   Wraps the result bitmap into a BoolVector for Python callers.
-#
-# Only runs when bc.is_pure_bitmap is True — bytecodes containing only
-# BC_LOAD_LIT_BOOL, BC_LOAD_COL (BoolVector columns), and boolean
-# combinators (AND/OR/XOR/NOT/DNF/CNF).
-# ---------------------------------------------------------------------------
-
-ctypedef struct ColCache:
-    uint8_t*        data       # ptr to BoolVector bitmap data (unified view)
-    uint8_t*        null_bm    # ptr to validity bitmap (NULL = no nulls)
-    const uint32_t* sel        # per-logical-row selection into `data`
-    bint            is_bool    # True if the column resolved to a BoolVector
-
-
-cdef int _execute_bytecode_prepass(
-    CompiledBytecode bc,
-    Morsel morsel,
-    Py_ssize_t num_rows,
-    ColCache* col_cache,
-    uint8_t** bitmaps,
-    uint8_t** null_bitmaps,
-    int8_t* slot_has_null,
-    Py_ssize_t n_slots,
-    Py_ssize_t nbytes,
-    list anchors,
-) except? -2:
-    """GIL-held pre-pass: resolve columns and malloc scratch bitmap buffers.
-
-    Returns -1 when a BC_LOAD_COL column is not a BoolVector (caller must fall
-    back to execute_bytecode); returns 0 on success.  -1 is a *valid* return
-    value, NOT an error sentinel — the declared error sentinel is -2 with the
-    `except?` form, so Cython disambiguates a real exception (MemoryError) from
-    the -1 fall-back signal by checking PyErr_Occurred().  Using `except -1`
-    here is a bug: it makes Cython treat the legitimate -1 fall-back return as
-    a raised exception and propagate a non-existent one (SIGSEGV).
-    """
-    cdef Py_ssize_t j, k
-    cdef BytecodeInstr* slot
-    cdef Vector v
-    cdef BoolVector bv
-    cdef uint8_t* p
-    cdef DrakenVector* uv
-
-    # Allocate n_slots + 2 bitmap buffers:
-    #   [0 .. n_slots-1] = stack slots
-    #   [n_slots]        = primary scratch for binary ops
-    #   [n_slots+1]      = secondary scratch for DNF/CNF fold
-    #
-    # Slot 0 is the result slot: allocated with draken_malloc so ownership can
-    # be transferred to draken_vector_own_raw (via from_decoded) in the postpass.
-    # All other slots are scratch and stay on libc malloc.
-    for j in range(n_slots + 2):
-        if j == 0:
-            p = <uint8_t*>draken_malloc(nbytes)
-        else:
-            p = <uint8_t*>malloc(nbytes)
-        if p == NULL:
-            raise MemoryError("evaluate_bitmap: failed to allocate bitmap buffer")
-        memset(p, 0, nbytes)
-        bitmaps[j] = p
-
-        if j == 0:
-            p = <uint8_t*>draken_malloc(nbytes)
-        else:
-            p = <uint8_t*>malloc(nbytes)
-        if p == NULL:
-            raise MemoryError("evaluate_bitmap: failed to allocate null bitmap buffer")
-        memset(p, 0, nbytes)
-        null_bitmaps[j] = p
-
-        slot_has_null[j] = 0
-
-    # Resolve BC_LOAD_COL instructions
-    for k in range(bc.count):
-        slot = &bc.instrs[k]
-        if slot.opcode != BC_LOAD_COL:
-            col_cache[k].is_bool = False
-            continue
-
-        v = morsel._cxx_column(<bytes>slot.column_identity, <bytes>slot.column_name)
-        if not isinstance(v, BoolVector):
-            return -1  # not a BoolVector — caller must fall back
-
-        bv = <BoolVector>v
-        anchors.append(bv)  # keep alive during inner loop
-        uv = bv.unified()
-        col_cache[k].is_bool = True
-        col_cache[k].data = <uint8_t*>uv.data
-        col_cache[k].null_bm = uv.validity
-        col_cache[k].sel = uv.selection
-
-    return 0
-
-
-cdef int c_execute_bytecode_inner(
-    BytecodeInstr* instrs,
-    Py_ssize_t n_instrs,
-    ColCache* col_cache,
-    uint8_t** bitmaps,
-    uint8_t** null_bitmaps,
-    int8_t* slot_has_null,
-    Py_ssize_t n_slots,
-    Py_ssize_t nbytes,
-    Py_ssize_t num_rows,
-) noexcept nogil:
-    """Nogil VM inner loop for pure-bitmap bytecodes.
-
-    Operates entirely on pre-allocated uint8_t* scratch buffers — no Python
-    objects, no GIL. Stack slots are indices into the bitmaps/null_bitmaps
-    arrays. Binary ops write to bitmaps[n_slots] (scratch) then swap pointers.
-
-    Returns 0 on success, 1 if an unexpected opcode is encountered.
-    """
-    cdef Py_ssize_t sp = 0
-    cdef Py_ssize_t i, j, base, arity
-    cdef int opcode
-    cdef BytecodeInstr* slot
-    cdef uint8_t* tmp_ptr
-    cdef bint had_null
-    cdef Py_ssize_t scratch0 = n_slots
-    cdef Py_ssize_t scratch1 = n_slots + 1
-    cdef Py_ssize_t popcount_val
-
-    for i in range(n_instrs):
-        slot = &instrs[i]
-        opcode = slot.opcode
-
-        # ------------------------------------------------------------------
-        # BC_LOAD_LIT_BOOL — fill bitmap slot with constant pattern
-        # ------------------------------------------------------------------
-        if opcode == BC_LOAD_LIT_BOOL:
-            if slot.bool_value != 0:
-                memset(bitmaps[sp], 0xFF, nbytes)
-                if (num_rows & 7) != 0:
-                    bitmaps[sp][nbytes - 1] = <uint8_t>((1 << (num_rows & 7)) - 1)
-            else:
-                memset(bitmaps[sp], 0x00, nbytes)
-            slot_has_null[sp] = 0
-            sp += 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_LOAD_COL — copy pre-resolved BoolVector bitmap into stack slot
-        # ------------------------------------------------------------------
-        if opcode == BC_LOAD_COL:
-            if not col_cache[i].is_bool:
-                return 1  # unexpected non-bool column
-            memset(bitmaps[sp], 0, nbytes)
-            for j in range(num_rows):
-                base = col_cache[i].sel[j]
-                if (col_cache[i].data[base >> 3] >> (base & 7)) & 1:
-                    bitmaps[sp][j >> 3] |= <uint8_t>(1 << (j & 7))
-            if col_cache[i].null_bm != NULL:
-                memcpy(null_bitmaps[sp], col_cache[i].null_bm, nbytes)
-                slot_has_null[sp] = 1
-            else:
-                slot_has_null[sp] = 0
-            sp += 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_AND — binary AND with pointer-swap to avoid aliasing
-        # ------------------------------------------------------------------
-        if opcode == BC_AND:
-            sp -= 2
-            had_null = c_and_bitmap(
-                bitmaps[scratch0],
-                null_bitmaps[scratch0],
-                bitmaps[sp],
-                null_bitmaps[sp] if slot_has_null[sp] else NULL,
-                bitmaps[sp + 1],
-                null_bitmaps[sp + 1] if slot_has_null[sp + 1] else NULL,
-                nbytes, num_rows,
-            )
-            tmp_ptr = bitmaps[sp]
-            bitmaps[sp] = bitmaps[scratch0]
-            bitmaps[scratch0] = tmp_ptr
-            tmp_ptr = null_bitmaps[sp]
-            null_bitmaps[sp] = null_bitmaps[scratch0]
-            null_bitmaps[scratch0] = tmp_ptr
-            slot_has_null[sp] = had_null
-            sp += 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_OR — binary OR with pointer-swap
-        # ------------------------------------------------------------------
-        if opcode == BC_OR:
-            sp -= 2
-            had_null = c_or_bitmap(
-                bitmaps[scratch0],
-                null_bitmaps[scratch0],
-                bitmaps[sp],
-                null_bitmaps[sp] if slot_has_null[sp] else NULL,
-                bitmaps[sp + 1],
-                null_bitmaps[sp + 1] if slot_has_null[sp + 1] else NULL,
-                nbytes, num_rows,
-            )
-            tmp_ptr = bitmaps[sp]
-            bitmaps[sp] = bitmaps[scratch0]
-            bitmaps[scratch0] = tmp_ptr
-            tmp_ptr = null_bitmaps[sp]
-            null_bitmaps[sp] = null_bitmaps[scratch0]
-            null_bitmaps[scratch0] = tmp_ptr
-            slot_has_null[sp] = had_null
-            sp += 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_XOR — binary XOR with pointer-swap
-        # ------------------------------------------------------------------
-        if opcode == BC_XOR:
-            sp -= 2
-            had_null = c_xor_bitmap(
-                bitmaps[scratch0],
-                null_bitmaps[scratch0],
-                bitmaps[sp],
-                null_bitmaps[sp] if slot_has_null[sp] else NULL,
-                bitmaps[sp + 1],
-                null_bitmaps[sp + 1] if slot_has_null[sp + 1] else NULL,
-                nbytes, num_rows,
-            )
-            tmp_ptr = bitmaps[sp]
-            bitmaps[sp] = bitmaps[scratch0]
-            bitmaps[scratch0] = tmp_ptr
-            tmp_ptr = null_bitmaps[sp]
-            null_bitmaps[sp] = null_bitmaps[scratch0]
-            null_bitmaps[scratch0] = tmp_ptr
-            slot_has_null[sp] = had_null
-            sp += 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_NOT — unary NOT with pointer-swap
-        # ------------------------------------------------------------------
-        if opcode == BC_NOT:
-            sp -= 1
-            had_null = c_not_bitmap(
-                bitmaps[scratch0],
-                null_bitmaps[scratch0],
-                bitmaps[sp],
-                null_bitmaps[sp] if slot_has_null[sp] else NULL,
-                nbytes, num_rows,
-            )
-            tmp_ptr = bitmaps[sp]
-            bitmaps[sp] = bitmaps[scratch0]
-            bitmaps[scratch0] = tmp_ptr
-            tmp_ptr = null_bitmaps[sp]
-            null_bitmaps[sp] = null_bitmaps[scratch0]
-            null_bitmaps[scratch0] = tmp_ptr
-            slot_has_null[sp] = had_null
-            sp += 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_DNF — variadic AND fold (uses scratch0 as accumulator, scratch1
-        # as output; alternates to avoid aliasing)
-        # ------------------------------------------------------------------
-        if opcode == BC_DNF:
-            arity = slot.arity
-            base = sp - arity
-            # initialise accumulator from bitmaps[base]
-            memcpy(bitmaps[scratch0], bitmaps[base], nbytes)
-            memcpy(null_bitmaps[scratch0], null_bitmaps[base], nbytes)
-            slot_has_null[scratch0] = slot_has_null[base]
-            for j in range(1, arity):
-                # short-circuit: if accumulator is all-false, skip the rest
-                popcount_val = <Py_ssize_t>simd_popcount(bitmaps[scratch0], <size_t>nbytes)
-                if popcount_val == 0 and not slot_has_null[scratch0]:
-                    break
-                had_null = c_and_bitmap(
-                    bitmaps[scratch1],
-                    null_bitmaps[scratch1],
-                    bitmaps[scratch0],
-                    null_bitmaps[scratch0] if slot_has_null[scratch0] else NULL,
-                    bitmaps[base + j],
-                    null_bitmaps[base + j] if slot_has_null[base + j] else NULL,
-                    nbytes, num_rows,
-                )
-                # swap scratch0 <-> scratch1 (accumulate into scratch0)
-                tmp_ptr = bitmaps[scratch0]
-                bitmaps[scratch0] = bitmaps[scratch1]
-                bitmaps[scratch1] = tmp_ptr
-                tmp_ptr = null_bitmaps[scratch0]
-                null_bitmaps[scratch0] = null_bitmaps[scratch1]
-                null_bitmaps[scratch1] = tmp_ptr
-                slot_has_null[scratch0] = had_null
-            # swap accumulator into bitmaps[base]
-            tmp_ptr = bitmaps[base]
-            bitmaps[base] = bitmaps[scratch0]
-            bitmaps[scratch0] = tmp_ptr
-            tmp_ptr = null_bitmaps[base]
-            null_bitmaps[base] = null_bitmaps[scratch0]
-            null_bitmaps[scratch0] = tmp_ptr
-            slot_has_null[base] = slot_has_null[scratch0]
-            sp = base + 1
-            continue
-
-        # ------------------------------------------------------------------
-        # BC_CNF — variadic OR fold
-        # ------------------------------------------------------------------
-        if opcode == BC_CNF:
-            arity = slot.arity
-            base = sp - arity
-            memcpy(bitmaps[scratch0], bitmaps[base], nbytes)
-            memcpy(null_bitmaps[scratch0], null_bitmaps[base], nbytes)
-            slot_has_null[scratch0] = slot_has_null[base]
-            for j in range(1, arity):
-                # short-circuit: if accumulator is all-true, skip the rest
-                popcount_val = <Py_ssize_t>simd_popcount(bitmaps[scratch0], <size_t>nbytes)
-                if popcount_val == num_rows and not slot_has_null[scratch0]:
-                    break
-                had_null = c_or_bitmap(
-                    bitmaps[scratch1],
-                    null_bitmaps[scratch1],
-                    bitmaps[scratch0],
-                    null_bitmaps[scratch0] if slot_has_null[scratch0] else NULL,
-                    bitmaps[base + j],
-                    null_bitmaps[base + j] if slot_has_null[base + j] else NULL,
-                    nbytes, num_rows,
-                )
-                tmp_ptr = bitmaps[scratch0]
-                bitmaps[scratch0] = bitmaps[scratch1]
-                bitmaps[scratch1] = tmp_ptr
-                tmp_ptr = null_bitmaps[scratch0]
-                null_bitmaps[scratch0] = null_bitmaps[scratch1]
-                null_bitmaps[scratch1] = tmp_ptr
-                slot_has_null[scratch0] = had_null
-            tmp_ptr = bitmaps[base]
-            bitmaps[base] = bitmaps[scratch0]
-            bitmaps[scratch0] = tmp_ptr
-            tmp_ptr = null_bitmaps[base]
-            null_bitmaps[base] = null_bitmaps[scratch0]
-            null_bitmaps[scratch0] = tmp_ptr
-            slot_has_null[base] = slot_has_null[scratch0]
-            sp = base + 1
-            continue
-
-        return 1  # unexpected opcode
-
-    return 0
-
-
-cdef int _c_bytecode_worker_trampoline(BytecodeWorkerItem* item) noexcept nogil:
-    """C-callable trampoline for moodycamel worker threads.
-
-    Calls c_execute_bytecode_inner with no GIL held. On return, item.error_code
-    is 0 (success, result at item.bitmaps[0]) or 1 (unexpected opcode; caller
-    must re-run via execute_bytecode from a GIL-held thread).
-    """
-    cdef int rc = c_execute_bytecode_inner(
-        <BytecodeInstr*>item.instrs,
-        <Py_ssize_t>item.n_instrs,
-        <ColCache*>item.col_cache,
-        item.bitmaps,
-        item.null_bitmaps,
-        item.slot_has_null,
-        <Py_ssize_t>item.n_slots,
-        <Py_ssize_t>item.nbytes,
-        <Py_ssize_t>item.n_rows,
-    )
-    item.error_code = rc
-    return rc
-
-
-def get_bytecode_worker_fn_ptr():
-    """Return the trampoline function pointer as a Python int.
-
-    Allows C++ code loaded via ctypes to retrieve the opteryx_worker_fn
-    address without a Python callback round-trip. Value is stable for the
-    lifetime of the process.
-    """
-    return <uintptr_t>opteryx_worker_fn
-
-
-cdef BoolVector _execute_bytecode_postpass(
-    uint8_t* result_bitmap,
-    uint8_t* result_null,
-    bint has_null,
-    Py_ssize_t num_rows,
-):
-    """Wrap a draken_malloc'd result bitmap into a BoolVector.
-
-    Ownership of result_bitmap and (if has_null) result_null is transferred
-    to the returned BoolVector via from_decoded → draken_vector_own_raw.
-    The caller must null out those pointers after this call so the finally
-    block does not double-free them.
-    """
-    return from_decoded(
-        <void*>result_bitmap,
-        result_null if has_null else NULL,
-        <size_t>num_rows,
-    )
-
-
-cpdef object evaluate_bitmap(CompiledBytecode bc, Morsel morsel):
-    """GIL-free predicate evaluation path for pure-bitmap bytecodes.
-
-    Allocates scratch buffers (GIL held), runs the nogil bitmap VM, then
-    wraps the result bitmap into a BoolVector. Falls back to execute_bytecode
-    if any BC_LOAD_COL column is not a BoolVector at runtime.
-
-    Returns a BoolVector on the bitmap path; the fall-back path may return a
-    non-bool Vector (e.g. a bare LOAD_COL of an INT column used as a CASE
-    result), so the declared return type is the general `object`.
-    """
-    cdef Py_ssize_t num_rows = morsel.ptr.num_rows
-    cdef Py_ssize_t nbytes = (num_rows + 7) >> 3
-    cdef Py_ssize_t n_slots = bc.max_stack_depth
-    if n_slots < 1:
-        n_slots = 1
-
-    # Allocate ColCache (one entry per instruction) on the C heap
-    cdef ColCache* col_cache = <ColCache*>malloc(bc.count * sizeof(ColCache))
-    if col_cache == NULL:
-        raise MemoryError("evaluate_bitmap: failed to allocate ColCache")
-
-    # Allocate bitmap pointer arrays (n_slots + 2 slots: stack + 2 scratch)
-    cdef uint8_t** bitmaps = <uint8_t**>malloc((n_slots + 2) * sizeof(uint8_t*))
-    cdef uint8_t** null_bitmaps = <uint8_t**>malloc((n_slots + 2) * sizeof(uint8_t*))
-    cdef int8_t* slot_has_null = <int8_t*>malloc((n_slots + 2) * sizeof(int8_t))
-    if bitmaps == NULL or null_bitmaps == NULL or slot_has_null == NULL:
-        free(col_cache); free(bitmaps); free(null_bitmaps); free(slot_has_null)
-        raise MemoryError("evaluate_bitmap: failed to allocate stack arrays")
-
-    cdef list anchors = []  # keeps BoolVector Python objects alive during inner loop
-    cdef int rc
-    cdef Py_ssize_t j
-
-    try:
-        rc = _execute_bytecode_prepass(
-            bc, morsel, num_rows,
-            col_cache, bitmaps, null_bitmaps, slot_has_null,
-            n_slots, nbytes, anchors,
-        )
-        if rc == -1:
-            # A BC_LOAD_COL column is not a BoolVector — fall back to the DV
-            # operand-stack path.  Column types are schema-bound and stable for
-            # the lifetime of this CompiledBytecode, so permanently clear the
-            # is_pure_bitmap flag: this both avoids infinite recursion (the
-            # fallback re-enters execute_bytecode, which would otherwise
-            # re-dispatch straight back here) and skips the now-known-futile
-            # bitmap prepass on every subsequent morsel.
-            bc.is_pure_bitmap = False
-            return execute_bytecode(bc, morsel)
-
-        with nogil:
-            rc = c_execute_bytecode_inner(
-                bc.instrs, bc.count,
-                col_cache, bitmaps, null_bitmaps, slot_has_null,
-                n_slots, nbytes, num_rows,
-            )
-
-        if rc != 0:
-            # Unexpected opcode: is_pure_bitmap was wrong. Re-dispatching would loop
-            # straight back here, so fail loud.
-            raise NotSupportedError(
-                f"evaluate_bitmap: unexpected opcode in a pure-bitmap program (rc={rc})")
-
-        result = _execute_bytecode_postpass(
-            bitmaps[0],
-            null_bitmaps[0],
-            slot_has_null[0] != 0,
-            num_rows,
-        )
-        # Postpass transferred ownership of slot-0 buffers to the BoolVector.
-        # Null them out so the finally block does not double-free.
-        bitmaps[0] = NULL
-        if slot_has_null[0]:
-            null_bitmaps[0] = NULL
-        return result
-    finally:
-        # Slot 0 was draken_malloc'd; use draken_free (NULL-safe if transferred).
-        # Slots 1..n_slots+1 are libc malloc'd.
-        if bitmaps[0] != NULL:
-            draken_free(bitmaps[0])
-        if null_bitmaps[0] != NULL:
-            draken_free(null_bitmaps[0])
-        for j in range(1, n_slots + 2):
-            free(bitmaps[j])
-            free(null_bitmaps[j])
-        free(col_cache)
-        free(bitmaps)
-        free(null_bitmaps)
-        free(slot_has_null)
 
 
 cdef inline uint8_t* _ensure_dense_bitmap_c(
@@ -1180,8 +359,7 @@ cdef inline int _dv_unary_bool_test_c(
     """IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE over a BOOL input: a
     never-null truth test via the uniform data[selection[i]] kernel
     (draken_vm_bool_truth_test — bool_logical.h's bool_truth_test). Mirrors
-    _dv_not_c's arena/adopt idiom; op-code mapping matches _bv_truth_test_native's
-    _BV_IS_TRUE/_BV_IS_FALSE/_BV_IS_NOT_TRUE/_BV_IS_NOT_FALSE convention."""
+    _dv_not_c's arena/adopt idiom; op is the UOP_IS_* code mapped below."""
     cdef Py_ssize_t sp = sp_io[0]
     cdef DrakenVector* dv_left_ptr
     cdef VecResult vr
@@ -1872,6 +1050,7 @@ cdef int c_execute_dv_inner(
     cdef DrakenVector* dv_right_ptr
     cdef void* result_data_ptr
     cdef VecResult vr
+    cdef DrakenVector swap_a, swap_b
     err_msg[0] = NULL
     out_child[0] = NULL
     cdef Py_ssize_t skip_to = 0     # a BC_LAZY region is consumed whole by its handler
@@ -1903,6 +1082,23 @@ cdef int c_execute_dv_inner(
                 dv_store[sp].validity = <uint8_t*>draken_zero_validity(num_rows)
             dv_stack[sp] = &dv_store[sp]
             sp += 1
+            continue
+
+        if opcode == BC_DUP:
+            # Header copy into this slot: the op that later pops it writes its result
+            # here, which must not disturb the slot it was copied from.
+            dv_store[sp] = dv_stack[sp - 1][0]
+            dv_stack[sp] = &dv_store[sp]
+            sp += 1
+            continue
+
+        if opcode == BC_SWAP:
+            swap_a = dv_stack[sp - 2][0]
+            swap_b = dv_stack[sp - 1][0]
+            dv_store[sp - 2] = swap_b
+            dv_store[sp - 1] = swap_a
+            dv_stack[sp - 2] = &dv_store[sp - 2]
+            dv_stack[sp - 1] = &dv_store[sp - 1]
             continue
 
         if opcode == BC_LOAD_LIT_BOOL:
@@ -3756,28 +2952,6 @@ cdef int _dv_eval_span_cxx(
     draken_frame_arena_destroy(arena)
     return rc
 
-
-cpdef execute_bytecode(CompiledBytecode bc, Morsel morsel):
-    """Execute a typed bytecode against `morsel` natively. Returns a Vector.
-
-    Pure-bitmap programs run on the nogil bitmap VM, the rest on the nogil DV*
-    path. There is no other evaluator: a program neither can run is refused, never
-    answered some other way (CLAUDE.md §2). Constant folding — the only production
-    caller — admits only programs the native path runs (bytecode_is_all_c_native)."""
-    if bc.is_pure_bitmap:
-        return evaluate_bitmap(bc, morsel)
-    if bc.is_all_c_native and morsel.ptr.num_rows > 0:
-        return evaluate_c_native(bc, morsel)
-    raise NotSupportedError(
-        "execute_bytecode: this expression has no native evaluation path"
-        + ("" if bc.is_all_c_native else " (an operation outside the c-native kernel set)")
-        + ("" if morsel.ptr.num_rows > 0 else " (an empty morsel)")
-    )
-
-
-# Wire the trampoline into the global function pointer so C++ worker threads
-# can call it without holding the GIL. Done once at module import time.
-opteryx_set_worker_fn(_c_bytecode_worker_trampoline)
 
 
 # ---------------------------------------------------------------------------

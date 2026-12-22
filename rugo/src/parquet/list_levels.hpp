@@ -2,10 +2,10 @@
 // rugo/src/parquet/list_levels.hpp — a decoded LIST column (max_rep_level >= 1) as
 // per-depth offsets + validity plus a flat leaf: the structure of a draken ARRAY.
 //
-// ONE walk of the column's rep/def levels, shared by the two producers of that
-// structure: column_materialize.cpp (rugo's own reader, which hands the buffers to
-// draken without a copy) and ipc_serialize.hpp's serialize_list_column (the pool
-// hand-off the opteryx scan reads). Pure C++, no Python.
+// ONE walk of the column's rep/def levels, shared by the producers of that
+// structure: column_materialize.cpp (rugo's own reader), list_column.hpp (the opteryx
+// scan) — both hand the buffers to draken without a copy — and rugo/wasm/list_wire.hpp
+// (the browser build). Pure C++, no Python.
 //
 // Definition levels per depth come from the schema (ColumnStats::list_def_thresholds,
 // T[k] below), never from the all-OPTIONAL constants 2k-1 / 2k:

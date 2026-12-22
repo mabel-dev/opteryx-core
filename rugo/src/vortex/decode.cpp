@@ -1408,20 +1408,31 @@ void gather(const std::vector<uint64_t>& codes, const std::vector<uint8_t>& code
     });
 }
 
-void decode_dict(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
-    expect_counts(c, node, 0, 2, 2);
+struct DictMeta {
     uint64_t values_len = 0;
     PType codes_ptype = PType::U8;   // proto3 default
-    bool codes_nullable = dtype.nullable;
+    bool codes_nullable = false;
+};
+
+// vortex.dict, the array: child 0 holds one code per row, child 1 the values.
+DictMeta dict_array_meta(const Ctx& c, const ArrayNode& node, const DType& dtype) {
+    expect_counts(c, node, 0, 2, 2);
+    DictMeta m;
+    m.codes_nullable = dtype.nullable;
     ProtoReader r(node.metadata);
     uint32_t field, wire;
     while (r.next(field, wire)) {
-        if (field == 1 && wire == 0) values_len = r.varint();
-        else if (field == 2 && wire == 0) codes_ptype = proto_ptype(r.varint(), "vortex.dict metadata");
-        else if (field == 3 && wire == 0) codes_nullable = r.varint() != 0;
+        if (field == 1 && wire == 0) m.values_len = r.varint();
+        else if (field == 2 && wire == 0) m.codes_ptype = proto_ptype(r.varint(), "vortex.dict metadata");
+        else if (field == 3 && wire == 0) m.codes_nullable = r.varint() != 0;
         else r.skip(wire);
     }
-    if (!ptype_is_int(codes_ptype)) fail("vortex.dict codes are not integers");
+    if (!ptype_is_int(m.codes_ptype)) fail("vortex.dict codes are not integers");
+    return m;
+}
+
+void decode_dict(const Ctx& c, const ArrayNode& node, const DType& dtype, uint64_t len, uint64_t b, uint64_t e, Out out, uint64_t pos) {
+    const auto [values_len, codes_ptype, codes_nullable] = dict_array_meta(c, node, dtype);
     const uint64_t n = e - b;
     Temp codes(primitive(codes_ptype, codes_nullable), n, codes_nullable);
     decode(c, node.children[0], primitive(codes_ptype, codes_nullable), len, b, e, codes.out(), 0);
@@ -1796,6 +1807,24 @@ void layout_segments(const FileTail& tail, const Layout& l, uint64_t b, uint64_t
     fail("layout '" + name + "' is not implemented yet");
 }
 
+// vortex.dict, the layout: child 0 holds the values, child 1 one code per row.
+DictMeta dict_layout_meta(const Layout& l, const DType& dtype) {
+    if (l.children.size() != 2) fail("vortex.dict layout has " + std::to_string(l.children.size()) + " children, not 2");
+    DictMeta m;
+    m.values_len = l.children[0].row_count;
+    m.codes_nullable = dtype.nullable;
+    ProtoReader r(l.metadata);
+    uint32_t field, wire;
+    while (r.next(field, wire)) {
+        if (field == 1 && wire == 0) m.codes_ptype = proto_ptype(r.varint(), "vortex.dict layout metadata");
+        else if (field == 2 && wire == 0) m.codes_nullable = r.varint() != 0;
+        else r.skip(wire);
+    }
+    if (!ptype_is_int(m.codes_ptype)) fail("vortex.dict layout codes are not integers");
+    if (l.children[1].row_count != l.row_count) fail("vortex.dict layout's codes have the wrong row count");
+    return m;
+}
+
 void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t b, uint64_t e, Out out, uint64_t pos) {
     if (b > e || e > l.row_count) fail("a row range lies outside its layout");
     if (b == e) return;
@@ -1822,19 +1851,7 @@ void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t 
         return;
     }
     if (name == "vortex.dict") {
-        // child 0 holds the values, child 1 one code per row
-        if (l.children.size() != 2) fail("vortex.dict layout has " + std::to_string(l.children.size()) + " children, not 2");
-        PType codes_ptype = PType::U8;   // proto3 default
-        bool codes_nullable = dtype.nullable;
-        ProtoReader r(l.metadata);
-        uint32_t field, wire;
-        while (r.next(field, wire)) {
-            if (field == 1 && wire == 0) codes_ptype = proto_ptype(r.varint(), "vortex.dict layout metadata");
-            else if (field == 2 && wire == 0) codes_nullable = r.varint() != 0;
-            else r.skip(wire);
-        }
-        if (!ptype_is_int(codes_ptype)) fail("vortex.dict layout codes are not integers");
-        if (l.children[1].row_count != l.row_count) fail("vortex.dict layout's codes have the wrong row count");
+        const auto [nvalues, codes_ptype, codes_nullable] = dict_layout_meta(l, dtype);
         const uint64_t n = e - b;
         Temp codes(primitive(codes_ptype, codes_nullable), n, codes_nullable);
         decode_layout(f, l.children[1], primitive(codes_ptype, codes_nullable), b, e, codes.out(), 0);
@@ -1842,8 +1859,7 @@ void decode_layout(const File& f, const Layout& l, const DType& dtype, uint64_t 
         std::vector<uint8_t> code_valid;
         if (codes_nullable) code_valid.assign(codes.valid_bits(), codes.valid_bits() + (n + 7) / 8);
         // shortcut: the values are decoded again for every range; the design (§5.2) decodes
-        // them once per column per file and keeps the dict shape. Do that with the scan Source.
-        const uint64_t nvalues = l.children[0].row_count;
+        // them once per column per file. Do that when a profile of reference files shows it.
         Temp values(dtype, nvalues, dtype.nullable);
         decode_layout(f, l.children[0], dtype, 0, nvalues, values.out(), 0);
         gather(code, code_valid, values, dtype, out, pos, "vortex.dict layout");
@@ -2074,6 +2090,24 @@ void take_list(ListLevel& lvl, avro::AvroColumn& col) {
     }
 }
 
+// `col.validity` with no bits past the last row, or freed and NULL when every row is valid.
+void settle_validity(avro::AvroColumn& col) {
+    if (col.validity == nullptr) return;
+    const uint64_t n = col.length;
+    const size_t bitmap_bytes = (n + 7) / 8;
+    if (n & 7) col.validity[bitmap_bytes - 1] &= static_cast<uint8_t>((1u << (n & 7)) - 1);
+    bool all_valid = true;
+    for (size_t i = 0; i + 1 < bitmap_bytes && all_valid; ++i) all_valid = col.validity[i] == 0xFF;
+    if (all_valid && bitmap_bytes > 0) {
+        const uint8_t last = (n & 7) ? static_cast<uint8_t>((1u << (n & 7)) - 1) : 0xFF;
+        all_valid = col.validity[bitmap_bytes - 1] == last;
+    }
+    if (all_valid) {
+        draken_free(col.validity);
+        col.validity = nullptr;
+    }
+}
+
 }  // namespace
 
 avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segments,
@@ -2130,20 +2164,149 @@ avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segment
         col.arena_len = arena.size();
         col.arena = arena.release();
     }
-    if (col.validity != nullptr) {
-        if (n & 7) col.validity[bitmap_bytes - 1] &= static_cast<uint8_t>((1u << (n & 7)) - 1);   // no bits past the last row
-        bool all_valid = true;
-        for (size_t i = 0; i + 1 < bitmap_bytes && all_valid; ++i) all_valid = col.validity[i] == 0xFF;
-        if (all_valid && bitmap_bytes > 0) {
-            const uint8_t last = (n & 7) ? static_cast<uint8_t>((1u << (n & 7)) - 1) : 0xFF;
-            all_valid = col.validity[bitmap_bytes - 1] == last;
+    settle_validity(col);
+    return col;
+}
+
+namespace {
+
+// The dictionary column of `col.length` rows: `decode_codes` and `decode_values` fill an Out with
+// every row's code and every value. A row is null when its code is, or its value is. False, with
+// nothing decoded, when the dictionary does not compress these rows.
+template <typename CodesFn, typename ValuesFn>
+bool take_dictionary(const DictMeta& m, const DType& dtype, CodesFn&& decode_codes, ValuesFn&& decode_values, avro::AvroColumn& col) {
+    const uint64_t n = col.length, nvalues = m.values_len;
+    if (nvalues == 0 || nvalues >= n || ptype_is_signed(m.codes_ptype)) return false;
+
+    draken::AppendBuffer<uint8_t> arena;
+    StrSink sink{nullptr, &arena};
+    std::vector<uint8_t> value_valid(dtype.nullable ? (nvalues + 7) / 8 : 0, 0xFF);
+    Out values{nullptr, value_valid.empty() ? nullptr : value_valid.data(), nullptr};
+    if (is_string(dtype)) {
+        col.slots = static_cast<DrakenStringSlot*>(draken_malloc(nvalues * sizeof(DrakenStringSlot)));
+        if (col.slots == nullptr) fail("out of memory");
+        sink.slots = col.slots;
+        values.str = &sink;
+    } else {
+        const DType& phys = dtype.kind == DTypeKind::Extension ? dtype.children[0] : dtype;
+        col.data = draken_malloc(nvalues * value_width(phys));
+        if (col.data == nullptr) fail("out of memory");
+        values.values = static_cast<uint8_t*>(col.data);
+    }
+    decode_values(values);
+    if (values.str) {
+        col.arena_len = arena.size();
+        col.arena = arena.release();
+    }
+
+    Temp codes(primitive(m.codes_ptype, m.codes_nullable), n, m.codes_nullable);
+    decode_codes(codes.out());
+    if (m.codes_nullable && !dtype.nullable) fail("vortex.dict has nullable codes over a non-nullable dtype");
+    col.codes = static_cast<uint32_t*>(draken_malloc(n * sizeof(uint32_t)));
+    if (col.codes == nullptr) fail("out of memory");
+    each_width(ptype_width(m.codes_ptype), [&](auto t) {
+        using T = decltype(t);
+        const T* src = reinterpret_cast<const T*>(codes.values());
+        bool outside = false;
+        if (m.codes_nullable) {   // a null row's code means nothing: 0, so every code is a value
+            for (uint64_t i = 0; i < n; ++i) {
+                const T v = codes.valid(i) ? src[i] : T{0};
+                outside |= v >= nvalues;
+                col.codes[i] = static_cast<uint32_t>(v);
+            }
+        } else {
+            for (uint64_t i = 0; i < n; ++i) {
+                outside |= src[i] >= nvalues;
+                col.codes[i] = static_cast<uint32_t>(src[i]);
+            }
         }
-        if (all_valid) {
-            draken_free(col.validity);
-            col.validity = nullptr;
+        if (outside) fail("a vortex.dict code is outside its " + std::to_string(nvalues) + " values");
+    });
+    col.dict_len = static_cast<uint32_t>(nvalues);
+
+    if (dtype.nullable) {
+        const size_t bitmap_bytes = (n + 7) / 8;
+        col.validity = static_cast<uint8_t*>(draken_malloc(bitmap_bytes));
+        if (col.validity == nullptr) fail("out of memory");
+        if (m.codes_nullable) std::memcpy(col.validity, codes.valid_bits(), bitmap_bytes);
+        else std::memset(col.validity, 0xFF, bitmap_bytes);
+        bool null_value = false;
+        for (uint64_t v = 0; v < nvalues && !null_value; ++v) null_value = !get_bit(value_valid.data(), v);
+        if (null_value)
+            for (uint64_t i = 0; i < n; ++i)
+                if (!get_bit(value_valid.data(), col.codes[i])) put_bit(col.validity, i, false);
+        settle_validity(col);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool decode_dictionary_column(const FileTail& tail, const SegmentTable& segments,
+                              size_t field, uint64_t begin, uint64_t end, avro::AvroColumn& out) {
+    const Layout* l = &field_layout(tail, field);
+    const DType& dtype = tail.dtype.children[field];
+    if (!is_string(dtype) && dtype.kind != DTypeKind::Primitive && dtype.kind != DTypeKind::Extension) return false;
+    avro::AvroColumn col;
+    if (!column_kind(dtype, col).empty()) return false;
+    if (begin >= end || end - begin > UINT32_MAX) return false;
+    col.length = static_cast<uint32_t>(end - begin);
+
+    // down to the one layout holding every row; anything malformed is left for decode_column to refuse
+    uint64_t b = begin, e = end;
+    for (;;) {
+        if (e > l->row_count) return false;
+        const std::string& name = tail.layout_specs[l->encoding];
+        if (name == "vortex.zoned" || name == "vortex.stats") {
+            if (l->children.size() != 2 || l->children[0].row_count != l->row_count) return false;
+            l = &l->children[0];
+        } else if (name == "vortex.chunked") {
+            const Layout* holder = nullptr;
+            uint64_t start = 0, holder_start = 0;
+            for (const Layout& chunk : l->children) {
+                if (b >= start && e <= start + chunk.row_count) { holder = &chunk; holder_start = start; }
+                start += chunk.row_count;
+            }
+            if (holder == nullptr || start != l->row_count || !l->metadata.empty()) return false;
+            l = holder;
+            b -= holder_start;
+            e -= holder_start;
+        } else {
+            break;
         }
     }
-    return col;
+
+    const std::vector<Enc> encs = encodings_of(tail);
+    const std::string& name = tail.layout_specs[l->encoding];
+    if (name == "vortex.dict") {
+        const DictMeta m = dict_layout_meta(*l, dtype);
+        const File f{tail, encs, segments};
+        if (!take_dictionary(m, dtype,
+                [&](Out o) { decode_layout(f, l->children[1], primitive(m.codes_ptype, m.codes_nullable), b, e, o, 0); },
+                [&](Out o) { decode_layout(f, l->children[0], dtype, 0, m.values_len, o, 0); }, col))
+            return false;
+    } else if (name == "vortex.flat" && l->segments.size() == 1) {
+        const uint8_t* segment = segment_at(tail, segments, l->segments[0]);
+        const FlatArray flat = parse_flat_segment(segment, tail.segments[l->segments[0]].length, tail.array_specs.size());
+        const Ctx c{tail, encs, segment, flat};
+        const ArrayNode* node = &flat.root;
+        const DType* stored = &dtype;
+        if (encs[node->encoding] == Enc::Ext) {
+            if (!node->metadata.empty() || !node->buffers.empty() || node->children.size() != 1 || dtype.kind != DTypeKind::Extension) return false;
+            node = &node->children[0];
+            stored = &dtype.children[0];
+        }
+        if (encs[node->encoding] != Enc::Dict) return false;
+        const DictMeta m = dict_array_meta(c, *node, *stored);
+        if (!take_dictionary(m, *stored,
+                [&](Out o) { decode(c, node->children[0], primitive(m.codes_ptype, m.codes_nullable), l->row_count, b, e, o, 0); },
+                [&](Out o) { decode(c, node->children[1], *stored, m.values_len, 0, m.values_len, o, 0); }, col))
+            return false;
+    } else {
+        return false;
+    }
+    out = std::move(col);
+    return true;
 }
 
 namespace {

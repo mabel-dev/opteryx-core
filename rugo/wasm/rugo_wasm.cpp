@@ -14,6 +14,7 @@
 #include "column_materialize.hpp"
 #include "decode.hpp"
 #include "ipc_serialize.hpp"
+#include "list_wire.hpp"
 #include "metadata.hpp"
 #include "orc/orc_reader.hpp"
 
@@ -22,8 +23,8 @@ namespace {
 std::string g_out;  // last result; valid until the next call (single-threaded wasm32)
 rugo::_parquet::MaterializedColumn g_col;  // last decoded column; freed by rugo_column_release
 uint32_t g_col_info[8];
-std::vector<uint8_t> g_list;  // last decoded LIST column, in the engine's TAG_ARRAY wire format
-uint32_t g_list_info[3];
+std::vector<uint8_t> g_list;  // last decoded LIST column, in list_wire.hpp's format
+uint32_t g_list_info[2];
 rugo::avro::AvroBatch g_batch;  // last decoded ORC stripe / Avro batch
 uint32_t g_avcol_info[17];
 
@@ -343,7 +344,7 @@ double rugo_chunk_length(const FileStats *fs, int32_t rg, int32_t col) {
 // Decodes one column chunk (exactly the bytes of rugo_chunk_offset/length).
 // A scalar column is materialized the way the native reader does
 // (materialize_scalar): returns 0, column via rugo_column_info(). A LIST column
-// is serialized by the engine's own list builder (ipc_serialize.hpp, TAG_ARRAY):
+// is serialized by list_wire.hpp:
 // returns 2, bytes via rugo_list_info(). 1 = error via rugo_result(). Either
 // result stays valid until rugo_column_release() or the next decode.
 int rugo_decode_column(const FileStats *fs, int32_t rg, int32_t col,
@@ -365,10 +366,17 @@ int rugo_decode_column(const FileStats *fs, int32_t rg, int32_t col,
       return 1;
     }
     if (dc.max_rep_level > 0) {
-      rugo::serialize_decoded_column(dc, g_list);
+      if (dc.logical_type.rfind("vector_fp16(", 0) == 0) {
+        rugo::serialize_decoded_column(dc, g_list);
+      } else {
+        rugo::ByteSink size{nullptr, 0};
+        rugo::serialize_list_column(size, dc);
+        g_list.resize(size.pos);
+        rugo::ByteSink out{g_list.data(), 0};
+        rugo::serialize_list_column(out, dc);
+      }
       g_list_info[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_list.data()));
       g_list_info[1] = static_cast<uint32_t>(g_list.size());
-      g_list_info[2] = rugo::_parquet::logical_is_string(dc.logical_type) ? 1u : 0u;
       return 2;
     }
     if (dc.num_rows != g.num_rows) {
@@ -401,7 +409,7 @@ const uint32_t *rugo_column_info() {
   return g_col_info;
 }
 
-// [wire bytes, wire length, leaf is text (1) or binary (0) for string leaves]
+// [wire bytes, wire length]
 const uint32_t *rugo_list_info() { return g_list_info; }
 
 void rugo_column_release() {

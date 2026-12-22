@@ -162,5 +162,24 @@ def test_a_file_that_is_not_vortex_fails_naming_it(folder):
         run(f"SELECT * FROM READ_VORTEX('{folder}/not_vortex.vortex.txt')")
 
 
+def test_pruned_units_are_cut_on_the_chunk_grid(tmp_path):
+    # Rows [57344, 122880) survive (zones 7 to 14): 65,536 rows lying across two chunks, so
+    # two units, one per chunk. Cut from the first kept row they would be one, straddling both.
+    from draken.interop.vector_sequence import vector_from_sequence
+    from draken.morsels.morsel import Morsel
+    from opteryx.operators._operators import VortexScanPlan
+    from rugo import vortex
+
+    path = tmp_path / "t.vortex"
+    ids = vector_from_sequence(range(200_000), dtype="INT64")
+    path.write_bytes(vortex.write_vortex(Morsel.from_vectors(["id"], [ids])))
+    at_least, below = 3, 4   # rugo::vortex::PruneOp GtEq, Lt
+    plan = VortexScanPlan(
+        [str(path)], [""], [0], "", (0.0, 0, 0), ["id"], ["id"], [0], [0], [0], False, 65_536,
+        [(0, at_least, [57_344]), (0, below, [122_880])])
+    assert plan.total_rows - plan.rows_pruned == 65_536
+    assert plan.unit_count == 2
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])

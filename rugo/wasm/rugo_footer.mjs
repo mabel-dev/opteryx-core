@@ -282,12 +282,12 @@ export async function openAvro(src) {
   };
 }
 
-// The LIST column rugo_decode_column left behind, in the engine's TAG_ARRAY wire
-// format (rugo/src/parquet/ipc_serialize.hpp, serialize_list_column): one block per
+// The LIST column rugo_decode_column left behind, in the wire
+// format of list_wire.hpp (serialize_list_column): one block per
 // nesting level, each with its entries' validity and Arrow-style child offsets;
 // the innermost block carries the leaf values. Returns nested JS arrays (null = null).
 function readList(m) {
-  const [ptr, len, leafText] = new Uint32Array(m.HEAPU8.buffer, m._rugo_list_info(), 3);
+  const [ptr, len] = new Uint32Array(m.HEAPU8.buffer, m._rugo_list_info(), 2);
   const b = m.HEAPU8.subarray(ptr, ptr + len);
   const dv = new DataView(b.buffer, b.byteOffset, len);
   const td = new TextDecoder();
@@ -319,10 +319,10 @@ function readList(m) {
       3: [4, (p) => dv.getFloat32(p, true)], 4: [8, (p) => dv.getFloat64(p, true)],
       7: [8, (p) => dv.getBigUint64(p, true)], 9: [1, (p) => dv.getInt8(p)], 10: [2, (p) => dv.getInt16(p, true)],
       11: [1, (p) => dv.getUint8(p)], 12: [2, (p) => dv.getUint16(p, true)], 13: [4, (p) => dv.getUint32(p, true)] }[tag];
-    if (tag === 6) {          // CHILD_STRING: u32 length + bytes per slot
+    if (tag === 6 || tag === 14) {   // CHILD_STRING / CHILD_BINARY: u32 length + bytes per slot
       for (let i = 0; i < count; i++) {
         const n = u32();
-        vals[i] = leafText ? td.decode(b.subarray(o, o + n)) : b.slice(o, o + n);
+        vals[i] = tag === 6 ? td.decode(b.subarray(o, o + n)) : b.slice(o, o + n);
         o += n;
       }
     } else if (tag === 5) {   // CHILD_BOOL: bit-packed, LSB-first

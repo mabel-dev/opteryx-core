@@ -9,7 +9,8 @@ sys.path.insert(1, os.path.join(sys.path[0], "../.."))
 
 from draken.morsels.morsel import Morsel
 from opteryx.expression import NodeType
-from opteryx.expression.evaluator import compile_eval_nodes, execute_and_append
+from opteryx.expression.evaluator import compile_eval_nodes
+from opteryx.expression.evaluator._impl import evaluate_c_native
 from opteryx.types.logical_type import INT64, VARCHAR
 import opteryx
 from opteryx.compiled.structures.expressions import LogicalColumn
@@ -43,8 +44,8 @@ def test_map_access_string_projection_returns_draken_vector():
         arena=arena,
     )
 
-    out = execute_and_append(compile_eval_nodes([first_char]), morsel)
-    values = out.column(first_char_column.identity).to_pylist()
+    [(_, bytecode)] = compile_eval_nodes([first_char])
+    values = evaluate_c_native(bytecode, morsel).to_pylist()
     normalized = [v.decode("utf-8") if isinstance(v, (bytes, bytearray)) else v for v in values]
 
     assert normalized == ["a", "b", None]

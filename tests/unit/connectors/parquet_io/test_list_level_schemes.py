@@ -2,8 +2,8 @@
 Regression test: LIST columns whose nesting is not all-nullable.
 
 A parquet list column's definition levels depend on WHICH schema nodes are
-OPTIONAL. Both list readers (the native scan's serialize_list_column in
-rugo/src/parquet/ipc_serialize.hpp, and the standalone reader's
+OPTIONAL. Both list readers (the native scan's list serializer, since replaced by
+rugo/src/parquet/list_column.hpp, and the standalone reader's
 _make_array_vector in rugo/src/parquet/parquet_reader.pxi) used to hardcode the
 thresholds for the all-OPTIONAL case -- "list k non-null when def >= 2k-1",
 "non-empty when def >= 2k" -- and guard them with `max_def_level == 2*D + 1`.

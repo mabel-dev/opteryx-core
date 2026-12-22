@@ -1069,7 +1069,11 @@ chunk per `write()` batch, split at a byte ceiling".
   between columns and from our 65 536-row scan units.
 - [C] `VortexScan::decode_unit` decodes rows [b, e) of every chunk that overlaps the unit.
   Patches are re-walked in full for every range that touches their array (the §9.3 shortcut),
-  and a unit cut from pruned ranges starts wherever the kept range starts.
+  and a unit cut from pruned ranges started wherever the kept range started.
+  - Fixed 2026-12-22: units are cut on the file's 65 536-row grid. Before, all 12 units Q36–Q39
+    keep in our files straddled two chunks, and each decoded both chunks' whole dictionaries.
+    Old → new, medians of 15 interleaved rounds: Q36 14.3 → 12.1 ms, Q38 9.7 → 8.0, Q39
+    28.9 → 25.6; Q37 and Q40–Q42 within 2%; reference-written files unchanged within 2%.
 - With chunk = unit = 8 zones:
   - each unit decodes exactly one flat segment per column, with no slice and no shared-chunk
     redecode;

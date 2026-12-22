@@ -137,60 +137,54 @@ VectorOwner make_fp16_take(const VectorOwner& v,
     return owner;
 }
 
-// D.12: bool take — gather logical rows of a bit-packed DRAKEN_BOOL vector by index.
-// Uniform access pattern: data[selection[i]] at bit level.
+// D.12: gather n logical rows of a bit-packed DRAKEN_BOOL vector; row_at(i) is the
+// source row of output row i. Uniform access pattern: data[selection[i]] at bit level.
+template <typename RowAt>
+static VectorOwner bool_gather(const VectorOwner& v, uint32_t n, RowAt row_at) {
+    const uint8_t* src_data = static_cast<const uint8_t*>(v.vec.data);
+    const size_t alloc = n > 0u ? static_cast<size_t>((((n + 7u) >> 3) + 7u) & ~7u) : 8u;
+    uint8_t* out_data = static_cast<uint8_t*>(draken_malloc(alloc));
+    if (!out_data) throw std::bad_alloc();
+    OwnedBuffer<void> data_buf(out_data);
+    std::memset(out_data, 0, alloc);
+
+    OwnedBuffer<uint8_t> validity_buf;
+    if (v.vec.validity != nullptr) {
+        validity_buf.reset(static_cast<uint8_t*>(draken_malloc(alloc)));
+        if (!validity_buf) throw std::bad_alloc();
+        std::memset(validity_buf.get(), 0xFF, alloc);
+    }
+    uint8_t* validity = validity_buf.get();
+
+    bool has_nulls = false;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t row = row_at(i);
+        if (validity != nullptr && !row_is_valid(v.vec, row)) {
+            has_nulls = true;
+            validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7u)));
+            continue;
+        }
+        const uint32_t code = v.vec.selection[row];
+        out_data[i >> 3] |= static_cast<uint8_t>(((src_data[code >> 3] >> (code & 7u)) & 1u) << (i & 7u));
+    }
+    if (!has_nulls) validity_buf.reset();
+
+    DrakenVector vr = draken_vector_from_dense(out_data, n, DRAKEN_BOOL, validity_buf.get());
+    return VectorOwner(vr, std::move(data_buf), std::move(validity_buf));
+}
+
 VectorOwner make_bool_take(const VectorOwner& v,
                                    const int32_t* indices, uint32_t n) {
     if (v.vec.type != DRAKEN_BOOL)
         throw std::invalid_argument("make_bool_take: expected DRAKEN_BOOL");
-
-    const uint8_t* src_data = static_cast<const uint8_t*>(v.vec.data);
-
-    const uint32_t bm_out    = (n + 7u) >> 3;
-    const size_t   alloc_out = (bm_out > 0u) ? static_cast<size_t>((bm_out + 7u) & ~7u) : 8u;
-    uint8_t* out_data = static_cast<uint8_t*>(draken_malloc(alloc_out));
-    if (!out_data) throw std::bad_alloc();
-    std::memset(out_data, 0, alloc_out);
-    OwnedBuffer<void> data_buf(out_data);
-
-    bool has_nulls = false;
-    for (uint32_t i = 0u; i < n; ++i) {
-        int32_t idx = indices[i];
-        const int32_t vlen = static_cast<int32_t>(v.vec.length);
+    const int64_t vlen = v.vec.length;
+    return bool_gather(v, n, [&](uint32_t i) {
+        int64_t idx = indices[i];
         if (idx < 0) idx += vlen;
         if (idx < 0 || idx >= vlen)
             throw std::out_of_range("take: index out of range");
-        if (!row_is_valid(v.vec, static_cast<uint32_t>(idx))) {
-            has_nulls = true;
-        } else {
-            const uint32_t code = v.vec.selection[static_cast<uint32_t>(idx)];
-            const uint32_t bit  = (src_data[code >> 3] >> (code & 7u)) & 1u;
-            if (bit)
-                out_data[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
-        }
-    }
-
-    OwnedBuffer<uint8_t> validity_buf;
-    uint8_t* validity = nullptr;
-    if (has_nulls) {
-        const uint32_t bm     = (n + 7u) / 8u;
-        const uint32_t padded = ((bm + 7u) & ~7u);
-        const size_t   vbytes = padded > 0u ? padded : 8u;
-        validity = static_cast<uint8_t*>(draken_malloc(vbytes));
-        if (!validity) throw std::bad_alloc();
-        validity_buf.reset(validity);
-        std::memset(validity, 0xFF, vbytes);
-        for (uint32_t i = 0u; i < n; ++i) {
-            int32_t idx = indices[i];
-            const int32_t vlen = static_cast<int32_t>(v.vec.length);
-            if (idx < 0) idx += vlen;
-            if (!row_is_valid(v.vec, static_cast<uint32_t>(idx)))
-                validity[i / 8u] &= static_cast<uint8_t>(~(1u << (i % 8u)));
-        }
-    }
-
-    DrakenVector vr = draken_vector_from_dense(out_data, n, DRAKEN_BOOL, validity);
-    return VectorOwner(vr, std::move(data_buf), std::move(validity_buf));
+        return static_cast<uint32_t>(idx);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -416,14 +410,14 @@ VectorOwner vector_slice_impl(const VectorOwner& v, uint32_t start, uint32_t len
     if (static_cast<uint64_t>(start) + length > v.vec.length)
         throw std::out_of_range("Vector.slice: start + length exceeds vector length");
     if (v.vec.type == DRAKEN_NULL) return make_null_vector(length);
-    if (v.vec.type == DRAKEN_ARRAY || v.vec.type == DRAKEN_VECTOR_FP16 ||
-        v.vec.type == DRAKEN_BOOL) {
+    if (v.vec.type == DRAKEN_BOOL)
+        return bool_gather(v, length, [start](uint32_t i) { return start + i; });
+    if (v.vec.type == DRAKEN_ARRAY || v.vec.type == DRAKEN_VECTOR_FP16) {
         std::vector<int32_t> idx_vec(length);
         for (uint32_t i = 0; i < length; ++i)
             idx_vec[i] = static_cast<int32_t>(start + i);
         if (v.vec.type == DRAKEN_ARRAY)       return make_array_take(v, idx_vec.data(), length);
-        if (v.vec.type == DRAKEN_VECTOR_FP16) return make_fp16_take(v, idx_vec.data(), length);
-        return make_bool_take(v, idx_vec.data(), length);
+        return make_fp16_take(v, idx_vec.data(), length);
     }
     auto result = vecresult_to_owner(draken_slice(v.vec, start, length));
     result.vec.type     = v.vec.type;

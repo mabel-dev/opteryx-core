@@ -1,7 +1,5 @@
 #pragma once
-#include "column_materialize.hpp"  // logical_is_string
 #include "decode.hpp"
-#include "list_levels.hpp"
 #include "vector_fp16_levels.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -20,9 +18,9 @@
  *
  *   uint8_t  type_tag
  *     1 = int64   2 = int32   3 = float32   4 = float64   5 = bool
- *     6 = string (dict+arena)   7 = string (plain, no dict)
+ *     6, 7 = retired (strings always take the direct path)
  *     8 = int64 dict   9 = float32 dict   10 = float64 dict
- *     11 = array   12 = int128 (DECIMAL128)
+ *     11 = retired (lists always take the direct path)   12 = int128 (DECIMAL128)
  *     13 = uint8   14 = uint16   15 = uint32   16 = uint64  (E33, plain — exact
  *       declared width, never widened, unlike the int32->int64 convention above)
  *     17 = uint8 dict   18 = uint16 dict   19 = uint32 dict   20 = uint64 dict
@@ -36,21 +34,6 @@
  *   Fixed-width body (type_tag 1-5):
  *     uint32_t data_len
  *     uint8_t[data_len]   raw values (native-endian)
- *
- *   String dict body (type_tag 6):
- *     uint32_t dict_size
- *     uint8_t  code_width      (1, 2, or 4)
- *     uint32_t codes_len       (== num_rows * code_width)
- *     uint8_t[codes_len]       packed per-row codes
- *     uint32_t offsets_count   (== dict_size + 1, sentinel-terminated)
- *     int32_t[offsets_count]   start byte offsets into arena
- *     uint8_t[offsets[dict_size]] arena bytes
- *
- *   String plain body (type_tag 7):
- *     uint32_t num_strings
- *     for each string:
- *       uint32_t len
- *       uint8_t[len] bytes
  *
  *   Numeric dict body (type_tag 8/9/10):
  *     uint32_t dict_size
@@ -208,62 +191,6 @@ static void serialize_rle_float_as_float64(ByteSink& out,
             off += static_cast<size_t>(cnt);
         }
     }
-}
-
-static void serialize_rle_string_as_dict(ByteSink& out,
-                                         const DecodedColumn& col) {
-    // Preserve RLE-encoded strings as TAG_STR_DICT (6): runs are the dict
-    // entries, per-row codes index the run.  This keeps data_length == num_runs
-    // << num_rows through the pipeline — never expand compressed data.
-    const size_t n_runs = col.rle_run_lengths.size();
-    const uint32_t dict_size = static_cast<uint32_t>(n_runs);
-    const uint32_t num_rows  = static_cast<uint32_t>(col.num_rows);
-
-    write_u8(out, 6);  // TAG_STR_DICT
-    write_u32(out, num_rows);
-    write_null_bitmap(out, col);  // empty: rle path is non-nullable
-
-    uint8_t cw = code_width_for(dict_size);
-    write_u32(out, dict_size);
-    write_u8(out, cw);
-    write_u8(out, 0);  // is_sorted: RLE runs are in occurrence order, not sorted
-
-    uint32_t codes_len = num_rows * cw;
-    write_u32(out, codes_len);
-
-    // Per-row codes: every row in run r gets code r.
-    uint8_t* dst = out.advance(codes_len);
-    if (dst) {
-        uint32_t row = 0;
-        for (uint32_t r = 0; r < dict_size; ++r) {
-            const int32_t cnt = col.rle_run_lengths[r];
-            for (int32_t j = 0; j < cnt; ++j) {
-                if (cw == 1) {
-                    dst[row] = static_cast<uint8_t>(r);
-                } else if (cw == 2) {
-                    uint16_t v = static_cast<uint16_t>(r);
-                    std::memcpy(dst + row * 2, &v, 2);
-                } else {
-                    std::memcpy(dst + row * 4, &r, 4);
-                }
-                ++row;
-            }
-        }
-    }
-
-    // Sentinel-terminated offsets: dict_size+1 int32_t values.
-    write_u32(out, dict_size + 1);
-    for (uint32_t r = 0; r < dict_size; ++r) {
-        int32_t tmp = static_cast<int32_t>(col.rle_str_offsets[r]);
-        write_bytes(out, &tmp, 4);
-    }
-    {
-        int32_t sentinel = static_cast<int32_t>(col.rle_str_arena.size());
-        write_bytes(out, &sentinel, 4);
-    }
-
-    // Arena
-    write_bytes(out, col.rle_str_arena.data(), col.rle_str_arena.size());
 }
 
 // ── per-type serializers ────────────────────────────────────────────────────
@@ -506,222 +433,6 @@ static void serialize_bool(ByteSink& out, const DecodedColumn& col) {
     }
 }
 
-static void serialize_string_dict(ByteSink& out, const DecodedColumn& col) {
-    // Uses the flat arena (string_dict_arena / string_dict_offsets / string_dict_lens)
-    // plus either dict_codes_array (pre-packed, nullable path) or dict_indices (sparse path).
-    write_u8(out, 6);
-    write_u32(out, static_cast<uint32_t>(col.num_rows));
-    write_null_bitmap(out, col);
-
-    uint32_t dict_size = static_cast<uint32_t>(col.string_dict_lens.size());
-    uint8_t cw = col.code_width > 0 ? col.code_width
-                                     : code_width_for(dict_size);
-    write_u32(out, dict_size);
-    write_u8(out, cw);
-    write_u8(out, col.dict_ordered ? 1 : 0);  // is_sorted (sorted-dictionary hint)
-
-    uint32_t codes_len = static_cast<uint32_t>(col.num_rows) * cw;
-    write_u32(out, codes_len);
-
-    if (!col.dict_codes_array.empty()) {
-        // Fast path: pre-packed codes array already has the right layout — copy directly.
-        write_bytes(out, col.dict_codes_array.data(), codes_len);
-    } else {
-        // Validity-aware path: null rows get code 0, non-null rows advance di_idx.
-        uint8_t* dst = out.advance(codes_len);
-        if (dst) {
-            int32_t di_idx = 0;
-            for (int32_t row = 0; row < col.num_rows; ++row) {
-                bool is_null = !col.valid_bits.empty() &&
-                               !((col.valid_bits[row >> 3] >> (row & 7)) & 1);
-                uint32_t c = is_null ? 0
-                                     : static_cast<uint32_t>(col.dict_indices[di_idx++]);
-                if (cw == 1) {
-                    dst[row] = static_cast<uint8_t>(c);
-                } else if (cw == 2) {
-                    uint16_t v = static_cast<uint16_t>(c);
-                    std::memcpy(dst + row * 2, &v, 2);
-                } else {
-                    std::memcpy(dst + row * 4, &c, 4);
-                }
-            }
-        }
-    }
-
-    // Sentinel-terminated offsets: dict_size+1 int32_t values over a PACKED
-    // arena (the wire format derives each length from the offset delta). The
-    // decoder's arena is not packed (DecodedColumn::string_dict_arena), so the
-    // entries are written back to back here using offsets + lens.
-    uint32_t offsets_count = dict_size + 1;
-    write_u32(out, offsets_count);
-    // Use memcpy for each 4-byte write: the buffer is not guaranteed to be
-    // 4-byte aligned, and reinterpret_cast<int32_t*> would trigger UBSAN
-    // "store to misaligned address".
-    size_t packed_len = 0;
-    for (uint32_t i = 0; i < dict_size; ++i)
-        packed_len += static_cast<size_t>(col.string_dict_lens[i]);
-    uint8_t* dst_off = out.advance(static_cast<size_t>(offsets_count) * 4);
-    if (dst_off) {
-        int32_t pos = 0;
-        for (uint32_t i = 0; i < dict_size; ++i) {
-            std::memcpy(dst_off + i * 4, &pos, sizeof(int32_t));
-            pos += col.string_dict_lens[i];
-        }
-        std::memcpy(dst_off + dict_size * 4, &pos, sizeof(int32_t));
-    }
-
-    // Arena, packed
-    uint8_t* dst_arena = out.advance(packed_len);
-    if (dst_arena) {
-        const uint8_t* src = col.string_dict_arena.data();
-        for (uint32_t i = 0; i < dict_size; ++i) {
-            const size_t ln = static_cast<size_t>(col.string_dict_lens[i]);
-            std::memcpy(dst_arena, src + col.string_dict_offsets[i], ln);
-            dst_arena += ln;
-        }
-    }
-}
-
-static void serialize_string_plain(ByteSink& out, const DecodedColumn& col) {
-    // Fallback: dense string arena values (no dict). Wire format unchanged:
-    // per-value u32 length + bytes.
-    write_u8(out, 7);
-    write_u32(out, static_cast<uint32_t>(col.num_rows));
-    write_null_bitmap(out, col);
-
-    uint32_t n = static_cast<uint32_t>(col.string_lens.size());
-    write_u32(out, n);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t len = static_cast<uint32_t>(col.string_lens[i]);
-        write_u32(out, len);
-        write_bytes(out, col.string_arena.data() + col.string_offsets[i], len);
-    }
-}
-
-// ── list (array) column serializer ─────────────────────────────────────────
-// TAG_ARRAY = 11
-//
-// Layout:
-//   uint8_t   tag = 11
-//   uint32_t  num_rows          (outer row count, e.g. 357)
-//   uint32_t  list_null_bmap_len
-//   uint8_t[list_null_bmap_len] list_null_bmap  (bit i=1: row i has non-null list)
-//   uint8_t   child_type_tag    (CHILD_INT64=1, CHILD_INT32=2, CHILD_FLOAT32=3,
-//                                 CHILD_FLOAT64=4, CHILD_BOOL=5, CHILD_STRING=6,
-//                                 CHILD_UINT64=7, CHILD_ARRAY=8, CHILD_INT8=9,
-//                                 CHILD_INT16=10, CHILD_UINT8=11, CHILD_UINT16=12,
-//                                 CHILD_UINT32=13, CHILD_BINARY=14)
-//   uint32_t  child_count       (total child slots, e.g. 869)
-//   int32_t[(num_rows+1)]       offsets         (Arrow-style child start indices)
-//   uint32_t  child_null_bmap_len (0 if no null child elements)
-//   uint8_t[child_null_bmap_len]  child_null_bmap
-//   child body, shape depends on child_type_tag:
-//     CHILD_STRING / CHILD_BINARY: for each child slot i in 0..child_count-1:
-//                     uint32_t len; uint8_t[len] bytes (0 bytes for null elements)
-//     CHILD_BOOL:   uint8_t[(child_count+7)/8]  bit-packed values, LSB-first
-//                     (matches DRAKEN_BOOL's in-memory contract directly; null
-//                      slots read as 0 but are masked out by child_null_bmap)
-//     otherwise (fixed-width numeric): uint8_t[child_count * elem_size]
-//                     packed native-endian values, one elem_size slot per child
-//                     (null slots are zero-filled but still occupy a slot)
-
-static const uint8_t CHILD_INT64   = 1;
-static const uint8_t CHILD_INT32   = 2;
-static const uint8_t CHILD_FLOAT32 = 3;
-static const uint8_t CHILD_FLOAT64 = 4;
-static const uint8_t CHILD_BOOL    = 5;
-static const uint8_t CHILD_STRING  = 6;
-static const uint8_t CHILD_UINT64  = 7;   // 64-bit unsigned leaf
-static const uint8_t CHILD_ARRAY   = 8;   // nested list child (recursive block)
-// Narrow integer leaves. Parquet carries these as physical int32 plus an
-// INTEGER(bitWidth, isSigned) annotation, so the DECLARED width lives in
-// `col.int_bit_width` / `col.is_unsigned`, not in `col.type`. Without a tag of
-// their own every one of them arrived as INT32 (signed) or UINT64 (unsigned),
-// which is the declared-vs-actual divergence one level down: the plan binds
-// ARRAY<INT8> from the file's annotation while the vector carries INT32.
-// Tags are appended, never renumbered — 1..8 keep their meaning.
-static const uint8_t CHILD_INT8    = 9;
-static const uint8_t CHILD_INT16   = 10;
-static const uint8_t CHILD_UINT8   = 11;
-static const uint8_t CHILD_UINT16  = 12;
-static const uint8_t CHILD_UINT32  = 13;
-// Opaque BYTE_ARRAY leaf (no String annotation): same body as CHILD_STRING, read
-// back as VARBINARY. Without it list<binary> was read as VARCHAR and failed UTF-8.
-static const uint8_t CHILD_BINARY  = 14;
-
-// Write the first `n` entries of a list_levels.hpp validity bitmap as
-// [u32 byte-length][bytes] (bit set = valid; bits past `n` are already clear).
-static inline void write_validity_bmap(ByteSink& out, const draken::AppendBuffer<uint8_t>& bm, uint32_t n) {
-    const uint32_t bytes = (n + 7) / 8;
-    write_u32(out, bytes);
-    if (bytes) write_bytes(out, bm.data(), bytes);
-}
-
-// Serialize a list column of arbitrary nesting depth D (= max_rep_level) into
-// the recursive TAG_ARRAY wire format. Each nesting level is a block carrying
-// its own validity + offsets; a level whose children are themselves lists uses
-// CHILD_ARRAY and is followed by the child level's block (its num_rows equals
-// this level's child_count). The innermost level uses a scalar child tag and
-// carries the leaf body. The level walk is list_levels.hpp's, shared with rugo's
-// own reader.
-static void serialize_list_column(ByteSink& out, const DecodedColumn& col) {
-    const _parquet::ListLayout L = _parquet::build_list_layout(col);
-    const int32_t D = L.depth;
-    uint8_t leaf_tag;
-    switch (L.leaf_type) {
-        case DRAKEN_VARBINARY:
-            leaf_tag = _parquet::logical_is_string(col.logical_type) ? CHILD_STRING : CHILD_BINARY;
-            break;
-        case DRAKEN_BOOL:      leaf_tag = CHILD_BOOL;    break;
-        case DRAKEN_INT8:      leaf_tag = CHILD_INT8;    break;
-        case DRAKEN_INT16:     leaf_tag = CHILD_INT16;   break;
-        case DRAKEN_INT32:     leaf_tag = CHILD_INT32;   break;
-        case DRAKEN_INT64:     leaf_tag = CHILD_INT64;   break;
-        case DRAKEN_UINT8:     leaf_tag = CHILD_UINT8;   break;
-        case DRAKEN_UINT16:    leaf_tag = CHILD_UINT16;  break;
-        case DRAKEN_UINT32:    leaf_tag = CHILD_UINT32;  break;
-        case DRAKEN_UINT64:    leaf_tag = CHILD_UINT64;  break;
-        case DRAKEN_FLOAT32:   leaf_tag = CHILD_FLOAT32; break;
-        case DRAKEN_FLOAT64:   leaf_tag = CHILD_FLOAT64; break;
-        default:
-            throw std::runtime_error("ARRAY column: list_levels produced an unexpected leaf type");
-    }
-    const uint32_t leaf_count = L.leaf_count;
-
-    // Emit: outer generic header, then one block per nesting level.
-    write_u8(out, 11);  // TAG_ARRAY
-    write_u32(out, L.count[1]);                          // num_rows
-    write_validity_bmap(out, L.validity[1], L.count[1]); // list_null_bmap
-
-    for (int32_t k = 1; k <= D; ++k) {
-        if (k < D) {
-            // This level's entries each hold a nested child list.
-            write_u8(out, CHILD_ARRAY);
-            write_u32(out, L.count[k + 1]);   // child_count
-            write_bytes(out, L.offsets[k].data(), L.offsets[k].size() * sizeof(int32_t));
-            // Inner block header (its num_rows == child_count, known to the reader).
-            write_validity_bmap(out, L.validity[k + 1], L.count[k + 1]);
-        } else {
-            // Innermost (leaf) level.
-            write_u8(out, leaf_tag);
-            write_u32(out, leaf_count);       // child_count
-            write_bytes(out, L.offsets[k].data(), L.offsets[k].size() * sizeof(int32_t));
-            // Leaf child null bitmap only when there are null leaf elements.
-            if (L.leaf_has_nulls) write_validity_bmap(out, L.leaf_validity, leaf_count);
-            else write_u32(out, 0);
-            if (leaf_tag == CHILD_STRING || leaf_tag == CHILD_BINARY) {
-                for (uint32_t i = 0; i < leaf_count; ++i) {
-                    write_u32(out, L.strings[i].len);
-                    if (L.strings[i].len > 0) write_bytes(out, L.strings[i].ptr, L.strings[i].len);
-                }
-            } else if (leaf_tag == CHILD_BOOL) {
-                write_bytes(out, L.leaf_data.data(), (leaf_count + 7) / 8);
-            } else {
-                write_bytes(out, L.leaf_data.data(), (size_t)leaf_count * L.elem_size);
-            }
-        }
-    }
-}
 // ── VECTOR_FP16 serializer ──────────────────────────────────────────────────
 // TAG_VECTOR_FP16 = 27: a FINITE_VECTOR(n) of FLOAT16 as draken VECTOR_FP16 storage.
 //
@@ -758,13 +469,11 @@ static void serialize_core(const DecodedColumn& col,
                            ByteSink& out,
                            uint8_t decimal_precision,
                            uint8_t decimal_scale) {
-    // List columns take precedence over the flat byte_array path. Routed on the
-    // schema: a zero-row chunk decodes no levels at all.
+    // Routed on the schema: a zero-row chunk decodes no levels at all.
     if (col.max_rep_level > 0) {
-        if (col.logical_type.rfind("vector_fp16(", 0) == 0)
-            serialize_vector_fp16(out, col);
-        else
-            serialize_list_column(out, col);
+        if (col.logical_type.rfind("vector_fp16(", 0) != 0)
+            throw std::runtime_error("ipc_serialize: no pool wire format for a LIST column");
+        serialize_vector_fp16(out, col);
         return;
     }
 
@@ -808,33 +517,6 @@ static void serialize_core(const DecodedColumn& col,
         serialize_float64(out, col);
     } else if (t == "boolean") {
         serialize_bool(out, col);
-    } else if (t == "string" || t == "byte_array") {
-        if (!col.rle_str_lens.empty()) {
-            // RLE path: non-nullable dict-encoded byte_array column.
-            // Preserve as dict — runs are the entries, per-row codes index them.
-            serialize_rle_string_as_dict(out, col);
-        } else if ((!col.dict_indices.empty() || !col.dict_codes_array.empty()) &&
-            !col.string_dict_lens.empty()) {
-            serialize_string_dict(out, col);
-        } else if (!col.dict_indices.empty() && !col.string_lens.empty()) {
-            // dict_indices present but the dict table lives in the dense string
-            // arena (old-style producer) — the triples share a layout, so the
-            // promotion is a straight copy into the dict fields.
-            // Only what serialize_string_dict reads (scalars, valid_bits, the
-            // codes, the dict triple) is carried over — not the whole column.
-            DecodedColumn promoted;
-            static_cast<DecodedColumnMeta&>(promoted) = col;
-            promoted.valid_bits.assign(col.valid_bits.begin(), col.valid_bits.end());
-            promoted.dict_indices.assign(col.dict_indices.begin(), col.dict_indices.end());
-            promoted.dict_codes_array.assign(col.dict_codes_array.begin(), col.dict_codes_array.end());
-            promoted.string_dict_arena.assign(col.string_arena.begin(), col.string_arena.end());
-            promoted.string_dict_offsets.assign(col.string_offsets.begin(), col.string_offsets.end());
-            promoted.string_dict_lens.assign(col.string_lens.begin(), col.string_lens.end());
-            serialize_string_dict(out, promoted);
-        } else {
-            // Plain (non-dict) strings
-            serialize_string_plain(out, col);
-        }
     } else {
         throw std::runtime_error("ipc_serialize: no pool wire format for physical type '" + t +
                                  "' (logical type '" + col.logical_type + "')");

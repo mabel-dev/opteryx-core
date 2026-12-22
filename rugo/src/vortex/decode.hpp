@@ -13,8 +13,7 @@
 //            vortex.datetimeparts, vortex.decimal, vortex.decimal_byte_parts, vortex.varbinview,
 //            vortex.varbin, vortex.fsst, vortex.onpair, vortex.list, vortex.listview,
 //            vortex.fixed_size_list, vortex.struct
-// Strings are materialised into Draken slots; a dictionary does not yet reach Draken as a
-// dict-shaped vector.
+// decode_column gives one value per row; decode_dictionary_column keeps a dictionary as values and codes.
 // Anything else is refused by name ("... is not implemented yet"), never skipped.
 
 #include <cstddef>
@@ -58,6 +57,14 @@ void column_segments(const FileTail& tail, size_t field, uint64_t begin, uint64_
 // draken_malloc'd buffers; validity is NULL when every row in the range is valid.
 avro::AvroColumn decode_column(const FileTail& tail, const SegmentTable& segments,
                                size_t field, uint64_t begin, uint64_t end);
+
+// The same rows left as a dictionary: `out` has `dict_len` values in its value buffers and one
+// `codes` entry per row, validity per row. False, with `out` untouched, when decode_column must be
+// used: the rows are not all in one dictionary, it holds as many values as there are rows or more,
+// or the column is not a string, number, date or timestamp (a decimal's dictionary would be tagged
+// as a timestamp by NativeScanColumnBuilder). Throws on a malformed dictionary.
+bool decode_dictionary_column(const FileTail& tail, const SegmentTable& segments,
+                              size_t field, uint64_t begin, uint64_t end, avro::AvroColumn& out);
 
 // A column's zone table as stored integers (a date is days, a timestamp its ticks): zone z
 // covers rows [z * zone_len, (z + 1) * zone_len). `has_value[z]` is 0 when the zone holds no

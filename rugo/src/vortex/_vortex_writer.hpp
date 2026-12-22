@@ -729,8 +729,7 @@ inline Node string_chunk(const Str *v, const uint8_t *validity, uint64_t row0, u
 
 // ---------------------------------------------------------------------------------------------
 // Dictionary (vortex.dict): one per chunk, values sorted, codes bit-packed. Kept only when its
-// bytes are fewer than the plain chunk's: no tolerance, because a dict string still reaches
-// Draken as a gather (§9.12), so a dict that does not save bytes only costs reads.
+// bytes are fewer than the plain chunk's.
 // ---------------------------------------------------------------------------------------------
 inline uint64_t node_bytes(const Node &n) {
   uint64_t b = n.meta.size();

@@ -164,6 +164,16 @@ def _decimal_result(left: ColumnType, right: ColumnType, op: str) -> ColumnType:
     return _make_decimal(precision, scale)
 
 
+def decimal_key_type(left: ColumnType, right: ColumnType) -> ColumnType:
+    """The DECIMAL both sides of a DECIMAL x DECIMAL or DECIMAL x INTEGER key pair are
+    hashed as: the wider scale, with room for the wider integer part. A key hash reads
+    the unscaled integer, so 1.00 and 1.0000 are different keys until they share one."""
+    p1, s1 = _decimal_ps(left)
+    p2, s2 = _decimal_ps(right)
+    scale = max(s1, s2)
+    return _make_decimal(scale + max(p1 - s1, p2 - s2), scale)
+
+
 def _selection_branch_ps(ct: ColumnType, literal) -> tuple:
     """(precision, scale) a single CASE/IIF branch's values need.
 

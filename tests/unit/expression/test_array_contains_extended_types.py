@@ -211,7 +211,7 @@ def test_array_contains_literal_array_on_right_over_column():
 
 def test_array_contains_fully_literal_constant_folds():
     # Both sides literal — must constant-fold through the SAME native
-    # draken_in_list instruction (fold_constants calls execute_bytecode on the
+    # draken_in_list instruction (fold_constants calls evaluate_c_native on the
     # compiled bytecode), not the old GIL AnyOpEq path that only accepted
     # materialised Vectors and raised `draken_vector_unwrap: ... got list` for
     # a bare Python list operand.

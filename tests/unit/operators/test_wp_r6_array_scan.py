@@ -4,13 +4,9 @@ ARRAY was the last observed `non_admissible_kind` residual: a plain `SELECT *` o
 `testdata.astronauts` or `testdata/flat/formats/parquet` used to be refused by the
 native scan because one column was a list.
 
-A list column always lands DK_POOL — rugo's `direct_kind_for` routes any column
-with repetition levels to the pool, regardless of encoding — and is serialized as
-TAG_ARRAY (11) by `ipc_serialize.hpp::serialize_list_column`.
-`native_array_pool_decode.hpp` is the PyObject-free consumer of that blob, and
-`array_columns` — a plan-time flag parallel to column_names, the same mechanism as
-`decimal_columns` / `varchar_columns` — is what tells the Source which decoder owns
-a given pool blob.
+The decode worker finishes a list column (DK_LIST) and `native_list_column.hpp` takes its
+buffers; `array_columns` — a plan-time flag parallel to column_names — marks the columns
+that must arrive that way.
 
 The correctness gate is an INDEPENDENT plain-Python oracle (the Python per-morsel
 scan that used to serve as the A/B baseline was deleted, ruling 2026-10-03):
@@ -140,7 +136,7 @@ def _rugo_rows(folder, columns=None):
     "nested",   # list<list<int64>> — CHILD_ARRAY, the recursive level
 ])
 def test_array_element_type_matches_oracle(column):
-    """Every element tag the TAG_ARRAY wire format can carry, in isolation, over a
+    """Every element type a list column can carry, in isolation, over a
     corpus that mixes NULL lists, empty lists, NULL elements and ordinary values."""
     sql = "SELECT id, %s FROM '%s'" % (column, _ARRAY_TYPES)
     rows = _drain(sql)

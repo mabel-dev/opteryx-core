@@ -1,6 +1,6 @@
 /**
- * C ABI Parity Test for Phase 9a — Comprehensive Kernel Coverage.
- * Tests all 48 registered kernels to verify they are callable and produce correct output.
+ * C ABI Parity Test — direct coverage of the registered Draken kernels.
+ * main() walks the registry and requires a test named for every registered kernel.
  */
 
 #include "ops/kernels/cast_kernels.h"
@@ -1943,9 +1943,9 @@ static DrakenVector* with_nulls(DrakenVector* v, std::initializer_list<uint8_t> 
     set_validity(v, a.data(), static_cast<uint32_t>(a.size()));
     return v;
 }
-static const uint32_t kZeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 template <class T> DrakenVector* konst(T value, uint32_t n, DrakenType type) {
-    return make_vec<T>({value}, type, kZeros, n);
+    const std::vector<uint32_t> zeros(n ? n : 1, 0u);
+    return make_vec<T>({value}, type, zeros.data(), n);
 }
 
 // Expected column: one entry per row, NUL for a NULL row. `want_k` >= 0 also pins
@@ -2022,9 +2022,7 @@ static void run_is_json(const char* name, bool negated, std::initializer_list<in
     for (int y : yes) { CHECK(bool_at(r, i) == ((y != 0) != negated)); ++i; }
     free_res(r);
     // Dictionary operand: same answers, the NULL row included.
-    DrakenVector* d = p.s(with_nulls(strs({"[1,2]", "{\"a\":1}"}), {1, 1}));
     DrakenVector* dd = p.s(with_nulls(str_dict("[1,2]", "nope", DRAKEN_VARCHAR), {1, 1, 0, 1, 1}));
-    (void)d;
     r = call(fn, nullptr, {dd});
     CHECK(!is_error(r)); CHECK(r.length == 5); CHECK(r.validity == nullptr);
     const bool arr = *yes.begin() != 0;   // the IS JSON answer for "[1,2]"
@@ -2054,8 +2052,6 @@ static void run_length(const char* name) {
     expect_vals<int64_t>(call(fn, nullptr, {b}), DRAKEN_INT64, {6});
     DrakenVector* u = p.s(strs({"h\xC3\xA9llo"}, DRAKEN_NVARCHAR));
     expect_vals<int64_t>(call(fn, nullptr, {u}), DRAKEN_INT64, {5});
-    DrakenVector* d = p.s(str_dict("ab", "abcd", DRAKEN_VARCHAR));
-    expect_vals<int64_t>(call(fn, nullptr, {d}), DRAKEN_INT64, {2, 4, 2, 4, 4}, /*want_k=*/2);
     DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
     expect_error(call(fn, nullptr, {i}));
 }
@@ -2063,18 +2059,16 @@ void test_draken_length() { run_length("draken_length"); }
 void test_draken_length_string() { run_length("draken_length_string"); }
 
 // ASCII fold; non-ASCII bytes pass through; the tag and the shape are kept. NVARCHAR fails loud.
-static void run_case(const char* name, const char* e0, const char* e2, const char* dict0, const char* dict1) {
+static void run_case(const char* name, const char* e0, const char* e2) {
     func_fn fn = reg(name);
     Pool p;
     DrakenVector* v = p.s(with_nulls(strs({"Hello World 9", "x", "MiXeD and Longer than 12"}), {1, 0, 1}));
     expect_strs(call(fn, nullptr, {v}), DRAKEN_VARCHAR, {e0, nullptr, e2});
-    DrakenVector* d = p.s(str_dict("aB", "Cd", DRAKEN_VARBINARY));
-    expect_strs(call(fn, nullptr, {d}), DRAKEN_VARBINARY, {dict0, dict1, dict0, dict1, dict1}, /*want_k=*/2);
     DrakenVector* u = p.s(strs({"h\xC3\xA9llo"}, DRAKEN_NVARCHAR));
     expect_error(call(fn, nullptr, {u}));
 }
-void test_draken_upper() { run_case("draken_upper", "HELLO WORLD 9", "MIXED AND LONGER THAN 12", "AB", "CD"); }
-void test_draken_lower() { run_case("draken_lower", "hello world 9", "mixed and longer than 12", "ab", "cd"); }
+void test_draken_upper() { run_case("draken_upper", "HELLO WORLD 9", "MIXED AND LONGER THAN 12"); }
+void test_draken_lower() { run_case("draken_lower", "hello world 9", "mixed and longer than 12"); }
 
 // --- numeric scalar functions ------------------------------------------------
 // ABS keeps the operand's type family: ints -> INT64, floats -> FLOAT64, unsigned and
@@ -2096,8 +2090,6 @@ void test_draken_abs() {
     DrakenVector* dec = p.f(dense<int64_t>({-150, 25}, DRAKEN_DECIMAL));
     expect_vals<int64_t>(call(fn, &c, {dec}), DRAKEN_DECIMAL, {150, 25});
     expect_error(call(fn, nullptr, {dec}));   // DECIMAL needs its scale ctx
-    DrakenVector* d = p.f(dict<int64_t>({-5, 7}, DRAKEN_INT64));
-    expect_vals<int64_t>(call(fn, nullptr, {d}), DRAKEN_INT64, {5, 7, 5, 7, 7}, /*want_k=*/2);
 }
 // SIGN -> INTEGER for every operand type.
 void test_draken_sign() {
@@ -2109,8 +2101,6 @@ void test_draken_sign() {
     expect_vals<int64_t>(call(fn, nullptr, {f}), DRAKEN_INT64, {-1, 1});
     DrakenVector* u = p.f(dense<uint64_t>({0u, 18446744073709551615ull}, DRAKEN_UINT64));
     expect_vals<int64_t>(call(fn, nullptr, {u}), DRAKEN_INT64, {0, 1});   // never reads as negative
-    DrakenVector* d = p.f(dict<int64_t>({-5, 7}, DRAKEN_INT64));
-    expect_vals<int64_t>(call(fn, nullptr, {d}), DRAKEN_INT64, {-1, 1, -1, 1, 1}, /*want_k=*/2);
 }
 // SQRT -> FLOAT64; a DECIMAL operand is unscaled by its ctx scale first.
 void test_draken_sqrt() {
@@ -2124,8 +2114,6 @@ void test_draken_sqrt() {
     DrakenVector* dec = p.f(dense<int64_t>({225}, DRAKEN_DECIMAL));   // 2.25
     expect_f64(call(fn, &c, {dec}), {1.5});
     expect_error(call(fn, nullptr, {dec}));
-    DrakenVector* d = p.f(dict<double>({4.0, 9.0}, DRAKEN_FLOAT64));
-    expect_f64(call(fn, nullptr, {d}), {2.0, 3.0, 2.0, 3.0, 3.0}, /*want_k=*/2);
     DrakenVector* s = p.s(strs({"x"}));
     expect_error(call(fn, nullptr, {s}));
 }
@@ -2144,8 +2132,6 @@ static void run_round_family(const char* name, double pos, double neg, double di
     DrakenVector* d2 = p.f(konst<int64_t>(2, 1, DRAKEN_INT64));
     expect_f64(call(fn, &c, {dec, d2}), {dec2});
     expect_error(call(fn, nullptr, {dec, d2}));
-    DrakenVector* d = p.f(dict<double>({2.5, -2.5}, DRAKEN_FLOAT64));
-    expect_f64(call(fn, nullptr, {d}), {pos, neg, pos, neg, neg}, /*want_k=*/2);
 }
 void test_draken_round()   { run_round_family("draken_round", 3.0, -3.0, 1.3, 2.68); }
 void test_draken_floor()   { run_round_family("draken_floor", 2.0, -3.0, 1.2, 2.67); }
@@ -2168,8 +2154,6 @@ void test_draken_bitwise_not() {
     Pool p;
     DrakenVector* v = p.f(with_nulls(dense<int32_t>({0, 1, 5}, DRAKEN_INT32), {1, 0, 1}));
     expect_vals<int64_t>(call(fn, nullptr, {v}), DRAKEN_INT64, {-1, NUL, -6});
-    DrakenVector* d = p.f(dict<int64_t>({0, -1}, DRAKEN_INT64));
-    expect_vals<int64_t>(call(fn, nullptr, {d}), DRAKEN_INT64, {-1, 0, -1, 0, 0}, /*want_k=*/2);
     DrakenVector* f = p.f(dense<double>({1.0}, DRAKEN_FLOAT64));
     expect_error(call(fn, nullptr, {f}));
 }
@@ -2187,9 +2171,7 @@ void test_draken_date_part() {
         binary_op_ctx c = opctx(part); c.left_unit = 2;
         expect_vals<int64_t>(call(fn, &c, {ts}), DRAKEN_INT64, {want[part - 1], NUL, want[part - 1]});
     }
-    DrakenVector* d = p.f(dict<int32_t>({19782, 0}, DRAKEN_DATE32));
-    binary_op_ctx y = opctx(1);
-    expect_vals<int64_t>(call(fn, &y, {d}), DRAKEN_INT64, {2024, 1970, 2024, 1970, 1970}, /*want_k=*/2);
+    DrakenVector* d = p.f(dense<int32_t>({19782}, DRAKEN_DATE32));
     binary_op_ctx h = opctx(5);
     expect_error(call(fn, &h, {d}));          // sub-day part of a DATE
     expect_error(call(fn, nullptr, {ts}));    // the part id is mandatory
@@ -2211,11 +2193,6 @@ void test_draken_date_trunc() {
         CHECK(!is_error(r)); CHECK(r.ts_unit == 2);
         expect_vals<int64_t>(r, DRAKEN_TIMESTAMP64, {want[k], NUL, want[k]});
     }
-    // A DATE operand truncates as the TIMESTAMP at the start of its day, in left_unit (seconds here).
-    DrakenVector* d = p.f(dict<int32_t>({19782, 0}, DRAKEN_DATE32));
-    binary_op_ctx m = opctx(6); m.left_unit = 0;
-    expect_vals<int64_t>(call(fn, &m, {d}), DRAKEN_TIMESTAMP64,
-                         {19754LL * 86400, 0, 19754LL * 86400, 0, 0}, /*want_k=*/2);
     expect_error(call(fn, nullptr, {ts}));
     DrakenVector* t = p.f(dense<int64_t>({1}, DRAKEN_TIME64));
     binary_op_ctx dy = opctx(4);
@@ -2393,11 +2370,6 @@ static void run_substring(const char* name, bool with_count) {
         expect_strs(call(fn, c, {v}), DRAKEN_VARCHAR, {"ell", nullptr, "b", " va"});
     else
         expect_strs(call(fn, c, {v}), DRAKEN_VARCHAR, {"ello", nullptr, "b", " value longer than twelve bytes"});
-    DrakenVector* d = p.s(str_dict("hello", "world", DRAKEN_VARCHAR));
-    if (with_count)
-        expect_strs(call(fn, c, {d}), DRAKEN_VARCHAR, {"ell", "orl", "ell", "orl", "orl"}, /*want_k=*/2);
-    else
-        expect_strs(call(fn, c, {d}), DRAKEN_VARCHAR, {"ello", "orld", "ello", "orld", "orld"}, /*want_k=*/2);
     // 'h é l l o': NVARCHAR counts codepoints; the same bytes as VARCHAR would be cut mid-character.
     DrakenVector* u = p.s(strs({"h\xC3\xA9llo"}, DRAKEN_NVARCHAR));
     expect_strs(call(fn, c, {u}), DRAKEN_NVARCHAR, {with_count ? "\xC3\xA9ll" : "\xC3\xA9llo"});
@@ -2439,6 +2411,1183 @@ void test_draken_right_dynamic() {
     DrakenVector* n = p.f(dense<int64_t>({2, 3, 1}, DRAKEN_INT64));
     expect_strs(call(fn, nullptr, {s, n}), DRAKEN_VARCHAR, {"lo", "rld", nullptr});
     expect_error(call(fn, nullptr, {s, n, n}));
+}
+
+// --- dictionary inputs for the shape-preserving kernels above --------------------
+// Two values read by five rows: the kernel computes two answers and the result stays
+// a two-value dictionary.
+void test_length_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.s(str_dict("ab", "abcd", DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(reg("draken_length"), nullptr, {d}), DRAKEN_INT64, {2, 4, 2, 4, 4}, 2);
+}
+static void run_case_dict(const char* name, const char* e0, const char* e1) {
+    Pool p;
+    DrakenVector* d = p.s(str_dict("aB", "Cd", DRAKEN_VARBINARY));
+    expect_strs(call(reg(name), nullptr, {d}), DRAKEN_VARBINARY, {e0, e1, e0, e1, e1}, 2);
+}
+void test_upper_dict_shape_preserved() { run_case_dict("draken_upper", "AB", "CD"); }
+void test_lower_dict_shape_preserved() { run_case_dict("draken_lower", "ab", "cd"); }
+void test_abs_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int64_t>({-5, 7}, DRAKEN_INT64));
+    expect_vals<int64_t>(call(reg("draken_abs"), nullptr, {d}), DRAKEN_INT64, {5, 7, 5, 7, 7}, 2);
+}
+void test_sign_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int64_t>({-5, 7}, DRAKEN_INT64));
+    expect_vals<int64_t>(call(reg("draken_sign"), nullptr, {d}), DRAKEN_INT64, {-1, 1, -1, 1, 1}, 2);
+}
+void test_sqrt_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<double>({4.0, 9.0}, DRAKEN_FLOAT64));
+    expect_f64(call(reg("draken_sqrt"), nullptr, {d}), {2.0, 3.0, 2.0, 3.0, 3.0}, 2);
+}
+static void run_round_dict(const char* name, double pos, double neg) {
+    Pool p;
+    DrakenVector* d = p.f(dict<double>({2.5, -2.5}, DRAKEN_FLOAT64));
+    expect_f64(call(reg(name), nullptr, {d}), {pos, neg, pos, neg, neg}, 2);
+}
+void test_round_dict_shape_preserved()   { run_round_dict("draken_round", 3.0, -3.0); }
+void test_floor_dict_shape_preserved()   { run_round_dict("draken_floor", 2.0, -3.0); }
+void test_ceiling_dict_shape_preserved() { run_round_dict("draken_ceiling", 3.0, -2.0); }
+void test_bitwise_not_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int64_t>({0, -1}, DRAKEN_INT64));
+    expect_vals<int64_t>(call(reg("draken_bitwise_not"), nullptr, {d}), DRAKEN_INT64, {-1, 0, -1, 0, 0}, 2);
+}
+void test_date_part_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int32_t>({19782, 0}, DRAKEN_DATE32));
+    binary_op_ctx y = opctx(1);
+    expect_vals<int64_t>(call(reg("draken_date_part"), &y, {d}), DRAKEN_INT64, {2024, 1970, 2024, 1970, 1970}, 2);
+}
+// A DATE operand truncates as the TIMESTAMP at the start of its day, in left_unit (seconds here).
+void test_date_trunc_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int32_t>({19782, 0}, DRAKEN_DATE32));
+    binary_op_ctx m = opctx(6); m.left_unit = 0;
+    expect_vals<int64_t>(call(reg("draken_date_trunc"), &m, {d}), DRAKEN_TIMESTAMP64,
+                         {19754LL * 86400, 0, 19754LL * 86400, 0, 0}, 2);
+}
+void test_substring_dict_shape_preserved() {
+    Pool p;
+    substring_ctx* c = kernel_alloc_substring_ctx(2, 3, 1);
+    DrakenVector* d = p.s(str_dict("hello", "world", DRAKEN_VARCHAR));
+    expect_strs(call(reg("draken_substring"), c, {d}), DRAKEN_VARCHAR, {"ell", "orl", "ell", "orl", "orl"}, 2);
+    kernel_free_context(c);
+}
+
+// --- COALESCE / IFNULL / IFNOTNULL / IIF ---------------------------------------
+// A typed-NULL branch (DRAKEN_NULL): every row null, buffers never read.
+static DrakenVector* null_branch(uint32_t n) {
+    return konst<int64_t>(0, n, DRAKEN_NULL);
+}
+// First non-null branch per row; narrow ints widen to INT64, an int/float mix to FLOAT64.
+static void run_coalesce2(const char* name) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* a = p.f(with_nulls(dense<int64_t>({1, 2, 3}, DRAKEN_INT64), {1, 0, 0}));
+    DrakenVector* b = p.f(with_nulls(dense<int64_t>({10, 20, 30}, DRAKEN_INT64), {1, 1, 0}));
+    expect_vals<int64_t>(call(fn, nullptr, {a, b}), DRAKEN_INT64, {1, 20, NUL});
+    DrakenVector* n32 = p.f(with_nulls(dense<int32_t>({1, 2}, DRAKEN_INT32), {1, 0}));
+    DrakenVector* m32 = p.f(dense<int32_t>({5, 6}, DRAKEN_INT32));
+    expect_vals<int64_t>(call(fn, nullptr, {n32, m32}), DRAKEN_INT64, {1, 6});
+    DrakenVector* i = p.f(with_nulls(dense<int64_t>({1, 2}, DRAKEN_INT64), {1, 0}));
+    DrakenVector* f = p.f(dense<double>({0.5, 2.5}, DRAKEN_FLOAT64));
+    expect_f64(call(fn, nullptr, {i, f}), {1.0, 2.5});
+    DrakenVector* sa = p.s(with_nulls(strs({"a", "b"}), {1, 0}));
+    DrakenVector* sb = p.s(strs({"x", "a default longer than twelve"}));
+    expect_strs(call(fn, nullptr, {sa, sb}), DRAKEN_VARCHAR, {"a", "a default longer than twelve"});
+    expect_error(call(fn, nullptr, {a}));
+    expect_error(call(fn, nullptr, {a, m32}));   // branch length mismatch
+}
+void test_draken_coalesce() {
+    run_coalesce2("draken_coalesce");
+    Pool p;   // N-ary: the third branch supplies a row the first two leave null
+    DrakenVector* a = p.f(with_nulls(dense<int64_t>({1, 2}, DRAKEN_INT64), {0, 0}));
+    DrakenVector* b = p.f(with_nulls(dense<int64_t>({3, 4}, DRAKEN_INT64), {1, 0}));
+    DrakenVector* c = p.f(dense<int64_t>({5, 6}, DRAKEN_INT64));
+    expect_vals<int64_t>(call(reg("draken_coalesce"), nullptr, {a, b, c}), DRAKEN_INT64, {3, 6});
+}
+void test_draken_ifnull() {
+    run_coalesce2("draken_ifnull");
+    Pool p;
+    DrakenVector* a = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(reg("draken_ifnull"), nullptr, {a, a, a}));
+}
+// When every value branch is compressed, a string blend stays a dictionary.
+void test_coalesce_dict_branches_stay_compressed() {
+    Pool p;
+    DrakenVector* a = p.s(with_nulls(str_dict("aa", "bb", DRAKEN_VARCHAR), {1, 1, 0, 1, 0}));
+    DrakenVector* z = p.s(make_string_constant("zz", 5, DRAKEN_VARCHAR));
+    VecResult r = call(reg("draken_coalesce"), nullptr, {a, z});
+    CHECK(!is_error(r)); CHECK(r.data_length < r.length);
+    expect_strs(r, DRAKEN_VARCHAR, {"aa", "bb", "zz", "bb", "zz"});
+}
+// IFNOTNULL(v, result): NULL v -> NULL; otherwise result (which may itself be NULL).
+void test_draken_ifnotnull() {
+    func_fn fn = reg("draken_ifnotnull");
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<int64_t>({1, 2, 3}, DRAKEN_INT64), {1, 0, 1}));
+    DrakenVector* r = p.f(with_nulls(dense<int64_t>({10, 20, 30}, DRAKEN_INT64), {1, 1, 0}));
+    expect_vals<int64_t>(call(fn, nullptr, {v, r}), DRAKEN_INT64, {10, NUL, NUL});
+    // Both operands decide the type: IFNOTNULL(float, int) is FLOAT64.
+    DrakenVector* f = p.f(dense<double>({0.5, 0.5, 0.5}, DRAKEN_FLOAT64));
+    DrakenVector* i = p.f(dense<int64_t>({7, 8, 9}, DRAKEN_INT64));
+    expect_f64(call(fn, nullptr, {f, i}), {7.0, 8.0, 9.0});
+    expect_error(call(fn, nullptr, {v}));
+}
+// IIF(cond, t, f): a NULL condition selects f. IIF(c, NULL, a) is how NULLIF arrives.
+void test_draken_iif() {
+    func_fn fn = reg("draken_iif");
+    Pool p;
+    DrakenVector* c = p.f(with_nulls(dense<uint8_t>({1, 0, 1}, DRAKEN_BOOL), {1, 1, 0}));
+    DrakenVector* t = p.f(dense<int64_t>({10, 20, 30}, DRAKEN_INT64));
+    DrakenVector* f = p.f(dense<int64_t>({1, 2, 3}, DRAKEN_INT64));
+    expect_vals<int64_t>(call(fn, nullptr, {c, t, f}), DRAKEN_INT64, {10, 2, 3});
+    DrakenVector* nb = p.f(null_branch(3));
+    expect_vals<int64_t>(call(fn, nullptr, {c, nb, f}), DRAKEN_INT64, {NUL, 2, 3});
+    expect_error(call(fn, nullptr, {t, t, f}));     // condition must be BOOLEAN
+    expect_error(call(fn, nullptr, {c, t}));
+    expect_error(call(fn, nullptr, {c, nb, nb}));   // every branch NULL: no result type
+}
+
+// --- string -> INT64 kernels ---------------------------------------------------
+// OCTET_LENGTH is always bytes, even for NVARCHAR.
+void test_draken_octet_length() {
+    func_fn fn = reg("draken_octet_length");
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"h\xC3\xA9llo", "x", ""}, DRAKEN_NVARCHAR), {1, 0, 1}));
+    expect_vals<int64_t>(call(fn, nullptr, {v}), DRAKEN_INT64, {6, NUL, 0});
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {i}));
+}
+void test_octet_length_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.s(str_dict("ab", "abcd", DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(reg("draken_octet_length"), nullptr, {d}), DRAKEN_INT64, {2, 4, 2, 4, 4}, 2);
+}
+// POSITION(sub IN string): args[0] is the NEEDLE. 1-based; 0 = not found; empty needle = 1.
+void test_draken_position() {
+    func_fn fn = reg("draken_position");
+    Pool p;
+    DrakenVector* hay = p.s(with_nulls(strs({"hello", "lo", "world", "lolo"}), {1, 0, 1, 1}));
+    DrakenVector* ndl = p.s(make_string_constant("lo", 4, DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {ndl, hay}), DRAKEN_INT64, {4, NUL, 0, 1});
+    DrakenVector* empty = p.s(make_string_constant("", 4, DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {empty, hay}), DRAKEN_INT64, {1, NUL, 1, 1});
+    // 'llo' in 'héllo': byte 4 for VARCHAR, character 3 for NVARCHAR.
+    DrakenVector* hb = p.s(strs({"h\xC3\xA9llo"}, DRAKEN_VARCHAR));
+    DrakenVector* nb = p.s(strs({"llo"}, DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {nb, hb}), DRAKEN_INT64, {4});
+    DrakenVector* hu = p.s(strs({"h\xC3\xA9llo"}, DRAKEN_NVARCHAR));
+    DrakenVector* nu = p.s(strs({"llo"}, DRAKEN_NVARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {nu, hu}), DRAKEN_INT64, {3});
+    expect_error(call(fn, nullptr, {nb, hay}));     // operands must have the same row count
+    expect_error(call(fn, nullptr, {hay}));
+}
+void test_position_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* hay = p.s(str_dict("hello", "world", DRAKEN_VARCHAR));
+    DrakenVector* ndl = p.s(make_string_constant("o", 5, DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(reg("draken_position"), nullptr, {ndl, hay}), DRAKEN_INT64, {5, 2, 5, 2, 2}, 2);
+}
+// Bytewise edit distance; a NULL on either side is a NULL row.
+void test_draken_levenshtein() {
+    func_fn fn = reg("draken_levenshtein");
+    Pool p;
+    DrakenVector* a = p.s(with_nulls(strs({"kitten", "flaw", "x", "same", ""}), {1, 1, 0, 1, 1}));
+    DrakenVector* b = p.s(strs({"sitting", "lawn", "y", "same", "abc"}));
+    expect_vals<int64_t>(call(fn, nullptr, {a, b}), DRAKEN_INT64, {3, 2, NUL, 0, 3});
+    DrakenVector* i = p.f(dense<int64_t>({1, 2, 3, 4, 5}, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {a, i}));
+    expect_error(call(fn, nullptr, {a}));
+}
+void test_levenshtein_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.s(str_dict("kitten", "sitting", DRAKEN_VARCHAR));
+    DrakenVector* k = p.s(make_string_constant("sitting", 5, DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(reg("draken_levenshtein"), nullptr, {d, k}), DRAKEN_INT64, {3, 0, 3, 0, 0}, 2);
+}
+// Codepoint of the FIRST character (first byte for VARCHAR/VARBINARY); '' -> 0.
+void test_draken_to_ascii() {
+    func_fn fn = reg("draken_to_ascii");
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"A", "", "Mercury", "x"}), {1, 1, 1, 0}));
+    expect_vals<int64_t>(call(fn, nullptr, {v}), DRAKEN_INT64, {65, 0, 77, NUL});
+    DrakenVector* u = p.s(strs({"\xC3\xA9"}, DRAKEN_NVARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {u}), DRAKEN_INT64, {233});
+    DrakenVector* b = p.s(strs({"\xC3\xA9"}, DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {b}), DRAKEN_INT64, {0xC3});
+    // A malformed lead byte raises only when a valid row reads it.
+    DrakenVector* bad = p.s(with_nulls(strs({"a", "\xFF"}, DRAKEN_NVARCHAR), {1, 0}));
+    expect_vals<int64_t>(call(fn, nullptr, {bad}), DRAKEN_INT64, {97, NUL});
+    DrakenVector* bad2 = p.s(strs({"a", "\xFF"}, DRAKEN_NVARCHAR));
+    expect_error(call(fn, nullptr, {bad2}));
+}
+void test_to_ascii_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.s(str_dict("A", "b", DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(reg("draken_to_ascii"), nullptr, {d}), DRAKEN_INT64, {65, 98, 65, 98, 98}, 2);
+}
+// Codepoint -> its UTF-8 character; 0 -> ''; a non-scalar value fails loud.
+void test_draken_to_char() {
+    func_fn fn = reg("draken_to_char");
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<int64_t>({65, -1, 0, 233, 128512}, DRAKEN_INT64), {1, 0, 1, 1, 1}));
+    expect_strs(call(fn, nullptr, {v}), DRAKEN_VARCHAR, {"A", nullptr, "", "\xC3\xA9", "\xF0\x9F\x98\x80"});
+    for (int64_t bad : {int64_t{-1}, int64_t{0xD800}, int64_t{0x110000}}) {
+        DrakenVector* b = p.f(dense<int64_t>({bad}, DRAKEN_INT64));
+        expect_error(call(fn, nullptr, {b}));
+    }
+    DrakenVector* s = p.s(strs({"A"}));
+    expect_error(call(fn, nullptr, {s}));
+}
+void test_to_char_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int32_t>({65, 98}, DRAKEN_INT32));
+    expect_strs(call(reg("draken_to_char"), nullptr, {d}), DRAKEN_VARCHAR, {"A", "b", "A", "b", "b"}, 2);
+}
+// n random BYTES per row as VARBINARY; VOLATILE, so rows draw independently.
+void test_draken_random_string() {
+    func_fn fn = reg("draken_random_string");
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<int64_t>({0, 3, 5, 20, 20}, DRAKEN_INT64), {1, 0, 1, 1, 1}));
+    VecResult r = call(fn, nullptr, {v});
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_VARBINARY); CHECK(r.length == 5);
+    CHECK(!res_null(r, 0)); CHECK(res_row(r, 0).size() == 0);
+    CHECK(res_null(r, 1));
+    CHECK(res_row(r, 2).size() == 5);
+    CHECK(res_row(r, 3).size() == 20); CHECK(res_row(r, 4).size() == 20);
+    CHECK(res_row(r, 3) != res_row(r, 4));   // same n, independent draws
+    free_res(r);
+    DrakenVector* neg = p.f(dense<int64_t>({-1}, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {neg}));
+    DrakenVector* s = p.s(strs({"3"}));
+    expect_error(call(fn, nullptr, {s}));
+}
+
+// --- digests -------------------------------------------------------------------
+// Lowercase hex of the digest of the raw bytes; "abc" and "" are the standard vectors.
+static void run_digest(const char* name, DrakenType dt, const char* abc, const char* empty) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"abc", "abc", ""}), {1, 0, 1}));
+    expect_strs(call(fn, nullptr, {v}), dt, {abc, nullptr, empty});
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {i}));
+    expect_error(call(fn, nullptr, {v, v}));
+}
+static void run_digest_dict(const char* name, DrakenType dt, const char* abc, const char* empty) {
+    Pool p;
+    DrakenVector* d = p.s(str_dict("abc", "", DRAKEN_VARBINARY));
+    expect_strs(call(reg(name), nullptr, {d}), dt, {abc, empty, abc, empty, empty}, 2);
+}
+#define DIGEST_TEST(kernel, DT, ABC, EMPTY)                                              \
+    void test_draken_##kernel() { run_digest("draken_" #kernel, DT, ABC, EMPTY); }       \
+    void test_##kernel##_dict_shape_preserved() { run_digest_dict("draken_" #kernel, DT, ABC, EMPTY); }
+DIGEST_TEST(md5, DRAKEN_VARCHAR, "900150983cd24fb0d6963f7d28e17f72", "d41d8cd98f00b204e9800998ecf8427e")
+DIGEST_TEST(sha1, DRAKEN_VARCHAR, "a9993e364706816aba3e25717850c26c9cd0d89d", "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+DIGEST_TEST(sha224, DRAKEN_VARCHAR, "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7",
+            "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f")
+DIGEST_TEST(sha256, DRAKEN_VARCHAR, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+DIGEST_TEST(sha384, DRAKEN_VARCHAR,
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+DIGEST_TEST(sha512, DRAKEN_VARCHAR,
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+// HASH: XXH3-64 as minimal lowercase hex, VARBINARY.
+DIGEST_TEST(hash, DRAKEN_VARBINARY, "78af5f94892f3950", "2d06800538d394c2")
+
+// --- HEX / BASE64 / BASE85 -----------------------------------------------------
+// Encoders give VARCHAR, decoders VARBINARY; '' maps to ''. A decoder raises on
+// malformed text, but only when a valid row reads it.
+static void run_codec(const char* enc, const char* dec, const char* plain, const char* coded, const char* malformed) {
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({plain, plain, ""}), {1, 0, 1}));
+    expect_strs(call(reg(enc), nullptr, {v}), DRAKEN_VARCHAR, {coded, nullptr, ""});
+    DrakenVector* c = p.s(with_nulls(strs({coded, malformed, ""}), {1, 0, 1}));
+    expect_strs(call(reg(dec), nullptr, {c}), DRAKEN_VARBINARY, {plain, nullptr, ""});
+    DrakenVector* bad = p.s(strs({coded, malformed}));
+    expect_error(call(reg(dec), nullptr, {bad}));
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(reg(enc), nullptr, {i}));
+    expect_error(call(reg(dec), nullptr, {i}));
+}
+static void run_codec_dict(const char* name, DrakenType dt, const char* a, const char* ea, const char* b, const char* eb) {
+    Pool p;
+    DrakenVector* d = p.s(str_dict(a, b, DRAKEN_VARCHAR));
+    expect_strs(call(reg(name), nullptr, {d}), dt, {ea, eb, ea, eb, eb}, 2);
+}
+// HEX_ENCODE uses the uppercase table.
+void test_draken_hex_encode() { run_codec("draken_hex_encode", "draken_hex_decode", "Jo", "4A6F", "zz"); }
+void test_draken_hex_decode() { run_codec("draken_hex_encode", "draken_hex_decode", "hello world!!", "68656C6C6F20776F726C642121", "4A6"); }
+void test_draken_base64_encode() { run_codec("draken_base64_encode", "draken_base64_decode", "hello", "aGVsbG8=", "!!!!"); }
+void test_draken_base64_decode() { run_codec("draken_base64_encode", "draken_base64_decode", "Man", "TWFu", "TW!u"); }
+// Mercurial alphabet (Python's base64.b85encode).
+void test_draken_base85_encode() { run_codec("draken_base85_encode", "draken_base85_decode", "hello", "Xk~0{Zv", ",,,,,"); }
+void test_draken_base85_decode() { run_codec("draken_base85_encode", "draken_base85_decode", "hello", "Xk~0{Zv", "Xk~0 "); }
+void test_hex_encode_dict_shape_preserved() { run_codec_dict("draken_hex_encode", DRAKEN_VARCHAR, "Jo", "4A6F", "", ""); }
+void test_hex_decode_dict_shape_preserved() { run_codec_dict("draken_hex_decode", DRAKEN_VARBINARY, "4A6F", "Jo", "", ""); }
+void test_base64_encode_dict_shape_preserved() { run_codec_dict("draken_base64_encode", DRAKEN_VARCHAR, "hello", "aGVsbG8=", "Man", "TWFu"); }
+void test_base64_decode_dict_shape_preserved() { run_codec_dict("draken_base64_decode", DRAKEN_VARBINARY, "aGVsbG8=", "hello", "TWFu", "Man"); }
+void test_base85_encode_dict_shape_preserved() { run_codec_dict("draken_base85_encode", DRAKEN_VARCHAR, "hello", "Xk~0{Zv", "", ""); }
+void test_base85_decode_dict_shape_preserved() { run_codec_dict("draken_base85_decode", DRAKEN_VARBINARY, "Xk~0{Zv", "hello", "", ""); }
+
+// --- TRIM / LTRIM / RTRIM ------------------------------------------------------
+// One argument strips ASCII whitespace; two strips any character of a CONSTANT set.
+static void run_trim(const char* name, bool left, bool right) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"  hi \t", " x ", "x", " long value over twelve bytes  "}), {1, 0, 1, 1}));
+    expect_strs(call(fn, nullptr, {v}), DRAKEN_VARCHAR,
+                {left && right ? "hi" : left ? "hi \t" : "  hi", nullptr, "x",
+                 left && right ? "long value over twelve bytes" : left ? "long value over twelve bytes  "
+                                                                       : " long value over twelve bytes"});
+    DrakenVector* s = p.s(strs({"baXab", "X"}));
+    DrakenVector* set = p.s(make_string_constant("ab", 2, DRAKEN_VARCHAR));
+    expect_strs(call(fn, nullptr, {s, set}), DRAKEN_VARCHAR, {left && right ? "X" : left ? "Xab" : "baX", "X"});
+    DrakenVector* none = p.s(make_string_constant("", 2, DRAKEN_VARCHAR));
+    expect_strs(call(fn, nullptr, {s, none}), DRAKEN_VARCHAR, {"baXab", "X"});   // empty set strips nothing
+    // NVARCHAR with a non-ASCII set consumes whole characters only; the tag is kept.
+    DrakenVector* u = p.s(strs({"\xC3\xA9x\xC3\xA9"}, DRAKEN_NVARCHAR));
+    DrakenVector* uset = p.s(make_string_constant("\xC3\xA9", 1, DRAKEN_NVARCHAR));
+    expect_strs(call(fn, nullptr, {u, uset}), DRAKEN_NVARCHAR,
+                {left && right ? "x" : left ? "x\xC3\xA9" : "\xC3\xA9x"});
+    DrakenVector* percol = p.s(strs({"a", "b"}));
+    expect_error(call(fn, nullptr, {s, percol}));   // the set must be a constant
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {i}));
+}
+static void run_trim_dict(const char* name, const char* e0, const char* e1) {
+    Pool p;
+    DrakenVector* d = p.s(str_dict(" ab ", " a value past twelve bytes ", DRAKEN_VARCHAR));
+    expect_strs(call(reg(name), nullptr, {d}), DRAKEN_VARCHAR, {e0, e1, e0, e1, e1}, 2);
+}
+void test_draken_trim()  { run_trim("draken_trim", true, true); }
+void test_draken_ltrim() { run_trim("draken_ltrim", true, false); }
+void test_draken_rtrim() { run_trim("draken_rtrim", false, true); }
+void test_trim_dict_shape_preserved()  { run_trim_dict("draken_trim", "ab", "a value past twelve bytes"); }
+void test_ltrim_dict_shape_preserved() { run_trim_dict("draken_ltrim", "ab ", "a value past twelve bytes "); }
+void test_rtrim_dict_shape_preserved() { run_trim_dict("draken_rtrim", " ab", " a value past twelve bytes"); }
+
+// --- HUMANIZE ------------------------------------------------------------------
+// ctx.op_code is the mode id: 0 words, 1 compact, 2 bytes, 3 si, 4 time, 5 clock,
+// 6 percent, 7 odds. No ctx = words.
+void test_draken_humanize() {
+    func_fn fn = reg("draken_humanize");
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<int64_t>({1000000, 5, -1500, 0, -2500000000LL, 950}, DRAKEN_INT64),
+                                     {1, 0, 1, 1, 1, 1}));
+    expect_strs(call(fn, nullptr, {v}), DRAKEN_VARCHAR,
+                {"1.0 million", nullptr, "-1.5 thousand", "0", "-2.5 billion", "950"});
+    struct { int mode; int64_t in; const char* out; } ints[] = {
+        {1, 1500000, "1.5M"}, {2, 1500000000, "1.4 GiB"}, {3, 1500, "1.5k"}, {5, 1000000, "277:46:40"}};
+    for (const auto& t : ints) {
+        binary_op_ctx c = opctx(t.mode);
+        DrakenVector* x = p.f(dense<int64_t>({t.in}, DRAKEN_INT64));
+        expect_strs(call(fn, &c, {x}), DRAKEN_VARCHAR, {t.out});
+    }
+    struct { int mode; double in; const char* out; } dbls[] = {
+        {6, 0.4212, "42.1%"}, {7, 0.5, "1 in 2"}, {4, 0.0025, "2.5 milliseconds"}};
+    for (const auto& t : dbls) {
+        binary_op_ctx c = opctx(t.mode);
+        DrakenVector* x = p.f(dense<double>({t.in}, DRAKEN_FLOAT64));
+        expect_strs(call(fn, &c, {x}), DRAKEN_VARCHAR, {t.out});
+    }
+    // odds is defined on (0, 1] only: 0 is a NULL row, not a clamped answer.
+    binary_op_ctx odds = opctx(7);
+    DrakenVector* z = p.f(dense<double>({0.5, 0.0}, DRAKEN_FLOAT64));
+    expect_strs(call(fn, &odds, {z}), DRAKEN_VARCHAR, {"1 in 2", nullptr});
+    binary_op_ctx bad = opctx(8);
+    expect_error(call(fn, &bad, {v}));
+    DrakenVector* s = p.s(strs({"1"}));
+    expect_error(call(fn, nullptr, {s}));
+    DrakenVector* dec = p.f(dense<int64_t>({150}, DRAKEN_DECIMAL));
+    expect_error(call(fn, nullptr, {dec}));         // DECIMAL needs its scale ctx
+}
+void test_humanize_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int64_t>({1000000, 0}, DRAKEN_INT64));
+    expect_strs(call(reg("draken_humanize"), nullptr, {d}), DRAKEN_VARCHAR,
+                {"1.0 million", "0", "1.0 million", "0", "0"}, 2);
+}
+
+// --- IPv4 ----------------------------------------------------------------------
+// AND with the /prefix netmask; the prefix is a scalar read from row 0.
+void test_draken_ip_trunc() {
+    func_fn fn = reg("draken_ip_trunc");
+    Pool p;
+    DrakenVector* a = p.f(with_nulls(dense<uint32_t>({0xC0A80105u, 1u, 0x0A0B0C0Du}, DRAKEN_UINT32), {1, 0, 1}));
+    DrakenVector* p24 = p.f(konst<int64_t>(24, 3, DRAKEN_INT64));
+    expect_vals<uint32_t>(call(fn, nullptr, {a, p24}), DRAKEN_UINT32, {0xC0A80100u, NUL, 0x0A0B0C00u});
+    DrakenVector* p8 = p.f(konst<int64_t>(8, 3, DRAKEN_INT64));
+    expect_vals<uint32_t>(call(fn, nullptr, {a, p8}), DRAKEN_UINT32, {0xC0000000u, NUL, 0x0A000000u});
+    DrakenVector* p33 = p.f(konst<int64_t>(33, 3, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {a, p33}));      // range-checked, never clamped
+    expect_error(call(fn, nullptr, {a}));
+}
+void test_ip_trunc_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<uint32_t>({0xC0A80105u, 0x0A0B0C0Du}, DRAKEN_UINT32));
+    DrakenVector* p16 = p.f(konst<int64_t>(16, 5, DRAKEN_INT64));
+    expect_vals<uint32_t>(call(reg("draken_ip_trunc"), nullptr, {d, p16}), DRAKEN_UINT32,
+                          {0xC0A80000u, 0x0A0B0000u, 0xC0A80000u, 0x0A0B0000u, 0x0A0B0000u}, 2);
+}
+// addr <<= cidr and cidr >>= addr are one predicate: the operand TYPES say which is which.
+void test_draken_ipv4_in_cidr() {
+    func_fn fn = reg("draken_ipv4_in_cidr");
+    Pool p;
+    DrakenVector* a = p.f(with_nulls(dense<uint32_t>({0xC0A80105u, 1u, 0x0A0B0C0Du}, DRAKEN_UINT32), {1, 0, 1}));
+    DrakenVector* net = p.s(make_string_constant("192.168.0.0/16", 3, DRAKEN_VARCHAR));
+    expect_bools(call(fn, nullptr, {a, net}), {1, -1, 0});
+    expect_bools(call(fn, nullptr, {net, a}), {1, -1, 0});
+    DrakenVector* junk = p.s(make_string_constant("not a cidr", 3, DRAKEN_VARCHAR));
+    expect_error(call(fn, nullptr, {a, junk}));     // a malformed network is an error, never a non-match
+    expect_error(call(fn, nullptr, {a}));
+}
+
+// --- kernels whose value/shape cases live in the shape table: the NULL row -------
+void test_draken_soundex() {
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"Robert", "x", "Rupert"}), {1, 0, 1}));
+    expect_strs(call(reg("draken_soundex"), nullptr, {v}), DRAKEN_VARCHAR, {"R163", nullptr, "R163"});
+}
+void test_draken_reverse() {
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"abc", "x", ""}), {1, 0, 1}));
+    expect_strs(call(reg("draken_reverse"), nullptr, {v}), DRAKEN_VARCHAR, {"cba", nullptr, ""});
+}
+void test_draken_initcap() {
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"hello world", "x", "ONE-two"}), {1, 0, 1}));
+    expect_strs(call(reg("draken_initcap"), nullptr, {v}), DRAKEN_VARCHAR, {"Hello World", nullptr, "One-Two"});
+}
+void test_draken_replace() {
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"a-b-c", "x", "none"}), {1, 0, 1}));
+    DrakenVector* s = p.s(make_string_constant("-", 3, DRAKEN_VARCHAR));
+    DrakenVector* r = p.s(make_string_constant("+", 3, DRAKEN_VARCHAR));
+    expect_strs(call(reg("draken_replace"), nullptr, {v, s, r}), DRAKEN_VARCHAR, {"a+b+c", nullptr, "none"});
+}
+static void run_pad_null(const char* name, const char* e0, const char* e2) {
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"ab", "x", "abcdef"}), {1, 0, 1}));
+    DrakenVector* w = p.f(konst<int64_t>(4, 3, DRAKEN_INT64));
+    DrakenVector* f = p.s(make_string_constant("*", 3, DRAKEN_VARCHAR));
+    expect_strs(call(reg(name), nullptr, {v, w, f}), DRAKEN_VARCHAR, {e0, nullptr, e2});
+}
+void test_draken_lpad() { run_pad_null("draken_lpad", "**ab", "abcd"); }
+void test_draken_rpad() { run_pad_null("draken_rpad", "ab**", "abcd"); }
+// The registered draken_binop is the (ctx, left, right) dispatcher the four
+// draken_binop_* group tests exercise; here it is reached by its registered name.
+void test_draken_binop() {
+    typedef VecResult (*binop_fn)(void*, const DrakenVector*, const DrakenVector*);
+    binop_fn fn = reinterpret_cast<binop_fn>(reg("draken_binop"));
+    Pool p;
+    DrakenVector* l = p.f(with_nulls(dense<int64_t>({1, 2, 3}, DRAKEN_INT64), {1, 0, 1}));
+    DrakenVector* r = p.f(dense<int64_t>({10, 20, 30}, DRAKEN_INT64));
+    binary_op_ctx plus{1};
+    expect_vals<int64_t>(fn(&plus, l, r), DRAKEN_INT64, {11, NUL, 33});
+    binary_op_ctx bad{99};
+    expect_error(fn(&bad, l, r));
+}
+
+// --- POWER / LOG / TRUNC / RANDOM / NORMAL -------------------------------------
+// POWER(num, exp) -> FLOAT64; NULL on either side is a NULL row.
+void test_draken_power() {
+    func_fn fn = reg("draken_power");
+    Pool p;
+    DrakenVector* b = p.f(with_nulls(dense<double>({2.0, 5.0, 3.0}, DRAKEN_FLOAT64), {1, 0, 1}));
+    DrakenVector* e = p.f(konst<int64_t>(2, 3, DRAKEN_INT64));
+    expect_f64(call(fn, nullptr, {b, e}), {4.0, NUL, 9.0});
+    DrakenVector* ib = p.f(dense<int64_t>({2}, DRAKEN_INT64));
+    DrakenVector* ie = p.f(dense<int64_t>({10}, DRAKEN_INT64));
+    expect_f64(call(fn, nullptr, {ib, ie}), {1024.0});
+    // DECIMAL base 2.5 (scale 1) needs its scale ctx; without one it fails loud.
+    binary_op_ctx c = dctx(1, 0, 0);
+    DrakenVector* db = p.f(dense<int64_t>({25}, DRAKEN_DECIMAL));
+    DrakenVector* e1 = p.f(konst<int64_t>(2, 1, DRAKEN_INT64));
+    expect_f64(call(fn, &c, {db, e1}), {6.25});
+    expect_error(call(fn, nullptr, {db, e1}));
+    expect_error(call(fn, nullptr, {b, e1}));       // operand length mismatch
+    expect_error(call(fn, nullptr, {b}));
+}
+void test_power_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<double>({2.0, 3.0}, DRAKEN_FLOAT64));
+    DrakenVector* e = p.f(konst<int64_t>(2, 5, DRAKEN_INT64));
+    expect_f64(call(reg("draken_power"), nullptr, {d, e}), {4.0, 9.0, 4.0, 9.0, 9.0}, 2);
+}
+// LOG(num, base) = ln(num) / ln(base), IEEE semantics: LOG(0, 10) is -inf.
+void test_draken_log() {
+    func_fn fn = reg("draken_log");
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<double>({8.0, 5.0, 1024.0}, DRAKEN_FLOAT64), {1, 0, 1}));
+    DrakenVector* b2 = p.f(konst<double>(2.0, 3, DRAKEN_FLOAT64));
+    expect_f64(call(fn, nullptr, {v, b2}), {3.0, NUL, 10.0});
+    DrakenVector* t = p.f(dense<int64_t>({1000, 0}, DRAKEN_INT64));
+    DrakenVector* b10 = p.f(konst<int64_t>(10, 2, DRAKEN_INT64));
+    VecResult r = call(fn, nullptr, {t, b10});
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_FLOAT64);
+    CHECK(std::fabs(val_at<double>(r, 0) - 3.0) <= 1e-9);
+    CHECK(std::isinf(val_at<double>(r, 1))); CHECK(val_at<double>(r, 1) < 0);
+    free_res(r);
+    expect_error(call(fn, nullptr, {v, b10}));      // operand length mismatch
+    expect_error(call(fn, nullptr, {v}));
+}
+void test_log_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<double>({8.0, 4.0}, DRAKEN_FLOAT64));
+    DrakenVector* b = p.f(konst<double>(2.0, 5, DRAKEN_FLOAT64));
+    expect_f64(call(reg("draken_log"), nullptr, {d, b}), {3.0, 2.0, 3.0, 2.0, 2.0}, 2);
+}
+// TRUNC(num[, scale]) -> FLOAT64, toward zero; DECIMAL truncates exactly.
+static void run_trunc(const char* name) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<double>({3.789, 1.0, -3.789}, DRAKEN_FLOAT64), {1, 0, 1}));
+    expect_f64(call(fn, nullptr, {v}), {3.0, NUL, -3.0});
+    DrakenVector* d2 = p.f(konst<int64_t>(2, 3, DRAKEN_INT64));
+    expect_f64(call(fn, nullptr, {v, d2}), {3.78, NUL, -3.78});
+    binary_op_ctx c = dctx(3, 0, 0);
+    DrakenVector* dec = p.f(dense<int64_t>({3789}, DRAKEN_DECIMAL));
+    DrakenVector* d1 = p.f(konst<int64_t>(2, 1, DRAKEN_INT64));
+    expect_f64(call(fn, &c, {dec, d1}), {3.78});
+    expect_error(call(fn, nullptr, {dec, d1}));
+    expect_error(call(fn, nullptr, {v, d1}));       // operand length mismatch
+}
+void test_draken_trunc() {
+    run_trunc("draken_trunc");
+    // The numeric kernel refuses a temporal operand rather than answer for it.
+    Pool p;
+    DrakenVector* d = p.f(dense<int32_t>({19782}, DRAKEN_DATE32));
+    expect_error(call(reg("draken_trunc"), nullptr, {d}));
+}
+void test_draken_trunc_numeric() { run_trunc("draken_trunc_numeric"); }
+void test_trunc_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<double>({3.789, -1.5}, DRAKEN_FLOAT64));
+    expect_f64(call(reg("draken_trunc"), nullptr, {d}), {3.0, -1.0, 3.0, -1.0, -1.0}, 2);
+}
+// RANDOM / NORMAL: one value per row of the single operand (its VALUE is ignored),
+// never NULL. Checked as distributions over 4096 rows.
+static void run_rng(const char* name, bool uniform) {
+    func_fn fn = reg(name);
+    Pool p;
+    const uint32_t n = 4096;
+    DrakenVector* carrier = p.f(konst<int64_t>(0, n, DRAKEN_INT64));
+    VecResult r = call(fn, nullptr, {carrier});
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_FLOAT64); CHECK(r.length == n); CHECK(r.validity == nullptr);
+    double sum = 0.0, sumsq = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double x = val_at<double>(r, i);
+        CHECK(std::isfinite(x));
+        if (uniform) CHECK(x >= 0.0 && x < 1.0);
+        sum += x; sumsq += x * x;
+    }
+    const double mean = sum / n, var = sumsq / n - mean * mean;
+    if (uniform) {            // U[0,1): mean 1/2, variance 1/12
+        CHECK(std::fabs(mean - 0.5) < 0.05); CHECK(std::fabs(var - 1.0 / 12.0) < 0.02);
+    } else {                  // N(0,1)
+        CHECK(std::fabs(mean) < 0.2); CHECK(std::fabs(var - 1.0) < 0.2);
+    }
+    free_res(r);
+    expect_error(call(fn, nullptr, {carrier, carrier}));
+}
+void test_draken_random()         { run_rng("draken_random", true); }
+void test_draken_random_0()       { run_rng("draken_random_0", true); }
+void test_draken_random_default() { run_rng("draken_random_default", true); }
+void test_draken_normal()         { run_rng("draken_normal", false); }
+void test_draken_normal_0()       { run_rng("draken_normal_0", false); }
+void test_draken_normal_default() { run_rng("draken_normal_default", false); }
+
+// --- temporal functions --------------------------------------------------------
+// Epoch SECONDS -> TIMESTAMP(us). Only live rows are range-checked.
+void test_draken_from_unixtime() {
+    func_fn fn = reg("draken_from_unixtime");
+    Pool p;
+    DrakenVector* v = p.f(with_nulls(dense<int64_t>({1, INT64_MAX, -1}, DRAKEN_INT64), {1, 0, 1}));
+    VecResult r = call(fn, nullptr, {v});
+    CHECK(!is_error(r)); CHECK(r.ts_unit == 2);
+    expect_vals<int64_t>(r, DRAKEN_TIMESTAMP64, {1000000, NUL, -1000000});
+    DrakenVector* f = p.f(dense<double>({1.5}, DRAKEN_FLOAT64));
+    expect_vals<int64_t>(call(fn, nullptr, {f}), DRAKEN_TIMESTAMP64, {1500000});
+    DrakenVector* big = p.f(dense<int64_t>({INT64_MAX}, DRAKEN_INT64));
+    expect_error(call(fn, nullptr, {big}));
+    DrakenVector* s = p.s(strs({"1"}));
+    expect_error(call(fn, nullptr, {s}));
+}
+void test_from_unixtime_dict_shape_preserved() {
+    Pool p;
+    DrakenVector* d = p.f(dict<int64_t>({1, 2}, DRAKEN_INT64));
+    expect_vals<int64_t>(call(reg("draken_from_unixtime"), nullptr, {d}), DRAKEN_TIMESTAMP64,
+                         {1000000, 2000000, 1000000, 2000000, 2000000}, 2);
+}
+// TIMESTAMP|DATE -> INT64 unix seconds (floor); the TIMESTAMP's unit rides in ctx.left_unit.
+void test_draken_unixtime() {
+    func_fn fn = reg("draken_unixtime");
+    Pool p;
+    binary_op_ctx us = uctx(2, 0);
+    DrakenVector* t = p.f(with_nulls(dense<int64_t>({1500000, 7, -1}, DRAKEN_TIMESTAMP64), {1, 0, 1}));
+    expect_vals<int64_t>(call(fn, &us, {t}), DRAKEN_INT64, {1, NUL, -1});
+    DrakenVector* d = p.f(dense<int32_t>({1, -1}, DRAKEN_DATE32));
+    expect_vals<int64_t>(call(fn, nullptr, {d}), DRAKEN_INT64, {86400, -86400});
+    expect_error(call(fn, nullptr, {t}));           // a TIMESTAMP needs its unit
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, &us, {i}));
+}
+void test_unixtime_dict_shape_preserved() {
+    Pool p;
+    binary_op_ctx ms = uctx(1, 0);
+    DrakenVector* d = p.f(dict<int64_t>({2500, -1}, DRAKEN_TIMESTAMP64));
+    expect_vals<int64_t>(call(reg("draken_unixtime"), &ms, {d}), DRAKEN_INT64, {2, -1, 2, -1, -1}, 2);
+}
+// DATEDIFF(part, start, end) = end - start; ctx.op_code is the part:
+// 0 us, 1 ms, 2 s, 3 min, 4 h, 5 days, 6 weeks, 7 months, 8 quarters, 9 years.
+void test_draken_datediff() {
+    func_fn fn = reg("draken_datediff");
+    Pool p;
+    DrakenVector* s = p.f(with_nulls(dense<int32_t>({0, 0, 10}, DRAKEN_DATE32), {1, 0, 1}));
+    DrakenVector* e = p.f(dense<int32_t>({19782, 5, 3}, DRAKEN_DATE32));
+    binary_op_ctx days = opctx(5), months = opctx(7), years = opctx(9);
+    expect_vals<int64_t>(call(fn, &days, {s, e}), DRAKEN_INT64, {19782, NUL, -7});
+    // 1970-01-01 -> 2024-02-29: 54 years and 1 month of calendar boundaries.
+    DrakenVector* s1 = p.f(dense<int32_t>({0}, DRAKEN_DATE32));
+    DrakenVector* e1 = p.f(dense<int32_t>({19782}, DRAKEN_DATE32));
+    expect_vals<int64_t>(call(fn, &months, {s1, e1}), DRAKEN_INT64, {649});
+    expect_vals<int64_t>(call(fn, &years, {s1, e1}), DRAKEN_INT64, {54});
+    // TIMESTAMP operands at different units: 0 s -> 7,200,000 ms is 2 hours.
+    binary_op_ctx hours = opctx(4); hours.left_unit = 0; hours.right_unit = 1;
+    DrakenVector* ts = p.f(dense<int64_t>({0}, DRAKEN_TIMESTAMP64));
+    DrakenVector* te = p.f(dense<int64_t>({7200000}, DRAKEN_TIMESTAMP64));
+    expect_vals<int64_t>(call(fn, &hours, {ts, te}), DRAKEN_INT64, {2});
+    expect_error(call(fn, nullptr, {s, e}));
+    expect_error(call(fn, &days, {s}));
+}
+// TIMEDIFF(t1, t2): whole hours t2 - t1, truncated toward zero, so swapping only flips the sign.
+void test_draken_timediff() {
+    func_fn fn = reg("draken_timediff");
+    Pool p;
+    binary_op_ctx h = opctx(4);   // seconds on both sides
+    DrakenVector* a = p.f(with_nulls(dense<int64_t>({0, 0}, DRAKEN_TIMESTAMP64), {1, 0}));
+    DrakenVector* b = p.f(dense<int64_t>({5400, 5400}, DRAKEN_TIMESTAMP64));   // +1h30m
+    expect_vals<int64_t>(call(fn, &h, {a, b}), DRAKEN_INT64, {1, NUL});
+    expect_vals<int64_t>(call(fn, &h, {b, a}), DRAKEN_INT64, {-1, NUL});
+    binary_op_ctx d = opctx(5);
+    expect_error(call(fn, &d, {a, b}));             // the diff kind must be hours
+    expect_error(call(fn, nullptr, {a, b}));
+}
+// TIME_BUCKET: floor to a magnitude-wide bucket. unit_kind 1 s, 2 min, 3 h, 4 day,
+// 5 week (ISO Monday), 6 month, 7 quarter, 8 year. A TIMESTAMP keeps its unit; a DATE
+// becomes TIMESTAMP(us).
+void test_draken_time_bucket() {
+    func_fn fn = reg("draken_time_bucket");
+    Pool p;
+    time_bucket_ctx* q15 = kernel_alloc_time_bucket_ctx(15, 2, 0);   // 15 minutes over seconds
+    DrakenVector* t = p.f(with_nulls(dense<int64_t>({3723, 1, 899}, DRAKEN_TIMESTAMP64), {1, 0, 1}));
+    VecResult r = call(fn, q15, {t});
+    CHECK(!is_error(r)); CHECK(r.ts_unit == 0);
+    expect_vals<int64_t>(r, DRAKEN_TIMESTAMP64, {3600, NUL, 0});
+    const int64_t day = 86400LL * 1000000;
+    DrakenVector* d = p.f(dense<int32_t>({19782}, DRAKEN_DATE32));   // Thursday 2024-02-29
+    time_bucket_ctx* d1 = kernel_alloc_time_bucket_ctx(1, 4, 2);
+    time_bucket_ctx* w1 = kernel_alloc_time_bucket_ctx(1, 5, 2);
+    time_bucket_ctx* m1 = kernel_alloc_time_bucket_ctx(1, 6, 2);
+    r = call(fn, d1, {d});
+    CHECK(!is_error(r)); CHECK(r.ts_unit == 2);
+    expect_vals<int64_t>(r, DRAKEN_TIMESTAMP64, {19782 * day});
+    expect_vals<int64_t>(call(fn, w1, {d}), DRAKEN_TIMESTAMP64, {19779 * day});   // Monday 2024-02-26
+    expect_vals<int64_t>(call(fn, m1, {d}), DRAKEN_TIMESTAMP64, {19754 * day});   // 2024-02-01
+    time_bucket_ctx* bad = kernel_alloc_time_bucket_ctx(1, 9, 2);
+    expect_error(call(fn, bad, {d}));
+    expect_error(call(fn, nullptr, {t}));
+    for (time_bucket_ctx* c : {q15, d1, w1, m1, bad}) kernel_free_context(c);
+}
+void test_time_bucket_dict_shape_preserved() {
+    Pool p;
+    time_bucket_ctx* h1 = kernel_alloc_time_bucket_ctx(1, 3, 0);
+    DrakenVector* d = p.f(dict<int64_t>({3723, 7300}, DRAKEN_TIMESTAMP64));
+    expect_vals<int64_t>(call(reg("draken_time_bucket"), h1, {d}), DRAKEN_TIMESTAMP64,
+                         {3600, 7200, 3600, 7200, 7200}, 2);
+    kernel_free_context(h1);
+}
+// FORMAT_TIMESTAMP: the strftime pattern is a bind-time literal in the ctx.
+void test_draken_date_format() {
+    func_fn fn = reg("draken_date_format");
+    Pool p;
+    format_ctx* ymd = kernel_alloc_format_ctx(2, "%Y-%m-%d", 8, 0);
+    format_ctx* hms = kernel_alloc_format_ctx(2, "%H:%M:%S", 8, 0);
+    DrakenVector* t = p.f(with_nulls(dense<int64_t>({kTsUs, 0, 0}, DRAKEN_TIMESTAMP64), {1, 0, 1}));
+    expect_strs(call(fn, ymd, {t}), DRAKEN_VARCHAR, {"2024-02-29", nullptr, "1970-01-01"});
+    expect_strs(call(fn, hms, {t}), DRAKEN_VARCHAR, {"01:02:03", nullptr, "00:00:00"});
+    DrakenVector* d = p.f(dense<int32_t>({19782}, DRAKEN_DATE32));
+    expect_strs(call(fn, ymd, {d}), DRAKEN_VARCHAR, {"2024-02-29"});
+    expect_error(call(fn, nullptr, {t}));
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, ymd, {i}));
+    kernel_free_context(ymd); kernel_free_context(hms);
+}
+void test_date_format_dict_shape_preserved() {
+    Pool p;
+    format_ctx* ymd = kernel_alloc_format_ctx(2, "%Y-%m-%d", 8, 0);
+    DrakenVector* d = p.f(dict<int32_t>({19782, 0}, DRAKEN_DATE32));
+    expect_strs(call(reg("draken_date_format"), ymd, {d}), DRAKEN_VARCHAR,
+                {"2024-02-29", "1970-01-01", "2024-02-29", "1970-01-01", "1970-01-01"}, 2);
+    kernel_free_context(ymd);
+}
+
+// --- ARRAY / JSON kernels ------------------------------------------------------
+// An ARRAY result: data = int32 offsets, elements on r.child. One entry per row:
+// NUL for a NULL row, else the row's elements (NUL / nullptr = a NULL element).
+// `elem` DRAKEN_NULL leaves the element tag unchecked (expect_array_strs only).
+typedef std::optional<std::vector<std::optional<int64_t>>> IRow;
+typedef std::optional<std::vector<const char*>> SRow;
+static void array_span(const VecResult& r, uint32_t row, int32_t* start, int32_t* end) {
+    const int32_t* off = static_cast<const int32_t*>(r.data);
+    const uint32_t phys = r.selection[row];
+    *start = off[phys]; *end = off[phys + 1];
+}
+static void expect_array_i64(VecResult r, DrakenType elem, std::vector<IRow> rows) {
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_ARRAY); CHECK(r.length == rows.size());
+    for (uint32_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i]) { CHECK(res_null(r, i)); continue; }
+        CHECK(!res_null(r, i));
+        int32_t s, e; array_span(r, i, &s, &e);
+        CHECK(static_cast<size_t>(e - s) == rows[i]->size());
+        if (e > s) { CHECK(r.child != nullptr); CHECK(r.child->type == elem); }
+        for (int32_t k = s; k < e; ++k) {
+            const auto& w = (*rows[i])[k - s];
+            check_row<int64_t>(*r.child, static_cast<uint32_t>(k), w ? &*w : nullptr);
+        }
+    }
+    free_res(r);
+}
+static void expect_array_strs(VecResult r, DrakenType elem, std::vector<SRow> rows) {
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_ARRAY); CHECK(r.length == rows.size());
+    for (uint32_t i = 0; i < rows.size(); ++i) {
+        if (!rows[i]) { CHECK(res_null(r, i)); continue; }
+        CHECK(!res_null(r, i));
+        int32_t s, e; array_span(r, i, &s, &e);
+        CHECK(static_cast<size_t>(e - s) == rows[i]->size());
+        if (e > s) { CHECK(r.child != nullptr); if (elem != DRAKEN_NULL) CHECK(r.child->type == elem); }
+        for (int32_t k = s; k < e; ++k) check_str_row(*r.child, static_cast<uint32_t>(k), (*rows[i])[k - s]);
+    }
+    free_res(r);
+}
+// Rows [3,1,2], NULL, [9,NULL], [] over an INT64 child (element 4 is NULL).
+static DrakenVector* sample_array(Pool& p, DrakenVector** child) {
+    *child = p.f(with_nulls(dense<int64_t>({3, 1, 2, 9, 7}, DRAKEN_INT64), {1, 1, 1, 1, 0}));
+    return p.f(with_nulls(make_array_parent({0, 3, 3, 5, 5}, kIdent, 4), {1, 0, 1, 1}));
+}
+// LENGTH(arr): the element count from the offsets alone; a NULL row is NULL, not 0.
+void test_draken_length_array() {
+    func_fn fn = reg("draken_length_array");
+    Pool p;
+    DrakenVector* child;
+    DrakenVector* a = sample_array(p, &child);
+    expect_vals<int64_t>(call(fn, nullptr, {a}), DRAKEN_INT64, {3, NUL, 2, 0});
+    expect_error(call(fn, nullptr, {child}));       // operand must be ARRAY
+    expect_error(call(fn, nullptr, {a, child}));
+}
+// SORT(arr): ascending per row, NULL elements last; a NULL row stays NULL.
+void test_draken_sort() {
+    func_fn fn = reg("draken_sort");
+    Pool p;
+    DrakenVector* child;
+    DrakenVector* a = sample_array(p, &child);
+    expect_array_i64(call(fn, nullptr, {a, child}), DRAKEN_INT64,
+                     {IRow{{1, 2, 3}}, NUL, IRow{{9, NUL}}, IRow{{}}});
+    DrakenVector* sc = p.s(strs({"pear", "apple", "fig"}));
+    DrakenVector* sa = p.f(make_array_parent({0, 3}, kIdent, 1));
+    expect_array_strs(call(fn, nullptr, {sa, sc}), DRAKEN_VARCHAR, {SRow{{"apple", "fig", "pear"}}});
+    expect_error(call(fn, nullptr, {a}));           // the child operand is mandatory
+    expect_error(call(fn, nullptr, {child, child}));
+}
+// `@>` any / `@>>` all against a bind-time needle set; a NULL array row is FALSE, not NULL.
+void test_draken_array_contains_any() {
+    func_fn fn = reg("draken_array_contains_any");
+    Pool p;
+    DrakenVector* child;
+    DrakenVector* a = sample_array(p, &child);
+    const int64_t set[2] = {2, 9};
+    in_list_ctx* c = in_list_blob(0, 0, 2, set, sizeof(set));
+    const int64_t miss[1] = {100};
+    in_list_ctx* m = in_list_blob(0, 0, 1, miss, sizeof(miss));
+    expect_bools(call(fn, c, {a, child}), {1, 0, 1, 0});
+    expect_bools(call(fn, m, {a, child}), {0, 0, 0, 0});
+    const uint8_t sset[] = {1, 0, 0, 0, 'a'};
+    in_list_ctx* s = in_list_blob(1, 0, 1, sset, sizeof(sset));
+    expect_error(call(fn, s, {a, child}));          // a string needle set against an integer array
+    expect_error(call(fn, nullptr, {a, child}));
+    expect_error(call(fn, c, {child, child}));
+    kernel_free_context(c); kernel_free_context(m); kernel_free_context(s);
+}
+void test_draken_array_contains_all() {
+    func_fn fn = reg("draken_array_contains_all");
+    Pool p;
+    DrakenVector* child;
+    DrakenVector* a = sample_array(p, &child);
+    const int64_t set[2] = {1, 3};
+    in_list_ctx* c = in_list_blob(0, 0, 2, set, sizeof(set));
+    const int64_t part[2] = {2, 9};
+    in_list_ctx* pc = in_list_blob(0, 0, 2, part, sizeof(part));
+    in_list_ctx* none = in_list_blob(0, 0, 0, set, 0);
+    expect_bools(call(fn, c, {a, child}), {1, 0, 0, 0});     // needles must all be in the row
+    expect_bools(call(fn, pc, {a, child}), {0, 0, 0, 0});
+    expect_bools(call(fn, none, {a, child}), {1, 0, 1, 1});  // empty set: true for every non-NULL row
+    expect_error(call(fn, nullptr, {a, child}));
+    kernel_free_context(c); kernel_free_context(pc); kernel_free_context(none);
+}
+// item = ANY(arr): three-valued — a NULL row is NULL, an empty row FALSE, NULL elements skipped.
+void test_draken_array_contains() {
+    func_fn fn = reg("draken_array_contains");
+    Pool p;
+    DrakenVector* child;
+    DrakenVector* a = sample_array(p, &child);
+    const int64_t two[1] = {2}, seven[1] = {7};
+    in_list_ctx* c2 = in_list_blob(0, 0, 1, two, sizeof(two));
+    in_list_ctx* c7 = in_list_blob(0, 0, 1, seven, sizeof(seven));
+    expect_bools(call(fn, c2, {a, child}), {1, -1, 0, 0});
+    expect_bools(call(fn, c7, {a, child}), {0, -1, 0, 0});   // 7 only sits under a NULL element
+    DrakenVector* sc = p.s(strs({"a", "b", "c"}));
+    DrakenVector* sa = p.f(make_array_parent({0, 2, 3}, kIdent, 2));
+    const uint8_t sb[] = {1, 0, 0, 0, 'b'};
+    in_list_ctx* cb = in_list_blob(1, 0, 1, sb, sizeof(sb));
+    expect_bools(call(fn, cb, {sa, sc}), {1, 0});
+    expect_error(call(fn, nullptr, {a, child}));
+    expect_error(call(fn, c2, {child, child}));
+    kernel_free_context(c2); kernel_free_context(c7); kernel_free_context(cb);
+}
+// GREATEST / LEAST over an ARRAY column: NULL elements skipped; a NULL, empty or
+// all-NULL row is NULL. For floats a NaN never wins either reduction.
+static void run_array_reduce(const char* name, int64_t first, double with_nan) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* child;
+    DrakenVector* a = sample_array(p, &child);
+    expect_vals<int64_t>(call(fn, nullptr, {a, child}), DRAKEN_INT64, {first, NUL, 9, NUL});
+    DrakenVector* fc = p.f(dense<double>({static_cast<double>(NAN), 1.0, 2.0}, DRAKEN_FLOAT64));
+    DrakenVector* fa = p.f(make_array_parent({0, 3}, kIdent, 1));
+    expect_f64(call(fn, nullptr, {fa, fc}), {with_nan});
+    expect_error(call(fn, nullptr, {a}));
+    expect_error(call(fn, nullptr, {child, child}));
+}
+void test_draken_greatest() { run_array_reduce("draken_greatest", 3, 2.0); }
+void test_draken_least()    { run_array_reduce("draken_least", 1, 1.0); }
+// SPLIT: Python str.split(sep, maxsplit) — separators not collapsed, '' gives [''],
+// and after `limit` splits the rest is one part. The element tag is pinned separately
+// (test_split_elements_keep_the_input_string_type).
+static void run_split(const char* name, bool with_limit) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* s = p.s(with_nulls(strs({"a,b,,c", "x", ""}), {1, 0, 1}));
+    DrakenVector* d = p.s(make_string_constant(",", 3, DRAKEN_VARCHAR));
+    if (with_limit) {
+        DrakenVector* lim = p.f(konst<int64_t>(1, 3, DRAKEN_INT64));
+        expect_array_strs(call(fn, nullptr, {s, d, lim}), DRAKEN_NULL, {SRow{{"a", "b,,c"}}, NUL, SRow{{""}}});
+        DrakenVector* zero = p.f(konst<int64_t>(0, 3, DRAKEN_INT64));
+        expect_error(call(fn, nullptr, {s, d, zero}));   // limit must be greater than 0
+    } else {
+        expect_array_strs(call(fn, nullptr, {s, d}), DRAKEN_NULL, {SRow{{"a", "b", "", "c"}}, NUL, SRow{{""}}});
+    }
+    DrakenVector* empty = p.s(make_string_constant("", 3, DRAKEN_VARCHAR));
+    expect_error(call(fn, nullptr, {s, empty}));
+    DrakenVector* percol = p.s(strs({",", ";", ","}));
+    expect_error(call(fn, nullptr, {s, percol}));        // the delimiter must be a scalar literal
+    expect_error(call(fn, nullptr, {s}));
+}
+void test_draken_split()   { run_split("draken_split", false); run_split("draken_split", true); }
+void test_draken_split_2() { run_split("draken_split_2", false); }
+void test_draken_split_3() { run_split("draken_split_3", true); }
+// Top-level keys in document order; a root that is not an object fails loud.
+void test_draken_jsonb_object_keys() {
+    func_fn fn = reg("draken_jsonb_object_keys");
+    Pool p;
+    DrakenVector* v = p.s(with_nulls(strs({"{\"a\":1,\"b\":{\"c\":2}}", "[1]", "{}"}), {1, 0, 1}));
+    expect_array_strs(call(fn, nullptr, {v}), DRAKEN_VARIANT, {SRow{{"a", "b"}}, NUL, SRow{{}}});
+    DrakenVector* arr = p.s(strs({"[1]"}));
+    expect_error(call(fn, nullptr, {arr}));
+    DrakenVector* junk = p.s(strs({"{not json"}));
+    expect_error(call(fn, nullptr, {junk}));
+    expect_error(call(fn, nullptr, {v, v}));
+}
+// `doc @? path`: TRUE when the node exists — including a JSON null value; a NULL
+// document is NULL; invalid JSON is an error, never a silent false.
+void test_draken_json_path_exists() {
+    func_fn fn = reg("draken_json_path_exists");
+    Pool p;
+    extraction_ctx* key = kernel_alloc_extraction_ctx(3, "a", 1, 0);
+    extraction_ctx* dotted = kernel_alloc_extraction_ctx(3, "$.a.x", 5, 0);
+    extraction_ctx* text_mode = kernel_alloc_extraction_ctx(4, "a", 1, 0);
+    CHECK(key && dotted && text_mode);
+    DrakenVector* v = p.s(with_nulls(strs({"{\"a\":null}", "{\"a\":1}", "{\"b\":1}", "{\"a\":{\"x\":1}}"}), {1, 0, 1, 1}));
+    expect_bools(call(fn, key, {v}), {1, -1, 0, 1});
+    expect_bools(call(fn, dotted, {v}), {0, -1, 0, 1});
+    DrakenVector* junk = p.s(strs({"{not json"}));
+    expect_error(call(fn, key, {junk}));
+    expect_error(call(fn, text_mode, {v}));         // only the `->` pointer sub-op is accepted
+    expect_error(call(fn, nullptr, {v}));
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, key, {i}));
+    free(key); free(dotted); free(text_mode);
+}
+// Scalar GENERATE_SERIES -> one ARRAY<INT64> per row; start and step default to 1, stop inclusive.
+static void run_generate_series(const char* name, uint32_t nargs) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* one = p.f(konst<int64_t>(1, 2, DRAKEN_INT64));
+    DrakenVector* two = p.f(konst<int64_t>(2, 2, DRAKEN_INT64));
+    DrakenVector* three = p.f(konst<int64_t>(3, 2, DRAKEN_INT64));
+    DrakenVector* five = p.f(konst<int64_t>(5, 2, DRAKEN_INT64));
+    DrakenVector* neg2 = p.f(konst<int64_t>(-2, 2, DRAKEN_INT64));
+    DrakenVector* zero = p.f(konst<int64_t>(0, 2, DRAKEN_INT64));
+    DrakenVector* null_k = p.f(with_nulls(konst<int64_t>(3, 2, DRAKEN_INT64), {0, 0}));
+    DrakenVector* col = p.f(dense<int64_t>({3, 4}, DRAKEN_INT64));
+    if (nargs == 1) {
+        expect_array_i64(call(fn, nullptr, {three}), DRAKEN_INT64, {IRow{{1, 2, 3}}, IRow{{1, 2, 3}}});
+        expect_array_i64(call(fn, nullptr, {null_k}), DRAKEN_INT64, {NUL, NUL});   // a NULL bound has no series
+        expect_error(call(fn, nullptr, {col}));     // bounds must be constants
+    } else if (nargs == 2) {
+        expect_array_i64(call(fn, nullptr, {two, five}), DRAKEN_INT64, {IRow{{2, 3, 4, 5}}, IRow{{2, 3, 4, 5}}});
+        expect_array_i64(call(fn, nullptr, {five, two}), DRAKEN_INT64, {IRow{{}}, IRow{{}}});
+        expect_error(call(fn, nullptr, {two, col}));
+    } else {
+        expect_array_i64(call(fn, nullptr, {five, one, neg2}), DRAKEN_INT64, {IRow{{5, 3, 1}}, IRow{{5, 3, 1}}});
+        expect_array_i64(call(fn, nullptr, {one, five, two}), DRAKEN_INT64, {IRow{{1, 3, 5}}, IRow{{1, 3, 5}}});
+        expect_array_i64(call(fn, nullptr, {one, five, neg2}), DRAKEN_INT64, {IRow{{}}, IRow{{}}});   // step points away
+        expect_error(call(fn, nullptr, {one, five, zero}));
+    }
+    DrakenVector* s = p.s(make_string_constant("3", 2, DRAKEN_VARCHAR));
+    expect_error(call(fn, nullptr, {s}));
+}
+void test_draken_generate_series() {
+    run_generate_series("draken_generate_series", 1);
+    run_generate_series("draken_generate_series", 2);
+    run_generate_series("draken_generate_series", 3);
+}
+void test_draken_generate_series_1() { run_generate_series("draken_generate_series_1", 1); }
+void test_draken_generate_series_2() { run_generate_series("draken_generate_series_2", 2); }
+void test_draken_generate_series_3() { run_generate_series("draken_generate_series_3", 3); }
+// DATE/TIMESTAMP bounds with an INTERVAL step -> ARRAY<TIMESTAMP(us)>, stop included.
+void test_draken_generate_series_timestamp() {
+    func_fn fn = reg("draken_generate_series_timestamp");
+    Pool p;
+    binary_op_ctx c = uctx(2, 2);
+    const int64_t day = 86400LL * 1000000;
+    DrakenVector* d0 = p.f(konst<int32_t>(0, 1, DRAKEN_DATE32));
+    DrakenVector* d2 = p.f(konst<int32_t>(2, 1, DRAKEN_DATE32));
+    DrakenVector* step = p.f(konst<DrakenIntervalSlot>(DrakenIntervalSlot{0, day}, 1, DRAKEN_INTERVAL));
+    VecResult r = call(fn, &c, {d0, d2, step});
+    CHECK(!is_error(r)); CHECK(r.child != nullptr); CHECK(r.child->ts_unit == 2);
+    expect_array_i64(r, DRAKEN_TIMESTAMP64, {IRow{{0, day, 2 * day}}});
+    // A month step clamps and carries the clamp forward: 31 Jan, 28 Feb, 28 Mar (1970).
+    DrakenVector* jan31 = p.f(konst<int32_t>(30, 1, DRAKEN_DATE32));
+    DrakenVector* mar31 = p.f(konst<int32_t>(89, 1, DRAKEN_DATE32));
+    DrakenVector* month = p.f(konst<DrakenIntervalSlot>(DrakenIntervalSlot{1, 0}, 1, DRAKEN_INTERVAL));
+    expect_array_i64(call(fn, &c, {jan31, mar31, month}), DRAKEN_TIMESTAMP64, {IRow{{30 * day, 58 * day, 86 * day}}});
+    DrakenVector* zero = p.f(konst<DrakenIntervalSlot>(DrakenIntervalSlot{0, 0}, 1, DRAKEN_INTERVAL));
+    expect_error(call(fn, &c, {d0, d2, zero}));     // a zero step is refused
+    expect_error(call(fn, &c, {d0, d2, d2}));       // the step must be an INTERVAL
+    expect_error(call(fn, nullptr, {d0, d2, step}));
+}
+
+// SPLIT's parts are substrings of its input, so the elements carry the input's own
+// string type. The value tests above do not pin the element tag; this one does.
+void test_split_elements_keep_the_input_string_type() {
+    Pool p;
+    DrakenVector* d = p.s(make_string_constant(",", 1, DRAKEN_VARCHAR));
+    for (DrakenType type : {DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINARY}) {
+        DrakenVector* s = p.s(strs({"a,b"}, type));
+        VecResult r = call(reg("draken_split"), nullptr, {s, d});
+        CHECK(!is_error(r)); CHECK(r.child != nullptr);
+        CHECK(r.child->type == type);
+        free_res(r);
+    }
+}
+
+// --- EMBED / COSINE / MATCH ----------------------------------------------------
+// EMBED is the static hashed projection: total, deterministic, lowercasing, with the
+// width taken from the ctx. Its scores are lexical: identical text is 1, unrelated ~0.
+static const uint32_t kDim = 256;
+static void run_embed(const char* name) {
+    func_fn fn = reg(name);
+    Pool p;
+    vector_dim_ctx c{kDim};
+    DrakenVector* v = p.s(with_nulls(strs({"earth planet", "x", "Earth Planet", "zebra quartz"}), {1, 0, 1, 1}));
+    VecResult r = call(fn, &c, {v});
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_VECTOR_FP16); CHECK(r.length == 4);
+    CHECK(!res_null(r, 0)); CHECK(res_null(r, 1)); CHECK(!res_null(r, 2)); CHECK(!res_null(r, 3));
+    const uint16_t* cells = static_cast<const uint16_t*>(r.data);
+    const uint16_t* r0 = cells + static_cast<size_t>(r.selection[0]) * kDim;
+    const uint16_t* r2 = cells + static_cast<size_t>(r.selection[2]) * kDim;
+    const uint16_t* r3 = cells + static_cast<size_t>(r.selection[3]) * kDim;
+    CHECK(memcmp(r0, r2, kDim * sizeof(uint16_t)) == 0);   // same text, case folded
+    CHECK(memcmp(r0, r3, kDim * sizeof(uint16_t)) != 0);
+    bool any_nonzero = false;
+    for (uint32_t k = 0; k < kDim; ++k) any_nonzero = any_nonzero || (r0[k] & 0x7FFFu) != 0;
+    CHECK(any_nonzero);
+    free_res(r);
+    expect_error(call(fn, nullptr, {v}));           // the width is mandatory
+    vector_dim_ctx zero{0};
+    expect_error(call(fn, &zero, {v}));
+    DrakenVector* i = p.f(dense<int64_t>({1}, DRAKEN_INT64));
+    expect_error(call(fn, &c, {i}));
+}
+void test_draken_embed() { run_embed("draken_embed"); }
+void test_draken_embed_query() { run_embed("draken_embed_query"); }
+void test_embed_dict_shape_preserved() {
+    Pool p;
+    vector_dim_ctx c{kDim};
+    DrakenVector* d = p.s(str_dict("earth planet", "zebra quartz", DRAKEN_VARCHAR));
+    VecResult r = call(reg("draken_embed"), &c, {d});
+    CHECK(!is_error(r)); CHECK(r.length == 5); CHECK(r.data_length == 2);
+    const uint16_t* cells = static_cast<const uint16_t*>(r.data);
+    for (uint32_t i = 0; i < 5; ++i)   // rows reading the same value read the same embedding
+        CHECK(memcmp(cells + static_cast<size_t>(r.selection[i]) * kDim,
+                     cells + static_cast<size_t>(r.selection[kDict[i]]) * kDim, kDim * sizeof(uint16_t)) == 0);
+    free_res(r);
+}
+// ctx for the cosine kernels; `query` (when given) is operand 1, embedded once here.
+static cosine_text_ctx* cosine_ctx(const char* query) {
+    const char* err = nullptr;
+    cosine_text_ctx* c = kernel_alloc_cosine_text_ctx(
+        kDim, reinterpret_cast<void*>(reg("draken_embed")), reinterpret_cast<const uint8_t*>(query),
+        query ? static_cast<uint32_t>(strlen(query)) : 0u, query != nullptr, &err);
+    if (!c) throw std::runtime_error(err ? err : "cosine ctx allocation failed");
+    return c;
+}
+// Rows {same text, NULL, unrelated text}: similarity {1, NULL, ~0}; distance = 1 - similarity.
+static void check_cosine(VecResult r, bool distance) {
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_FLOAT64); CHECK(r.length == 3);
+    CHECK(!res_null(r, 0)); CHECK(res_null(r, 1)); CHECK(!res_null(r, 2));
+    const double same = val_at<double>(r, 0), other = val_at<double>(r, 2);
+    if (distance) { CHECK(std::fabs(same) <= 1e-6); CHECK(other > 0.5); }
+    else          { CHECK(std::fabs(same - 1.0) <= 1e-6); CHECK(std::fabs(other) < 0.5); }
+    free_res(r);
+}
+static void run_cosine_text(const char* name, bool distance) {
+    func_fn fn = reg(name);
+    Pool p;
+    cosine_text_ctx* c = cosine_ctx(nullptr);
+    DrakenVector* a = p.s(with_nulls(strs({"earth planet", "earth planet", "earth planet"}), {1, 0, 1}));
+    DrakenVector* b = p.s(strs({"Earth Planet", "earth planet", "zebra quartz"}));
+    check_cosine(call(fn, c, {a, b}), distance);
+    if (!distance) {   // a zero-magnitude embedding has no direction: NaN, not 0
+        DrakenVector* e = p.s(strs({""}));
+        DrakenVector* q = p.s(strs({"earth planet"}));
+        VecResult r = call(fn, c, {e, q});
+        CHECK(!is_error(r)); CHECK(std::isnan(val_at<double>(r, 0)));
+        free_res(r);
+    }
+    DrakenVector* one = p.s(strs({"earth planet"}));
+    expect_error(call(fn, c, {a, one}));            // operand lengths must match
+    DrakenVector* i = p.f(dense<int64_t>({1, 2, 3}, DRAKEN_INT64));
+    expect_error(call(fn, c, {i, b}));
+    expect_error(call(fn, nullptr, {a, b}));
+    kernel_free_context(c);
+}
+void test_draken_cosine_similarity_text() { run_cosine_text("draken_cosine_similarity_text", false); }
+void test_draken_cosine_distance_text()   { run_cosine_text("draken_cosine_distance_text", true); }
+// The embedding index column is EMBED's own output over the text column.
+struct EmbeddedColumn {
+    VecResult r;
+    DrakenVector v;
+    explicit EmbeddedColumn(DrakenVector* text) {
+        vector_dim_ctx c{kDim};
+        r = call(reg("draken_embed"), &c, {text});
+        if (is_error(r)) throw std::runtime_error("embedding the column failed");
+        v.data = r.data; v.selection = r.selection; v.data_length = r.data_length;
+        v.length = r.length; v.validity = r.validity; v.type = r.type; v.flags = r.flags;
+    }
+    ~EmbeddedColumn() { free_res(r); }
+};
+static void run_cosine_index(const char* name, bool distance) {
+    func_fn fn = reg(name);
+    Pool p;
+    DrakenVector* text = p.s(with_nulls(strs({"earth planet", "x", "zebra quartz"}), {1, 0, 1}));
+    EmbeddedColumn col(text);
+    cosine_text_ctx* c = cosine_ctx("Earth Planet");
+    DrakenVector* q = p.s(make_string_constant("Earth Planet", 3, DRAKEN_VARCHAR));
+    check_cosine(call(fn, c, {&col.v, q}), distance);
+    DrakenVector* percol = p.s(strs({"a", "b", "c"}));
+    expect_error(call(fn, c, {&col.v, percol}));    // operand 1 must be the plan-time constant
+    expect_error(call(fn, c, {text, q}));           // operand 0 must be the embedding index
+    expect_error(call(fn, nullptr, {&col.v, q}));
+    kernel_free_context(c);
+}
+void test_draken_cosine_similarity_index() { run_cosine_index("draken_cosine_similarity_index", false); }
+void test_draken_cosine_distance_index()   { run_cosine_index("draken_cosine_distance_index", true); }
+// MATCH (col) AGAINST (str) is COSINE_SIMILARITY(col, str) >= threshold; an undefined
+// (NaN) similarity is not a match.
+void test_draken__match_against_index() {
+    func_fn fn = reg("draken__match_against_index");
+    Pool p;
+    DrakenVector* text = p.s(with_nulls(strs({"earth planet", "x", "zebra quartz", ""}), {1, 0, 1, 1}));
+    EmbeddedColumn col(text);
+    const char* query = "Earth Planet";
+    const char* err = nullptr;
+    match_ctx* m = kernel_alloc_match_ctx(kDim, reinterpret_cast<void*>(reg("draken_embed")), 0.5,
+                                          reinterpret_cast<const uint8_t*>(query),
+                                          static_cast<uint32_t>(strlen(query)), 1, &err);
+    CHECK(m != nullptr);
+    DrakenVector* q = p.s(make_string_constant(query, 4, DRAKEN_VARCHAR));
+    expect_bools(call(fn, m, {&col.v, q}), {1, -1, 0, 0});
+    expect_error(call(fn, nullptr, {&col.v, q}));
+    expect_error(call(fn, m, {text, q}));
+    kernel_free_context(m);
+}
+
+// --- RLIKE / REGEXP_* / LIKE ANY: refusal paths only -----------------------------
+// These five kernels take a PLAN-TIME compiled operand (a tyran program, or the
+// LIKE ANY matcher blob). Their producers — tyran/src/compile.cpp (RE2) and
+// vector_like_any_compile.pyx — are not part of this standalone build, so a
+// matching test cannot be written here. They are deliberately NOT listed under
+// their kernel names: the coverage check keeps reporting them as untested. What
+// can be checked is that each refuses a blob it cannot decode instead of guessing.
+void test_rlike_refuses_what_it_cannot_decode() {
+    func_fn fn = reg("draken_rlike");
+    Pool p;
+    binary_op_ctx c = opctx(0);
+    DrakenVector* s = p.s(strs({"hello", "world"}));
+    DrakenVector* junk = p.s(make_string_constant("junk", 2, DRAKEN_VARBINARY));
+    expect_error(call(fn, &c, {s, junk}));          // not a compiled tyran program
+    DrakenVector* percol = p.s(strs({"a", "b"}, DRAKEN_VARBINARY));
+    expect_error(call(fn, &c, {s, percol}));        // the pattern must be one compiled value
+    expect_error(call(fn, nullptr, {s, junk}));
+    expect_error(call(fn, &c, {s}));
+    DrakenVector* i = p.f(dense<int64_t>({1, 2}, DRAKEN_INT64));
+    expect_error(call(fn, &c, {i, junk}));
+}
+void test_tyran_kernels_refuse_invalid_program() {
+    Pool p;
+    DrakenVector* s = p.s(strs({"hello", "world"}));
+    DrakenVector* junk = p.s(make_string_constant("junk", 2, DRAKEN_VARBINARY));
+    DrakenVector* g = p.f(konst<int64_t>(0, 2, DRAKEN_INT64));
+    expect_error(call(reg("draken__tyran_replace"), nullptr, {s, junk}));
+    expect_error(call(reg("draken__tyran_count"), nullptr, {s, junk}));
+    expect_error(call(reg("draken__tyran_extract"), nullptr, {s, junk, g}));
+    expect_error(call(reg("draken__tyran_replace"), nullptr, {s}));
+    expect_error(call(reg("draken__tyran_count"), nullptr, {s}));
+    expect_error(call(reg("draken__tyran_extract"), nullptr, {s, junk}));
+    // a NULL program is a NULL pattern: every row answers NULL
+    DrakenVector* none = p.s(with_nulls(strs({"", ""}, DRAKEN_VARBINARY), {0, 0}));
+    expect_vals<int64_t>(call(reg("draken__tyran_count"), nullptr, {s, none}), DRAKEN_INT64,
+                         {std::nullopt, std::nullopt});
+}
+void test_like_any_refuses_malformed_blob() {
+    func_fn fn = reg("draken_like_any");
+    Pool p;
+    DrakenVector* s = p.s(strs({"hello", "world"}));
+    const uint8_t junk[3] = {0xFF, 0xFF, 0xFF};
+    void* c = kernel_alloc_like_any_ctx(junk, sizeof(junk));
+    CHECK(c != nullptr);
+    expect_error(call(fn, c, {s}));
+    expect_error(call(fn, nullptr, {s}));
+    kernel_free_context(c);
 }
 
 void test_error_handling() { draken_error_message_clear(); assert(!draken_has_error()); VecResult s = draken_error_sentinel("Test"); assert(is_error(s) && draken_has_error()); draken_error_message_clear(); }
@@ -2622,6 +3771,82 @@ int main() {
         {"draken_substring_dynamic", test_draken_substring_dynamic},
         {"draken_left_dynamic", test_draken_left_dynamic},
         {"draken_right_dynamic", test_draken_right_dynamic},
+        {"draken_coalesce", test_draken_coalesce},
+        {"draken_ifnull", test_draken_ifnull},
+        {"draken_ifnotnull", test_draken_ifnotnull},
+        {"draken_iif", test_draken_iif},
+        {"draken_octet_length", test_draken_octet_length},
+        {"draken_position", test_draken_position},
+        {"draken_levenshtein", test_draken_levenshtein},
+        {"draken_to_ascii", test_draken_to_ascii},
+        {"draken_to_char", test_draken_to_char},
+        {"draken_random_string", test_draken_random_string},
+        {"draken_hex_encode", test_draken_hex_encode},
+        {"draken_hex_decode", test_draken_hex_decode},
+        {"draken_base64_encode", test_draken_base64_encode},
+        {"draken_base64_decode", test_draken_base64_decode},
+        {"draken_base85_encode", test_draken_base85_encode},
+        {"draken_base85_decode", test_draken_base85_decode},
+        {"draken_trim", test_draken_trim},
+        {"draken_ltrim", test_draken_ltrim},
+        {"draken_rtrim", test_draken_rtrim},
+        {"draken_humanize", test_draken_humanize},
+        {"draken_ip_trunc", test_draken_ip_trunc},
+        {"draken_ipv4_in_cidr", test_draken_ipv4_in_cidr},
+        {"draken_soundex", test_draken_soundex},
+        {"draken_reverse", test_draken_reverse},
+        {"draken_initcap", test_draken_initcap},
+        {"draken_replace", test_draken_replace},
+        {"draken_lpad", test_draken_lpad},
+        {"draken_rpad", test_draken_rpad},
+        {"draken_binop", test_draken_binop},
+        {"draken_md5", test_draken_md5},
+        {"draken_sha1", test_draken_sha1},
+        {"draken_sha224", test_draken_sha224},
+        {"draken_sha256", test_draken_sha256},
+        {"draken_sha384", test_draken_sha384},
+        {"draken_sha512", test_draken_sha512},
+        {"draken_hash", test_draken_hash},
+        {"draken_power", test_draken_power},
+        {"draken_log", test_draken_log},
+        {"draken_trunc", test_draken_trunc},
+        {"draken_trunc_numeric", test_draken_trunc_numeric},
+        {"draken_random", test_draken_random},
+        {"draken_random_0", test_draken_random_0},
+        {"draken_random_default", test_draken_random_default},
+        {"draken_normal", test_draken_normal},
+        {"draken_normal_0", test_draken_normal_0},
+        {"draken_normal_default", test_draken_normal_default},
+        {"draken_from_unixtime", test_draken_from_unixtime},
+        {"draken_unixtime", test_draken_unixtime},
+        {"draken_datediff", test_draken_datediff},
+        {"draken_timediff", test_draken_timediff},
+        {"draken_time_bucket", test_draken_time_bucket},
+        {"draken_date_format", test_draken_date_format},
+        {"draken_length_array", test_draken_length_array},
+        {"draken_sort", test_draken_sort},
+        {"draken_array_contains_any", test_draken_array_contains_any},
+        {"draken_array_contains_all", test_draken_array_contains_all},
+        {"draken_array_contains", test_draken_array_contains},
+        {"draken_greatest", test_draken_greatest},
+        {"draken_least", test_draken_least},
+        {"draken_split", test_draken_split},
+        {"draken_split_2", test_draken_split_2},
+        {"draken_split_3", test_draken_split_3},
+        {"draken_jsonb_object_keys", test_draken_jsonb_object_keys},
+        {"draken_json_path_exists", test_draken_json_path_exists},
+        {"draken_generate_series", test_draken_generate_series},
+        {"draken_generate_series_1", test_draken_generate_series_1},
+        {"draken_generate_series_2", test_draken_generate_series_2},
+        {"draken_generate_series_3", test_draken_generate_series_3},
+        {"draken_generate_series_timestamp", test_draken_generate_series_timestamp},
+        {"draken_embed", test_draken_embed},
+        {"draken_embed_query", test_draken_embed_query},
+        {"draken_cosine_similarity_text", test_draken_cosine_similarity_text},
+        {"draken_cosine_distance_text", test_draken_cosine_distance_text},
+        {"draken_cosine_similarity_index", test_draken_cosine_similarity_index},
+        {"draken_cosine_distance_index", test_draken_cosine_distance_index},
+        {"draken__match_against_index", test_draken__match_against_index},
     };
 
     // Shape-parity tests (WP-03) — exercise existing kernels with dict/constant
@@ -2788,6 +4013,55 @@ int main() {
         {"cast_string_to_ipv4_dict_shape_preserved", test_cast_string_to_ipv4_dict_shape_preserved},
         {"cast_string_to_uuid_dict_shape_preserved", test_cast_string_to_uuid_dict_shape_preserved},
         {"cast_blob_to_uuid_dict_shape_preserved", test_cast_blob_to_uuid_dict_shape_preserved},
+        {"coalesce_dict_branches_stay_compressed", test_coalesce_dict_branches_stay_compressed},
+        {"octet_length_dict_shape_preserved", test_octet_length_dict_shape_preserved},
+        {"position_dict_shape_preserved", test_position_dict_shape_preserved},
+        {"levenshtein_dict_shape_preserved", test_levenshtein_dict_shape_preserved},
+        {"to_ascii_dict_shape_preserved", test_to_ascii_dict_shape_preserved},
+        {"to_char_dict_shape_preserved", test_to_char_dict_shape_preserved},
+        {"hex_encode_dict_shape_preserved", test_hex_encode_dict_shape_preserved},
+        {"hex_decode_dict_shape_preserved", test_hex_decode_dict_shape_preserved},
+        {"base64_encode_dict_shape_preserved", test_base64_encode_dict_shape_preserved},
+        {"base64_decode_dict_shape_preserved", test_base64_decode_dict_shape_preserved},
+        {"base85_encode_dict_shape_preserved", test_base85_encode_dict_shape_preserved},
+        {"base85_decode_dict_shape_preserved", test_base85_decode_dict_shape_preserved},
+        {"trim_dict_shape_preserved", test_trim_dict_shape_preserved},
+        {"ltrim_dict_shape_preserved", test_ltrim_dict_shape_preserved},
+        {"rtrim_dict_shape_preserved", test_rtrim_dict_shape_preserved},
+        {"humanize_dict_shape_preserved", test_humanize_dict_shape_preserved},
+        {"ip_trunc_dict_shape_preserved", test_ip_trunc_dict_shape_preserved},
+        {"md5_dict_shape_preserved", test_md5_dict_shape_preserved},
+        {"sha1_dict_shape_preserved", test_sha1_dict_shape_preserved},
+        {"sha224_dict_shape_preserved", test_sha224_dict_shape_preserved},
+        {"sha256_dict_shape_preserved", test_sha256_dict_shape_preserved},
+        {"sha384_dict_shape_preserved", test_sha384_dict_shape_preserved},
+        {"sha512_dict_shape_preserved", test_sha512_dict_shape_preserved},
+        {"hash_dict_shape_preserved", test_hash_dict_shape_preserved},
+        {"power_dict_shape_preserved", test_power_dict_shape_preserved},
+        {"log_dict_shape_preserved", test_log_dict_shape_preserved},
+        {"trunc_dict_shape_preserved", test_trunc_dict_shape_preserved},
+        {"from_unixtime_dict_shape_preserved", test_from_unixtime_dict_shape_preserved},
+        {"unixtime_dict_shape_preserved", test_unixtime_dict_shape_preserved},
+        {"time_bucket_dict_shape_preserved", test_time_bucket_dict_shape_preserved},
+        {"date_format_dict_shape_preserved", test_date_format_dict_shape_preserved},
+        {"split_elements_keep_the_input_string_type", test_split_elements_keep_the_input_string_type},
+        {"embed_dict_shape_preserved", test_embed_dict_shape_preserved},
+        {"rlike_refuses_what_it_cannot_decode", test_rlike_refuses_what_it_cannot_decode},
+        {"tyran_kernels_refuse_invalid_program", test_tyran_kernels_refuse_invalid_program},
+        {"like_any_refuses_malformed_blob", test_like_any_refuses_malformed_blob},
+        {"length_dict_shape_preserved", test_length_dict_shape_preserved},
+        {"upper_dict_shape_preserved", test_upper_dict_shape_preserved},
+        {"lower_dict_shape_preserved", test_lower_dict_shape_preserved},
+        {"abs_dict_shape_preserved", test_abs_dict_shape_preserved},
+        {"sign_dict_shape_preserved", test_sign_dict_shape_preserved},
+        {"sqrt_dict_shape_preserved", test_sqrt_dict_shape_preserved},
+        {"round_dict_shape_preserved", test_round_dict_shape_preserved},
+        {"floor_dict_shape_preserved", test_floor_dict_shape_preserved},
+        {"ceiling_dict_shape_preserved", test_ceiling_dict_shape_preserved},
+        {"bitwise_not_dict_shape_preserved", test_bitwise_not_dict_shape_preserved},
+        {"date_part_dict_shape_preserved", test_date_part_dict_shape_preserved},
+        {"date_trunc_dict_shape_preserved", test_date_trunc_dict_shape_preserved},
+        {"substring_dict_shape_preserved", test_substring_dict_shape_preserved},
     };
 
     const int TOTAL = sizeof(tests) / sizeof(tests[0]);

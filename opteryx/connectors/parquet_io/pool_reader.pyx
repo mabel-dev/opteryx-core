@@ -473,6 +473,8 @@ cdef inline Vector _wrap_direct(MorselRef* result, size_t i, DrakenType want_typ
     cdef void* dptr
     cdef uint8_t* dval
     cdef Vector vec
+    if dk == 31:
+        raise ValueError("LIST columns are read by the native scan, not the row-group iterator")
     if dk == 6:
         return _wrap_string_direct(result, i, want_type)
     if dk == 7:
@@ -2468,10 +2470,10 @@ cdef class IpcRowGroupSource:
                 want_type = DRAKEN_VARCHAR
             vectors[i] = _wrap_direct(&result, i, want_type)
 
-        # Pool-path columns (strings/dict/list) are deserialized here and slotted
+        # Pool-path columns are deserialized here and slotted
         # positionally; fixed-width + date/timestamp arrive direct via _wrap_direct.
         if ref_ids is not None:
-            pool_dict = deserialize_row_group(ref_ids, self.pipeline.pool, self.column_string_types)
+            pool_dict = deserialize_row_group(ref_ids, self.pipeline.pool)
             for i in range(ncols):
                 if vectors[i] is None:
                     vectors[i] = pool_dict[result.column_names[i]]
@@ -4690,8 +4692,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     ``expected_kinds[i]`` pairs with ``column_names[i]`` and is one of "int"
     (every integer width and signedness, plus parquet TIME), "float32",
     "float64", "varchar", "bool", "date", "timestamp", "decimal64",
-    "decimal128", "array" (R6 — a parquet LIST column, decoded natively from
-    its TAG_ARRAY pool blob), "uuid" (FIXED_LEN_BYTE_ARRAY(16) annotated UUID),
+    "decimal128", "array" (R6 — a parquet LIST column, decoded natively), "uuid" (FIXED_LEN_BYTE_ARRAY(16) annotated UUID),
     "interval" (FIXED_LEN_BYTE_ARRAY(12) annotated INTERVAL) or "path" (a pushed
     VARIANT path, named `data->'commit'->>'collection'`: admitted when the file
     holds its base column as a VARIANT rugo can read the path from or as a string
@@ -5010,10 +5011,10 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                         # "array<child>" and the column chunk is the flattened LEAF,
                         # so `physical_type` is the ELEMENT's physical type and
                         # max_repetition_level >= 1 proves the repetition structure
-                        # that makes direct_kind_for route it to the pool.
+                        # that makes the decode worker build it as a DK_LIST.
                         #
                         # The admitted element physical types are exactly the ones
-                        # rugo's serialize_list_column can emit (ipc_serialize.hpp);
+                        # rugo's build_list_layout can produce (list_levels.hpp);
                         # it THROWS on anything else, on both scan paths. So
                         # int96 (timestamp[ns] legacy) and fixed_len_byte_array
                         # (int128-backed DECIMAL, UUID) fail closed here rather than

@@ -1,18 +1,10 @@
 #pragma once
 // src/cpp/engine/native_varchar_pool_decode.hpp — canonical string-vector emission,
-// plus the zero-Python decoder for string columns rugo's ParquetIOPipeline routes
-// through MemoryPool.
+// shared by every native scan source. No string column passes through the MemoryPool.
 //
-// Only TAG_STR_PLAIN (7) reaches the pool: every string shape that carries codes or
-// runs is direct (rugo/src/parquet/io_pipeline.hpp direct_kind_for), so what is left
-// is a non-positional plain column, e.g. an all-null one. Any other tag fails loud.
-// Long (>12 byte) entries are copied into a freshly draken_malloc'd arena, because the
-// wire buffer is only valid while the MemoryPool segment is latched.
-//
-// `want_type` is the schema's declared physical string type (DRAKEN_VARCHAR /
+// `type` is the schema's declared physical string type (DRAKEN_VARCHAR /
 // DRAKEN_NVARCHAR / DRAKEN_VARBINARY). All three share the identical
-// DrakenStringSlot/arena byte layout — it only sets the resulting vector's type
-// tag, byte-identically to the Cython deserializer's `want_string_type` param.
+// DrakenStringSlot/arena byte layout — it only sets the resulting vector's type tag.
 
 #include <cstdint>
 #include <cstring>
@@ -20,7 +12,6 @@
 #include <vector>
 
 #include "operator.hpp"          // CxxColumn, ErrCtx
-#include "memory_pool.hpp"       // opteryx::MemoryPool, ReadResult
 #include "core/buffers.h"        // DrakenStringArena, DrakenVector
 #include "core/vector_alloc.h"   // draken_vector_from_dense / draken_vector_from_dict
 #include "core/vector_owner.h"   // VectorOwner, OwnedBuffer
@@ -28,11 +19,6 @@
 #include "core/string_slot.h"    // DrakenStringSlot, draken_build_string_slot
 
 namespace opteryx::engine {
-
-inline const uint8_t* varchar_pool_read_u32(const uint8_t* p, uint32_t* out) {
-    std::memcpy(out, p, 4);
-    return p + 4;
-}
 
 // ── Canonical string-vector emission ────────────────────────────────────────
 // A string DrakenVector's `data` must point at ONE consolidated block laid out
@@ -249,108 +235,6 @@ inline void emit_dict_string_column(DrakenStringSlot* src_slots, uint32_t data_l
                                             OwnedBuffer<void>(codes),
                                             OwnedBuffer<uint8_t>(src_arena));
     out.view = out.own->vec;
-}
-
-// TAG_STR_PLAIN (7): one length-prefixed string per row (dense positional slots).
-// `p` points at the tag byte; caller owns the pool latch. Byte-identical to
-// column_deserializer.pyx's _build_string_plain.
-//   tag(1) num_rows(4) null_bitmap_len(4)[+bytes] num_strings(4)
-//   [ len(4) bytes[len] ] * num_strings
-inline bool build_pool_varchar_plain_body(const uint8_t* p, DrakenType want_type,
-                                          CxxColumn& out, ErrCtx& err) {
-    const uint8_t* q = p + 1;
-    uint32_t num_rows;  q = varchar_pool_read_u32(q, &num_rows);
-    uint32_t nbmp_len;  q = varchar_pool_read_u32(q, &nbmp_len);
-    const uint8_t* nbmp_src = q; q += nbmp_len;
-    uint32_t n;          q = varchar_pool_read_u32(q, &n);
-    const uint8_t* body = q;  // first (len, bytes) record
-
-    // The `n` records are COMPACT (present-only): Parquet omits null rows from the
-    // value stream. The emitted string column is POSITIONAL — one slot per logical
-    // row (row i at slot i), null rows an init-null slot masked by the validity
-    // bitmap. So the vector length is num_rows, NOT n; we scatter the n present
-    // records to their row positions via the null bitmap, byte-identically to the
-    // Cython _build_string_plain. (Emitting length n dropped every null row:
-    // all-null → 0 rows, and a partially-null plain column silently lost its nulls.)
-    if (num_rows == 0) {
-        // Empty column — hand back a length-0 string vector.
-        void* slots0 = draken_malloc(sizeof(DrakenStringSlot));
-        uint8_t* arena0 = static_cast<uint8_t*>(draken_malloc(1u));
-        emit_dense_string_column(static_cast<DrakenStringSlot*>(slots0), 0,
-                                 arena0, 0, nullptr, want_type, out);
-        return true;
-    }
-
-    // First pass: total arena bytes over the n present records (only length gates
-    // arena residence; long strings > STR_INLINE_MAX live in the arena).
-    const uint8_t* scan = body;
-    size_t total_arena = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        uint32_t slen; scan = varchar_pool_read_u32(scan, &slen);
-        if (slen > 12 /* STR_INLINE_MAX */) total_arena += slen;
-        scan += slen;
-    }
-
-    void* slots = draken_malloc(static_cast<size_t>(num_rows) * sizeof(DrakenStringSlot));
-    auto* slot_ptr = static_cast<DrakenStringSlot*>(slots);
-    uint8_t* arena_buf = static_cast<uint8_t*>(draken_malloc(total_arena ? total_arena : 1u));
-    uint8_t* validity_buf = nullptr;
-    if (nbmp_len > 0) {
-        validity_buf = static_cast<uint8_t*>(draken_malloc(nbmp_len));
-        std::memcpy(validity_buf, nbmp_src, nbmp_len);
-    }
-
-    // Second pass: scatter present records into positional slots. Null rows get an
-    // init-null slot and consume NO record from the (compact) stream; present rows
-    // consume the next record. With no null bitmap the column is non-nullable, so
-    // every row is present and n == num_rows (a straight positional copy).
-    const uint8_t* r = body;
-    uint32_t arena_pos = 0;
-    for (uint32_t i = 0; i < num_rows; ++i) {
-        DrakenStringSlot* slot = slot_ptr + i;
-        if (nbmp_len > 0 && !((nbmp_src[i >> 3] >> (i & 7)) & 1)) {
-            str_init_null(slot);  // null row: no bytes in the stream
-            continue;
-        }
-        uint32_t slen; r = varchar_pool_read_u32(r, &slen);
-        if (slen > 12 /* STR_INLINE_MAX */) {
-            std::memcpy(arena_buf + arena_pos, r, slen);
-            draken_build_string_slot(slot, r, slen, arena_pos);
-            r += slen;
-            arena_pos += slen;
-        } else {
-            draken_build_string_slot(slot, r, slen, arena_pos);  // inline; offset ignored
-            r += slen;
-        }
-    }
-
-    emit_dense_string_column(slot_ptr, num_rows, arena_buf, arena_pos, validity_buf, want_type, out);
-    return true;
-}
-
-// Decode the one string tag a gate-admitted column can land on. `want_type` = the schema's declared DRAKEN_VARCHAR/NVARCHAR/VARBINARY.
-inline bool build_pool_varchar_column(MemoryPool* pool, int64_t ref_id, DrakenType want_type,
-                                      CxxColumn& out, ErrCtx& err) {
-    ReadResult res = pool->read(ref_id, true);
-    if (res.length == 0 || res.ptr == nullptr) {
-        pool->unlatch(ref_id);
-        err.code = 1;
-        err.msg = "build_pool_varchar_column: MemoryPool read failed";
-        return false;
-    }
-    const uint8_t* p = static_cast<const uint8_t*>(res.ptr);
-    uint8_t tag = p[0];
-    bool ok;
-    if (tag == 7 /* TAG_STR_PLAIN */) {
-        ok = build_pool_varchar_plain_body(p, want_type, out, err);
-    } else {
-        err.code = 1;
-        err.msg = "build_pool_varchar_column: unsupported pool-path tag for a VARCHAR column";
-        ok = false;
-    }
-    pool->unlatch(ref_id);
-    pool->release(ref_id);
-    return ok;
 }
 
 }  // namespace opteryx::engine

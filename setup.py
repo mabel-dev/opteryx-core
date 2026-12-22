@@ -1079,11 +1079,9 @@ extensions = [
         "opteryx.expression.evaluator._impl",
         sources=[
             "opteryx/expression/evaluator/_impl.pyx",
-            "opteryx/expression/evaluator/bytecode_worker.cpp",
         ],
         include_dirs=include_dirs
         + [
-            "opteryx/expression/evaluator",  # bytecode_worker.h, bitmap_worker_pool.h
             "third_party/yyjson/src",
         ],
         language="c++",

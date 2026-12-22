@@ -1,6 +1,6 @@
 """
 REGEXP_EXTRACT and REGEXP_COUNT run on tyran (docs/TYRAN_REGEX_ENGINE_DESIGN.md):
-the optimizer compiles the constant pattern and rewrites the calls to
+the binder compiles the constant pattern and lowers the calls to
 _TYRAN_EXTRACT / _TYRAN_COUNT.
 
 Oracle: Python `re`, on patterns whose meaning is the same in RE2 and `re`
@@ -101,5 +101,58 @@ def test_unsupported_pattern_is_refused():
     ],
 )
 def test_regex_call_nested_in_another_function(sql, expected):
-    # the optimizer rewrites a regex call inside another call's arguments too
+    # the binder lowers a regex call inside another call's arguments too
     assert _column(sql, ["abc", "xy"]) == expected
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "REGEXP_REPLACE(s, CAST(NULL AS VARCHAR), 'b')",
+        "REGEXP_REPLACE(s, 'a', CAST(NULL AS VARCHAR))",
+        "REGEXP_EXTRACT(s, CAST(NULL AS VARCHAR))",
+        "REGEXP_EXTRACT(s, CAST(NULL AS VARCHAR), 1)",
+        "REGEXP_EXTRACT(s, 'a(.)', CAST(NULL AS INT64))",
+        "REGEXP_COUNT(s, CAST(NULL AS VARCHAR))",
+    ],
+)
+def test_null_operand_is_null_for_every_row(call):
+    values = ["abc", "a value longer than twelve bytes", None, "abc"]
+    assert _column("SELECT %s FROM %%s" % call, values) == [None] * 4
+
+
+def test_constant_expression_operands():
+    assert _column("SELECT REGEXP_REPLACE(s, 'a' || 'b', UPPER('x')) FROM %s", ["cab"]) == ["cX"]
+    assert _column("SELECT REGEXP_EXTRACT(s, 'a(.)', 1 + 0) FROM %s", ["cab"]) == ["b"]
+
+
+@pytest.mark.parametrize("call", ["REGEXP_COUNT(s, s)", "REGEXP_REPLACE(s, 'a', s)"])
+def test_operand_that_varies_per_row_is_refused(call):
+    with pytest.raises(InvalidFunctionParameterError, match="must be a constant"):
+        _column("SELECT %s FROM %%s" % call, ["ab"])
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("SELECT s FROM %s ORDER BY REGEXP_COUNT(s, 'a') DESC", ["aaa", "aab", "abb"]),
+        ("SELECT ROW_NUMBER() OVER (PARTITION BY REGEXP_REPLACE(s, 'b', '') ORDER BY s) FROM %s", [1, 1, 1]),
+        (
+            "SELECT t.s FROM %s INNER JOIN (VALUES ('xxb')) AS u(s) "
+            "ON REGEXP_REPLACE(t.s, 'a', 'x') = REGEXP_REPLACE(u.s, 'a', 'x')",
+            ["aab"],
+        ),
+    ],
+)
+def test_regex_call_outside_select_and_where(sql, expected):
+    assert _column(sql, ["abb", "aaa", "aab"]) == expected
+
+
+@pytest.mark.parametrize("flag", ["disable_predicate_rewrite", "disable_function_rewrite"])
+def test_runs_without_the_rewrite_strategies(flag, monkeypatch):
+    # compiling the pattern is a lowering, not an optimization
+    from opteryx import config
+
+    monkeypatch.setattr(config.features, flag, True)
+    sql = "SELECT REGEXP_REPLACE(s, 'a', 'x') FROM %s WHERE REGEXP_COUNT(s, 'a') = 2"
+    assert _column(sql, ["aab", "abb"]) == ["xxb"]

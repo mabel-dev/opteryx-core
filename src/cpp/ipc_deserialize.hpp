@@ -7,7 +7,7 @@
 // Vector.
 //
 // Scope: fixed-width tags 1..5 (int64, int32→int64 widening, float32,
-// float64, bool) plus int128. Every other known tag — dict/string (6..10),
+// float64, bool) plus int128. Every other known tag — dict (8..10),
 // array (11), and the exact-width integer families (13..26) — is reported with
 // status=kStatusNotHandled so the Cython layer can fall back to its existing
 // implementation. A tag missing from that list falls through to
@@ -37,16 +37,14 @@ enum IpcTag : uint8_t {
     kTagFloat32     = 3,
     kTagFloat64     = 4,
     kTagBool        = 5,
-    kTagStrDict     = 6,
-    kTagStrPlain    = 7,
+    // 6 and 7 (strings) and 11 (lists) are retired.
     kTagInt64Dict   = 8,
     kTagFloat32Dict = 9,
     kTagFloat64Dict = 10,
-    kTagArray       = 11,  // list columns; Cython handles via _build_array_vector
     kTagInt128      = 12,  // DECIMAL128 (FLBA width 9..16, precision > 18)
     // E33 — unsigned integer (exact declared width, never widened). Not handled
     // by this fast C++ path (see the switch in ipc_deserialize.cpp) — Cython's
-    // column_deserializer.pyx parses them, mirroring tags 6-10.
+    // column_deserializer.pyx parses them, mirroring tags 8-10.
     kTagUInt8       = 13,
     kTagUInt16      = 14,
     kTagUInt32      = 15,
@@ -88,7 +86,7 @@ enum DeserializeStatus : int {
     kStatusTruncated   = 1,   // declared length exceeds the IPC payload
     kStatusOom         = 2,   // std::malloc returned NULL
     kStatusUnknownTag  = 3,   // tag byte not in the known range
-    kStatusNotHandled  = 4,   // tag is a dict/string variant; Cython handles
+    kStatusNotHandled  = 4,   // tag is a dict variant; Cython handles
 };
 
 // Decoded fixed-width column. Buffers are malloc'd; ownership transfers to

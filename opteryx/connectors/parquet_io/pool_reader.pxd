@@ -268,9 +268,7 @@ cdef class NativeScanPlan:
     cdef vector[uint8_t] decimal_columns
     cdef vector[int] logical_coerce
     # R6: parallel to column_names. `array_columns[i]` = 1 marks an ARRAY (parquet
-    # LIST) column. Those always land DK_POOL — a column with repetition levels has
-    # no direct kind — so this flag is what routes the pool blob to the native
-    # TAG_ARRAY decoder rather than the decimal / varchar ones.
+    # LIST) column, which must arrive as DK_LIST.
     cdef vector[uint8_t] array_columns
     # Parallel to column_names: the shape a catalog table declares for a nested column (an empty
     # entry = none). The native Source renders such a column with the TABLE's member names, matching

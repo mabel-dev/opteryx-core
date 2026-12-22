@@ -28,9 +28,9 @@ class VersionStatus(Enum):
     RELEASE = "release"
 
 
-__major_version__ = 0
-__minor_version__ = 10
-__revision_version__ = 22
+__major_version__ = 26
+__minor_version__ = 12
+__revision_version__ = 0
 __author__ = "@joocer"
 __status__ = VersionStatus.RELEASE
 

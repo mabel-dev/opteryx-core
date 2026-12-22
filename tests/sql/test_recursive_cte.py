@@ -336,6 +336,42 @@ def test_explain_analyze_on_a_shared_cte_runs():
     assert any("Cross Join" in t for t, _ in lines), lines
 
 
+# --- sorted-build joins in the term: each pass has a fresh build, which needs its own sort
+
+
+def test_band_join_in_the_term_runs_every_pass():
+    sql = """
+        WITH RECURSIVE r (n) AS (
+          SELECT 1 AS n
+          UNION ALL
+          SELECT b.t AS n
+          FROM (VALUES (1),(2),(3),(4),(5),(6)) AS b(t) INNER JOIN r ON b.t > r.n AND b.t <= r.n + 1
+        )
+        SELECT n FROM r ORDER BY n
+        """
+    assert any("Band Join" in t for t, _ in _explain_lines("EXPLAIN " + sql))
+    assert results(sql)["n"] == [1, 2, 3, 4, 5, 6]
+
+
+def test_asof_join_in_the_term_runs_every_pass():
+    out = results(
+        """
+        WITH RECURSIVE r (n) AS (
+          SELECT 1 AS n
+          UNION ALL
+          SELECT j.m + 1 AS n
+          FROM (SELECT x.t AS m, y.t AS t2
+                  FROM (VALUES (1),(2),(3),(4),(5),(6)) AS x(t)
+                  ASOF JOIN (VALUES (1),(2),(3),(4),(5),(6)) AS y(t) MATCH_CONDITION (x.t >= y.t)) AS j
+          INNER JOIN r ON j.t2 = r.n
+          WHERE r.n < 6
+        )
+        SELECT n FROM r ORDER BY n
+        """
+    )
+    assert out["n"] == [1, 2, 3, 4, 5, 6], out
+
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 

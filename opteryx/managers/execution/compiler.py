@@ -810,6 +810,16 @@ def _wp11_logical_coerce(sc, pt):
     return None
 
 
+def _hashes_alike(left_ct, right_ct):
+    """Do two key types hash equal values alike? One physical type, and for DECIMAL
+    one scale: the hash reads the unscaled integer."""
+    if left_ct.physical != right_ct.physical:
+        return False
+    if left_ct.physical not in (DrakenType.DECIMAL, DrakenType.DECIMAL128):
+        return True
+    return left_ct.logical.scale == right_ct.logical.scale
+
+
 def _join_numeric_target_type(left_type, right_type):
     """The common type two DIFFERENT numeric join-key categories are compared in,
     or None when no coercion applies (same category, or not both numeric)."""
@@ -3807,13 +3817,11 @@ class _Compiler:
                 decimal_columns.append(0)
                 logical_coerce.append(_LC_VECTOR_FP16 | (dim << 8))
             elif pt == DrakenType.ARRAY:
-                # R6: a parquet LIST column. It ALWAYS lands DK_POOL (repetition
-                # levels ⇒ direct_kind_for has no direct kind for it) and is
-                # serialized as TAG_ARRAY; `array_columns` (built by the caller from
-                # the same read_scs order) routes it to the native TAG_ARRAY decoder.
-                # The element type is carried on the WIRE (the child_type_tag byte),
-                # so nothing needs packing for it — except ARRAY<TIMESTAMP>, whose
-                # int64 leaf needs the unit-carrying retag the trampoline applies.
+                # R6: a parquet LIST column. The decode worker finishes it (DK_LIST) and
+                # `array_columns` (built by the caller from the same read_scs order)
+                # marks it. The element type comes from the file, so nothing needs
+                # packing for it — except ARRAY<TIMESTAMP>, whose int64 leaf needs the
+                # unit-carrying retag.
                 kinds.append("array")
                 string_types.append(0)
                 widen_types.append(0)
@@ -6279,8 +6287,9 @@ class _Compiler:
     #     pins that, so this exception cannot rot silently into a wrong answer.
     #   * FLOAT32 x FLOAT64 is NOT the same story and IS coerced: floats are hashed at
     #     their stored width, so the two never match. Same category, still broken.
-    #   * NON-numeric keys are untouched — this fixes the reported numeric bug without
-    #     changing string / temporal / DECIMAL-tier join behaviour.
+    #   * DECIMAL is coerced on SCALE as well as physical type (`_hashes_alike`): the
+    #     hash reads the unscaled integer, so 1.00 and 1.0000 never matched.
+    #   * NON-numeric keys (string, temporal) are untouched.
 
     _JOIN_CAST_TARGETS = {
         "FLOAT": "DOUBLE",
@@ -6331,9 +6340,9 @@ class _Compiler:
             if pair is None:
                 continue
             target_name, target = pair
-            if build_ct.physical != target.physical:
+            if not _hashes_alike(build_ct, target):
                 build_coercions[position] = (build_node, target_name, target)
-            if probe_ct.physical != target.physical:
+            if not _hashes_alike(probe_ct, target):
                 probe_coercions[position] = (probe_node, target_name, target)
         return build_coercions, probe_coercions
 
@@ -6349,11 +6358,12 @@ class _Compiler:
         from opteryx.types.logical_type import LogicalCategory
         from opteryx.types.logical_type import find_compatible_type as _lt_find_compatible
         from opteryx.types.logical_type import uint64_signed_key_type
+        from opteryx.types.type_unification import decimal_key_type
 
         if build_ct is None or probe_ct is None:
             return None
-        if build_ct.physical == probe_ct.physical:
-            return None                                   # already hash-compatible
+        if _hashes_alike(build_ct, probe_ct):
+            return None
         numeric = (LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)
         build_category, probe_category = build_ct.category, probe_ct.category
         if build_category not in numeric or probe_category not in numeric:
@@ -6363,6 +6373,8 @@ class _Compiler:
             unsigned = build_identity if build_ct.physical == DrakenType.UINT64 else probe_identity
             if target is None or self._below_sign_bit(unsigned):
                 return None
+        elif LogicalCategory.FLOAT not in (build_category, probe_category):
+            target = decimal_key_type(build_ct, probe_ct)
         elif build_category == probe_category:
             # Same category, different width — only FLOAT reaches here. Widen both
             # sides to the category's widest so the narrow side is promoted rather
@@ -6503,9 +6515,9 @@ class _Compiler:
             if pair is None:
                 continue
             target_name, target = pair
-            if build_ct.physical != target.physical:
+            if not _hashes_alike(build_ct, target):
                 build_coercions[position] = (self._key_node(build_identity, build_ct), target_name, target)
-            if probe_ct.physical != target.physical:
+            if not _hashes_alike(probe_ct, target):
                 probe_coercions[position] = (self._key_node(probe_identity, probe_ct), target_name, target)
         return build_coercions, probe_coercions
 
@@ -6551,8 +6563,8 @@ class _Compiler:
                 out_keys.append(identity)
                 continue
             key_node, target_name, target_ct = entry
-            if (identity, target_name) in minted:
-                out_keys.append(minted[(identity, target_name)])
+            if (identity, target_ct) in minted:
+                out_keys.append(minted[(identity, target_ct)])
                 continue
             schema_column = self.plan_context.columns.computed(
                 FunctionColumn,
@@ -6584,7 +6596,7 @@ class _Compiler:
             layout = self._add_computed(p, [cast_node], layout)
             if schema_column.identity not in layout:
                 _unsupported("an implicit join-key cast the projection layer declined")
-            minted[(identity, target_name)] = schema_column.identity
+            minted[(identity, target_ct)] = schema_column.identity
             out_keys.append(schema_column.identity)
         return layout, out_keys
 
@@ -6937,20 +6949,24 @@ class _Compiler:
         legs = {"left": left_leg, "right": right_leg}
 
         bp, blayout = self.compile_node(legs["left"])
-        build_key_idx = []
         for identity in left_cols:
             if identity not in blayout:
                 _unsupported("a band build-side key the engine could not resolve here")
-            build_key_idx.append(blayout.index(identity))
         if band_column not in blayout:
             _unsupported("a band column the build stream does not carry")
 
         pp, playout = self.compile_node(legs["right"])
-        probe_key_idx = []
         for identity in right_cols:
             if identity not in playout:
                 _unsupported("a band probe-side key the engine could not resolve here")
-            probe_key_idx.append(playout.index(identity))
+
+        # The equality keys take the INNER join's coercions. The CAST columns grow only
+        # the key layouts; `blayout`/`playout` stay the payload and the output.
+        build_co, probe_co = self._join_key_coercions(node, left_cols, right_cols)
+        bkeyout, build_keys = self._coerce_join_keys(bp, blayout, left_cols, build_co)
+        pkeyout, probe_keys = self._coerce_join_keys(pp, playout, right_cols, probe_co)
+        build_key_idx = [bkeyout.index(identity) for identity in build_keys]
+        probe_key_idx = [pkeyout.index(identity) for identity in probe_keys]
 
         # The two bounds become real probe columns. A bare identifier bound is
         # already one; anything else is appended by `_add_computed` AFTER the leg's
@@ -6959,7 +6975,7 @@ class _Compiler:
         # synthetic column into the payload would emit a column the output layout
         # does not have and shift every column after it. Same rule, and same reason,
         # as the coercion casts in `_compile_asof_join`.
-        bound_layout = list(playout)
+        bound_layout = list(pkeyout)
         bound_idx = []
         for bound in (band_lower, band_upper):
             if bound is None:
@@ -6979,7 +6995,7 @@ class _Compiler:
         if band_type is None:
             _unsupported("a band column whose type the compiler cannot resolve")
 
-        ref = self.nplan.new_join2_ref(self._key_id_wide(left_cols, null_keys=False))
+        ref = self.nplan.new_join2_ref(self._key_id_wide(build_keys, null_keys=False))
         self.nplan.set_current_identity(node.identity)  # own the build sink + probe
         self.nplan.set_current_display_name(node.kind)
         build_types, build_logical, build_element = self._payload_types(

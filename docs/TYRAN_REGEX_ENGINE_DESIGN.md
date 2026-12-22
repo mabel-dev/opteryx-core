@@ -180,6 +180,10 @@ Not proposed: `REGEXP_LIKE` (it is `RLIKE`), a `'g'` flag, `REGEXP_EXTRACT_ALL`
    per live physical value and keeps the input's shape. The optimizer still
    reads `\\1` in the replacement as `\1` (as it did for the extractor), so a
    literal backslash directly before a digit cannot be written.
+   **Moved (2026-12-22):** `REGEXP_*` calls are now compiled in the binder, as
+   `RLIKE` is (`binder/pattern_compile.py`), so they also run in `ORDER BY`,
+   `JOIN ... ON` and `PARTITION BY`, and with the optimizer off. A typed NULL
+   pattern, template or group answers NULL for every row.
 3. Fast replace tiers: class-run, literal, widened step programs. Each is
    benchmarked against the general tier and deleted if not faster.
    **Literal and class-run built.** Both are a faster `find` inside the

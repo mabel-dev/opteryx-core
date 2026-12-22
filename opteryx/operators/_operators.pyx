@@ -46,7 +46,7 @@ from opteryx.compiled.thread_pool cimport CppThreadPool, native_task_fn, spawn_d
 from opteryx.compiled.expression.compiled_expression cimport (
     CompiledBytecode, BytecodeInstr, BC_LOAD_COL, BC_LOAD_LIT_CONST,
     BC_LOAD_LIT_BOOL, BC_AND, BC_OR, BC_XOR, BC_NOT, BC_DNF, BC_CNF, BC_LAZY,
-    BC_COMPARE, BC_BINARY_OP, BC_CAST,
+    BC_COMPARE, BC_BINARY_OP, BC_CAST, BC_DUP, BC_SWAP,
     BC_CMP_INLIST_INLINE, BC_INSTR_C_NATIVE, BC_C_NATIVE_FIXED, BC_C_NATIVE_STRING,
     BC_C_NATIVE_DESC, BC_C_NATIVE_CHILD, BC_C_NATIVE_ARRAY,
     BC_UNARY_OP, UOP_IS_NULL, UOP_IS_NOT_NULL, BC_FUNCTION,
@@ -1283,8 +1283,7 @@ cdef int _resolve_bc_for_layout(CompiledBytecode bc, list layout,
     nogil span in evaluation.pyx runs on a fixed 64-slot dv_stack/dv_store pair and
     does not re-check depth per push, so a deeper program would write past them and
     abort the worker on a smashed stack canary. Refuse it here, where it is still a
-    catchable planning error, exactly as the GIL VM (execute_bytecode) already
-    does. The companion instruction-count bound is handled inside the spans, which
+    catchable planning error. The companion instruction-count bound is handled inside the spans, which
     take an arena-backed dv_cache for a long program rather than refusing it."""
     if bc.max_stack_depth > 64:
         raise ValueError(
@@ -1436,6 +1435,7 @@ _BC_OP_NAMES = {
     13: "an arithmetic/binary operator", 14: "a unary operator",
     15: "a function call", 16: "a subscript/extraction (-> ->> [i])",
     17: "a CAST", 18: "a CASE", 19: "a constant literal", 20: "a lazy branch region",
+    21: "a stack DUP", 22: "a stack SWAP",
 }
 
 
@@ -1465,7 +1465,8 @@ cdef Py_ssize_t _first_non_c_native(CompiledBytecode bc):
         op = bc.instrs[k].opcode
         fl = bc.instrs[k].flags
         if op in (BC_LOAD_COL, BC_LOAD_LIT_CONST, BC_LOAD_LIT_BOOL,
-                  BC_AND, BC_OR, BC_XOR, BC_NOT, BC_DNF, BC_CNF, BC_LAZY):
+                  BC_AND, BC_OR, BC_XOR, BC_NOT, BC_DNF, BC_CNF, BC_LAZY,
+                  BC_DUP, BC_SWAP):
             continue
         if op == BC_COMPARE:
             opc = bc.instrs[k].op_code

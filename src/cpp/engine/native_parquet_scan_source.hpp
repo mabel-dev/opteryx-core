@@ -31,8 +31,8 @@
 //     dict-shaped, DK_BOOL dense) plus DECIMAL128, dense (DK_DECIMAL128) or
 //     dict-shaped (DK_DECIMAL128_DICT — pyarrow's default encoding for precision
 //     > 18; __int128 dictionary + uint32 codes). A DK_POOL
-//     column is decoded only when the plan flagged what it is (decimal / varchar /
-//     array, below); an unflagged one sets ErrCtx and stops the scan rather than
+//     column is decoded only when the plan flagged what it is (decimal, or a
+//     FINITE_VECTOR of FLOAT16); an unflagged one sets ErrCtx and stops the scan rather than
 //     guessing.
 //   - WP-11: a projected DATE / TIMESTAMP / int64-backed DECIMAL column decodes
 //     physically as int64 (DK_INT64/DICT) or DK_POOL; the plan flags it via
@@ -48,19 +48,9 @@
 //     time known to be int64-backed DECIMAL — see native_decimal_pool_decode.hpp
 //     for why these are ALWAYS DK_POOL regardless of parquet encoding) are read
 //     directly from the wired MemoryPool and built as DRAKEN_DECIMAL.
-//   - String columns (VARCHAR / NVARCHAR / VARBINARY) ARE handled, in every shape
-//     rugo can emit for a projected byte_array column: DK_VARCHAR (plain dense),
-//     DK_VARCHAR_DICT (dict-shaped direct), and DK_POOL (non-positional plain,
-//     TAG_STR_PLAIN — see
-//     native_varchar_pool_decode.hpp). Each is tagged with its declared
-//     DrakenType via `string_types` (parallel to column_names), so the general
-//     scan path admits string projections (WP-01). A DK_POOL column reaches the
-//     VARCHAR decoder when flagged by `string_types` (general scan) or the legacy
-//     `varchar_columns` array (agg/join callers).
-//   - Exception: DK_POOL columns explicitly flagged via `varchar_columns` (plan-
-//     time known to be a GROUP BY VARCHAR key — see native_varchar_pool_decode.hpp)
-//     are read from the wired MemoryPool and built as DRAKEN_VARCHAR. Any
-//     other DK_POOL column (not flagged either way) still fails loud.
+//   - String columns (VARCHAR / NVARCHAR / VARBINARY) always arrive direct:
+//     DK_VARCHAR (plain dense) or DK_VARCHAR_DICT. Each is tagged with its declared
+//     DrakenType via `string_types` (parallel to column_names).
 //   - Exception: DK_VARCHAR_DICT columns are supported, built directly via
 //     draken_vector_from_dict (type-agnostic — see its .cpp: plain struct
 //     population, no per-type branching, so it works for DrakenStringSlot data
@@ -71,13 +61,9 @@
 //     (draken/core/vector_owner.h) instead — any consumer reading a possibly-
 //     long VARCHAR value must resolve the arena from the owning CxxColumn
 //     (`.own->arena_buf.get()`), not assume inline-only.
-//   - R6: ARRAY (parquet LIST) columns ARE handled. A list column always carries
-//     repetition levels, so rugo's direct_kind_for classifies it DK_POOL
-//     unconditionally (there is no direct list kind) and serializes it as
-//     TAG_ARRAY; `array_columns[i]` (parallel to column_names, same convention as
-//     decimal_columns / varchar_columns) is the plan-time flag that routes it to
-//     native_array_pool_decode.hpp — a faithful port of the trampoline's Cython
-//     `_build_array_vector*`. Nested list<list<...>> included. The parent is a
+//   - R6: ARRAY (parquet LIST) columns ARE handled. The decode worker finishes the
+//     column (DK_LIST, rugo/src/parquet/list_column.hpp) and native_list_column.hpp
+//     takes its buffers. Nested list<list<...>> included. The parent is a
 //     dense DRAKEN_ARRAY of int32 offsets whose VectorOwner::child_owner owns the
 //     element vector. An ARRAY<TIMESTAMP> leaf is retagged via LC_ARRAY_TIMESTAMP
 //     (the trampoline's `vector_retag_array_child_as_timestamp64`). MAP and STRUCT
@@ -114,8 +100,8 @@
 #include "memory_pool.hpp"        // opteryx::MemoryPool
 #include "native_decimal_pool_decode.hpp"  // build_pool_decimal_column
 #include "native_vector_pool_decode.hpp"   // build_pool_vector_fp16_column
-#include "native_varchar_pool_decode.hpp"  // build_pool_varchar_column, emit_*_string_column
-#include "native_array_pool_decode.hpp"    // build_pool_array_column (R6)
+#include "native_varchar_pool_decode.hpp"  // emit_*_string_column
+#include "native_list_column.hpp"          // build_list_column (DK_LIST)
 #include "native_array_column.hpp"         // build_array_column (DK_ARRAY)
 #include "engine/ladder_widening.hpp"     // is_ladder_widening / ladder_widen (declared-width coercion)
 #include "ops/kernels/error_handling.h"    // draken_error_sentinel
@@ -212,16 +198,10 @@ struct NativeScanColumnBuilder {
     // caller keeps working with the fixed-width-only direct path unchanged.
     MemoryPool* pool = nullptr;
     const std::vector<uint8_t>* decimal_columns = nullptr;
-    // Same convention as `decimal_columns`, for VARCHAR pool-path columns (see
-    // native_varchar_pool_decode.hpp).
-    const std::vector<uint8_t>* varchar_columns = nullptr;
     // Per-projected-column declared string DrakenType (parallel to column_names):
     // DRAKEN_VARCHAR / NVARCHAR / VARBINARY for string columns, 0 for non-string.
-    // Threaded from the plan-time schema so every string column — direct
-    // (DK_VARCHAR / DK_VARCHAR_DICT) or pool (DK_POOL) — is tagged with its exact
-    // declared type, byte-identically to column_deserializer.pyx's want_string_type.
-    // Also the general-scan signal that a DK_POOL column is a VARCHAR (the agg/join
-    // callers instead pass varchar_columns and leave this null → DRAKEN_VARCHAR).
+    // Threaded from the plan-time schema so every string column is tagged with its
+    // exact declared type. null → DRAKEN_VARCHAR.
     const std::vector<int>* string_types = nullptr;
     // WP-11: per-column packed logical-coercion plan (see the LC_* packing above),
     // parallel to column_names. null/empty → no temporal/decimal coercion (the
@@ -239,14 +219,9 @@ struct NativeScanColumnBuilder {
     // `is_legal_widen`, the same predicate ALTER is checked against) and sends
     // only the declared target here; this file widens, it does not have a policy.
     const std::vector<int>* widen_types = nullptr;
-    // R6: same convention as `decimal_columns` / `varchar_columns`, for ARRAY
-    // (parquet LIST) columns — `array_columns[i]` = 1 marks a projected column the
-    // plan knows (from the schema) is an ARRAY, and which therefore ALWAYS lands
-    // DK_POOL: rugo's direct_kind_for classifies any column with repetition levels
-    // as pool-routed, regardless of encoding, and serializes it as TAG_ARRAY. The
-    // flag is what tells this Source which decoder owns that blob; without it the
-    // three pool shapes (decimal / varchar / array) are indistinguishable from the
-    // DirectKind alone. null/empty for every scan with no array columns.
+    // R6: `array_columns[i]` = 1 marks a projected column the plan knows (from the
+    // schema) is an ARRAY, which must arrive as DK_LIST. null/empty for every scan
+    // with no array columns.
     const std::vector<uint8_t>* array_columns = nullptr;
     // A catalog table's declared shape for each nested (JSON-rendered) column, parallel to
     // column_names (an empty entry = none): the column is rendered with the TABLE's member names,
@@ -479,11 +454,16 @@ struct NativeScanColumnBuilder {
                       "decode to the pool path";
             return false;
         }
-        if (is_array_column(i) && dk != rugo::DK_POOL) {
-            err.code = 1;
-            err.msg = "NativeParquetScanSource: column planned as ARRAY did not decode "
-                      "to the pool path";
-            return false;
+        if (is_array_column(i)) {
+            if (dk != rugo::DK_LIST) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: column planned as ARRAY did not decode as a list";
+                return false;
+            }
+            const int packed = coerce_for(i);
+            return build_list_column(*static_cast<rugo::ListColumn*>(result.columns[i].nested.get()),
+                                     lc_kind(packed) == LC_ARRAY_TIMESTAMP ? 1 : 0,
+                                     lc_unit(packed), out, err);
         }
         if (dk == rugo::DK_ARRAY) {
             build_array_column(*static_cast<rugo::avro::AvroColumn*>(result.columns[i].nested.get()), out);
@@ -498,18 +478,6 @@ struct NativeScanColumnBuilder {
                 }
                 return build_pool_vector_fp16_column(pool, result.columns[i].ref_id,
                                                      lc_dimension(coerce_for(i)), out, err);
-            }
-            if (is_array_column(i)) {
-                if (pool == nullptr) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: ARRAY column with no wired MemoryPool";
-                    return false;
-                }
-                const int packed = coerce_for(i);
-                return build_pool_array_column(
-                    pool, result.columns[i].ref_id,
-                    lc_kind(packed) == LC_ARRAY_TIMESTAMP ? 1 : 0,
-                    lc_unit(packed), out, err);
             }
             bool is_decimal = pool != nullptr && decimal_columns != nullptr &&
                                i < decimal_columns->size() && (*decimal_columns)[i] != 0;
@@ -529,19 +497,6 @@ struct NativeScanColumnBuilder {
                 }
                 return true;
             }
-            // A DK_POOL string column (the plain/non-positional
-            // pool fallback — see io_pipeline.hpp direct_kind_for) is flagged either
-            // by the general-scan per-column string type or the agg/join
-            // varchar_columns array; build_pool_varchar_column decodes
-            // the plain tag.
-            bool is_varchar = pool != nullptr &&
-                ((varchar_columns != nullptr && i < varchar_columns->size() &&
-                  (*varchar_columns)[i] != 0) ||
-                 (string_types != nullptr && i < string_types->size() &&
-                  (*string_types)[i] != 0));
-            if (is_varchar)
-                return build_pool_varchar_column(pool, result.columns[i].ref_id,
-                                                 string_type_for(i), out, err);
             return false;
         }
         if (dk == rugo::DK_VARCHAR_DICT) {
@@ -824,7 +779,7 @@ struct NativeParquetScanGlobal : GlobalSourceState {
 struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // All borrowed from the caller's NativeScanPlan, which outlives this Source for
     // the whole pipeline run (the Python planning frame holds it alive). The per-column
-    // decode flags (pool / decimal_columns / varchar_columns / string_types /
+    // decode flags (pool / decimal_columns / string_types /
     // logical_coerce / array_columns) live on the
     // NativeScanColumnBuilder base — same arrays, same meaning, shared with the R3
     // latmat Source.
@@ -1371,7 +1326,6 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                             int in_flight_limit_,
                             MemoryPool* pool_ = nullptr,
                             const std::vector<uint8_t>* decimal_columns_ = nullptr,
-                            const std::vector<uint8_t>* varchar_columns_ = nullptr,
                             const std::vector<int>* string_types_ = nullptr,
                             const std::vector<int>* logical_coerce_ = nullptr,
                             const std::vector<uint8_t>* array_columns_ = nullptr,
@@ -1383,7 +1337,6 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
           row_limit(row_limit_) {
         pool = pool_;
         decimal_columns = decimal_columns_;
-        varchar_columns = varchar_columns_;
         string_types = string_types_;
         logical_coerce = logical_coerce_;
         array_columns = array_columns_;

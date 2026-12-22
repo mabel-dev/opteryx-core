@@ -8,12 +8,6 @@ This file re-exports the public API and registers legacy submodule aliases
 doing `from opteryx.expression.evaluator.LEAF import name` keep working.
 """
 
-from opteryx.expression.evaluator._impl import (
-    evaluate_bitmap,
-    execute_and_append,
-    execute_bytecode,
-    get_bytecode_worker_fn_ptr,
-)
 from opteryx.expression.evaluator._impl import _OP_CODE, _verify_node_type_constants
 
 
@@ -22,7 +16,7 @@ def compile_eval_nodes(nodes):
 
     Applies should_evaluate filtering and prioritize_evaluation
     ordering.  The result is a list of
-    (identity_str, CompiledBytecode) pairs ready for execute_and_append().
+    (identity_str, CompiledBytecode) pairs.
     """
     from opteryx.expression import should_evaluate, prioritize_evaluation
     from opteryx.compiled.expression.compiled_expression import (
@@ -49,8 +43,4 @@ del _leaf
 
 __all__ = [
     "compile_eval_nodes",
-    "evaluate_bitmap",
-    "execute_and_append",
-    "execute_bytecode",
-    "get_bytecode_worker_fn_ptr",
 ]

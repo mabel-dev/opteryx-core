@@ -414,8 +414,10 @@ enum DirectKind {
     // the decoder already filled with the DRAKEN_INTERVAL slot [int64 months][int64 us].
     DK_INTERVAL = 28, DK_INTERVAL_DICT = 29,
     // An ARRAY already decoded (Vortex lists): `nested` holds a rugo::avro::AvroColumn of kind
-    // Array, the carrier the Avro and ORC readers produce. Parquet's arrays go through DK_POOL.
-    DK_ARRAY = 30
+    // Array, the carrier the Avro and ORC readers produce.
+    DK_ARRAY = 30,
+    // A parquet LIST column: `nested` holds a rugo::ListColumn (parquet/list_column.hpp).
+    DK_LIST = 31
 };
 
 struct ColumnOut {
@@ -459,8 +461,8 @@ struct ColumnOut {
     // per FILE (a relation can mix ms and ns files), so it cannot come from the plan;
     // the scan needs it to scale the stored integers to the declared microseconds.
     uint8_t  time_unit = 0;
-    // DK_ARRAY: the decoded array (a rugo::avro::AvroColumn), freed with the ColumnOut
-    // unless the consumer takes its buffers.
+    // DK_ARRAY / DK_LIST: the decoded array (a rugo::avro::AvroColumn / rugo::ListColumn),
+    // freed with the ColumnOut unless the consumer takes its buffers.
     std::shared_ptr<void> nested;
 };
 

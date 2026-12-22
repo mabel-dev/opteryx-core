@@ -201,12 +201,9 @@ void deserialize_fixed_column(const uint8_t* data, int64_t length, DecodedFixedC
             break;
         }
 
-        case kTagStrDict:
-        case kTagStrPlain:
         case kTagInt64Dict:
         case kTagFloat32Dict:
         case kTagFloat64Dict:
-        case 11:  // kTagArray — list columns handled by Cython _build_array_vector
         case kTagUInt8:
         case kTagUInt16:
         case kTagUInt32:

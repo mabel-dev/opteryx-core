@@ -107,11 +107,11 @@ def test_pool_exhaustion_is_clean_error():
     The column MUST be a shape that still serializes through the pool. WP-6b
     routes fixed-width columns and plain/dict strings — nullable or not — to the
     direct path (a worker-allocated Draken buffer, zero pool bytes), where a tiny
-    pool is never touched and there is nothing to exhaust. A LIST column is
-    unconditionally DK_POOL (direct_kind_for bails on a non-empty rep_levels),
-    so it still exercises the reserve failure.
-
+    pool is never touched and there is nothing to exhaust. A DECIMAL held as int64
+    still goes through the pool, so it exercises the reserve failure.
     """
+    import decimal
+
     from opteryx.connectors.parquet_io.pool_reader import (
         CppIOPipeline,
         fetch_column_chunk_info,
@@ -121,17 +121,17 @@ def test_pool_exhaustion_is_clean_error():
     table = pa.table(
         {
             "v": pa.array(
-                [[f"cat_{i % 50}", f"cat_{(i + 1) % 50}"] for i in range(n)],
-                type=pa.list_(pa.string()),
+                [decimal.Decimal(i) for i in range(n)],
+                type=pa.decimal128(10, 2),
             )
         }
     )
     with tempfile.TemporaryDirectory() as tmp:
-        path = _write(table, tmp, row_group_size=n, use_dictionary=True)  # one big row group
+        path = _write(table, tmp, row_group_size=n, use_dictionary=False)  # one big row group
         col_info = fetch_column_chunk_info(path, 0, ["v"])
         stats = [col_info["v"]]
 
-        # Pool far too small to hold the serialized list column (megabytes).
+        # Pool far too small to hold the serialized column (megabytes).
         pipe = CppIOPipeline(decode_workers=1, queue_capacity=4, pool_size=4096)
         try:
             pipe.submit_work(path, 0, ["v"], stats)
@@ -141,6 +141,18 @@ def test_pool_exhaustion_is_clean_error():
             assert "exhaust" in result["error"].lower(), result["error"]
         finally:
             pipe.close()
+
+
+def test_row_group_iterator_refuses_lists():
+    """Lists have no pool format: only the native scan reads them."""
+    import pytest
+
+    from opteryx.connectors.parquet_io.pool_reader import iter_row_groups_ipc
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _write(pa.table({"v": [[1], None]}), tmp)
+        with pytest.raises(ValueError, match="LIST columns are read by the native scan"):
+            list(iter_row_groups_ipc(None, [path], ["v"]))
 
 
 def test_column_chunk_info_feeds_submit_work_without_dictionary_page():

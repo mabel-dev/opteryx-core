@@ -9017,7 +9017,8 @@ struct WindowTopKBetter {
 // Offer `c` into a bounded (<= k) heap of the current top-K: fills up to k, then
 // only replaces the current worst (heap.front(), under WindowTopKBetter) if `c`
 // ranks better than it.
-inline void window_topk_offer(std::vector<WindowTopKCandidate>& heap,
+template <class Heap>
+inline void window_topk_offer(Heap& heap,
                               const WindowTopKCandidate& c, size_t k,
                               const WindowTopKBetter& better) {
     if (heap.size() < k) {
@@ -9030,24 +9031,47 @@ inline void window_topk_offer(std::vector<WindowTopKCandidate>& heap,
     }
 }
 
+// One partition's kept candidates, stored in the map entry itself: offering a row
+// touches the entry and nothing else, and a partition costs no allocation. The
+// caller bounds size() by k <= N (window_topk_offer never pushes past k).
+template <size_t N>
+struct WindowTopKInlineHeap {
+    WindowTopKCandidate c[N];
+    uint32_t n = 0;
+
+    size_t size() const { return n; }
+    WindowTopKCandidate* begin() { return c; }
+    WindowTopKCandidate* end() { return c + n; }
+    WindowTopKCandidate& front() { return c[0]; }
+    WindowTopKCandidate& back() { return c[n - 1]; }
+    void push_back(const WindowTopKCandidate& x) { c[n++] = x; }
+};
+// The common k <= 2 on a 64-bit key is one cache line per map entry.
+static_assert(sizeof(std::pair<uint64_t, WindowTopKInlineHeap<2>>) == 64);
+
+// N: the inline capacity; 0 = a vector per partition, for a k too large to inline.
+template <size_t N>
+using WindowTopKHeap = std::conditional_t<N == 0, std::vector<WindowTopKCandidate>,
+                                          WindowTopKInlineHeap<N == 0 ? 1 : N>>;
+
 // K: the PARTITION BY key identity (E39) — 64-bit, or KeyId128 for a string or
 // multi-column partition key.
-template <class K>
+template <class K, size_t N>
 using WindowTopKHeapMap = std::conditional_t<
     std::is_integral_v<K>,
-    ankerl::unordered_dense::map<uint64_t, std::vector<WindowTopKCandidate>>,
-    ankerl::unordered_dense::map<draken::ops::KeyId128, std::vector<WindowTopKCandidate>,
+    ankerl::unordered_dense::map<uint64_t, WindowTopKHeap<N>>,
+    ankerl::unordered_dense::map<draken::ops::KeyId128, WindowTopKHeap<N>,
                                  KeyIdHash>>;
 
-template <class K>
+template <class K, size_t N>
 struct WindowTopKLocal : LocalSinkState {
     std::vector<MorselPtr> morsels;
     // Heaps bucketed by gb_part of the partition hash (the same
     // partitioning GroupBySink/DistinctSink use) so the cross-worker merge can run
     // per-bucket in parallel at finalize.
-    std::array<WindowTopKHeapMap<K>, kGBParts> heaps;
+    std::array<WindowTopKHeapMap<K, N>, kGBParts> heaps;
 };
-template <class K>
+template <class K, size_t N>
 struct WindowTopKGlobal : GlobalSinkState {
     std::mutex mtx;
     std::vector<MorselPtr> morsels;
@@ -9057,10 +9081,10 @@ struct WindowTopKGlobal : GlobalSinkState {
     // worker candidate into one global map under this mutex — measured on h2o g8
     // (1M partitions × 16 workers) that serialized ~16M map probes through one lock:
     // 17.2s of combine wall against a 3.5s pipeline.
-    std::array<std::vector<std::pair<uint32_t, WindowTopKHeapMap<K>>>, kGBParts> pending;
+    std::array<std::vector<std::pair<uint32_t, WindowTopKHeapMap<K, N>>>, kGBParts> pending;
 };
 
-template <class K>
+template <class K, size_t N>
 struct WindowTopKSink : Sink {
     std::vector<size_t> part_idx;   // partition-key column indices (hashed, not sorted)
     DrakenKeyPack key_pack{};       // E39 §10 plan-time pack (n_cols == 0: the fold)
@@ -9077,17 +9101,17 @@ struct WindowTopKSink : Sink {
           out_name(std::move(name)), out(b), chunk_rows(chunk) {}
 
     std::unique_ptr<GlobalSinkState> make_global() override {
-        return std::make_unique<WindowTopKGlobal<K>>();
+        return std::make_unique<WindowTopKGlobal<K, N>>();
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
-        return std::make_unique<WindowTopKLocal<K>>();
+        return std::make_unique<WindowTopKLocal<K, N>>();
     }
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls,
                     ErrCtx& err) override {
         uint32_t rows = in->num_rows();
         if (rows == 0) return SinkResult::CONTINUE;
-        auto& l = static_cast<WindowTopKLocal<K>&>(ls);
+        auto& l = static_cast<WindowTopKLocal<K, N>&>(ls);
 
         std::vector<K> phashes;
         if (!compute_key_ids(in, part_idx, phashes, err, key_pack)) return SinkResult::CONTINUE;
@@ -9112,8 +9136,8 @@ struct WindowTopKSink : Sink {
     }
 
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx&) override {
-        auto& g = static_cast<WindowTopKGlobal<K>&>(gs);
-        auto& l = static_cast<WindowTopKLocal<K>&>(ls);
+        auto& g = static_cast<WindowTopKGlobal<K, N>&>(gs);
+        auto& l = static_cast<WindowTopKLocal<K, N>&>(ls);
         std::lock_guard<std::mutex> lk(g.mtx);
         uint32_t base = static_cast<uint32_t>(g.morsels.size());
         for (MorselPtr& m : l.morsels) g.morsels.push_back(std::move(m));
@@ -9126,7 +9150,7 @@ struct WindowTopKSink : Sink {
     }
 
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
-        auto& g = static_cast<WindowTopKGlobal<K>&>(gs);
+        auto& g = static_cast<WindowTopKGlobal<K, N>&>(gs);
         if (g.morsels.empty()) return;
         // Gate on queued PARTITION entries (map.size() is O(1)), not candidates —
         // candidates are at most k per entry, so this is the same scale and avoids
@@ -9163,7 +9187,7 @@ struct WindowTopKSink : Sink {
                     if (list.empty()) continue;
                     // Merge worker maps in queue order; rebase morsel refs here (not
                     // under the combine lock).
-                    WindowTopKHeapMap<K> merged = std::move(list[0].second);
+                    WindowTopKHeapMap<K, N> merged = std::move(list[0].second);
                     uint32_t base0 = list[0].first;
                     if (base0 != 0) {
                         for (auto& [phash, heap] : merged)
@@ -9172,7 +9196,7 @@ struct WindowTopKSink : Sink {
                     for (size_t i = 1; i < list.size(); ++i) {
                         uint32_t base = list[i].first;
                         for (auto& [phash, local_heap] : list[i].second) {
-                            std::vector<WindowTopKCandidate>& heap = merged[phash];
+                            WindowTopKHeap<N>& heap = merged[phash];
                             for (WindowTopKCandidate c : local_heap) {
                                 c.morsel_idx += base;
                                 window_topk_offer(heap, c, k, better);

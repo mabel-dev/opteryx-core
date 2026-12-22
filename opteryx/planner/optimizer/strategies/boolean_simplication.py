@@ -170,7 +170,7 @@ class BooleanSimplificationStrategy(OptimizationStrategy):  # pragma: no cover
     def visit(self, node: PlanStep, context: OptimizerContext) -> OptimizerContext:
         if node.node_type == LogicalPlanStepType.Filter:
             # do the work
-            node.condition = update_expression_tree(node.condition, self.telemetry)
+            node.condition = update_expression_tree(node.condition, self.telemetry, {})
             context.optimized_plan[context.node_id] = node
 
         return context
@@ -233,7 +233,7 @@ def _rebuild_and_chain(conditions: list) -> PlanStep:
     return result
 
 
-def _simplify_and_chain(node: PlanStep, telemetry: QueryTelemetry):
+def _simplify_and_chain(node: PlanStep, telemetry: QueryTelemetry, memo: dict):
     """Simplify an AND chain in a single pass.
 
     Flattens the whole chain once, simplifies each conjunct once, then folds
@@ -254,7 +254,7 @@ def _simplify_and_chain(node: PlanStep, telemetry: QueryTelemetry):
     # NOT IN expansion); splice those back in flat so the chain stays flat.
     processed: list = []
     for conjunct in _flatten_and_chain(node, telemetry):
-        simplified = update_expression_tree(conjunct, telemetry)
+        simplified = update_expression_tree(conjunct, telemetry, memo)
         if simplified is None:
             continue
         if simplified.node_type == NodeType.AND:
@@ -332,10 +332,23 @@ def _rebuild_or_chain(conditions: list) -> PlanStep:
     return result
 
 
-def update_expression_tree(node: PlanStep, telemetry: QueryTelemetry):
+def update_expression_tree(node: PlanStep, telemetry: QueryTelemetry, memo: dict):
+    """Simplify `node`. One `memo` per condition maps each input node to its result,
+    so a node the tree SHARES (a BETWEEN's operand, read by both of its compares)
+    comes out as one shared node, not one copy per reader — the compiler evaluates
+    a shared operand once."""
+    hit = memo.get(id(node))
+    if hit is not None:
+        return hit[1]
+    result = _update_expression_tree(node, telemetry, memo)
+    memo[id(node)] = (node, result)   # holding `node` keeps its id unique for the pass
+    return result
+
+
+def _update_expression_tree(node: PlanStep, telemetry: QueryTelemetry, memo: dict):
     # break out of nests
     if node.node_type == NodeType.NESTED:
-        return update_expression_tree(node.centre, telemetry)
+        return update_expression_tree(node.centre, telemetry, memo)
 
     # handle rules relating to NOTs
     if node.node_type == NodeType.NOT:
@@ -369,7 +382,7 @@ def update_expression_tree(node: PlanStep, telemetry: QueryTelemetry):
                 else:
                     telemetry.optimization_boolean_rewrite_demorgan += 1
 
-                return update_expression_tree(result, telemetry)
+                return update_expression_tree(result, telemetry, memo)
 
         # De Morgan's for AND: NOT (A AND B) => (NOT A) OR (NOT B), only when every
         # conjunct inverts to a plain predicate. The OR that results is a single-
@@ -385,25 +398,25 @@ def update_expression_tree(node: PlanStep, telemetry: QueryTelemetry):
                     Not(centre=condition, arena=condition.arena) for condition in and_conditions
                 ]
                 telemetry.optimization_boolean_rewrite_demorgan_and += 1
-                return update_expression_tree(_rebuild_or_chain(not_conditions), telemetry)
+                return update_expression_tree(_rebuild_or_chain(not_conditions), telemetry, memo)
 
         # NOT(A = B) => A != B, NOT(x IN (..)) => x NOT IN (..), NOT(x IS NULL) => x IS NOT NULL
         if centre_node.node_type in _INVERTIBLE_NODE_TYPES and centre_node.value in INVERSIONS:
             telemetry.optimization_boolean_rewrite_inversion += 1
-            return update_expression_tree(_inverted(centre_node), telemetry)
+            return update_expression_tree(_inverted(centre_node), telemetry, memo)
 
         # NOT(NOT(A)) => A
         if centre_node.node_type == NodeType.NOT:
             telemetry.optimization_boolean_rewrite_double_not += 1
-            return update_expression_tree(centre_node.centre, telemetry)
+            return update_expression_tree(centre_node.centre, telemetry, memo)
 
     # AND chains: handle the whole chain in one pass (flatten, simplify each
     # conjunct, fold/dedup/rebuild once) rather than re-flattening at every AND
     # node during the generic post-order walk below. See _simplify_and_chain.
     if node.node_type == NodeType.AND:
-        return _simplify_and_chain(node, telemetry)
+        return _simplify_and_chain(node, telemetry, memo)
 
     # traverse the expression tree
     return rewrite_children(
-        node, lambda child: update_expression_tree(child, telemetry), share=True
+        node, lambda child: update_expression_tree(child, telemetry, memo), share=True
     )

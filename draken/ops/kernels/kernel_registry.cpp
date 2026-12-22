@@ -209,9 +209,10 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     // forbids; the fix is to make the choice explicit, not smarter.
     //
     // The entries below are the multi-overload functions whose overloads
-    // GENUINELY share one kernel (arity variants, and TRUNC's type variants —
-    // each kernel already dispatches internally). They are aliases, not new
-    // kernels. LENGTH is the one function whose overloads truly differ.
+    // GENUINELY share one kernel (arity variants — each kernel already dispatches
+    // internally). They are aliases, not new kernels. LENGTH's overloads truly
+    // differ, and TRUNC's temporal ones are lowered to draken_date_trunc, so only
+    // its numeric overload is named here.
     // ========================================================================
     {"draken_length_string", (kernel_fn_t)&draken_length},
     {"draken_length_array", (kernel_fn_t)&draken_length_array},
@@ -229,8 +230,6 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_normal_default", (kernel_fn_t)&draken_normal},
     {"draken_normal_0", (kernel_fn_t)&draken_normal},
     {"draken_trunc_numeric", (kernel_fn_t)&draken_trunc},
-    {"draken_trunc_date", (kernel_fn_t)&draken_trunc},
-    {"draken_trunc_timestamp", (kernel_fn_t)&draken_trunc},
 
     // ========================================================================
     // Scalar function kernels (Phase 9a-fn, function_kernels.cpp)

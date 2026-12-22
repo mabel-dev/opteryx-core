@@ -22,6 +22,8 @@ from opteryx.expression.functions.registrar import fixed_value_function
 from opteryx.planner.binder.join_helpers import get_mismatched_condition_column_types
 from opteryx.planner.binder.operator_map import determine_type
 from opteryx.planner.binder.operator_map import null_operand_adopts
+from opteryx.planner.binder.pattern_compile import TYRAN_FUNCTIONS
+from opteryx.planner.binder.pattern_compile import compile_regexp_call
 from opteryx.planner.binder.pattern_compile import compile_rlike_pattern
 from opteryx.types import logical_type as _lt
 from opteryx.types.logical_type import (
@@ -422,6 +424,12 @@ def _bind_function_reference(node: Expression, context: Any):
         raise IncompatibleTypesError(message=str(type_err)) from type_err
     if resolved is None:
         return None
+    if resolved.function_definition.name in TYRAN_FUNCTIONS:
+        # Lowered in place to the kernel that takes a compiled program.
+        compile_regexp_call(
+            node, resolved, telemetry=context.telemetry, plan_context=context.plan_context
+        )
+        resolved = _get_function_catalog().resolve(node.value, list(node.parameters))
     node.function_ref = resolved
     # MATCH is `cosine_similarity(a, b) >= threshold`. The threshold is a
     # session variable, but the kernel is handed it in a ctx at BIND time

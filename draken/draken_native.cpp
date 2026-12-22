@@ -119,6 +119,25 @@ static uint32_t own_sequence(nb::list& seq) {
     return static_cast<uint32_t>(seq.size());
 }
 
+// One dict code. Kernels gather data[selection[i]] for every row, null rows included,
+// so a code past the dictionary is an out-of-bounds read wherever it appears.
+static uint32_t dict_code(nb::handle obj, uint32_t dict_size) {
+    const uint32_t code = nb::cast<uint32_t>(obj);
+    if (code >= dict_size)
+        throw std::out_of_range("dict code " + std::to_string(code) +
+                                " is outside a dictionary of " + std::to_string(dict_size));
+    return code;
+}
+
+// A dict builder's optional validity flags: one bool per code.
+static nb::list dict_validity_list(nb::object nullable_seq, uint32_t length) {
+    nb::list flags = nb::cast<nb::list>(nullable_seq);
+    if (flags.size() != length)
+        throw std::invalid_argument("dict validity list has " + std::to_string(flags.size()) +
+                                    " entries for " + std::to_string(length) + " codes");
+    return flags;
+}
+
 static VectorOwner make_int64_from_sequence(nb::list seq) {
     const uint32_t length = own_sequence(seq);
 
@@ -264,14 +283,14 @@ static VectorOwner make_int64_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[i]);
+        codes[i] = dict_code(codes_seq[i], dict_size);
 
     // Optional validity bitmap.
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
 
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bitmap_bytes = (length + 7u) / 8u;
         const uint32_t padded = ((bitmap_bytes + 7u) & ~7u);
         const size_t alloc_bytes = (padded > 0) ? padded : 8u;
@@ -964,14 +983,14 @@ static VectorOwner make_bool_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0u; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[static_cast<Py_ssize_t>(i)]);
+        codes[i] = dict_code(codes_seq[static_cast<Py_ssize_t>(i)], dict_size);
 
     // Optional validity bitmap (logical-row granularity).
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
 
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) >> 3;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   alloc  = (padded > 0u) ? static_cast<size_t>(padded) : 8u;
@@ -1100,12 +1119,12 @@ static VectorOwner make_narrow_int_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[i]);
+        codes[i] = dict_code(codes_seq[i], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;
@@ -1216,12 +1235,12 @@ static VectorOwner make_float_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[i]);
+        codes[i] = dict_code(codes_seq[i], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;
@@ -1463,12 +1482,12 @@ static VectorOwner make_timestamp_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[i]);
+        codes[i] = dict_code(codes_seq[i], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;
@@ -1664,12 +1683,12 @@ static VectorOwner make_date32_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[i]);
+        codes[i] = dict_code(codes_seq[i], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;
@@ -1786,12 +1805,12 @@ static VectorOwner make_time_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[i]);
+        codes[i] = dict_code(codes_seq[i], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;
@@ -4183,12 +4202,12 @@ static VectorOwner make_decimal_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[static_cast<Py_ssize_t>(i)]);
+        codes[i] = dict_code(codes_seq[static_cast<Py_ssize_t>(i)], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;
@@ -4434,12 +4453,12 @@ static VectorOwner make_interval_dict(
     if (!codes) throw std::bad_alloc();
     OwnedBuffer<void> codes_owned(codes);
     for (uint32_t i = 0; i < length; ++i)
-        codes[i] = nb::cast<uint32_t>(codes_seq[static_cast<Py_ssize_t>(i)]);
+        codes[i] = dict_code(codes_seq[static_cast<Py_ssize_t>(i)], dict_size);
 
     OwnedBuffer<uint8_t> validity_buf;
     uint8_t* validity = nullptr;
     if (!nullable_seq.is_none()) {
-        nb::list null_list = nb::cast<nb::list>(nullable_seq);
+        nb::list null_list = dict_validity_list(nullable_seq, length);
         const uint32_t bm     = (length + 7u) / 8u;
         const uint32_t padded = ((bm + 7u) & ~7u);
         const size_t   vbytes = padded > 0u ? padded : 8u;

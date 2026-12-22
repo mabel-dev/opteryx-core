@@ -4,9 +4,9 @@
 //     draken__tyran_extract(strings, compiled_program, group)   REGEXP_EXTRACT
 //     draken__tyran_count(strings, compiled_program)            REGEXP_COUNT
 //
-// The optimizer compiles the constant pattern (and replacement template) into a
-// tyran program (a constant VARBINARY) and rewrites each function to its
-// _TYRAN_* form. Each answer is a pure function of a value's bytes, so it runs
+// The binder compiles the constant pattern (and replacement template) into a
+// tyran program (a constant VARBINARY) and lowers each function to its
+// _TYRAN_* form; a NULL program answers NULL for every row. Each answer is a pure function of a value's bytes, so it runs
 // once per live PHYSICAL value and the result keeps the input's shape
 // (kernel_preserve_shape), as draken_replace does. No RE2: tyran's runtime half
 // is plain C++.
@@ -67,7 +67,7 @@ VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uin
 
 // The compiled program operand, as this thread keeps it decoded across calls
 // (tyran_thread_cache.h). nullptr when it is missing or malformed (plan/kernel
-// drift: the optimizer produced it), or compiled for matching only.
+// drift: the binder produced it), or compiled for matching only.
 draken_tyran::Compiled* thread_program(const DrakenVector* pv) {
     if (pv->length == 0) return nullptr;
     const auto* pa = static_cast<const DrakenStringArena*>(pv->data);
@@ -77,6 +77,44 @@ draken_tyran::Compiled* thread_program(const DrakenVector* pv) {
     return c != nullptr && c->matcher != nullptr ? c : nullptr;
 }
 
+bool program_is_null(const DrakenVector* pv) {
+    return pv->length != 0 && kernel_row_is_null(pv, 0);
+}
+
+// NULL for every row of `v`, in `v`'s shape.
+VecResult all_null(const DrakenVector* v, DrakenType type) {
+    const uint32_t k = v->data_length;
+    VecResult r{};
+    if (type == DRAKEN_INT64) {
+        const size_t bytes = (k > 0u ? k : 1u) * sizeof(int64_t);
+        r.data = draken_malloc(bytes);
+        if (r.data == nullptr) return draken_error_sentinel("tyran kernel: allocation failed");
+        std::memset(r.data, 0, bytes);
+        r.type = type;
+        r.ts_unit = 0xFFu;
+    } else {
+        DrakenStringSlot* slots;
+        uint8_t* arena_unused;
+        uint8_t* validity_unused;
+        uint8_t* block = vecresult_string_block_alloc(k, 0, /*want_validity=*/0,
+                                                      &slots, &arena_unused, &validity_unused);
+        if (block == nullptr) return draken_error_sentinel("tyran kernel: allocation failed");
+        for (uint32_t j = 0u; j < k; ++j) str_init_null(&slots[j]);
+        r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, type);
+    }
+    try {
+        kernel_preserve_shape(r, v);
+        const std::vector<uint8_t> every(k > 0u ? k : 1u, 1u);
+        kernel_null_bad_rows(r, v, every.data());
+    } catch (...) {
+        if (r.owns_selection) draken_free(const_cast<uint32_t*>(r.selection));
+        if (r.validity != nullptr) draken_free(r.validity);
+        draken_free(r.data);
+        return draken_error_sentinel("tyran kernel: allocation failed");
+    }
+    return r;
+}
+
 } // namespace
 
 extern "C" {
@@ -84,6 +122,7 @@ extern "C" {
 VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
     if (nargs != 2) return draken_error_sentinel("draken__tyran_replace: expected 2 arguments");
     const DrakenVector* v = args[0];
+    if (program_is_null(args[1])) return all_null(v, DRAKEN_VARCHAR);
     uint8_t* block = nullptr;
     draken_tyran::Compiled* compiled = nullptr;
     try {
@@ -186,6 +225,7 @@ VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, 
     const DrakenVector* gv = args[2];
     if (gv->type != DRAKEN_INT64 || gv->length == 0 || !draken_is_constant(gv))
         return draken_error_sentinel("draken__tyran_extract: group must be a constant INT64");
+    if (program_is_null(args[1])) return all_null(v, DRAKEN_VARCHAR);
     uint8_t* block = nullptr;
     draken_tyran::Compiled* compiled = nullptr;
     try {
@@ -253,6 +293,7 @@ VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, 
 VecResult draken__tyran_count(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
     if (nargs != 2) return draken_error_sentinel("draken__tyran_count: expected 2 arguments");
     const DrakenVector* v = args[0];
+    if (program_is_null(args[1])) return all_null(v, DRAKEN_INT64);
     int64_t* out = nullptr;
     draken_tyran::Compiled* compiled = nullptr;
     try {
