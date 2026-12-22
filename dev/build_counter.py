@@ -27,13 +27,6 @@ class VersionStatus(Enum):
     BETA = "beta"
     RELEASE = "release"
 
-
-__major_version__ = 26
-__minor_version__ = 12
-__revision_version__ = 0
-__author__ = "@joocer"
-__status__ = VersionStatus.RELEASE
-
 __build__ = None
 with open(f"{LIBRARY_NAME}/__version__.py", mode="r", encoding="utf-8") as v:
     vers = v.read()
@@ -41,6 +34,15 @@ exec(vers)  # nosec
 
 if __build__:
     __build__ = int(__build__) + 1
+
+__major_version__ = 26
+__minor_version__ = 12
+__revision_version__ = __build__
+__author__ = "@joocer"
+__status__ = VersionStatus.RELEASE
+
+
+if __build__:
     __version__ = f"{__major_version__}.{__minor_version__}.{__revision_version__}"
     if __status__ != VersionStatus.RELEASE:
         __version__ += f"-{__status__.value}.{__build__}"
