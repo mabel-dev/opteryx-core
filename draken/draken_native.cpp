@@ -107,8 +107,20 @@ struct Morsel {
 // Int64 ingestion (the only type at this milestone)
 // ---------------------------------------------------------------------------
 
+// Every Python-list factory takes its rows through here. The list is replaced by a
+// private copy, because casting an element can run Python code (__index__, __float__)
+// that mutates the caller's list between the value pass and the null pass. The cap
+// leaves room for the bitmap rounding, (length + 7).
+static uint32_t own_sequence(nb::list& seq) {
+    seq = nb::steal<nb::list>(PyList_GetSlice(seq.ptr(), 0, PY_SSIZE_T_MAX));
+    if (!seq.is_valid()) throw nb::python_error();
+    if (seq.size() > static_cast<size_t>(UINT32_MAX) - 7u)
+        throw std::overflow_error("sequence is too long: a vector holds at most 2^32 - 8 rows");
+    return static_cast<uint32_t>(seq.size());
+}
+
 static VectorOwner make_int64_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     // Allocate data buffer. Allocate at least 1 element so the pointer is non-NULL
     // even for empty sequences (DrakenVector.data must be interpretable as a typed ptr).
@@ -162,7 +174,7 @@ static VectorOwner make_int64_from_sequence(nb::list seq) {
 // uint64_t, not int64_t). Shared by vector_uint64_from_sequence and the
 // DRAKEN_ARRAY leaf builder (make_array_from_sequence) below.
 static VectorOwner make_uint64_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
     uint64_t* data = static_cast<uint64_t*>(
         draken_malloc((length > 0u ? length : 1u) * sizeof(uint64_t)));
     if (!data) throw std::bad_alloc();
@@ -235,8 +247,8 @@ static VectorOwner make_int64_constant(nb::object value_obj, uint32_t length) {
 static VectorOwner make_int64_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     // Allocate dict data.
     size_t dict_bytes = (dict_size > 0 ? dict_size : 1u) * sizeof(int64_t);
@@ -293,7 +305,7 @@ static VectorOwner make_int64_dict(
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_string_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     // --- Pass 1: collect UTF-8 views, count extern bytes, detect nulls -------
     std::vector<const char*> ptrs(length, nullptr);
@@ -582,7 +594,7 @@ static VectorOwner make_constant_view(const VectorOwner& src, uint32_t length) {
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_string_dict_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     // --- Pass 1: collect UTF-8 views and detect nulls -----------------------
     std::vector<const char*> ptrs(length, nullptr);
@@ -807,7 +819,7 @@ static VectorOwner make_string_dict_from_sequence(nb::list seq) {
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_bool_from_sequence(nb::list seq) {
-    const uint32_t n      = static_cast<uint32_t>(seq.size());
+    const uint32_t n      = own_sequence(seq);
     const uint32_t bm     = (n + 7u) >> 3;
     const uint32_t padded = ((bm + 7u) & ~7u);
     const size_t   alloc  = (padded > 0u) ? static_cast<size_t>(padded) : 8u;
@@ -929,8 +941,8 @@ static VectorOwner make_null_mask(const DrakenVector& v, bool want_null) {
 static VectorOwner make_bool_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     // Bit-pack the dictionary values. data_length == dict_size.
     const uint32_t dict_bm = (dict_size + 7u) >> 3;
@@ -988,7 +1000,7 @@ template<typename T, DrakenType TAG>
 static VectorOwner make_narrow_int_from_sequence(nb::list seq, const char* type_name) {
     const int64_t TMIN = static_cast<int64_t>(std::numeric_limits<T>::min());
     const int64_t TMAX = static_cast<int64_t>(std::numeric_limits<T>::max());
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     T* data = static_cast<T*>(draken_malloc((length > 0u ? length : 1u) * sizeof(T)));
     if (!data) throw std::bad_alloc();
@@ -1069,8 +1081,8 @@ static VectorOwner make_narrow_int_dict(
 {
     const int64_t TMIN    = static_cast<int64_t>(std::numeric_limits<T>::min());
     const int64_t TMAX    = static_cast<int64_t>(std::numeric_limits<T>::max());
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     T* dict_data = static_cast<T*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(T)));
@@ -1122,7 +1134,7 @@ static VectorOwner make_narrow_int_dict(
 
 template<typename T, DrakenType TAG>
 static VectorOwner make_float_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     T* data = static_cast<T*>(draken_malloc((length > 0u ? length : 1u) * sizeof(T)));
     if (!data) throw std::bad_alloc();
@@ -1188,8 +1200,8 @@ template<typename T, DrakenType TAG>
 static VectorOwner make_float_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     T* dict_data = static_cast<T*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(T)));
@@ -1343,7 +1355,7 @@ static nb::object instant_to_py_datetime(int64_t raw, const LogicalType* lt) {
 static VectorOwner make_timestamp_from_sequence(
     nb::list seq, TimestampUnit unit, int16_t offset_minutes)
 {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     const size_t data_bytes = (length > 0 ? length : 1u) * sizeof(int64_t);
     int64_t* data = static_cast<int64_t*>(draken_malloc(data_bytes));
@@ -1430,8 +1442,8 @@ static VectorOwner make_timestamp_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq,
     TimestampUnit unit, int16_t offset_minutes)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     int64_t* dict_data = static_cast<int64_t*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(int64_t)));
@@ -1572,7 +1584,7 @@ static nb::object raw_to_py_time(int64_t raw, TimestampUnit unit) {
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_date32_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
     int32_t* data = static_cast<int32_t*>(
         draken_malloc((length > 0u ? length : 1u) * sizeof(int32_t)));
     if (!data) throw std::bad_alloc();
@@ -1635,8 +1647,8 @@ static VectorOwner make_date32_constant(nb::object value_obj, uint32_t length) {
 static VectorOwner make_date32_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     int32_t* dict_data = static_cast<int32_t*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(int32_t)));
@@ -1683,7 +1695,7 @@ static VectorOwner make_date32_dict(
 
 template<typename T, DrakenType TAG>
 static VectorOwner make_time_from_sequence(nb::list seq, TimestampUnit unit) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
     T* data = static_cast<T*>(draken_malloc((length > 0u ? length : 1u) * sizeof(T)));
     if (!data) throw std::bad_alloc();
     OwnedBuffer<void> data_buf(data);
@@ -1756,8 +1768,8 @@ static VectorOwner make_time_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq,
     TimestampUnit unit)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     T* dict_data = static_cast<T*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(T)));
@@ -1938,7 +1950,7 @@ static VectorOwner make_fp16_from_sequence(nb::list seq, uint32_t dimension) {
         throw std::invalid_argument(
             "vector_fp16_from_sequence: dimension must be >= 1");
 
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     // Each row occupies `dimension` uint16_t values in the flat data array.
     const size_t data_bytes = static_cast<size_t>(length > 0u ? length : 1u)
@@ -1956,7 +1968,7 @@ static VectorOwner make_fp16_from_sequence(nb::list seq, uint32_t dimension) {
             // data row already zeroed
         } else {
             nb::list row = nb::cast<nb::list>(row_obj);
-            const uint32_t row_len = static_cast<uint32_t>(row.size());
+            const uint32_t row_len = own_sequence(row);
             if (row_len != dimension)
                 throw std::invalid_argument(
                     "vector_fp16_from_sequence: row length " +
@@ -3938,7 +3950,7 @@ static VectorOwner make_decimal128_from_sequence(
     if (scale > precision)
         throw std::invalid_argument("DECIMAL128 scale must be <= precision");
 
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
     __int128* data = static_cast<__int128*>(
         draken_malloc((length > 0u ? length : 1u) * sizeof(__int128)));
     if (!data) throw std::bad_alloc();
@@ -4025,7 +4037,7 @@ static VectorOwner make_decimal_from_sequence(
     if (scale > precision)
         throw std::invalid_argument("DECIMAL scale must be <= precision");
 
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
     int64_t* data = static_cast<int64_t*>(
         draken_malloc((length > 0u ? length : 1u) * sizeof(int64_t)));
     if (!data) throw std::bad_alloc();
@@ -4153,8 +4165,8 @@ static VectorOwner make_decimal_dict(
     if (scale > precision)
         throw std::invalid_argument("DECIMAL scale must be <= precision");
 
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     int64_t* dict_data = static_cast<int64_t*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(int64_t)));
@@ -4297,7 +4309,7 @@ static uint8_t* uuid_null_validity(nb::list seq, uint32_t length, OwnedBuffer<ui
 }
 
 static VectorOwner make_uuid_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
     uint8_t* data = static_cast<uint8_t*>(draken_malloc((length > 0u ? length : 1u) * 16u));
     if (!data) throw std::bad_alloc();
     OwnedBuffer<void> data_buf(data);
@@ -4339,7 +4351,7 @@ static VectorOwner make_uuid_constant(nb::object value_obj, uint32_t length) {
 }
 
 static VectorOwner make_interval_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     const size_t data_bytes = (length > 0u ? length : 1u) * sizeof(DrakenIntervalSlot);
     DrakenIntervalSlot* data = static_cast<DrakenIntervalSlot*>(draken_malloc(data_bytes));
@@ -4405,8 +4417,8 @@ static VectorOwner make_interval_constant(nb::object value_obj, uint32_t length)
 static VectorOwner make_interval_dict(
     nb::list values_seq, nb::list codes_seq, nb::object nullable_seq)
 {
-    const uint32_t dict_size = static_cast<uint32_t>(values_seq.size());
-    const uint32_t length    = static_cast<uint32_t>(codes_seq.size());
+    const uint32_t dict_size = own_sequence(values_seq);
+    const uint32_t length    = own_sequence(codes_seq);
 
     DrakenIntervalSlot* dict_data = static_cast<DrakenIntervalSlot*>(
         draken_malloc((dict_size > 0u ? dict_size : 1u) * sizeof(DrakenIntervalSlot)));
@@ -4615,7 +4627,7 @@ struct ArrayLeafDescriptor {
 static VectorOwner make_array_from_sequence(
         nb::list seq, int element_type = -1, int nesting_depth = 0,
         const ArrayLeafDescriptor& leaf = ArrayLeafDescriptor{}) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     enum ChildType { CT_UNKNOWN, CT_INT8, CT_INT16, CT_INT32, CT_INT64,
                      CT_UINT8, CT_UINT16, CT_UINT32, CT_UINT64,
@@ -4682,13 +4694,16 @@ static VectorOwner make_array_from_sequence(
         // convert tuples via the generic (PySequence_List-backed) constructor,
         // keep the zero-copy borrow for the already-list common case.
         nb::list sub = PyTuple_Check(row.ptr()) ? nb::list(row) : nb::cast<nb::list>(row);
-        const uint32_t sub_len = static_cast<uint32_t>(sub.size());
+        const size_t sub_len = sub.size();
+        if (sub_len > static_cast<size_t>(INT32_MAX - offsets[i]))
+            throw std::overflow_error(
+                "vector_array_from_sequence: more than 2^31 - 1 child elements");
 
         if (child_type == CT_UNKNOWN) {
             // Infer from the first NON-null element in this row. A leading None
             // (e.g. an all-null list<string>) must not throw — the type is
             // resolved from the schema (element_type/nesting_depth) below.
-            for (uint32_t j = 0u; j < sub_len; ++j) {
+            for (size_t j = 0u; j < sub_len; ++j) {
                 nb::object first = sub[static_cast<Py_ssize_t>(j)];
                 if (first.is_none()) continue;
                 // bool must precede int: Python bool is a subclass of int.
@@ -4712,7 +4727,7 @@ static VectorOwner make_array_from_sequence(
                 break;
             }
         }
-        for (uint32_t j = 0u; j < sub_len; ++j)
+        for (size_t j = 0u; j < sub_len; ++j)
             flat_children.append(sub[static_cast<Py_ssize_t>(j)]);
         offsets[i + 1u] = offsets[i] + static_cast<int32_t>(sub_len);
     }
@@ -5253,7 +5268,13 @@ static VectorOwner make_array_drop_nulls(const VectorOwner& v) {
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_nvarchar_from_sequence(nb::list seq) {
-    VectorOwner owner = make_string_from_sequence(seq);
+    VectorOwner owner = make_string_from_sequence(seq);   // has checked: bytes or None only
+    for (nb::handle item : seq) {
+        if (!item.is_none() &&
+            utf8nvalid(reinterpret_cast<const utf8_int8_t*>(PyBytes_AS_STRING(item.ptr())),
+                       static_cast<size_t>(PyBytes_GET_SIZE(item.ptr()))) != nullptr)
+            throw std::invalid_argument("vector_from_nvarchar_sequence: value is not valid UTF-8");
+    }
     owner.vec.type = DRAKEN_NVARCHAR;
     if (owner.vec.data)
         static_cast<DrakenStringArena*>(owner.vec.data)->type = DRAKEN_NVARCHAR;
@@ -5281,7 +5302,7 @@ static VectorOwner make_bytes_from_sequence_typed(nb::list seq, DrakenType type)
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_bytes_from_sequence(nb::list seq) {
-    const uint32_t length = static_cast<uint32_t>(seq.size());
+    const uint32_t length = own_sequence(seq);
 
     std::vector<const char*> ptrs(length, nullptr);
     std::vector<Py_ssize_t>  lens(length, 0);
@@ -8382,7 +8403,7 @@ NB_MODULE(draken_native, m) {
         "draken.vector_from_sequence(values, \"NVARCHAR\") to pass list[str].\n"
         "Same storage as VARCHAR (slot+arena). Type tag drives codepoint-length ops.\n"
         "LENGTH returns UTF-8 codepoint count, not byte count.\n"
-        "None elements become null rows.");
+        "None elements become null rows. Raises if any element is not valid UTF-8.");
 
     // E.7 — VARBINARY ingestion (opaque bytes).
     m.def("vector_from_bytes_sequence",
@@ -9134,8 +9155,7 @@ NB_MODULE(draken_native, m) {
         "Build a dict-encoded INTERVAL Vector.\n"
         "values: list of distinct (months, us) tuples (the dictionary).\n"
         "codes: list of uint32 indices into values.\n"
-        "nulls: optional bytes validity bitmap (1 bit per logical row, LSB first); "
-        "None = all valid.\n"
+        "nulls: optional list of bool (True=valid); omit for all-valid.\n"
         "Raises OverflowError if any slot's normalization overflows int64.");
 
     // D.13 — DRAKEN_ARRAY ingestion.

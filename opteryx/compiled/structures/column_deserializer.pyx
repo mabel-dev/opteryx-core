@@ -399,7 +399,7 @@ cdef object _build_numeric_dict_int64(const uint8_t* p, uint32_t num_rows,
 
 cdef object _build_numeric_dict_float32(const uint8_t* p, uint32_t num_rows,
                                          const uint8_t* null_bitmap, uint32_t null_bitmap_len):
-    """Deserialize TAG_FLOAT32_DICT — expand to dense (no float dict bridge exists)."""
+    """Deserialize TAG_FLOAT32_DICT — expand to dense."""
     cdef uint32_t dict_size
     p = _read_u32(p, &dict_size)
     cdef uint8_t code_width = p[0]
@@ -451,7 +451,7 @@ cdef object _build_numeric_dict_float32(const uint8_t* p, uint32_t num_rows,
 
 cdef object _build_numeric_dict_float64(const uint8_t* p, uint32_t num_rows,
                                          const uint8_t* null_bitmap, uint32_t null_bitmap_len):
-    """Deserialize TAG_FLOAT64_DICT — expand to dense (no float dict bridge exists)."""
+    """Deserialize TAG_FLOAT64_DICT — expand to dense."""
     cdef uint32_t dict_size
     p = _read_u32(p, &dict_size)
     cdef uint8_t code_width = p[0]

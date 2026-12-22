@@ -1933,8 +1933,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // ── RLE skip-dense path gate ────────────────────────────────────────────
     // For non-nullable dict columns (max_definition_level == 0) we bypass the
     // O(N) dict_indices dense array entirely.  C++ resolves one dict lookup
-    // per run and accumulates directly into the rle_* output vectors.  The
-    // Cython layer then calls from_rle_builder with no further scan needed.
+    // per run and accumulates directly into the rle_* output vectors, which
+    // the build_direct_rle_* builders (io_pipeline.hpp) turn into a dict shape.
     //
     // Nullable columns (max_definition_level > 0) continue to use the existing
     // dict_indices path because nulls are interleaved in the index stream.

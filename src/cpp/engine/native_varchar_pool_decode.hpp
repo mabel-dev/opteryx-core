@@ -1,34 +1,13 @@
 #pragma once
-// src/cpp/engine/native_varchar_pool_decode.hpp — genuinely native (zero-Python)
-// decoder for VARCHAR columns that rugo's ParquetIOPipeline routes through
-// MemoryPool as TAG_STR_DICT, specifically the RLE-encoded case.
+// src/cpp/engine/native_varchar_pool_decode.hpp — canonical string-vector emission,
+// plus the zero-Python decoder for string columns rugo's ParquetIOPipeline routes
+// through MemoryPool.
 //
-// WHY these columns land here at all: TPC-H's l_returnflag/l_linestatus are
-// non-nullable dictionary-encoded byte_array columns with only a handful of
-// distinct values. Verified directly against the real parquet files: rugo's
-// decoder takes the "RLE skip-dense" path for exactly this shape (non-nullable
-// + dict-encoded), producing rle_str_lens/rle_run_lengths rather than the
-// plain dict_indices/dict_codes_array layout — so
-// rugo/src/parquet/io_pipeline.hpp's direct_kind_for() does NOT classify them
-// as DK_VARCHAR_DICT (that requires dict_indices/dict_codes_array to be
-// non-empty); they fall through to DK_POOL, serialized via
-// ipc_serialize.hpp's serialize_rle_string_as_dict as TAG_STR_DICT (6) — same
-// tag column_deserializer.pyx's _build_string_dict already parses in Cython.
-// This file reads that SAME wire format directly in C++, no Python involved.
-//
-// Scope (fail loud, not silently, outside it): TAG_STR_DICT (6) and TAG_STR_PLAIN
-// (7) — the exact two string tags column_deserializer.pyx's deserialize_column
-// routes through _build_string_dict / _build_string_plain. A DK_POOL string
-// column (rugo/src/parquet/io_pipeline.hpp direct_kind_for → DK_POOL for the
-// RLE-skip-dense and non-positional cases) serialises via
-// ipc_serialize.hpp's serialize_core as one of these two tags, so covering both
-// keeps this native path a total function over every string shape the gate
-// admits (the plain tag is reachable e.g. from an all-null string column). Long
-// (>12 byte) dictionary/plain entries ARE supported: their bytes are copied into
-// a freshly draken_malloc'd, consolidated arena (the wire buffer itself is only
-// valid while the MemoryPool segment is latched, so it can't be referenced
-// directly), and each long slot's offset is rebased to point into that new
-// arena — see draken/core/vector_owner.h's VectorOwner.arena_buf.
+// Only TAG_STR_PLAIN (7) reaches the pool: every string shape that carries codes or
+// runs is direct (rugo/src/parquet/io_pipeline.hpp direct_kind_for), so what is left
+// is a non-positional plain column, e.g. an all-null one. Any other tag fails loud.
+// Long (>12 byte) entries are copied into a freshly draken_malloc'd arena, because the
+// wire buffer is only valid while the MemoryPool segment is latched.
 //
 // `want_type` is the schema's declared physical string type (DRAKEN_VARCHAR /
 // DRAKEN_NVARCHAR / DRAKEN_VARBINARY). All three share the identical
@@ -272,95 +251,6 @@ inline void emit_dict_string_column(DrakenStringSlot* src_slots, uint32_t data_l
     out.view = out.own->vec;
 }
 
-// TAG_STR_DICT (6): dict-shaped string vector. `p` points at the tag byte; the
-// caller owns the pool latch and releases it after this returns. Byte-identical
-// to column_deserializer.pyx's _build_string_dict.
-inline bool build_pool_varchar_dict_body(const uint8_t* p, DrakenType want_type,
-                                         CxxColumn& out, ErrCtx& err) {
-    // Wire format (rugo/src/parquet/ipc_serialize.hpp: serialize_rle_string_as_dict
-    // / the general TAG_STR_DICT shape column_deserializer.pyx's _build_string_dict
-    // parses):
-    //   tag(1) num_rows(4) null_bitmap_len(4)[+bytes] dict_size(4) code_width(1)
-    //   is_sorted(1) codes_len(4)[+codes, code_width bytes each]
-    //   offsets_count(4)[+ (dict_size+1) int32 offsets] arena[...]
-    const uint8_t* q = p + 1;
-    uint32_t num_rows;  q = varchar_pool_read_u32(q, &num_rows);
-    uint32_t nbmp_len;  q = varchar_pool_read_u32(q, &nbmp_len);
-    const uint8_t* nbmp_src = q; q += nbmp_len;
-    uint32_t dict_size; q = varchar_pool_read_u32(q, &dict_size);
-    uint8_t code_width = q[0]; q += 1;
-    q += 1;  // is_sorted hint — irrelevant here
-    uint32_t codes_len; q = varchar_pool_read_u32(q, &codes_len);
-    const uint8_t* codes_ptr = q; q += codes_len;
-    uint32_t offsets_count; q = varchar_pool_read_u32(q, &offsets_count);
-    const uint8_t* offsets_src = q; q += offsets_count * 4;
-    const uint8_t* arena_src = q;
-
-    if (offsets_count != dict_size + 1) {
-        err.code = 1;
-        err.msg = "build_pool_varchar_dict_body: malformed TAG_STR_DICT offsets";
-        return false;
-    }
-
-    // Copy offsets to an aligned temp buffer (ARM SIGBUS if read unaligned).
-    std::vector<uint32_t> offsets(offsets_count);
-    std::memcpy(offsets.data(), offsets_src, static_cast<size_t>(offsets_count) * 4);
-
-    // First pass: total bytes needed for the consolidated arena (long entries only).
-    size_t total_arena = 0;
-    for (uint32_t k = 0; k < dict_size; ++k) {
-        uint32_t slen = offsets[k + 1] - offsets[k];
-        if (slen > 12 /* STR_INLINE_MAX */) total_arena += slen;
-    }
-    uint8_t* arena_buf = nullptr;
-    if (total_arena > 0) {
-        arena_buf = static_cast<uint8_t*>(draken_malloc(total_arena));
-    }
-
-    void* slots = draken_malloc(static_cast<size_t>(dict_size ? dict_size : 1u) *
-                                sizeof(DrakenStringSlot));
-    auto* slot_ptr = static_cast<DrakenStringSlot*>(slots);
-    size_t arena_pos = 0;
-    for (uint32_t k = 0; k < dict_size; ++k) {
-        uint32_t s_off = offsets[k];
-        uint32_t s_off_end = offsets[k + 1];
-        uint32_t slen = s_off_end - s_off;
-        if (slen <= 12 /* STR_INLINE_MAX */) {
-            draken_build_string_slot(slot_ptr + k, arena_src + s_off, slen, 0);
-        } else {
-            std::memcpy(arena_buf + arena_pos, arena_src + s_off, slen);
-            draken_build_string_slot(slot_ptr + k, arena_buf + arena_pos, slen,
-                                     static_cast<uint32_t>(arena_pos));
-            arena_pos += slen;
-        }
-    }
-
-    uint32_t* codes_buf = static_cast<uint32_t*>(
-        draken_malloc(static_cast<size_t>(num_rows ? num_rows : 1u) * sizeof(uint32_t)));
-    for (uint32_t i = 0; i < num_rows; ++i) {
-        if (code_width == 1) {
-            codes_buf[i] = static_cast<uint32_t>(codes_ptr[i]);
-        } else if (code_width == 2) {
-            uint16_t tmp16; std::memcpy(&tmp16, codes_ptr + i * 2, 2);
-            codes_buf[i] = tmp16;
-        } else {
-            uint32_t tmp32; std::memcpy(&tmp32, codes_ptr + i * 4, 4);
-            codes_buf[i] = tmp32;
-        }
-    }
-
-    uint8_t* validity_buf = nullptr;
-    if (nbmp_len > 0) {
-        validity_buf = static_cast<uint8_t*>(draken_malloc(nbmp_len));
-        std::memcpy(validity_buf, nbmp_src, nbmp_len);
-    }
-
-    emit_dict_string_column(slot_ptr, dict_size, arena_buf, total_arena,
-                            codes_buf, num_rows, validity_buf, want_type, out,
-                            /*payloads_elided=*/false);
-    return true;
-}
-
 // TAG_STR_PLAIN (7): one length-prefixed string per row (dense positional slots).
 // `p` points at the tag byte; caller owns the pool latch. Byte-identical to
 // column_deserializer.pyx's _build_string_plain.
@@ -438,8 +328,7 @@ inline bool build_pool_varchar_plain_body(const uint8_t* p, DrakenType want_type
     return true;
 }
 
-// Total function over the two string pool tags a gate-admitted string column can
-// land on. `want_type` = the schema's declared DRAKEN_VARCHAR/NVARCHAR/VARBINARY.
+// Decode the one string tag a gate-admitted column can land on. `want_type` = the schema's declared DRAKEN_VARCHAR/NVARCHAR/VARBINARY.
 inline bool build_pool_varchar_column(MemoryPool* pool, int64_t ref_id, DrakenType want_type,
                                       CxxColumn& out, ErrCtx& err) {
     ReadResult res = pool->read(ref_id, true);
@@ -452,9 +341,7 @@ inline bool build_pool_varchar_column(MemoryPool* pool, int64_t ref_id, DrakenTy
     const uint8_t* p = static_cast<const uint8_t*>(res.ptr);
     uint8_t tag = p[0];
     bool ok;
-    if (tag == 6 /* TAG_STR_DICT */) {
-        ok = build_pool_varchar_dict_body(p, want_type, out, err);
-    } else if (tag == 7 /* TAG_STR_PLAIN */) {
+    if (tag == 7 /* TAG_STR_PLAIN */) {
         ok = build_pool_varchar_plain_body(p, want_type, out, err);
     } else {
         err.code = 1;

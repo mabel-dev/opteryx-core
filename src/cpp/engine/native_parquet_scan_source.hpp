@@ -50,18 +50,15 @@
 //     directly from the wired MemoryPool and built as DRAKEN_DECIMAL.
 //   - String columns (VARCHAR / NVARCHAR / VARBINARY) ARE handled, in every shape
 //     rugo can emit for a projected byte_array column: DK_VARCHAR (plain dense),
-//     DK_VARCHAR_DICT (dict-shaped direct), and DK_POOL (RLE-skip-dense / plain
-//     pool fallback, both TAG_STR_DICT and TAG_STR_PLAIN — see
+//     DK_VARCHAR_DICT (dict-shaped direct), and DK_POOL (non-positional plain,
+//     TAG_STR_PLAIN — see
 //     native_varchar_pool_decode.hpp). Each is tagged with its declared
 //     DrakenType via `string_types` (parallel to column_names), so the general
 //     scan path admits string projections (WP-01). A DK_POOL column reaches the
 //     VARCHAR decoder when flagged by `string_types` (general scan) or the legacy
 //     `varchar_columns` array (agg/join callers).
 //   - Exception: DK_POOL columns explicitly flagged via `varchar_columns` (plan-
-//     time known to be a GROUP BY VARCHAR key — see native_varchar_pool_decode.hpp
-//     for why TPC-H's l_returnflag/l_linestatus land DK_POOL despite being
-//     dict-encoded: rugo's "RLE skip-dense" decode path for non-nullable
-//     dict-encoded byte_array columns, verified directly against real files)
+//     time known to be a GROUP BY VARCHAR key — see native_varchar_pool_decode.hpp)
 //     are read from the wired MemoryPool and built as DRAKEN_VARCHAR. Any
 //     other DK_POOL column (not flagged either way) still fails loud.
 //   - Exception: DK_VARCHAR_DICT columns are supported, built directly via
@@ -117,7 +114,7 @@
 #include "memory_pool.hpp"        // opteryx::MemoryPool
 #include "native_decimal_pool_decode.hpp"  // build_pool_decimal_column
 #include "native_vector_pool_decode.hpp"   // build_pool_vector_fp16_column
-#include "native_varchar_pool_decode.hpp"  // build_pool_varchar_dict_column
+#include "native_varchar_pool_decode.hpp"  // build_pool_varchar_column, emit_*_string_column
 #include "native_array_pool_decode.hpp"    // build_pool_array_column (R6)
 #include "native_array_column.hpp"         // build_array_column (DK_ARRAY)
 #include "engine/ladder_widening.hpp"     // is_ladder_widening / ladder_widen (declared-width coercion)
@@ -216,10 +213,7 @@ struct NativeScanColumnBuilder {
     MemoryPool* pool = nullptr;
     const std::vector<uint8_t>* decimal_columns = nullptr;
     // Same convention as `decimal_columns`, for VARCHAR pool-path columns (see
-    // native_varchar_pool_decode.hpp): TPC-H's l_returnflag/l_linestatus are
-    // non-nullable dict-encoded byte_array columns that decode via rugo's "RLE
-    // skip-dense" path and so classify DK_POOL rather than DK_VARCHAR_DICT —
-    // verified directly against real files, this is not a hypothetical case.
+    // native_varchar_pool_decode.hpp).
     const std::vector<uint8_t>* varchar_columns = nullptr;
     // Per-projected-column declared string DrakenType (parallel to column_names):
     // DRAKEN_VARCHAR / NVARCHAR / VARBINARY for string columns, 0 for non-string.
@@ -535,11 +529,11 @@ struct NativeScanColumnBuilder {
                 }
                 return true;
             }
-            // A DK_POOL string column (RLE skip-dense, or the plain/non-positional
+            // A DK_POOL string column (the plain/non-positional
             // pool fallback — see io_pipeline.hpp direct_kind_for) is flagged either
             // by the general-scan per-column string type or the agg/join
-            // varchar_columns array; build_pool_varchar_column handles BOTH pool
-            // string tags (6 dict / 7 plain).
+            // varchar_columns array; build_pool_varchar_column decodes
+            // the plain tag.
             bool is_varchar = pool != nullptr &&
                 ((varchar_columns != nullptr && i < varchar_columns->size() &&
                   (*varchar_columns)[i] != 0) ||

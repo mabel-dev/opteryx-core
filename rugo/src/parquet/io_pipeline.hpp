@@ -2990,8 +2990,8 @@ class ParquetIOPipeline {
                 // direct INT64 + downstream reinterpret does NOT reproduce
                 // (tpch Q01 dec_mul type error — the historic decimal trap).
                 //
-                // Stage 4b: PLAIN byte_array → direct dense VARCHAR. Dict/RLE/list
-                // strings stay pool (direct_kind_for returns DK_POOL for them); a
+                // Stage 4b: PLAIN byte_array → direct dense VARCHAR. Dict and RLE
+                // strings go direct as DK_VARCHAR_DICT; only lists stay pool. A
                 // dense VARCHAR is concat/CASE-compatible with a pool dict VARCHAR
                 // (§11 uniform access — proven by test_string_dense_dict_concat_compat).
 
