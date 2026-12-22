@@ -171,7 +171,7 @@ def test_non_null_parquet_key_groups(parquet_keys):
 # --- NULL_ID (E39 §2.4 rule 1) -------------------------------------------------------
 # A K128 NULL key is NULL_ID, drawn at random per process; OPTERYX_KEY_SEED pins it with
 # the AES keys (draken/morsels/cxx_morsel_ops.cpp make_key_id128_keys). With the seed
-# known, the UUID whose single-key id combine({0,0}, u, 0) equals NULL_ID can be built
+# known, the UUID whose single-key id (E39 §10 packed: gryp4(u)) equals NULL_ID can be built
 # by running the rounds backwards: the 2^-128 collision rule 1 accepts, made on purpose.
 _M64 = (1 << 64) - 1
 
@@ -232,17 +232,13 @@ def _inverse_round(state, key):
     return out
 
 
-def _add32(block, n):
-    return list(struct.pack("<IIII", *[(w + n) & 0xFFFFFFFF for w in struct.unpack("<IIII", bytes(block))]))
-
-
 def _uuid_hitting_null_id(seed):
     words = _key_words(seed, 10)
     keys = [_block(words[2 * i], words[2 * i + 1]) for i in range(4)]
     state = _block(words[8], words[9])           # NULL_ID
-    for key in (keys[1], keys[0], keys[3], keys[1]):   # combine's rounds, backwards
+    for key in (keys[1], keys[0], keys[2], keys[1]):   # gryp4's rounds, backwards
         state = _inverse_round(state, key)
-    x = [a ^ c for a, c in zip(state, _add32(keys[2], 1))]
+    x = [a ^ c for a, c in zip(state, keys[0])]
     h = bytes(x).hex()
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 

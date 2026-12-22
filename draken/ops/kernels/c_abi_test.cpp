@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <iostream>
+#include <set>
 #include <vector>
 #include <string>
 
@@ -1305,14 +1306,18 @@ int main() {
 
     const int TOTAL = sizeof(tests) / sizeof(tests[0]);
     const int SHAPE_TOTAL = sizeof(shape_tests) / sizeof(shape_tests[0]);
-    // Coverage tripwire: catch a kernel test added/removed without updating the
-    // count. Exclude the non-kernel meta tests (error_handling,
-    // registry_honesty, draken_binop_int_arith, draken_binop_float) so it tracks
-    // registered-kernel tests.
-    const int META_TESTS = 6;  // error_handling, registry_honesty,
-                               // draken_binop_int_arith / _float / _decimal / _bitwise
-    const int KERNELS = TOTAL - META_TESTS;
-    const int EXPECTED_KERNELS = 42;
+    // Coverage: every kernel in the registry needs a test in `tests` under its own name.
+    struct Coverage {
+        std::set<std::string> tested;
+        std::vector<std::string> untested;
+        int registered = 0;
+    } coverage;
+    for (int i = 0; i < TOTAL; ++i) coverage.tested.insert(tests[i].name);
+    kernel_registry_each([](const char* name, void* arg) {
+        Coverage& c = *static_cast<Coverage*>(arg);
+        ++c.registered;
+        if (c.tested.count(name) == 0) c.untested.push_back(name);
+    }, &coverage);
     int passed = 0, failed = 0;
 
     for (int i = 0; i < TOTAL; ++i) {
@@ -1340,7 +1345,9 @@ int main() {
 
     std::cout << "\n" << std::string(70, '=') << "\n";
     std::cout << "Results: " << passed << "/" << (TOTAL + SHAPE_TOTAL) << " passed\n";
-    std::cout << "Kernel coverage: " << KERNELS << "/" << EXPECTED_KERNELS << "\n";
+    std::cout << "Kernel coverage: " << (coverage.registered - static_cast<int>(coverage.untested.size()))
+              << "/" << coverage.registered << " registered kernels have a test here\n";
+    for (const std::string& name : coverage.untested) std::cout << "  no test: " << name << "\n";
     std::cout << std::string(70, '=') << "\n";
-    return (failed > 0 || KERNELS != EXPECTED_KERNELS) ? 1 : 0;
+    return (failed > 0 || !coverage.untested.empty()) ? 1 : 0;
 }

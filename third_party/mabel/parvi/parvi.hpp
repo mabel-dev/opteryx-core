@@ -20,8 +20,8 @@
 //     overflow fires when THAT group is full, not when all 64 slots are.
 //     With hashed keys (balls-in-bins over 4 groups of 16) the measured
 //     effective capacity before first overflow is ~40–56 distinct keys
-//     (p5 = 40 — planner eligibility gates on 40, see
-//     opteryx/planner/optimizer/strategies/hash_map_variant.py).
+//     (p5 = 40). The sink's gates live in src/cpp/engine/native_group_sinks.hpp
+//     (kGBParviGateNDV, kDistinctParviGateNDV).
 //   * There is deliberately NO spill probing to the next group: spilling
 //     recreates Carchar's probe loop and forfeits the flat-cost guarantee.
 //     A full group promotes instead.

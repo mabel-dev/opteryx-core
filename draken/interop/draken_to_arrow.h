@@ -6,14 +6,14 @@
 // Usage from Python/Cython:
 //   ArrowArray  arr;
 //   ArrowSchema schema;
-//   if (draken_export_to_arrow(dv, &arr, &schema))
+//   if (draken_export_to_arrow(dv, unit, &arr, &schema))
 //       pa.Array._import_from_c(<uintptr_t>&arr, <uintptr_t>&schema)
 //   else
 //       // fall back to to_pylist()
 //
 // Supported types (dense identity selection):
 //   INT8/16/32/64, UINT32 (incl. IPv4 → uint32), FLOAT32/64, DATE32,
-//   TIMESTAMP64 (µs), BOOL, UUID (→ fixed_size_binary(16)),
+//   TIMESTAMP64 (in the caller-supplied unit), BOOL, UUID (→ fixed_size_binary(16)),
 //   VARCHAR/NVARCHAR/VARIANT (→ utf8), VARBINARY (→ binary), INTERVAL, NULL
 //
 // Dict-encoded and constant vectors return false — caller falls back.
@@ -26,6 +26,9 @@
 // bare unscaled int64 — silently wrong for every caller except the one
 // (Morsel.hash-style raw access) that wanted the unscaled payload on purpose;
 // to_arrow() is not that caller.
+//
+// A value Arrow's layout cannot hold (string payload past int32 offsets, INTERVAL
+// past int32 months / int64 ns) throws std::overflow_error, never wraps.
 //
 // Non-identity permutations (data_length == length, DRAKEN_SEL_IDENTITY not set)
 // are gathered into a fresh buffer before export.
@@ -42,6 +45,7 @@
 #include "interop/arrow_c_data_interface.h"
 #include "core/buffers.h"
 #include "core/string_slot.h"
+#include "logical_type.h"
 
 // ---------------------------------------------------------------------------
 // Private release state — stored in ArrowArray.private_data
@@ -152,6 +156,10 @@ static bool build_string_buffers(const DrakenVector* dv,
     size_t total = 0;
     for (uint32_t i = 0; i < n; ++i)
         total += str_length(&sa->slots[dv->selection[i]]);
+    if (total > static_cast<size_t>(INT32_MAX)) {
+        draken_array_release(arr);
+        throw std::overflow_error("to_arrow: string column exceeds 2 GiB, the limit of Arrow's int32 offsets");
+    }
 
     // Allocate.
     const size_t off_bytes = static_cast<size_t>(n + 1) * sizeof(int32_t);
@@ -187,11 +195,13 @@ static bool build_string_buffers(const DrakenVector* dv,
 // ---------------------------------------------------------------------------
 
 // Export dv to ArrowSchema + ArrowArray via the Arrow C Data Interface.
+// `ts_unit` is the vector's logical-type unit; read only for TIMESTAMP64.
 // Returns true on success; false if the type is not supported.
 // On success, both out_schema and out_array are initialised and the caller
 // should pass their addresses to pa.Array._import_from_c() — PyArrow then
 // owns the structs and will call the release callbacks when done.
 static bool draken_export_to_arrow(const DrakenVector* dv,
+                                    TimestampUnit       ts_unit,
                                     struct ArrowArray*  out_array,
                                     struct ArrowSchema* out_schema) {
     if (!dv) return false;
@@ -229,7 +239,15 @@ static bool draken_export_to_arrow(const DrakenVector* dv,
         case DRAKEN_FLOAT32:     fmt = "f";    isize = 4; break;
         case DRAKEN_FLOAT64:     fmt = "g";    isize = 8; break;
         case DRAKEN_DATE32:      fmt = "tdD";  isize = 4; break;
-        case DRAKEN_TIMESTAMP64: fmt = "tsu:"; isize = 8; break;  // µs UTC
+        case DRAKEN_TIMESTAMP64:
+            switch (ts_unit) {
+                case TimestampUnit::SECONDS:      fmt = "tss:"; break;
+                case TimestampUnit::MILLISECONDS: fmt = "tsm:"; break;
+                case TimestampUnit::MICROSECONDS: fmt = "tsu:"; break;
+                case TimestampUnit::NANOSECONDS:  fmt = "tsn:"; break;
+            }
+            isize = 8;
+            break;
         case DRAKEN_BOOL:        fmt = "b";    isize = 0; break;  // bit-packed special case
         // RFC network byte order — the arrow.uuid storage layout; the caller wraps it.
         case DRAKEN_UUID:        fmt = "w:16"; isize = 16; break;
@@ -246,9 +264,20 @@ static bool draken_export_to_arrow(const DrakenVector* dv,
             out_array->buffers[0] = own_copy(priv, 0, dv->validity, (n + 7) / 8);
 
         // Buffer 1: data — copy directly if identity, gather if permutation.
-        if (dt == DRAKEN_BOOL) {
+        if (dt == DRAKEN_BOOL && is_identity) {
             // 1-bit packed: data covers ceil(n/8) bytes.
             out_array->buffers[1] = own_copy(priv, 1, dv->data, (n + 7) / 8);
+        } else if (dt == DRAKEN_BOOL) {
+            // Permutation: bit i of the output is bit selection[i] of the data.
+            auto* bits = static_cast<uint8_t*>(std::calloc((n + 7) / 8 + 1, 1));
+            if (!bits) throw std::bad_alloc();
+            priv->owned[1] = bits;
+            const auto* src = static_cast<const uint8_t*>(dv->data);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t si = dv->selection[i];
+                bits[i >> 3] |= static_cast<uint8_t>(((src[si >> 3] >> (si & 7)) & 1u) << (i & 7));
+            }
+            out_array->buffers[1] = bits;
         } else if (is_identity) {
             out_array->buffers[1] = own_copy(priv, 1, dv->data,
                                              static_cast<size_t>(n) * isize);
@@ -290,11 +319,17 @@ static bool draken_export_to_arrow(const DrakenVector* dv,
         auto*       dst = static_cast<uint8_t*>(priv->owned[1]);
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t si = dv->selection[i];
-            const int64_t months = src[si * 2];
-            const int64_t us     = src[si * 2 + 1];
+            const bool valid = !dv->validity || ((dv->validity[i >> 3] >> (i & 7)) & 1u);
+            const int64_t months = valid ? src[si * 2] : 0;
+            const int64_t us     = valid ? src[si * 2 + 1] : 0;
+            int64_t ns;
+            if (months < INT32_MIN || months > INT32_MAX || __builtin_mul_overflow(us, int64_t{1000}, &ns)) {
+                draken_array_release(out_array);
+                throw std::overflow_error("to_arrow: INTERVAL value does not fit Arrow's month_day_nano");
+            }
             *reinterpret_cast<int32_t*>(dst + i * 16)     = static_cast<int32_t>(months);
             *reinterpret_cast<int32_t*>(dst + i * 16 + 4) = 0;
-            *reinterpret_cast<int64_t*>(dst + i * 16 + 8) = us * 1000LL;
+            *reinterpret_cast<int64_t*>(dst + i * 16 + 8) = ns;
         }
         out_array->buffers[1] = priv->owned[1];
         return true;

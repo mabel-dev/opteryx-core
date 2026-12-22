@@ -79,9 +79,18 @@ inline bool is_null(const uint8_t* v, size_t len) { return len >= 1 && v[0] == 0
 
 constexpr int kMaxDepth = kVariantMaxDepth;
 
-inline void render(std::string& o, const Metadata& md, const uint8_t* v, const uint8_t* end, int depth);
-
 namespace detail {
+
+// `left` is the bytes a render may still read: it starts as the value's size, and each
+// value takes one byte plus a string's length. Values that share bytes run it out, where
+// without it a few KB of shared offsets render without bound.
+inline void spend(size_t& left, size_t n) {
+    if (n > left) bad("a value reads more bytes than it holds (its values share bytes)");
+    left -= n;
+}
+
+inline void render_at(std::string& o, const Metadata& md, const uint8_t* v, const uint8_t* end, int depth,
+                      size_t& left);
 
 template <typename T>
 inline T fixed(const uint8_t* v, const uint8_t* end, const char* what) {
@@ -109,7 +118,7 @@ inline void sized(const uint8_t* v, const uint8_t* end, const uint8_t*& p, uint3
     p = v + 5;
 }
 
-inline void primitive(std::string& o, const uint8_t* v, const uint8_t* end) {
+inline void primitive(std::string& o, const uint8_t* v, const uint8_t* end, size_t& left) {
     const uint32_t id = v[0] >> 2;
     switch (id) {
     case 0: o.append("null"); return;
@@ -140,6 +149,7 @@ inline void primitive(std::string& o, const uint8_t* v, const uint8_t* end) {
     case 15: {
         const uint8_t* p; uint32_t len;
         sized(v, end, p, len, "binary");
+        spend(left, len);
         o.push_back('"');
         const size_t at = o.size();
         o.resize(at + b64_encoded_size(len));            // includes bintob64's trailing NUL
@@ -151,6 +161,7 @@ inline void primitive(std::string& o, const uint8_t* v, const uint8_t* end) {
     case 16: {
         const uint8_t* p; uint32_t len;
         sized(v, end, p, len, "string");
+        spend(left, len);
         rugo_text::json_string(o, reinterpret_cast<const char*>(p), len);
         return;
     }
@@ -210,7 +221,8 @@ inline Container container(const uint8_t* v, const uint8_t* end, bool object) {
     return c;
 }
 
-inline void members(std::string& o, const Metadata& md, const Container& c, bool& first, int depth) {
+inline void members(std::string& o, const Metadata& md, const Container& c, bool& first, int depth,
+                    size_t& left) {
     for (uint32_t i = 0; i < c.n; ++i) {
         const char* k; uint32_t klen;
         md.key(rd(c.ids + static_cast<size_t>(i) * c.id_w, c.id_w), k, klen);
@@ -218,7 +230,44 @@ inline void members(std::string& o, const Metadata& md, const Container& c, bool
         first = false;
         rugo_text::json_string(o, k, klen);
         o.push_back(':');
-        render(o, md, c.value(i), c.vals_end, depth + 1);
+        render_at(o, md, c.value(i), c.vals_end, depth + 1, left);
+    }
+}
+
+inline void render_at(std::string& o, const Metadata& md, const uint8_t* v, const uint8_t* end, int depth,
+                      size_t& left) {
+    if (v >= end) bad("empty value");
+    if (depth > kMaxDepth) bad("nested deeper than " + std::to_string(kMaxDepth));
+    spend(left, 1);
+    switch (v[0] & 3u) {
+    case 0:
+        primitive(o, v, end, left);
+        return;
+    case 1: {
+        const uint32_t len = v[0] >> 2;
+        if (static_cast<size_t>(end - v) - 1 < len) bad("a short string runs past its container");
+        spend(left, len);
+        rugo_text::json_string(o, reinterpret_cast<const char*>(v + 1), len);
+        return;
+    }
+    case 2: {
+        const Container c = container(v, end, true);
+        bool first = true;
+        o.push_back('{');
+        members(o, md, c, first, depth, left);
+        o.push_back('}');
+        return;
+    }
+    default: {
+        const Container c = container(v, end, false);
+        o.push_back('[');
+        for (uint32_t i = 0; i < c.n; ++i) {
+            if (i) o.push_back(',');
+            render_at(o, md, c.value(i), c.vals_end, depth + 1, left);
+        }
+        o.push_back(']');
+        return;
+    }
     }
 }
 
@@ -227,36 +276,8 @@ inline void members(std::string& o, const Metadata& md, const Container& c, bool
 // Render the value starting at `v`; `end` bounds the bytes it may occupy.
 inline void render(std::string& o, const Metadata& md, const uint8_t* v, const uint8_t* end, int depth) {
     if (v >= end) bad("empty value");
-    if (depth > kMaxDepth) bad("nested deeper than " + std::to_string(kMaxDepth));
-    switch (v[0] & 3u) {
-    case 0:
-        detail::primitive(o, v, end);
-        return;
-    case 1: {
-        const uint32_t len = v[0] >> 2;
-        if (static_cast<size_t>(end - v) - 1 < len) bad("a short string runs past its container");
-        rugo_text::json_string(o, reinterpret_cast<const char*>(v + 1), len);
-        return;
-    }
-    case 2: {
-        const detail::Container c = detail::container(v, end, true);
-        bool first = true;
-        o.push_back('{');
-        detail::members(o, md, c, first, depth);
-        o.push_back('}');
-        return;
-    }
-    default: {
-        const detail::Container c = detail::container(v, end, false);
-        o.push_back('[');
-        for (uint32_t i = 0; i < c.n; ++i) {
-            if (i) o.push_back(',');
-            render(o, md, c.value(i), c.vals_end, depth + 1);
-        }
-        o.push_back(']');
-        return;
-    }
-    }
+    size_t left = static_cast<size_t>(end - v);
+    detail::render_at(o, md, v, end, depth, left);
 }
 
 inline void render(std::string& o, const Metadata& md, const uint8_t* v, size_t len) {
@@ -268,7 +289,8 @@ inline void render(std::string& o, const Metadata& md, const uint8_t* v, size_t 
 // `first` says whether a member has been written yet, and is updated.
 inline void object_members(std::string& o, const Metadata& md, const uint8_t* v, size_t len, bool& first) {
     if (len < 1 || (v[0] & 3u) != 2) bad("the residual value of a partially shredded object is not an object");
-    detail::members(o, md, detail::container(v, v + len, true), first, 0);
+    size_t left = len;
+    detail::members(o, md, detail::container(v, v + len, true), first, 0, left);
 }
 
 // The value of field `key` of the OBJECT at [v, end), or nullptr when the value is not an

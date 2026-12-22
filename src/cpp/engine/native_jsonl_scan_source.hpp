@@ -260,7 +260,8 @@ inline void build_column(rugo::_jsonl::ParsedColumn& pc, CxxColumn& out) {
     }
     if (pc.is_string && pc.codes != nullptr) {
         emit_dict_string_column(pc.slots, pc.data_length, pc.arena, pc.arena_len, pc.codes,
-                                pc.length, pc.validity, pc.type, out);
+                                pc.length, pc.validity, pc.type, out,
+                                /*payloads_elided=*/false);
         return;
     }
     if (pc.is_string) {

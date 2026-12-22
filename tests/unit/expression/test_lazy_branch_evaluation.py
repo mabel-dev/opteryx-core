@@ -193,3 +193,13 @@ def test_real_table_guarded_overflow():
     assert got == [1, 2, 3, 4]
     with pytest.raises(Exception, match="INT64 multiplication overflow"):
         _rows(f"SELECT id * {big} AS r FROM testdata.planets")
+
+
+def test_too_many_guarded_terms_is_refused_at_plan_time():
+    # Term i of an n-ary AND is guarded by the i terms before it; the VM holds 16 guards.
+    def where(n):
+        return " AND ".join(f"LENGTH(name) + {i} > {i}" for i in range(n))
+
+    assert len(_rows(f"SELECT name FROM testdata.planets WHERE {where(17)}")) == 9
+    with pytest.raises(ValueError, match="17 lazy-evaluation guards, maximum is 16"):
+        _rows(f"SELECT name FROM testdata.planets WHERE {where(18)}")

@@ -43,6 +43,9 @@ typedef VecResult (*kernel_fn_t)(void* ctx, const DrakenVector* const* args, uin
  * Caller owns the returned context struct (if non-NULL) for the lifetime of bytecode execution.
  */
 bool kernel_registry_lookup(const char* name, kernel_fn_t* out_fn, void** out_ctx);
+// Call `fn(name, arg)` once per registered kernel, in name order (the parity test's
+// "every kernel has a test" check).
+void kernel_registry_each(void (*fn)(const char* name, void* arg), void* arg);
 // Runtime registration for kernels compiled in OTHER modules (e.g. the bespoke
 // DFA runner in opteryx's vector_ops) - called once at that module's import.
 void kernel_registry_register(const char* name, kernel_fn_t fn);

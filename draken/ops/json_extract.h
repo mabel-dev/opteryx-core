@@ -9,15 +9,14 @@
 //   draken::ops::ReadPool                                      (per-column parse arena)
 //   draken::ops::extract_rows(...)                             (the shared row loop)
 //
-// extract_rows is the SINGLE implementation of `->`, `->>` and top-level map
-// access. Two consumers finalize its component buffers differently:
+// extract_rows is the SINGLE implementation of `->` and `->>`. Two consumers finalize
+// its component buffers differently:
 //   * the C-ABI kernel (draken/ops/kernels/extraction.cpp) → vecresult_from_string_buffers
-//     — the execution path: `->` and `->>` (mode 0) reach it from the VM.
+//     — the execution path: `->` and `->>` reach it from the VM.
 //   * the nanobind binding (opteryx/compiled/nanobind/vector_json.cpp) → draken_vector_own_string
-//     — NOT on the execution path since the VM went C-ABI direct. It is now
-//     reached only by draken/tests/native/test_vector_json.py and the jsonbench
-//     harness, and it is the sole remaining caller of mode 1 (top-level key via
-//     yyjson_obj_getn); no SQL syntax reaches that mode.
+//     — NOT on the execution path since the VM went C-ABI direct. Its one
+//     function, vector_json_extract_text, is called only by the jsonbench rugo
+//     harness (tests/performance/jsonbench/rugo/runner.py).
 // Neither owns a copy of the loop.
 //
 // The TU that includes this header must have "third_party/yyjson/src" on its
@@ -142,16 +141,11 @@ static inline size_t max_slot_length(const DrakenVector* dv) noexcept {
 // ---------------------------------------------------------------------------
 // JsonNav — a navigation path with every path-shaped decision already made at
 // bind time (splitting, un-escaping, index parsing — see json_path.h).
-//
-// mode 0: walk the pointer tokens (`->`, `->>`).
-// mode 1: one verbatim top-level object key (`vector_map_access`) — never
-//         un-escaped, never treated as an array index.
 // ---------------------------------------------------------------------------
 struct JsonNav {
     const JsonPtrToken* tokens  = nullptr;
     uint32_t            ntokens = 0u;
     const char*         blob    = nullptr;
-    int                 mode    = 0;
 };
 
 // Walk `nav` from `root`. nullptr on any miss — absent key, index past the end, or
@@ -162,12 +156,6 @@ struct JsonNav {
 // the container lookups.
 static inline yyjson_val* nav_tokens(yyjson_val* root, const JsonNav& nav) noexcept {
     if (nav.ntokens == 0u) return root;
-
-    if (nav.mode == 1) {
-        if (!root || !yyjson_is_obj(root)) return nullptr;
-        const JsonPtrToken& t = nav.tokens[0];
-        return yyjson_obj_getn(root, nav.blob + t.off, t.len);
-    }
 
     yyjson_val* cur = root;
     for (uint32_t i = 0u; i < nav.ntokens; ++i) {

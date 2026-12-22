@@ -202,7 +202,8 @@ cdef extern from "vectors/_vector_bridge.h":
     PyObject* draken_vector_own_string_dict(
         DrakenStringSlot* slots, uint8_t* arena, size_t arena_len,
         uint32_t* codes, uint32_t data_length,
-        uint8_t* validity, uint32_t length, DrakenType vec_type)
+        uint8_t* validity, uint32_t length, DrakenType vec_type,
+        bint payloads_elided)
     PyObject* draken_vector_own_dict_i64(
         void* data, uint32_t data_length,
         uint32_t* codes, uint32_t length, uint8_t* validity)
@@ -352,7 +353,7 @@ cdef inline Vector _wrap_string_dict_direct(MorselRef* result, size_t i, DrakenT
     raw = draken_vector_own_string_dict(
         <DrakenStringSlot*>slots_ptr, <uint8_t*>arena_ptr, arena_len,
         <uint32_t*>codes_ptr, data_length,
-        dval, dlen, want_type)
+        dval, dlen, want_type, result.columns[i].payloads_elided)
     if raw == NULL:
         raise MemoryError("draken_vector_own_string_dict failed")
     vec = Vector.__new__(Vector)

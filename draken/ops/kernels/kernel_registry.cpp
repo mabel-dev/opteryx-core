@@ -533,8 +533,7 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     // 2026-08-05: no sub-op could ever reach it. The dialect's only string-keyed
     // JSON navigation is `->`/`->>`, which draken_json_extract serves, and
     // MapAccess is INTEGER-keyed everywhere in the operator map — subscripting a
-    // VARIANT is refused outright as ambiguous (operator_map.py). The nanobind
-    // vector_map_access binding still exercises that mode of extract_rows.
+    // VARIANT is refused outright as ambiguous (operator_map.py).
     // ========================================================================
 
     {"draken_map_access_string", (kernel_fn_t)&draken_map_access_string},
@@ -851,6 +850,10 @@ format_ctx* kernel_alloc_format_ctx(unsigned char ts_unit, const char* fmt, size
     if (fmt_len > 0u)
         memcpy(reinterpret_cast<unsigned char*>(ctx) + sizeof(format_ctx), fmt, fmt_len);
     return ctx;
+}
+
+void kernel_registry_each(void (*fn)(const char* name, void* arg), void* arg) {
+    for (const auto& entry : _kernel_registry) fn(entry.first.c_str(), arg);
 }
 
 void kernel_registry_register(const char* name, kernel_fn_t fn) {

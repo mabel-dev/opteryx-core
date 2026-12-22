@@ -570,6 +570,7 @@ struct NativeScanColumnBuilder {
                                     static_cast<uint8_t*>(arena), arena_len,
                                     static_cast<uint32_t*>(codes), length,
                                     validity, string_type_for(i), out,
+                                    result.columns[i].payloads_elided,
                                     result.columns[i].dict_sorted,
                                     result.columns[i].row_sorted,
                                     result.columns[i].row_sorted_descending);

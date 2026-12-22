@@ -306,12 +306,13 @@ StringColumnResult extract_column(
         if (record_types) result.value_types[row] = f.type;
         if (is_null(buffer, f)) {
             result.null_bitmap[row >> 3] &= ~(uint8_t(1u << (row & 7u)));
-        } else if (do_unescape) {
+        } else if (do_unescape && f.type == static_cast<uint8_t>(ValueType::String)) {
+            // String rows only: a container row is JSON text and must stay byte-exact.
             const uint32_t start = static_cast<uint32_t>(result.data.size());
             json_unescape(buffer + f.value_start, f.value_width, result.data);
             result.offsets[row] = start;
             result.lengths[row] = static_cast<uint32_t>(result.data.size() - start);
-        } else if (copy_bytes) {
+        } else if (result.data_owned) {
             result.offsets[row] = static_cast<uint32_t>(result.data.size());
             result.lengths[row] = f.value_width;
             result.data.insert(result.data.end(),

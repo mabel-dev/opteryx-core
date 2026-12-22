@@ -708,7 +708,6 @@ rle-dict-test: ## Build and run the RLE skip-dense -> Dict direct-builder tests
 	    -I$(CURDIR)/third_party/mabel/base85 \
 	    -I$(CURDIR)/third_party/mabel/carchar \
 	    -I$(CURDIR)/third_party/mabel/parvi \
-	    -I$(CURDIR)/third_party/mabel/perfect_hash \
 	    -I$(CURDIR)/third_party/fastfloat \
 	    -I$(CURDIR)/third_party/fastfloat/fast_float \
 	    -I$(CURDIR)/third_party/yyjson/src \
@@ -736,7 +735,7 @@ rle-dict-test: ## Build and run the RLE skip-dense -> Dict direct-builder tests
 	@$(NATIVE_TEST_DIR)/rle_direct_dict_test
 	$(call print_green,"✓ RLE direct-dict tests passed")
 
-kernel-parity: compile ## Build and run Phase 9a C ABI parity test
+kernel-parity: ## Build and run Phase 9a C ABI parity test
 	$(call print_blue,"Building and running C ABI parity test...")
 	@mkdir -p $(NATIVE_TEST_DIR)/kernel-parity
 	@cd $(NATIVE_TEST_DIR)/kernel-parity && \
@@ -785,6 +784,9 @@ DRAKEN_KERNEL_SRCS := \
 	$(CURDIR)/draken/ops/kernels/function_null_conditional.cpp \
 	$(CURDIR)/draken/ops/kernels/function_vector_distance.cpp \
 	$(CURDIR)/draken/ops/kernels/function_rlike.cpp \
+	$(CURDIR)/draken/ops/kernels/function_regexp.cpp \
+	$(CURDIR)/tyran/src/program.cpp \
+	$(CURDIR)/tyran/src/matcher.cpp \
 	$(CURDIR)/draken/ops/kernels/function_like_any.cpp \
 	$(CURDIR)/draken/ops/kernels/function_json_validate.cpp \
 	$(CURDIR)/draken/core/frame_arena.cpp \
@@ -817,6 +819,7 @@ DRAKEN_KERNEL_INCLUDES := \
 	-I$(CURDIR)/draken \
 	-I$(CURDIR)/draken/core \
 	-I$(CURDIR)/draken/simd \
+	-I$(CURDIR)/tyran/include \
 	-I$(CURDIR)/third_party/boost_math \
 	-I$(CURDIR)/third_party/cyan4973 \
 	-I$(CURDIR)/third_party/utf8h \
@@ -826,7 +829,6 @@ DRAKEN_KERNEL_INCLUDES := \
 	-I$(CURDIR)/third_party/mabel/base85 \
 	-I$(CURDIR)/third_party/mabel/carchar \
 	-I$(CURDIR)/third_party/mabel/parvi \
-	-I$(CURDIR)/third_party/mabel/perfect_hash \
 	-I$(CURDIR)/third_party/crypto \
 	-I$(CURDIR)/third_party/pcg \
 	-I$(CURDIR)/third_party/fastfloat \

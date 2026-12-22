@@ -353,9 +353,8 @@ struct JsonExtractMultiOperator : Operator {
 
         for (size_t k = 0; k < n; ++k) {
             CxxColumn nc;
-            // MOVES ownership out of results[k]; VARIANT/NVARCHAR results are one
-            // consolidated block with the null bitmap embedded, so this is the whole
-            // handover — no separate validity or selection buffer to adopt.
+            // MOVES ownership out of results[k], with whatever it owns: over a compressed
+            // operand that includes a separate validity and the operand's own codes.
             nc.own.reset(draken_vecresult_child_owner_new_c(results[k]));
             nc.view = nc.own->vec;
             m->columns.push_back(std::move(nc));

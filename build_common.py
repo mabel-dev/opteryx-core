@@ -538,7 +538,6 @@ include_dirs = [
     "third_party/mabel/carchar",
     "third_party/mabel/medius",
     "third_party/mabel/parvi",
-    "third_party/mabel/perfect_hash",
     "third_party/fastfloat",
     "third_party/fastfloat/fast_float",
     "rugo/src/parquet",

@@ -13,7 +13,7 @@ from draken.core.buffers cimport DrakenVector, DrakenType
 from draken.core.buffers cimport (
     DRAKEN_ARRAY, DRAKEN_NULL, DRAKEN_VECTOR_FP16,
     DRAKEN_TIME32, DRAKEN_TIME64, DRAKEN_DECIMAL, DRAKEN_DECIMAL128,
-    DRAKEN_UINT32, DRAKEN_UUID,
+    DRAKEN_UINT32, DRAKEN_UUID, DRAKEN_TIMESTAMP64,
 )
 
 # Shared native value renderer (draken/interop/value_format.hpp) — the SAME
@@ -153,6 +153,7 @@ cdef extern from "interop/draken_to_arrow.h" nogil:
         pass
     bint draken_export_to_arrow(
         const DrakenVector* dv,
+        TimestampUnit       ts_unit,
         ArrowArray*         out_array,
         ArrowSchema*        out_schema,
     ) except +
@@ -191,7 +192,11 @@ def build_arrow_type_for(nb_desc, pa):
     if dt == _DT.FLOAT64:       return pa.float64()
     if dt == _DT.BOOL:          return pa.bool_()
     if dt == _DT.DATE32:        return pa.date32()
-    if dt == _DT.TIMESTAMP64:   return pa.timestamp("us")
+    if dt == _DT.TIMESTAMP64:
+        unit = nb_desc.logical_type_unit
+        if unit is None:
+            raise RuntimeError("TIMESTAMP64: vector missing unit descriptor")
+        return pa.timestamp(unit)
     if dt in (_DT.VARCHAR, _DT.NVARCHAR, _DT.VARIANT):
         return pa.string()
     if dt == _DT.VARBINARY:     return pa.binary()
@@ -518,7 +523,8 @@ cdef class Vector:
         (build_arrow_type_for) -- never value inference, which widens every
         integer to int64 and collapses an empty or all-NULL list to pa.null().
         UINT32 (incl. IPv4 → uint32) and UUID (→ arrow.uuid) never fall back:
-        any shape is materialized and exported from the raw values.
+        any shape is materialized and exported from the raw values. So is a
+        compressed TIMESTAMP, as datetime boxing would drop nanoseconds.
         """
         try:
             import pyarrow as pa
@@ -530,18 +536,26 @@ cdef class Vector:
         cdef ArrowArray  arr
         cdef ArrowSchema schema
         cdef Vector dense
-        if dv.type == DRAKEN_UINT32 or dv.type == DRAKEN_UUID:
+        cdef object unit
+        cdef TimestampUnit ts_unit = TimestampUnit.MICROSECONDS
+        if dv.type == DRAKEN_TIMESTAMP64:
+            unit = self._nb.logical_type_unit
+            if unit is None:
+                raise RuntimeError("TIMESTAMP64: vector missing unit descriptor")
+            ts_unit = <TimestampUnit><int>_unit_code(unit)
+        if (dv.type == DRAKEN_UINT32 or dv.type == DRAKEN_UUID
+                or (dv.type == DRAKEN_TIMESTAMP64 and self.is_compressed)):
             # to_pylist() renders IPv4 as dotted text and UUID as uuid.UUID, neither
             # the raw value — so these never take the fallback: dict/constant are
             # expanded to dense and exported from the raw buffer.
             dense = Vector(self._nb.materialize())
-            if not draken_export_to_arrow(dense._dv, &arr, &schema):
+            if not draken_export_to_arrow(dense._dv, ts_unit, &arr, &schema):
                 raise RuntimeError(f"to_arrow: materialized {self._nb.type} not exportable")
             out = pa.Array._import_from_c(<size_t>&arr, <size_t>&schema)
             if dv.type == DRAKEN_UUID:
                 return pa.ExtensionArray.from_storage(pa.uuid(), out)
             return out
-        if draken_export_to_arrow(dv, &arr, &schema):
+        if draken_export_to_arrow(dv, ts_unit, &arr, &schema):
             return pa.Array._import_from_c(<size_t>&arr, <size_t>&schema)
         # Fallback: types not supported by the C++ exporter (dict, constant,
         # DECIMAL, DECIMAL128, TIME32/64, ARRAY, VECTOR_FP16).

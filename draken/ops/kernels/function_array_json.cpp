@@ -1045,8 +1045,7 @@ inline CtaKind cta_kind_of(DrakenType t) noexcept {
             return CtaKind::Float;
         case DRAKEN_BOOL:
             return CtaKind::Bool;
-        case DRAKEN_VARCHAR: case DRAKEN_NVARCHAR:
-        case DRAKEN_VARBINARY: case DRAKEN_VARIANT:
+        case DRAKEN_VARCHAR: case DRAKEN_NVARCHAR: case DRAKEN_VARBINARY:
             return CtaKind::String;
         default:
             return CtaKind::Unsupported;
@@ -1130,21 +1129,10 @@ inline bool cta_coerce_float(yyjson_val* v, DrakenType t, std::vector<uint8_t>& 
     return true;
 }
 
-// String-family element. VARCHAR/NVARCHAR/VARBINARY accept ONLY a JSON string.
-// VARIANT is the deliberate escape hatch — it accepts any element, holding a
-// string's bytes verbatim (unquoted) and any other value as its JSON text. That
-// matches draken_split, whose ARRAY<VARIANT> child likewise holds plain text.
-inline bool cta_coerce_string(yyjson_val* v, DrakenType t, std::string& out) {
-    if (yyjson_is_str(v)) {
-        out.assign(yyjson_get_str(v), yyjson_get_len(v));
-        return true;
-    }
-    if (t != DRAKEN_VARIANT) return false;
-    size_t len = 0;
-    char* txt = yyjson_val_write(v, 0, &len);
-    if (!txt) return false;
-    out.assign(txt, len);
-    free(txt);          // yyjson_val_write allocates with the default allocator
+// String-family element: ONLY a JSON string, held as its bytes (unquoted).
+inline bool cta_coerce_string(yyjson_val* v, std::string& out) {
+    if (!yyjson_is_str(v)) return false;
+    out.assign(yyjson_get_str(v), yyjson_get_len(v));
     return true;
 }
 
@@ -1389,7 +1377,6 @@ VecResult draken_json_path_exists(void* ctx, const DrakenVector* const* args, ui
                           extraction_ctx_tokens(c));
         nav.ntokens = c->ntokens;
         nav.blob    = extraction_ctx_blob(c);
-        nav.mode    = 0;
 
         const auto* sa = static_cast<const DrakenStringArena*>(dv->data);
         // One parse arena for the whole column — the same ReadPool `->` uses.
@@ -2462,7 +2449,7 @@ VecResult draken_cast_to_array(void* ctx, const DrakenVector* vector) {
                                 break;
                             default: {
                                 std::string s;
-                                ok = cta_coerce_string(el, elem, s);
+                                ok = cta_coerce_string(el, s);
                                 if (ok) staged.emplace_back(std::move(s));
                                 break;
                             }

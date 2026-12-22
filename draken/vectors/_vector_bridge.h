@@ -294,7 +294,9 @@ PyObject* draken_vector_own_string_dict(
     uint32_t          data_length,
     uint8_t*          validity,
     uint32_t          length,
-    DrakenType        type);            // DRAKEN_VARCHAR | DRAKEN_NVARCHAR | DRAKEN_VARBINARY
+    DrakenType        type,             // DRAKEN_VARCHAR | DRAKEN_NVARCHAR | DRAKEN_VARBINARY
+    // Same meaning as on draken_vector_own_string: stored verbatim, never inferred.
+    bool              payloads_elided = false);
 
 // draken_vector_own_array — wrap hand-allocated buffers in a new DRAKEN_ARRAY[string] Vector.
 //

@@ -1,17 +1,15 @@
 // opteryx/compiled/nanobind/vector_json.cpp — Milestone E.18, C′.
 //
-// C′ pattern: pure nanobind C++, zero Cython.  One NB_MODULE, two functions:
+// C′ pattern: pure nanobind C++, zero Cython.  One function:
 //
-//   vector_json_extract(docs, path)   — full JSONPath / JSON Pointer extraction.
-//   vector_map_access(docs, key)      — simpler top-level object key access.
+//   vector_json_extract_text(docs, path) — `->>`: full JSONPath / JSON Pointer extraction.
 //
-// Both inputs:
+// Inputs:
 //   docs  — VARCHAR DrakenVector (JSON text, one document per row)
-//   path/key — Python bytes (UTF-8; the path/key is scalar, same for all rows)
+//   path  — Python bytes (UTF-8; scalar, the same for all rows)
 //
-// Both outputs:
-//   DRAKEN_VARCHAR DrakenVector — JSON-text representation of the extracted value.
-//   Chains compose: JSON_EXTRACT(JSON_EXTRACT(x,'$.a'),'$.b') is valid.
+// Output:
+//   DRAKEN_NVARCHAR DrakenVector — the extracted value as text (a JSON string unquoted).
 //
 // Null TVL:
 //   Null input row               → null output row.
@@ -20,7 +18,7 @@
 //   Invalid JSON in a row        → RuntimeError (fail fast, no silent null).
 //
 // Path pre-processing:
-//   The path/key bytes are converted to RFC 6901 JSON Pointer format ONCE
+//   The path bytes are converted to RFC 6901 JSON Pointer format ONCE
 //   before the row loop, so per-row cost is only parse + navigate + serialise.
 //
 // Replaces:
@@ -63,14 +61,10 @@ static const DrakenVector* unwrap_str_vec(nb::object obj, const char* fn) {
 // ---------------------------------------------------------------------------
 // Core extraction loop
 // ---------------------------------------------------------------------------
-//
-// mode == 0  →  use yyjson_ptr_get   (full JSON Pointer, pre-converted)
-// mode == 1  →  use yyjson_obj_get   (top-level key, no pointer syntax)
 
 static nb::object impl_extract(
     nb::object  docs_obj,
     const draken::ops::JsonPtrPath& path,  // resolved before the row loop
-    int         mode,
     bool        text_mode, // false: `->` → VARIANT (JSON text); true: `->>` → NVARCHAR text
     const char* fn_name)
 {
@@ -85,7 +79,6 @@ static nb::object impl_extract(
     nav.tokens  = path.tokens.data();
     nav.ntokens = static_cast<uint32_t>(path.tokens.size());
     nav.blob    = path.blob.data();
-    nav.mode    = mode;
 
     const DrakenVector* dv = unwrap_str_vec(docs_obj, fn_name);
     draken::ops::StringRows rows =
@@ -115,7 +108,7 @@ static nb::object impl_json_extract_text(nb::object docs, nb::bytes path_bytes) 
     const draken::ops::JsonPtrPath path =
         draken::ops::tokenize_jsonptr(json_ptr.data(), json_ptr.size());
 
-    return impl_extract(docs, path, 0 /* token walk */, true, "vector_json_extract_text");
+    return impl_extract(docs, path, true, "vector_json_extract_text");
 }
 
 // ---------------------------------------------------------------------------

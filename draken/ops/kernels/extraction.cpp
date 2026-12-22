@@ -42,42 +42,53 @@ inline bool is_string_family(DrakenType t) {
 // Consolidate a produced StringRows into the single owned block a string
 // DrakenVector requires. CONSUMES the buffers (freed inside, success or failure).
 inline VecResult finalize(draken::ops::StringRows& r) {
-    return vecresult_from_string_buffers(r.slots, r.arena, r.arena_len,
-                                         r.validity, r.length, r.type);
+    const VecResult v = vecresult_from_string_buffers(r.slots, r.arena, r.arena_len,
+                                                      r.validity, r.length, r.type);
+    r.slots = nullptr; r.arena = nullptr; r.validity = nullptr;   // consumed: sr_free is now a no-op
+    return v;
 }
 
-// Run a row producer over a COMPRESSED operand's value array — once per value —
-// and keep the operand's encoding. The producer sees a values-only view: identity
-// selection over the data_length values, and a validity that marks only the LIVE
-// values (kernel_live_slots), so a value no valid row reads is never parsed. A
-// value the producer answers NULL (absent path, index past the end) nulls every
-// row reading it (kernel_null_bad_rows). Returns false — and nothing is owned —
-// if the producer throws: the caller then runs its row loop, which raises the
-// same error with the failing ROW's number (the error contract).
-template <typename Produce>
-inline bool extract_compressed(const DrakenVector* in, Produce&& produce, VecResult* out) {
-    const uint32_t k = in->data_length;
+// Free a string result this file built: its block, and the separate validity and
+// codes a compressed result carries (finish_values).
+inline void discard(VecResult& r) {
+    if (r.data == nullptr) return;
+    draken_free(r.data);
+    if (!r.validity_embedded) draken_free(r.validity);
+    if (r.owns_selection) draken_free(const_cast<uint32_t*>(r.selection));
+    r = VecResult{};
+}
+
+// A COMPRESSED operand's value array as a vector of its own: identity selection over
+// the data_length values, and a validity that marks only the LIVE values
+// (kernel_live_slots), so a value no valid row reads is never parsed.
+struct ValuesView {
+    DrakenVector         view;
     std::vector<uint8_t> live;
     std::vector<uint8_t> live_bits;
-    const uint8_t* lv = kernel_live_slots(in, live);
-    DrakenVector view = *in;
-    view.selection   = draken_identity_sel(k);
-    view.length      = k;
-    view.data_length = k;
-    view.flags       = DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION;
-    view.validity    = nullptr;
-    if (lv != nullptr) {
-        live_bits.assign(draken::ops::sr_validity_bytes(k), 0u);
-        for (uint32_t j = 0u; j < k; ++j)
-            if (lv[j]) live_bits[j >> 3] |= static_cast<uint8_t>(1u << (j & 7u));
-        view.validity = live_bits.data();
+    const uint8_t*       lv;
+
+    explicit ValuesView(const DrakenVector* in) : view(*in), lv(kernel_live_slots(in, live)) {
+        const uint32_t k = in->data_length;
+        view.selection   = draken_identity_sel(k);
+        view.length      = k;
+        view.data_length = k;
+        view.flags       = DRAKEN_SEL_IDENTITY | DRAKEN_SEL_PERMUTATION;
+        view.validity    = nullptr;
+        if (lv != nullptr) {
+            live_bits.assign(draken::ops::sr_validity_bytes(k), 0u);
+            for (uint32_t j = 0u; j < k; ++j)
+                if (lv[j]) live_bits[j >> 3] |= static_cast<uint8_t>(1u << (j & 7u));
+            view.validity = live_bits.data();
+        }
     }
-    draken::ops::StringRows rows;
-    try {
-        rows = produce(&view);
-    } catch (...) {
-        return false;
-    }
+};
+
+// Rows produced over a ValuesView -> a result that keeps the operand's encoding. A
+// value the producer answered NULL (absent path, index past the end) nulls every row
+// reading it (kernel_null_bad_rows). CONSUMES `rows`.
+inline VecResult finish_values(const DrakenVector* in, const uint8_t* lv,
+                               draken::ops::StringRows& rows) {
+    const uint32_t k = in->data_length;
     // Values the producer answered NULL (dead values are never read by a valid row).
     std::vector<uint8_t> bad;
     if (rows.validity != nullptr) {
@@ -87,16 +98,33 @@ inline bool extract_compressed(const DrakenVector* in, Produce&& produce, VecRes
                 bad[j] = 1u;
     }
     VecResult r = finalize(rows);
-    if (r.data == nullptr) { *out = r; return true; }
+    if (r.data == nullptr) return r;
     try {
-        kernel_preserve_shape(r, in);   // per-row validity: a SEPARATE buffer
-        r.validity_embedded = 0u;
+        r.validity = nullptr;           // per-row validity: a SEPARATE buffer, so a
+        r.validity_embedded = 0u;       // throw below frees whatever was allocated
+        kernel_preserve_shape(r, in);
         if (!bad.empty()) kernel_null_bad_rows(r, in, bad.data());
     } catch (...) {
-        draken_free(r.data);
+        discard(r);
         throw;
     }
-    *out = r;
+    return r;
+}
+
+// Run a row producer over a COMPRESSED operand's value array — once per value — and
+// keep the operand's encoding. Returns false — and nothing is owned — if the producer
+// throws: the caller then runs its row loop, which raises the same error with the
+// failing ROW's number (the error contract).
+template <typename Produce>
+inline bool extract_compressed(const DrakenVector* in, Produce&& produce, VecResult* out) {
+    const ValuesView vv(in);
+    draken::ops::StringRows rows;
+    try {
+        rows = produce(&vv.view);
+    } catch (...) {
+        return false;
+    }
+    *out = finish_values(in, vv.lv, rows);
     return true;
 }
 
@@ -240,7 +268,6 @@ VecResult draken_json_extract(void* ctx, const DrakenVector* json_vec, const Dra
                           extraction_ctx_tokens(c));
         nav.ntokens = c->ntokens;
         nav.blob    = extraction_ctx_blob(c);
-        nav.mode    = 0;
         const char* const fn_name = text_mode ? "vector_json_extract_text" : "vector_json_extract";
         if (draken_is_compressed(json_vec)) {
             VecResult r;
@@ -295,7 +322,6 @@ const char* draken_json_extract_multi(const void* const* ctxs, uint32_t n,
                                   extraction_ctx_tokens(c));
             navs[k].ntokens = c->ntokens;
             navs[k].blob    = extraction_ctx_blob(c);
-            navs[k].mode    = 0;
             text_modes[k]   = (c->sub_op_code == kExtrJsonKey);
         }
 
@@ -304,22 +330,56 @@ const char* draken_json_extract_multi(const void* const* ctxs, uint32_t n,
         for (uint32_t k = 0u; k < n; ++k) tm_bytes[k] = text_modes[k] ? 1 : 0;
 
         std::vector<draken::ops::StringRows> rows(n);
-        draken::ops::extract_rows_multi(
-            json_vec, navs.data(), reinterpret_cast<const bool*>(tm_bytes.data()),
-            n, rows.data(), "vector_json_extract_multi");
+        // A failure part-way fills nothing: the results already built and the rows not
+        // yet consolidated are freed here, on a return or a throw alike.
+        struct Unwind {
+            VecResult* out; std::vector<draken::ops::StringRows>& rows; uint32_t built = 0u;
+            bool keep = false;
+            ~Unwind() {
+                if (keep) return;
+                for (uint32_t j = 0u; j < built; ++j) discard(out[j]);
+                for (draken::ops::StringRows& r : rows) draken::ops::sr_free(r);
+            }
+        } unwind{out, rows};
+        const bool* const tms = reinterpret_cast<const bool*>(tm_bytes.data());
 
-        // Consolidate each path's buffers into the single owned block a string
-        // DrakenVector requires. finalize() CONSUMES them, success or failure; a
-        // failure part-way leaves the already-consolidated results for the caller
-        // to free, which it does on seeing a non-null return.
-        for (uint32_t k = 0u; k < n; ++k) {
-            out[k] = finalize(rows[k]);
-            if (out[k].data == nullptr) {
-                for (uint32_t j = k + 1u; j < n; ++j) draken::ops::sr_free(rows[j]);
-                return out[k].error_msg ? out[k].error_msg
-                                        : "draken_json_extract_multi: consolidation failed";
+        // Compressed: one parse per VALUE, and each output keeps the operand's encoding.
+        // A value that fails falls to the row loop below, which names the failing ROW.
+        if (draken_is_compressed(json_vec)) {
+            const ValuesView vv(json_vec);
+            bool on_values = true;
+            try {
+                draken::ops::extract_rows_multi(&vv.view, navs.data(), tms, n, rows.data(),
+                                                "vector_json_extract_multi");
+            } catch (...) {
+                on_values = false;
+            }
+            if (on_values) {
+                for (uint32_t k = 0u; k < n; ++k) {
+                    out[k] = finish_values(json_vec, vv.lv, rows[k]);
+                    if (out[k].data == nullptr)
+                        return out[k].error_msg ? out[k].error_msg
+                                                : "draken_json_extract_multi: consolidation failed";
+                    unwind.built = k + 1u;
+                }
+                unwind.keep = true;
+                return nullptr;
             }
         }
+
+        draken::ops::extract_rows_multi(
+            json_vec, navs.data(), tms, n, rows.data(), "vector_json_extract_multi");
+
+        // Consolidate each path's buffers into the single owned block a string
+        // DrakenVector requires. finalize() CONSUMES them, success or failure.
+        for (uint32_t k = 0u; k < n; ++k) {
+            out[k] = finalize(rows[k]);
+            if (out[k].data == nullptr)
+                return out[k].error_msg ? out[k].error_msg
+                                        : "draken_json_extract_multi: consolidation failed";
+            unwind.built = k + 1u;
+        }
+        unwind.keep = true;
         return nullptr;
     } catch (const std::exception& e) {
         return draken_error_sentinel(e.what()).error_msg;

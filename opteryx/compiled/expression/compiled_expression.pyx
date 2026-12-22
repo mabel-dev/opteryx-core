@@ -1419,6 +1419,12 @@ cdef Py_ssize_t _linearize_lazy(
     cdef object null_lit
     if _cannot_raise(child):
         return _linearize(child, bc, depth)
+    # The VM's lazy region holds at most 16 guards (guards[16] in evaluation.pyx) and
+    # fails every morsel past that; refuse here, while it is still a planning error.
+    if nguards > 16:
+        raise ValueError(
+            f"expression needs {nguards} lazy-evaluation guards, maximum is 16 "
+            "(an AND/OR or COALESCE has too many terms that can raise)")
     lazy_idx = bc.count
     slot = bc._push_instr()
     slot.opcode = BC_LAZY

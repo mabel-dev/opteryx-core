@@ -95,6 +95,40 @@ def test_materialization_does_not_change_the_answer():
     assert _rows(either) == 2   # the two rows that carry the key; NULLs are not TRUE
 
 
+DOCS = ['{"a":"x","b":"p"}', '{"a":"y"}', '{"a":"z","b":"q"}', None]
+
+
+def _dictionary_file(folder, docs):
+    """6,000 rows over a handful of documents: the scan hands the column over compressed."""
+    import pyarrow
+    import pyarrow.parquet
+
+    path = os.path.join(folder, "docs.parquet")
+    column = pyarrow.array([docs[i % len(docs)] for i in range(6000)], pyarrow.string())
+    pyarrow.parquet.write_table(pyarrow.table({"j": column}), path, use_dictionary=True)
+    return path
+
+
+def test_fused_extraction_over_a_compressed_column(tmp_path):
+    """One parse per VALUE must answer as one parse per row does: a path a document
+    lacks is NULL on every row reading it, and a NULL row stays NULL."""
+    path = _dictionary_file(str(tmp_path), DOCS)
+    where = "j->>'a' = 'x' OR j->>'b' = 'q'"
+    assert max(_layout_growth(f"SELECT * FROM READ_PARQUET('{path}') WHERE {where}")) == 2
+    assert _rows(f"SELECT * FROM READ_PARQUET('{path}') WHERE {where}") == 3000
+    assert _rows(f"SELECT * FROM READ_PARQUET('{path}') WHERE j->>'a' = 'y' AND j->>'b' IS NULL") == 1500
+    assert _rows(f"SELECT * FROM READ_PARQUET('{path}') WHERE j->>'a' IS NULL AND j->>'b' IS NULL") == 1500
+
+
+def test_fused_extraction_names_the_row_of_a_bad_value(tmp_path):
+    """A value that does not parse fails the query with its ROW, not its dictionary slot."""
+    import pytest
+
+    path = _dictionary_file(str(tmp_path), ['{"a":"x"}', '{"a":"y"}', "{nope"])
+    with pytest.raises(Exception, match="invalid JSON at row 2"):
+        _rows(f"SELECT * FROM READ_PARQUET('{path}') WHERE j->>'a' = 'x' OR j->>'b' = 'q'")
+
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 

@@ -2,8 +2,8 @@
 WP-07 — filter_join (LEFT SEMI / ANTI / ANTI-NULL-AWARE) true-nogil probe path.
 
 These assert BYTE-IDENTICAL results (exact row multisets) for every shape the
-converted `push_left` handles: the CarcharSet hash path and the PerfectHashSet
-narrow-int path, single- and multi-column keys, empty build/probe sides,
+converted `push_left` handles: the CarcharSet hash path and narrow-int (INT8)
+keys, single- and multi-column keys, empty build/probe sides,
 duplicate (one-to-many) probe rows, the three null-semantics modes, and the
 implicit numeric join-key cast. $planets carries ids 1..9 (contiguous), so the
 expected sets below are pinned to `WHERE id <= N` bounds, not a row count.
@@ -107,36 +107,35 @@ def test_semi_one_to_many_keeps_all_probe_rows():
     assert _ids(sql) == [1, 1, 1]
 
 
-# ---- PerfectHashSet narrow-int path + null semantics via parquet fixtures ----
+# ---- narrow-int (INT8) keys + null semantics via parquet fixtures ----
 
-def test_phash_int8_semi(tmp_path):
+def test_int8_int8_semi(tmp_path):
     left = _write(str(tmp_path / "l"), {"k": (pa.int8(), [1, 2, 3, 4, 5])})
     right = _write(str(tmp_path / "r"), {"k": (pa.int8(), [2, 3, 4])})
     assert _ids(f"SELECT k FROM '{left}' WHERE k IN (SELECT k FROM '{right}')") == [2, 3, 4]
 
 
-def test_phash_int8_anti(tmp_path):
+def test_int8_int8_anti(tmp_path):
     left = _write(str(tmp_path / "l"), {"k": (pa.int8(), [1, 2, 3, 4, 5])})
     right = _write(str(tmp_path / "r"), {"k": (pa.int8(), [2, 3, 4])})
     assert _ids(f"SELECT k FROM '{left}' WHERE k NOT IN (SELECT k FROM '{right}')") == [1, 5]
 
 
-def test_phash_not_in_with_right_null_is_empty(tmp_path):
+def test_int8_not_in_with_right_null_is_empty(tmp_path):
     # Right build side (int8) carries a NULL → NOT IN is UNKNOWN for every left row.
     left = _write(str(tmp_path / "l"), {"k": (pa.int8(), [1, 2, 3])})
     right = _write(str(tmp_path / "r"), {"k": (pa.int8(), [2, None])})
     assert _ids(f"SELECT k FROM '{left}' WHERE k NOT IN (SELECT k FROM '{right}')") == []
 
 
-def test_phash_in_with_right_null_excludes_null(tmp_path):
+def test_int8_in_with_right_null_excludes_null(tmp_path):
     left = _write(str(tmp_path / "l"), {"k": (pa.int8(), [1, 2, 3])})
     right = _write(str(tmp_path / "r"), {"k": (pa.int8(), [2, None])})
     assert _ids(f"SELECT k FROM '{left}' WHERE k IN (SELECT k FROM '{right}')") == [2]
 
 
-def test_phash_probe_null_triggers_carchar_demotion(tmp_path):
-    # Probe (left) side carries a NULL: the PerfectHashSet can't answer it, so the
-    # operator demotes to the rebuilt CarcharSet path. NULL IN (...) is UNKNOWN.
+def test_int8_probe_null_is_unknown(tmp_path):
+    # Probe (left) side carries a NULL: NULL IN (...) is UNKNOWN.
     left = _write(str(tmp_path / "l"), {"k": (pa.int8(), [1, 2, None, 3])})
     right = _write(str(tmp_path / "r"), {"k": (pa.int8(), [2, 3])})
     assert _ids(f"SELECT k FROM '{left}' WHERE k IN (SELECT k FROM '{right}')") == [2, 3]

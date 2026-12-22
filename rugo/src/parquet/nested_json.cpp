@@ -1093,7 +1093,7 @@ void assemble_text(const std::vector<std::shared_ptr<const Plan>>& plans, const 
     for (size_t k = 0; k < plans.size(); ++k) {
         w[k].valid.resize_fill((rows + 7) / 8, 0);
         navs.push_back({plans[k]->keys.data(), static_cast<uint32_t>(plans[k]->keys.size()),
-                        plans[k]->blob.data(), 0});
+                        plans[k]->blob.data()});
     }
 
     size_t n_out = 0;

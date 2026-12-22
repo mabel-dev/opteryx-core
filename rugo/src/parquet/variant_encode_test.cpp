@@ -273,6 +273,31 @@ void test_depth_limit() {
 
 // ── 2 + 3. shredding ────────────────────────────────────────────────────────
 
+// An array of 255 elements that all sit at offset 0, four deep: 2 KB that would render
+// 255^4 values. The render stops once it has read more than the value holds.
+void test_shared_offsets() {
+    std::string v(1, '\0');                                // the Variant null
+    for (int level = 0; level < 4; ++level) {
+        std::string a;
+        a.push_back(0x07);                                 // array, 2-byte offsets
+        a.push_back(static_cast<char>(255));               // 255 elements
+        a.append(255 * 2, '\0');                           // every offset 0
+        a.push_back(static_cast<char>(v.size() & 0xFF));   // total size of the values
+        a.push_back(static_cast<char>(v.size() >> 8));
+        v = a + v;
+    }
+    const uint8_t md[] = {0x01, 0x00, 0x00};               // version 1, no keys
+    std::string out;
+    bool refused = false;
+    try {
+        render(out, parse_metadata(md, sizeof md), reinterpret_cast<const uint8_t*>(v.data()), v.size());
+    } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("share bytes") != std::string::npos;
+    }
+    check(refused, "a value whose elements share bytes is refused");
+    check(out.size() < 16 * v.size(), "the refused render wrote " + std::to_string(out.size()) + " bytes");
+}
+
 std::string document(int i) {
     const std::string n = std::to_string(i);
     if (i % 128 == 21) return "{\"kind\":\"commit\",\"seldom\":" + n + "}";   // 1 row in 128
@@ -456,6 +481,7 @@ int main() {
     test_rendering();
     test_refusals();
     test_depth_limit();
+    test_shared_offsets();
     test_shredding();
     test_inference_limits();
     test_ranges();

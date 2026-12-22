@@ -79,7 +79,7 @@ The application is a SQL Query engine, it has all of the core components of an q
 
 Ownership:
 - Opteryx
-- Mabel (Draken, Rugo, Carchar, Parvi, Perfect Hash)
+- Mabel (Draken, Rugo, Carchar, Medius, Parvi)
 - Soundex, Distogram, mbleven
 - The Opteryx Dialect
 

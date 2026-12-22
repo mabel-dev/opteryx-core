@@ -198,11 +198,11 @@ inline void build_column(rugo::avro::AvroColumn& c, CxxColumn& out) {
             break;
         case OutKind::Dict:
             emit_dict_string_column(c.slots, c.dict_len, c.arena, c.arena_len, c.codes, c.length,
-                                    c.validity, c.type, out);
+                                    c.validity, c.type, out, /*payloads_elided=*/false);
             break;
         case OutKind::ConstString:
             emit_dict_string_column(c.slots, 1, c.arena, c.arena_len, c.codes, c.length,
-                                    c.validity, c.type, out);
+                                    c.validity, c.type, out, /*payloads_elided=*/false);
             break;
         case OutKind::ConstRaw: {
             DrakenVector v = draken_vector_from_dict(c.data, 1, c.codes, c.length, c.type, c.validity);

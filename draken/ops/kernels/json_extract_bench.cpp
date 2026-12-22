@@ -587,7 +587,6 @@ size_t verify_one(const std::string& path_in, const std::string& doc_text,
     nav.tokens  = path.tokens.data();
     nav.ntokens = static_cast<uint32_t>(path.tokens.size());
     nav.blob    = path.blob.data();
-    nav.mode    = 0;
 
     yyjson_doc* doc = yyjson_read(doc_text.data(), doc_text.size(), 0u);
     if (!doc) die(std::string("verify: unparseable document for ") + label);
@@ -792,7 +791,6 @@ int run_fusion(const Options& o, const Corpus& c, const OwnedVector& ov) {
         nav.tokens  = reinterpret_cast<const draken::ops::JsonPtrToken*>(extraction_ctx_tokens(ctx));
         nav.ntokens = ctx->ntokens;
         nav.blob    = extraction_ctx_blob(ctx);
-        nav.mode    = 0;
         ctxs.push_back(ctx);
         navs.push_back(nav);
     }
@@ -889,7 +887,6 @@ Row bench_one(const Options& o, const OwnedVector& ov, const std::string& path,
     nav.tokens  = reinterpret_cast<const draken::ops::JsonPtrToken*>(extraction_ctx_tokens(ctx));
     nav.ntokens = ctx->ntokens;
     nav.blob    = extraction_ctx_blob(ctx);
-    nav.mode    = 0;
 
     const DrakenVector* dv = ov.vec;
 

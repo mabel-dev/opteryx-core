@@ -2684,7 +2684,8 @@ extern "C" PyObject* draken_vector_own_string_dict(
     uint32_t          data_length,
     uint8_t*          validity,
     uint32_t          length,
-    DrakenType        type)
+    DrakenType        type,
+    bool              payloads_elided)
 {
     // Take ownership of all four caller buffers immediately via RAII.
     OwnedBuffer<void>    slots_guard(static_cast<void*>(slots));
@@ -2758,7 +2759,7 @@ extern "C" PyObject* draken_vector_own_string_dict(
         sa->arena_cap    = arena_len;
         sa->null_bitmap  = nullptr;  // validity tracked separately via VectorOwner
         sa->owns_buffers = 0;
-        sa->payloads_elided = 0;
+        sa->payloads_elided = payloads_elided ? 1u : 0u;
         sa->type         = type;
 
         // Build the unified vector: selection = caller codes, value array = sa.

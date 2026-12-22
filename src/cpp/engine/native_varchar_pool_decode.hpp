@@ -249,11 +249,13 @@ inline void emit_dict_string_column(DrakenStringSlot* src_slots, uint32_t data_l
                                     uint8_t* src_arena, size_t arena_len,
                                     uint32_t* codes, uint32_t length,
                                     uint8_t* validity, DrakenType type, CxxColumn& out,
+                                    bool payloads_elided,
                                     bool sorted = false,
                                     bool row_sorted = false,
                                     bool row_sorted_descending = false) {
     DrakenStringArena* sa = nullptr;
-    uint8_t* block = string_arena_block(src_slots, data_length, src_arena, arena_len, type, &sa);
+    uint8_t* block = string_arena_block(src_slots, data_length, src_arena, arena_len, type, &sa,
+                                        payloads_elided);
     draken_free(src_slots);
     // src_arena is NOT freed: see emit_dense_string_column.
     DrakenVector v = draken_vector_from_dict(sa, data_length, codes, length, type, validity);
@@ -354,7 +356,8 @@ inline bool build_pool_varchar_dict_body(const uint8_t* p, DrakenType want_type,
     }
 
     emit_dict_string_column(slot_ptr, dict_size, arena_buf, total_arena,
-                            codes_buf, num_rows, validity_buf, want_type, out);
+                            codes_buf, num_rows, validity_buf, want_type, out,
+                            /*payloads_elided=*/false);
     return true;
 }
 

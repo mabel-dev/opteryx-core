@@ -491,7 +491,7 @@ class TestGroupByCardinality:
         # Satellite names are more unique
         assert len(result) > 50
 
-    def test_groupby_perfect_hash(self, session):
+    def test_groupby_each_row_own_group(self, session):
         """GROUP BY where each row is its own group."""
         result = execute_on_session_and_get_arrow(session, 
             """

@@ -812,26 +812,6 @@ extensions = [
             "src/cpp/planner/native_manifest.hpp",
         ],
     ),
-    Extension(
-        "opteryx.compiled.structures.perfect_hash_set",
-        sources=["opteryx/compiled/structures/perfect_hash_set.pyx"],
-        include_dirs=include_dirs,
-        language="c++",
-        extra_compile_args=CPP_FLAGS,
-        depends=[
-            "third_party/mabel/perfect_hash/perfect_hash_set.hpp",
-        ],
-    ),
-    Extension(
-        "opteryx.compiled.structures.perfect_hash_map",
-        sources=["opteryx/compiled/structures/perfect_hash_map.pyx"],
-        include_dirs=include_dirs,
-        language="c++",
-        extra_compile_args=CPP_FLAGS,
-        depends=[
-            "third_party/mabel/perfect_hash/perfect_hash_map.hpp",
-        ],
-    ),
     # evaluator/* leaf modules are textually included by evaluator/_impl.pyx
     # and built into a single .so at opteryx/expression/evaluator/_impl.so.
     # The sibling __init__.py imports _impl, re-exports the public API, and

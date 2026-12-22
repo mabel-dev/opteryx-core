@@ -34,7 +34,6 @@ from draken.core.buffers cimport (
     DRAKEN_SEL_IDENTITY,
     DrakenType, DrakenVector,
 )
-from opteryx.compiled.structures.perfect_hash_set cimport PerfectHashSet
 from cpython.array cimport array
 import draken.draken_native as _draken_native
 
