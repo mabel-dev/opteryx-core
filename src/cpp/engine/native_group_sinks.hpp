@@ -2472,6 +2472,9 @@ constexpr int64_t kGBParviGateNDV = 64;
 // remaining rows rescan on the carchar path; the rows the parvi pass already
 // marked new are kept, so dup-vs-new answers are unaffected.
 constexpr int64_t kDistinctParviGateNDV = 16;
+// DISTINCT probes one compressed key once per code when the morsel has at least this
+// many rows per distinct value (GROUP BY's kGBDictMinRatio); below it, once per row.
+constexpr uint32_t kDistinctDictMinRatio = 2;
 // High-NDV adaptive flush: when a worker's TOTAL local group count passes this,
 // its partitions are queued for the (parallel) merge and reset. Keeps the
 // sink-side probe working set cache-resident on 90M-group aggregations —
@@ -4484,10 +4487,8 @@ inline CxxColumn jpc_emit_range(const GroupKeyColumn& col, size_t start,
     return c;
 }
 
-// TEMPORARY finalize phase profile (2026-08-29): where does GroupBySink::finalize's
-// wall actually go — merge, key emit, lane emit, or the rest (alloc/append)?
-// Enabled by OPTERYX_GB_FINALIZE_PROF=1; totals printed to stderr once per finalize.
-// Measurement scaffolding for the emit investigation — delete when it is ruled.
+// Finalize phase profile: GroupBySink::finalize's time split into merge, key emit and
+// lane emit. OPTERYX_GB_FINALIZE_PROF=1 prints the totals to stderr once per finalize.
 inline std::atomic<uint64_t> gb_fin_merge_ns{0}, gb_fin_keys_ns{0},
                              gb_fin_lanes_ns{0}, gb_fin_total_ns{0};
 inline bool gb_finalize_prof_on() {
@@ -8310,6 +8311,24 @@ struct GroupBySink : GroupBySinkBase {
         return true;
     }
 
+    void store_est_groups(const GroupByGlobal& g) {
+        gb_stats.est_groups.store(static_cast<long long>(g.kmv.estimate()),
+                                  std::memory_order_relaxed);
+        gb_stats.est_groups_is_lower_bound.store(g.any_raw || seed.groups > 0,
+                                                 std::memory_order_relaxed);
+    }
+
+    // fork_join, with each thread's CPU added to merge_cpu_ns.
+    template <typename F>
+    void merge_fork_join(unsigned nt, F&& fn) {
+        fork_join(nt, [&](unsigned t) {
+            const uint64_t c0 = telem_cpu_now_ns();
+            fn(t);
+            gb_stats.merge_cpu_ns.fetch_add(static_cast<long long>(telem_cpu_now_ns() - c0),
+                                            std::memory_order_relaxed);
+        });
+    }
+
     // The pure ticket run: no merge — ticket ranges are emitted in parallel, each range
     // through finish_and_emit (so the distinct fold, the top-k cut and the chunked emit
     // are the partitioned path's own).
@@ -8353,10 +8372,11 @@ struct GroupBySink : GroupBySinkBase {
                 }
             }
         };
-        fork_join(width, worker);
+        gb_stats.merge_width.store(width, std::memory_order_relaxed);
+        merge_fork_join(width, worker);
         for (unsigned t = 0; t < width; ++t)
             if (errs[t].code != 0) { err = errs[t]; return; }
-        gb_stats.est_groups.store(static_cast<long long>(g.kmv.estimate()), std::memory_order_relaxed);
+        store_est_groups(g);
     }
 
     // COUNT(DISTINCT) PAIR REPARTITION (2026-10-02). Sink-side, a (group, value)
@@ -8407,12 +8427,12 @@ struct GroupBySink : GroupBySinkBase {
         const uint64_t prof_t0 = prof ? gb_prof_now() : 0;
         if (nt < 1) nt = 1;
         if (nt > kGBParts) nt = static_cast<unsigned>(kGBParts);
-        auto par = [nt](size_t n, auto&& fn) {
+        auto par = [this, nt](size_t n, auto&& fn) {
             std::atomic<size_t> next{0};
             auto w = [&](unsigned t) {
                 for (size_t i; (i = next.fetch_add(1)) < n;) fn(t, i);
             };
-            fork_join(nt, w);
+            merge_fork_join(nt, w);
         };
         // Dense id per distinct group hash, built in PARALLEL: each thread indexes
         // the sources it takes into its own directory (local ids, hash kept per id),
@@ -8605,32 +8625,13 @@ struct GroupBySink : GroupBySinkBase {
             total_entries += part_entries;
             if (part_entries > 0) ++nonempty_parts;
         }
-        // The merge width is the query's DOP — the SAME width the pipeline ran at,
-        // not a second one derived from the hardware. This used to be
-        // `min(16, hardware_concurrency() - 2)`, which ignored DOP entirely: the
-        // merge ran 16-wide at DOP 2 and 16-wide at DOP 16, so its cost was constant
-        // in absolute ms across the whole sweep, and on a 32-192 vCPU host it stayed
-        // pinned at 16 while the pipeline ran far wider. Measured 2026-08-29 (DOP 16,
-        // local skene, medians of 3 rotated rounds): the merge is real parallel work
-        // — finalize on GROUP BY URL is 1344ms at width 1 and 222ms at width 16
-        // (6.04x), GROUP BY WatchID,ClientIP 4083ms -> 722ms (5.65x) — so the cap was
-        // load-bearing, not cosmetic. Efficiency is 35-52% at 16 and still falling;
-        // the residue is the largest SINGLE partition, which no thread count can
-        // split (kGBParts is 64 and a partition merges indivisibly).
-        //
-        // More threads than partitions is pure spawn cost (width 64 measured WORSE
-        // than 16 on every query), so nonempty_parts remains the ceiling.
+        // Merge width = max(DOP, min(16, host CPUs - 2)), capped at the non-empty
+        // partitions: a partition merges on one thread. It can exceed the DOP on
+        // purpose — width = DOP slowed every DOP < 16 arm (high-NDV GROUP BY 0.66x at
+        // DOP 2) — so MAX_EXECUTION_WORKERS alone does not narrow it.
         unsigned hw = draken_host_cpus();
         unsigned nt = hw > 2 ? hw - 2 : 1;
         if (nt > 16) nt = 16;
-        // ...but never NARROWER than the width the pipeline itself ran at. The 16
-        // was the whole ceiling on a 32-192 vCPU host, where the pipeline runs at
-        // DOP 30+ and the merge stayed pinned at 16. Taking the MAX (rather than
-        // replacing the hardware derivation with exec_dop) is deliberate and was
-        // measured: width==DOP alone regressed every DOP<16 arm on an 18-core box
-        // — gb-vhigh 0.66x wall at DOP 2 — because the merge had always been
-        // running wider than the query's DOP and that width was load-bearing.
-        // This form can only ever widen the merge, never narrow it.
         if (g.exec_dop > 0 && static_cast<unsigned>(g.exec_dop) > nt)
             nt = static_cast<unsigned>(g.exec_dop);
         // EXPERIMENT PROBE (temporary, 2026-08-29): force the merge width, so the
@@ -8641,8 +8642,7 @@ struct GroupBySink : GroupBySinkBase {
             if (v > 0) nt = static_cast<unsigned>(v);
         }
         cd_repartition(g, nt);
-        gb_stats.est_groups.store(static_cast<long long>(g.kmv.estimate()),
-                                      std::memory_order_relaxed);
+        store_est_groups(g);
         if (nt > nonempty_parts) nt = static_cast<unsigned>(nonempty_parts);
         if (total_entries < 65536) nt = 1;   // small agg: inline, no threads
         // Queued ENTRIES overstate a partition's groups by the flush windows' redundancy
@@ -8685,7 +8685,8 @@ struct GroupBySink : GroupBySinkBase {
                 if (errs[tid].code != 0) break;
             }
         };
-        fork_join(nt, worker);
+        gb_stats.merge_width.store(nt, std::memory_order_relaxed);
+        merge_fork_join(nt, worker);
         g.spill.release();
         for (unsigned t = 0; t < nt; ++t) {
             if (errs[t].code != 0) { err = errs[t]; return; }
@@ -8728,8 +8729,10 @@ struct DistinctLocal : LocalSinkState {
     bool use_parvi = false;               // armed by DistinctSink when the estimate is low
     std::vector<MorselPtr> morsels;       // source morsels a kept row references
     std::array<DistinctPart<K>, kGBParts> parts;   // locally-new rows, hash-partitioned
-    std::vector<K> rowh;                  // per-morsel scratch: dense per-row key id
-    std::vector<int32_t> newidx;          // per-morsel scratch: indices of locally-new rows
+    std::vector<K> rowh;                  // per-morsel scratch: the key ids to probe
+    std::vector<int32_t> newidx;          // per-morsel scratch: indices into rowh of new ids
+    std::vector<uint32_t> firstrow;       // per-morsel scratch: rowh[j]'s row (dict path)
+    std::vector<uint8_t> code_seen;       // per-morsel scratch: 1 = the code has a row (dict path)
 };
 template <class K>
 struct DistinctGlobal : GlobalSinkState {
@@ -8804,7 +8807,38 @@ struct DistinctSink : DistinctSinkBase {
 
         const uint32_t mi = static_cast<uint32_t>(l.morsels.size());
         l.rowh.resize(rows);
-        if constexpr (kWide) {
+        uint32_t nprobe = rows;   // ids in rowh: one per row, or one per distinct code
+        // One compressed key repeats its ids by code: probe each code once, at its first
+        // row. Codes are taken in row order, so the rows kept, and their order, are the
+        // per-row path's. A 128-bit id has a dictionary shape only for a string key.
+        bool dict_path = false;
+        if (nkey == 1) {
+            const DrakenVector& kv = in->columns[col_idxs[0]].view;
+            dict_path = draken_is_compressed(&kv) &&
+                        static_cast<uint64_t>(kv.data_length) * kDistinctDictMinRatio <= rows &&
+                        (!kWide || draken_is_string_family(kv.type));
+        }
+        if (dict_path) {
+            ShapedKeyIdOf<K> skh;
+            const std::vector<size_t> keys(1, static_cast<size_t>(col_idxs[0]));
+            if (!compute_key_ids_shaped(in, keys, skh, err)) return SinkResult::CONTINUE;
+            l.firstrow.resize(rows);
+            l.code_seen.assign(skh.data_length, 0);
+            // Stop once every code has a row. A string key without NULLs never uses the
+            // NULL code at the end; a dictionary with unused codes scans every row.
+            const uint32_t codes_used = skh.data_length -
+                (kWide && in->columns[col_idxs[0]].view.validity == nullptr ? 1u : 0u);
+            nprobe = 0;
+            for (uint32_t i = 0; i < rows && nprobe < codes_used; ++i) {
+                const uint32_t c = skh.codes[i];
+                l.rowh[nprobe] = skh.hashes[c];
+                l.firstrow[nprobe] = i;
+                nprobe += l.code_seen[c] ^ 1u;
+                l.code_seen[c] = 1;
+            }
+            cxx_morsel_delete(skh.owner);
+            gb_stats.distinct_dict_morsels.fetch_add(1, std::memory_order_relaxed);
+        } else if constexpr (kWide) {
             // Draken owns the id (E39): one KeyId128 per row. A NULL string and a NULL
             // column component are ids no value has, so NULL keys need no side path.
             const std::vector<size_t> keys(col_idxs.begin(), col_idxs.end());
@@ -8826,21 +8860,19 @@ struct DistinctSink : DistinctSinkBase {
         const DrakenVector& hv = hashm->columns[0].view;
         const uint64_t* khashes = static_cast<const uint64_t*>(hv.data);
         const uint32_t* codes = hv.selection;   // never NULL (draken invariant)
-        // Densify to one hash per row for the batch dedup probe. (The shape-preserving
-        // k-probe fast path for a single compressed key — hashing each distinct value
-        // once — is a deferred optimization; the uniform path is correct for all shapes.)
+        // Densify to one hash per row for the batch dedup probe.
         for (uint32_t i = 0; i < rows; ++i) l.rowh[i] = khashes[codes[i]];
         cxx_morsel_delete(hashm);
         }
         GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _dA_t0);
         GROUPBY_TEL_START(_dB_t0);
 
-        // Local dedup: the indices of rows whose hash is new to THIS worker.
-        l.newidx.resize(rows);
+        // Local dedup: the indices of ids that are new to THIS worker.
+        l.newidx.resize(nprobe);
         size_t nnew;
         if (l.use_parvi) {
             const auto [count, overflow] =
-                l.small.mark_new_indices(l.rowh.data(), l.newidx.data(), rows);
+                l.small.mark_new_indices(l.rowh.data(), l.newidx.data(), nprobe);
             nnew = count;
             if (overflow) {
                 // Estimate was wrong — drain into the CarcharSet and rescan the
@@ -8851,10 +8883,10 @@ struct DistinctSink : DistinctSinkBase {
                 l.small.drain_into(l.seen);
                 l.use_parvi = false;
                 nnew += l.seen.mark_new_indices_32(l.rowh.data(),
-                                                   l.newidx.data() + nnew, rows);
+                                                   l.newidx.data() + nnew, nprobe);
             }
         } else {
-            nnew = l.seen.mark_new_indices_32(l.rowh.data(), l.newidx.data(), rows);
+            nnew = l.seen.mark_new_indices_32(l.rowh.data(), l.newidx.data(), nprobe);
         }
         GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _dB_t0);
         if (nnew == 0) return SinkResult::CONTINUE;
@@ -8862,8 +8894,9 @@ struct DistinctSink : DistinctSinkBase {
 
         l.morsels.push_back(in);   // retain: a kept row references it
         for (size_t j = 0; j < nnew; ++j) {
-            const uint32_t row = static_cast<uint32_t>(l.newidx[j]);
-            const K& h = l.rowh[row];
+            const uint32_t idx = static_cast<uint32_t>(l.newidx[j]);
+            const uint32_t row = dict_path ? l.firstrow[idx] : idx;
+            const K& h = l.rowh[idx];
             DistinctPart<K>& P = l.parts[gb_part(opteryx::carchar::detail::route(h))];
             P.hashes.push_back(h);
             P.ref_m.push_back(mi);

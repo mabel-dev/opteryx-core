@@ -143,6 +143,7 @@ struct Join2BuildLocal : LocalSinkState {
     std::vector<const uint8_t*> asof_str_ptr;
     std::vector<uint32_t> asof_str_len;
     std::vector<__int128> asof_wide;   // ASOF with a DECIMAL128 match column
+    std::vector<int64_t> asof_tie;     // per build row, its stored position (asof_tie_idx)
     // FULL OUTER only (track_matches): NULL-keyed build rows. Every other mode
     // drops them (a NULL key can never equi-match), but FULL OUTER must still
     // emit them in the unmatched-build tail — so their addresses are retained
@@ -413,6 +414,7 @@ struct Join2BuildGlobalBase : GlobalSinkState {
     std::vector<const uint8_t*> asof_str_ptr;
     std::vector<uint32_t> asof_str_len;
     std::vector<__int128> asof_wide;   // ASOF with a DECIMAL128 match column
+    std::vector<int64_t> asof_tie;     // per build row, its stored position (asof_tie_idx)
     AsofKeyKind asof_kind = AsofKeyKind::Numeric;
     // ASOF only: draken hash → index into asof_sorted, materialized once at first
     // probe (ensure_sorted). CarcharJoinIndex stores each key's rows unsorted, so the
@@ -989,6 +991,11 @@ struct Join2BuildSinkBase : Sink {
     // column). An ARRAY column with no child vector cannot have NULL rows emitted
     // against it — see make_empty_col and the guard in build_output below.
     std::vector<std::vector<EmptyColElem>> payload_element;
+    // >= 0: the INT64 column holding each row's position in the relation's stored order.
+    // Of the build rows equal on the match column, an ASOF takes the last in that order
+    // (ruled 2026-12-22). -1: the build has no stored order, and which one it takes is
+    // arbitrary.
+    int asof_tie_idx = -1;
     int asof_idx = -1;   // >= 0: ASOF build — capture the asof column's normalized
                          // order key per row (rows with a NULL asof value are
                          // skipped: they can never satisfy the MATCH_CONDITION)
@@ -1207,6 +1214,10 @@ struct Join2BuildSink : Join2BuildSinkBase {
                 } else if (asof_kind == AsofKeyKind::Int128) {
                     l.asof_wide.push_back(key.wide);
                 }
+                if (asof_tie_idx >= 0) {
+                    const DrakenVector& tie = in->columns[static_cast<size_t>(asof_tie_idx)].view;
+                    l.asof_tie.push_back(static_cast<const int64_t*>(tie.data)[tie.selection[i]]);
+                }
             }
             l.row_hashes.push_back(rowh[i]);   // parallel to the build row just added
             ++l.next_row;
@@ -1280,6 +1291,7 @@ struct Join2BuildSink : Join2BuildSinkBase {
         g.asof_str_len.insert(g.asof_str_len.end(),
                               l.asof_str_len.begin(), l.asof_str_len.end());
         g.asof_wide.insert(g.asof_wide.end(), l.asof_wide.begin(), l.asof_wide.end());
+        g.asof_tie.insert(g.asof_tie.end(), l.asof_tie.begin(), l.asof_tie.end());
         // FULL OUTER: stage this worker's NULL-keyed rows, rebased to global
         // morsel indices. finalize() appends them after the keyed row space.
         for (size_t r = 0; r < l.null_row_m.size(); ++r) {
@@ -1825,7 +1837,8 @@ struct SortedGroupProbeOperator : Join2ProbeOperator<K> {
     using Join2ProbeOperator<K>::build_output;
     using Join2ProbeOperator<K>::Join2ProbeOperator;
 
-    // Sort every equi group's row list by asof key, once, before the first probe.
+    // Sort every equi group's row list by asof key, once, before the first probe; rows
+    // equal on it by stored position, where the build has one (asof_tie_idx).
     // Runs under the build's once_flag: exactly one thread mutates; the rest wait.
     // Materialize, once, a hash → build-rows-sorted-by-asof-key view. CarcharJoinIndex
     // stores each key's rows unsorted; the bisect below needs them ordered.
@@ -1839,7 +1852,9 @@ struct SortedGroupProbeOperator : Join2ProbeOperator<K> {
                 std::vector<int64_t> rows = g->index.rows_from_payload(kv.second);
                 const AsofKeyKind kind = g->asof_kind;
                 std::sort(rows.begin(), rows.end(), [&](int64_t a, int64_t b) {
-                    return asof_key_cmp(kind, build_key(*g, a), build_key(*g, b)) < 0;
+                    const int c = asof_key_cmp(kind, build_key(*g, a), build_key(*g, b));
+                    if (c != 0 || g->asof_tie.empty()) return c < 0;
+                    return g->asof_tie[static_cast<size_t>(a)] < g->asof_tie[static_cast<size_t>(b)];
                 });
                 g->asof_index.insert_new(kv.first,
                                          static_cast<int64_t>(g->asof_sorted.size()));
@@ -1897,6 +1912,11 @@ struct AsofProbeOperator : SortedGroupProbeOperator<K> {
         auto cmp2 = [&](const AsofKey& v, int64_t r) {
             return asof_key_cmp(kind, v, build_key(g, r)) < 0;
         };
+        // The last of the run of rows equal to the one at `it`: every operator takes the
+        // last of tied rows, and the two that bisect upwards land on the first.
+        auto last_tied = [&](std::vector<int64_t>::const_iterator it) {
+            return *(std::upper_bound(it, rows.end(), build_key(g, *it), cmp2) - 1);
+        };
         switch (op) {
             case AsofOp::GtEq: {   // largest build <= k
                 auto it = std::upper_bound(rows.begin(), rows.end(), k, cmp2);
@@ -1908,11 +1928,11 @@ struct AsofProbeOperator : SortedGroupProbeOperator<K> {
             }
             case AsofOp::LtEq: {   // smallest build >= k
                 auto it = std::lower_bound(rows.begin(), rows.end(), k, cmp);
-                return it == rows.end() ? none : *it;
+                return it == rows.end() ? none : last_tied(it);
             }
             default: {             // Lt: smallest build > k
                 auto it = std::upper_bound(rows.begin(), rows.end(), k, cmp2);
-                return it == rows.end() ? none : *it;
+                return it == rows.end() ? none : last_tied(it);
             }
         }
     }

@@ -85,16 +85,19 @@ def _load_statements():
 
 
 # ---------------------------------------------------------------- child -----
+_STORED = ("planner_ndv", "est_groups", "est_groups_is_lower_bound", "merge_width")
+
+
 def _groupby_record(rows: list) -> dict:
     """The query's GROUP BY / DISTINCT operators (telemetry `groupby_diagnostics`) as one
     record in the stored baseline shape: phase timers as `*_s` keys in CPU ms, counters
-    summed, and the two stored values (planner_ndv, est_groups) from the last operator."""
+    summed, and the stored values (_STORED) from the last operator."""
     rec: dict = {}
     for row in rows:
         for k, v in row.items():
             if k in ("pipeline", "operator"):
                 continue
-            if k in ("planner_ndv", "est_groups"):
+            if k in _STORED:
                 rec[k] = v
             elif k.endswith("_ns"):
                 rec[k[:-3] + "_s"] = rec.get(k[:-3] + "_s", 0.0) + v / 1e6

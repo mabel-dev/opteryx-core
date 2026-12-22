@@ -1191,7 +1191,8 @@ public:
                              std::vector<int> lt_precision, std::vector<int> lt_scale,
                              std::vector<int> lt_dimension,
                              std::vector<std::vector<int>> elem_chain,
-                             int asof_type, int64_t est_output_rows = -1) {
+                             int asof_type, int64_t est_output_rows = -1,
+                             int asof_tie_idx = -1) {
         auto payload_logical = intern_logical_vec(lt_kind, lt_unit, lt_precision,
                                                    lt_scale, lt_dimension);
         auto payload_element = decode_elem_chains(elem_chain, payload_types.size());
@@ -1201,6 +1202,7 @@ public:
             std::move(payload_element),
             static_cast<int>(asof_idx), asof_type, /*track=*/false,
             /*null_eq=*/false, est_output_rows));
+        dynamic_cast<Join2BuildSinkBase&>(*pipelines[p]->sink).asof_tie_idx = asof_tie_idx;
         pipelines[p]->fill_join2_ref = static_cast<int>(ref);
     }
     void add_asof_probe(size_t p, size_t ref, std::vector<size_t> key_idx,

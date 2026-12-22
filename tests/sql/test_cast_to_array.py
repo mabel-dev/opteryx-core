@@ -171,10 +171,10 @@ def test_try_cast_still_returns_good_rows():
 # (compiler.py _hoist_array_operands) and the subscript reads that column.
 #
 # That hoist only runs for expressions routed through _add_computed. A fully
-# constant-folded expression is not, so it stays in the GIL VM — where a c-native
-# kernel's ARRAY result used to be folded into the frame arena, which has nowhere to
-# put VecResult.child. The offsets survived, the elements did not, and the subscript
-# reported "DRAKEN_ARRAY vector has no child". The GIL VM now OWNS an ARRAY result
+# constant-folded expression is not: fold_constants evaluates it through
+# evaluate_c_native — where a c-native kernel's ARRAY result used to be folded into
+# the frame arena, which has nowhere to put VecResult.child. The offsets survived, the elements did not, and the subscript
+# reported "DRAKEN_ARRAY vector has no child". The VM now OWNS an ARRAY result
 # (rc 6) instead of folding it, so the child survives. These pin both routes.
 # ---------------------------------------------------------------------------
 

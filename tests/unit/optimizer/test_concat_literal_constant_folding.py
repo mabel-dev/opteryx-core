@@ -13,7 +13,7 @@ FunctionRewriteStrategy desugar them to StringConcat ('||') chains. Those
 strategies run AFTER ConstantFoldingStrategy in the optimizer pipeline
 (opteryx/planner/optimizer/__init__.py), so an all-literal call such as
 CONCAT('x', 'a', 'y') satisfied constant folding's fold-eligibility check
-(no identifiers/aggregators) and reached execute_bytecode() with a NULL
+(no identifiers/aggregators) and reached the bytecode VM with a NULL
 callable_ref, crashing with `TypeError: 'NoneType' object is not callable`.
 
 A CONCAT call with a column operand (e.g. CONCAT(name, 'x')) never hit this,

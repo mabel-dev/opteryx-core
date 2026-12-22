@@ -1611,6 +1611,45 @@ void test_draken_cast_timestamp_rescale() {
     free_res(r);
     expect_error(draken_cast_timestamp_rescale(nullptr, v));   // units are mandatory
     free_vector(v);
+    // An instant the finer unit cannot hold raises, at either end; the last that fits does not.
+    binary_op_ctx ns = uctx(2, 3);
+    const int64_t fits = INT64_MAX / 1000;
+    for (int64_t bad : {fits + 1, -fits - 1, INT64_MIN}) {
+        v = dense<int64_t>({0, bad}, DRAKEN_TIMESTAMP64);
+        expect_error(draken_cast_timestamp_rescale(&ns, v));
+        free_vector(v);
+    }
+    v = dense<int64_t>({fits, -fits}, DRAKEN_TIMESTAMP64);
+    r = draken_cast_timestamp_rescale(&ns, v);
+    CHECK(!is_error(r)); CHECK(val_at<int64_t>(r, 0) == fits * 1000); CHECK(val_at<int64_t>(r, 1) == -fits * 1000);
+    free_res(r);
+    // Garbage under a NULL is not an instant.
+    uint8_t valid = 0x1;
+    static_cast<int64_t*>(v->data)[1] = INT64_MAX;
+    v->validity = &valid;
+    r = draken_cast_timestamp_rescale(&ns, v);
+    CHECK(!is_error(r));
+    free_res(r);
+    v->validity = nullptr;
+    free_vector(v);
+}
+// A DATE is midnight of its day; one the unit cannot hold raises. 106751 days is the last in ns.
+void test_cast_date32_to_timestamp_range() {
+    cast_timestamp_ctx ns{};
+    ns.unit = 1;
+    DrakenVector* v = dense<int32_t>({106751, -106751}, DRAKEN_DATE32);
+    VecResult r = draken_cast_date32_to_timestamp(&ns, v);
+    CHECK(!is_error(r)); CHECK(val_at<int64_t>(r, 0) == 106751LL * 86400000000000LL); CHECK(r.ts_unit == 3);
+    free_res(r);
+    free_vector(v);
+    for (int32_t bad : {106752, -106752}) {
+        v = dense<int32_t>({0, bad}, DRAKEN_DATE32);
+        expect_error(draken_cast_date32_to_timestamp(&ns, v));
+        r = draken_cast_date32_to_timestamp(nullptr, v);   // microseconds hold it
+        CHECK(!is_error(r)); CHECK(val_at<int64_t>(r, 1) == bad * 86400000000LL);
+        free_res(r);
+        free_vector(v);
+    }
 }
 void test_cast_timestamp_rescale_dict_shape_preserved() {
     run_cast_dict<int64_t, int64_t>(draken_cast_timestamp_rescale, uctx(2, 0), DRAKEN_TIMESTAMP64,
@@ -3904,6 +3943,7 @@ int main() {
         {"cast_bool_to_decimal_dict_shape_preserved", test_cast_bool_to_decimal_dict_shape_preserved},
         {"cast_decimal_to_decimal_dict_shape_preserved", test_cast_decimal_to_decimal_dict_shape_preserved},
         {"cast_timestamp_rescale_dict_shape_preserved", test_cast_timestamp_rescale_dict_shape_preserved},
+        {"cast_date32_to_timestamp_range", test_cast_date32_to_timestamp_range},
         {"cast_bool_to_blob_dict_input", test_cast_bool_to_blob_dict_input},
         {"cast_string_to_decimal_dict_shape_preserved", test_cast_string_to_decimal_dict_shape_preserved},
         {"cast_string_to_date32_dict_shape_preserved", test_cast_string_to_date32_dict_shape_preserved},

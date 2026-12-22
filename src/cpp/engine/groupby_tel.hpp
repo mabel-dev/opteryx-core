@@ -26,10 +26,13 @@ namespace opteryx::engine::groupby_tel {
     X(mid_promotes, 0)       /* partition outgrew the bounded mid tier -> carchar */      \
     X(distinct_parvi_sinks, 0)    /* DistinctSink locals armed with a parvi front set */  \
     X(distinct_parvi_promotes, 0) /* front set overflowed (estimate misfire) */           \
+    X(distinct_dict_morsels, 0)   /* DistinctSink morsels probed once per dictionary code */ \
     /* Adaptive raw mode and the radix-partitioned merge. */                               \
     X(raw_switches, 0)       /* worker stopped probing its local tables */                \
     X(merge_bucketed, 0)     /* partitions merged through radix buckets */                \
     X(merge_buckets, 0)      /* buckets those partitions were split into */               \
+    X(merge_width, 0)        /* threads GroupBySink finalize merged/emitted on (stored) */ \
+    X(merge_cpu_ns, 0)       /* GroupBySink finalize CPU, summed over its threads */      \
     /* GROUP BY -> ORDER BY <aggregate> LIMIT k (docs/GROUPBY_TOPK_FUSION_DESIGN.md). */   \
     X(topk_pruned, 0)        /* merged partitions/buckets cut to their top k */           \
     X(da_morsels, 0)         /* morsels aggregated by the direct-array path */            \
@@ -42,6 +45,7 @@ namespace opteryx::engine::groupby_tel {
     X(raw_from_plan, 0)      /* workers that started raw on the planner's estimate */     \
     X(mid_skipped, 0)        /* workers that never armed medius (estimate far above it) */ \
     X(est_groups, 0)         /* merged per-worker KMV estimate at finalize (stored) */    \
+    X(est_groups_is_lower_bound, 0) /* 1: raw or seeded groups never reached the sketch */ \
     X(planner_ndv, -1)       /* the planner's estimate handed to the sink (stored) */     \
     X(ticket_sinks, 0)       /* R9: locals that ran the shared ticket table */            \
     X(ticket_spills, 0)      /* R9: ticket tables that overflowed into the partitions */

@@ -222,9 +222,12 @@ cdef extern from "engine/groupby_tel.hpp" namespace "opteryx::engine::groupby_te
         long long mid_promotes
         long long distinct_parvi_sinks
         long long distinct_parvi_promotes
+        long long distinct_dict_morsels
         long long raw_switches
         long long merge_bucketed
         long long merge_buckets
+        long long merge_width
+        long long merge_cpu_ns
         long long topk_pruned
         long long da_morsels
         long long da_layouts_stats
@@ -235,6 +238,7 @@ cdef extern from "engine/groupby_tel.hpp" namespace "opteryx::engine::groupby_te
         long long raw_from_plan
         long long mid_skipped
         long long est_groups
+        long long est_groups_is_lower_bound
         long long planner_ndv
         long long ticket_sinks
         long long ticket_spills
@@ -886,7 +890,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                  cppvector[int] lt_precision, cppvector[int] lt_scale,
                                  cppvector[int] lt_dimension,
                                  cppvector[cppvector[int]] elem_chain,
-                                 int asof_type, int64_t est_output_rows)
+                                 int asof_type, int64_t est_output_rows, int asof_tie_idx)
         void add_asof_probe(size_t p, size_t ref, cppvector[size_t] key_idx,
                             cppvector[size_t] payload_idx, size_t asof_idx, int op)
         void add_band_probe(size_t p, size_t ref, cppvector[size_t] key_idx,
@@ -1283,8 +1287,9 @@ cdef int _resolve_bc_for_layout(CompiledBytecode bc, list layout,
     nogil span in evaluation.pyx runs on a fixed 64-slot dv_stack/dv_store pair and
     does not re-check depth per push, so a deeper program would write past them and
     abort the worker on a smashed stack canary. Refuse it here, where it is still a
-    catchable planning error. The companion instruction-count bound is handled inside the spans, which
-    take an arena-backed dv_cache for a long program rather than refusing it."""
+    catchable planning error. The companion instruction-count bound is handled
+    inside the spans, which take an arena-backed dv_cache for a long program rather
+    than refusing it."""
     if bc.max_stack_depth > 64:
         raise ValueError(
             f"expression stack depth {bc.max_stack_depth} exceeds maximum 64"
@@ -1346,9 +1351,9 @@ def bytecode_is_bool_final(CompiledBytecode bc):
     contract?
 
     Deliberately independent of c-nativeness, because the two are independent
-    obligations on different paths. The trampoline scan runs a NON-c-native pushed
-    predicate on the GIL VM and still hands the result to `filter_mask`, which needs
-    a mask just the same; the latmat pass-1 span reads the result as a raw bitmap
+    obligations on different paths. The trampoline scan hands a pushed predicate's
+    result to `filter_mask` whether or not the program is c-native, and `filter_mask`
+    needs a mask just the same; the latmat pass-1 span reads the result as a raw bitmap
     (`_ensure_dense_bitmap_c`), which does not check the type at all and would read a
     value vector's bytes AS bits — a silent wrong answer, not an error. So every
     predicate consumer needs this test, and only some of them additionally need
@@ -3653,7 +3658,8 @@ cdef class NativePlan:
     def set_asof_build_sink(self, size_t p, list key_idx, list payload_idx,
                             size_t asof_idx, size_t ref, list payload_types,
                             list payload_logical=None, list payload_element=None,
-                            int asof_type=0, int64_t est_output_rows=-1):
+                            int asof_type=0, int64_t est_output_rows=-1,
+                            int asof_tie_idx=-1):
         """``payload_types``/``payload_logical``/``payload_element``: see
         set_join2_build_sink — same plan-known-type wiring, shared build sink
         implementation.
@@ -3661,7 +3667,10 @@ cdef class NativePlan:
         ``asof_type`` is the DrakenType int of the MATCH_CONDITION column AFTER any
         cross-type coercion. Passed separately from ``payload_types`` because a
         coerced match column is a synthetic CAST appended past the payload, so it has
-        no payload entry — and its type decides how the ASOF bisect orders keys."""
+        no payload entry — and its type decides how the ASOF bisect orders keys.
+
+        ``asof_tie_idx`` is the INT64 column holding each row's stored position, which
+        orders rows tied on the match column; -1 when the build has no stored order."""
         cdef cppvector[size_t] keys
         cdef cppvector[size_t] pay
         cdef cppvector[DrakenType] ts
@@ -3675,7 +3684,7 @@ cdef class NativePlan:
         _fill_payload_types(payload_types, payload_logical, payload_element,
                             ts, lk, lu, lp, lsc, ld, ec)
         self._e.set_asof_build_sink(p, keys, pay, asof_idx, ref, ts, lk, lu, lp, lsc,
-                                    ld, ec, asof_type, est_output_rows)
+                                    ld, ec, asof_type, est_output_rows, asof_tie_idx)
 
     def add_asof_probe(self, size_t p, size_t ref, list key_idx, list payload_idx,
                        size_t asof_idx, int op):

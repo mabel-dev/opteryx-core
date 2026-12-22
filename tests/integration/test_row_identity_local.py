@@ -140,6 +140,15 @@ def test_update_after_a_delete_addresses_the_right_rows(big_env):
     assert _target() == expected
 
 
+def test_asof_ties_skip_deleted_rows(big_env):
+    # Of the rows tied on the match column the last STORED one wins, among those left.
+    _run(f"DELETE FROM {TARGET} WHERE cve >= {ROWS - 5} OR cve % 3 = 0")
+    want = max(i for i in range(ROWS - 5) if i % 3)
+    for _ in range(5):
+        assert _rows("SELECT b.cve FROM (SELECT 1 AS one) AS a ASOF JOIN "
+                     f"(SELECT 1 AS one, cve FROM {TARGET}) AS b MATCH_CONDITION (a.one >= b.one)") == [(want,)]
+
+
 def test_delete_without_a_predicate_numbers_every_row(big_env):
     _run(f"DELETE FROM {TARGET} WHERE details % 2 = 0")
     _run(f"DELETE FROM {TARGET}")

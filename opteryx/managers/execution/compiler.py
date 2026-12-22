@@ -810,14 +810,30 @@ def _wp11_logical_coerce(sc, pt):
     return None
 
 
-def _hashes_alike(left_ct, right_ct):
-    """Do two key types hash equal values alike? One physical type, and for DECIMAL
-    one scale: the hash reads the unscaled integer."""
+def _keys_alike(left_ct, right_ct):
+    """Do two key types hash equal values alike, and (an ASOF match column) order them
+    alike? One physical type, and for DECIMAL one scale and for TIMESTAMP one unit: both
+    read the raw integer."""
     if left_ct.physical != right_ct.physical:
         return False
+    if left_ct.physical == DrakenType.TIMESTAMP64:
+        return left_ct.logical.unit == right_ct.logical.unit
     if left_ct.physical not in (DrakenType.DECIMAL, DrakenType.DECIMAL128):
         return True
     return left_ct.logical.scale == right_ct.logical.scale
+
+
+def _timestamp_key_type(left_ct, right_ct):
+    """The TIMESTAMP two TIMESTAMP keys, or a TIMESTAMP and a DATE, are compared in; None
+    for any other pair. The finer unit: the coarser would truncate, and match instants
+    that differ. A DATE is midnight of its day, exact in every unit."""
+    from opteryx.types.logical_type import TIMESTAMP
+
+    physicals = {left_ct.physical, right_ct.physical}
+    if physicals not in ({DrakenType.TIMESTAMP64}, {DrakenType.TIMESTAMP64, DrakenType.DATE32}):
+        return None
+    units = [ct.logical.unit for ct in (left_ct, right_ct) if ct.physical == DrakenType.TIMESTAMP64]
+    return TIMESTAMP(max(units, key=lambda unit: unit.value))
 
 
 def _join_numeric_target_type(left_type, right_type):
@@ -1191,6 +1207,9 @@ class _Compiler:
         # natively: its identity columns' (schema column, kind), appended by the Source
         # after the read set. _native_scan_plan -> _compile_scan, like the above.
         self._native_scan_row_identity: dict = {}
+        # Projection nid -> the identity it also passes up: the stored row position an
+        # ASOF build orders its ties by (_compile_asof_build).
+        self._stored_position_through: dict = {}
         # Schema evolution for a scan admitted natively: the projected columns each
         # file lacks and every projected column's declared type, for the Source to
         # fill the absent ones with NULL. _native_scan_plan -> _compile_scan.
@@ -2679,6 +2698,8 @@ class _Compiler:
             if eval_nodes:
                 layout = self._add_computed(p, eval_nodes, layout)
             out_ids = [col.schema_column.identity for col in emitted]
+            if nid in self._stored_position_through:
+                out_ids.append(self._stored_position_through[nid])
             for identity in out_ids:
                 if identity not in layout:
                     _unsupported("projecting a column the engine could not resolve here")
@@ -6287,14 +6308,17 @@ class _Compiler:
     #     pins that, so this exception cannot rot silently into a wrong answer.
     #   * FLOAT32 x FLOAT64 is NOT the same story and IS coerced: floats are hashed at
     #     their stored width, so the two never match. Same category, still broken.
-    #   * DECIMAL is coerced on SCALE as well as physical type (`_hashes_alike`): the
+    #   * DECIMAL is coerced on SCALE as well as physical type (`_keys_alike`): the
     #     hash reads the unscaled integer, so 1.00 and 1.0000 never matched.
-    #   * NON-numeric keys (string, temporal) are untouched.
+    #   * TIMESTAMP is coerced on UNIT, for the same reason as DECIMAL's scale, and a
+    #     DATE against a TIMESTAMP is midnight of its day.
+    #   * Every other key (string, TIME) is untouched.
 
     _JOIN_CAST_TARGETS = {
         "FLOAT": "DOUBLE",
         "INTEGER": "INTEGER",
         "DECIMAL": "DECIMAL",
+        "TIMESTAMP": "TIMESTAMP",
     }
 
     def _join_key_coercions(self, node, build_keys, probe_keys):
@@ -6340,9 +6364,9 @@ class _Compiler:
             if pair is None:
                 continue
             target_name, target = pair
-            if not _hashes_alike(build_ct, target):
+            if not _keys_alike(build_ct, target):
                 build_coercions[position] = (build_node, target_name, target)
-            if not _hashes_alike(probe_ct, target):
+            if not _keys_alike(probe_ct, target):
                 probe_coercions[position] = (probe_node, target_name, target)
         return build_coercions, probe_coercions
 
@@ -6362,8 +6386,11 @@ class _Compiler:
 
         if build_ct is None or probe_ct is None:
             return None
-        if _hashes_alike(build_ct, probe_ct):
+        if _keys_alike(build_ct, probe_ct):
             return None
+        timestamp = _timestamp_key_type(build_ct, probe_ct)
+        if timestamp is not None:
+            return "TIMESTAMP", timestamp
         numeric = (LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)
         build_category, probe_category = build_ct.category, probe_ct.category
         if build_category not in numeric or probe_category not in numeric:
@@ -6437,44 +6464,36 @@ class _Compiler:
 
         Returns {identity: (key_node, target_name, target_ct)}; the call site hands
         `_coerce_join_keys` the one entry per side it takes (an ASOF join has a single
-        match column on each side, so there is no pair for an identity to leak into). The IDENTIFIER operands are SYNTHESISED — an
-        AsofJoinNode keeps only the two column identities, not the bound comparison
-        (`node.on` is None for ASOF) — but they carry the real identity and the real
-        ColumnType, which is all the lowering resolves against.
+        match column on each side, so there is no pair for an identity to leak into).
         """
         from opteryx.types.logical_type import INT64
         from opteryx.types.logical_type import LogicalCategory
 
         left_identity = node.step.asof_left_column
         right_identity = node.step.asof_right_column
-        if left_identity is None or right_identity is None:
-            return {}
-        left_ct, right_ct = self._cts.get(left_identity), self._cts.get(right_identity)
-        if left_ct is None or right_ct is None:
-            return {}
-        if left_ct.physical == right_ct.physical:
+        left_ct = self._asof_column_type(node, left_identity)
+        right_ct = self._asof_column_type(node, right_identity)
+        if _keys_alike(left_ct, right_ct):
             return {}
         numeric = (LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)
         left_category, right_category = left_ct.category, right_ct.category
-        if left_category not in numeric or right_category not in numeric:
+        timestamp = _timestamp_key_type(left_ct, right_ct)
+        if timestamp is None and (left_category not in numeric or right_category not in numeric):
             # No coercion exists for this pair, so the two sides would be ordered
             # through different normalisations and the join would emit matches that
             # violate the MATCH_CONDITION. REFUSE rather than answer wrongly.
-            #
-            # DATE against TIMESTAMP is the reachable case and it is NOT fixed by
-            # reaching for `find_compatible_type`: that returns VARCHAR for the pair,
-            # which is not an ordering anyone asked for. Casting DATE to TIMESTAMP
-            # would be a new coercion the equi-key path does not perform either, so it
-            # is a decision to take deliberately rather than a mechanical extension.
             _unsupported(
-                "an ASOF join whose MATCH_CONDITION compares %s to %s (only numeric "
-                "match columns are coerced; CAST one side explicitly)"
+                "an ASOF join whose MATCH_CONDITION compares %s to %s (only numeric, DATE "
+                "and TIMESTAMP match columns are coerced; CAST one side explicitly)"
                 % (left_category.name, right_category.name)
             )
         from opteryx.types.logical_type import find_compatible_type as _lt_find_compatible
         from opteryx.types.logical_type import uint64_signed_key_type
+        from opteryx.types.type_unification import decimal_key_type
 
-        if left_category == LogicalCategory.INTEGER == right_category:
+        if timestamp is not None:
+            target = timestamp
+        elif left_category == LogicalCategory.INTEGER == right_category:
             # sort_num_key orders signed integers as v ^ 2^63 and unsigned ones raw,
             # so a signed x unsigned pair orders through two encodings at every
             # width. Same-signedness pairs share one and need no cast.
@@ -6482,6 +6501,8 @@ class _Compiler:
             if (left_ct.physical in unsigned) == (right_ct.physical in unsigned):
                 return {}
             target = uint64_signed_key_type(left_ct, right_ct) or INT64
+        elif LogicalCategory.FLOAT not in (left_category, right_category):
+            target = decimal_key_type(left_ct, right_ct)
         elif left_category == right_category:
             target = _lt_find_compatible([left_category, right_category])
         else:
@@ -6497,27 +6518,43 @@ class _Compiler:
 
         coercions = {}
         for identity, column_type in ((left_identity, left_ct), (right_identity, right_ct)):
-            if column_type.physical == target.physical:
+            if _keys_alike(column_type, target):
                 continue
             coercions[identity] = (self._key_node(identity, column_type), target_name, target)
         return coercions
 
-    def _asof_key_coercions(self, build_keys, probe_keys):
+    def _asof_column_type(self, node, identity):
+        """The ColumnType of an ASOF match or ON column: its compiled stream's where
+        that is recorded (scans, unions), else the type the binder gave it - a computed
+        column has only that. Both legs must have compiled."""
+        from opteryx.expression import NodeType, get_all_nodes_of_type
+
+        column_type = self._cts.get(identity)
+        if column_type is not None:
+            return column_type
+        for condition in (node.step.asof_condition, node.step.on):
+            for column in get_all_nodes_of_type(condition, (NodeType.IDENTIFIER,)):
+                sc = column.schema_column
+                if sc.identity == identity and sc.column_type is not None:
+                    return sc.column_type
+        # Uncoerced, two types that differ would answer wrongly without a word.
+        _unsupported("an ASOF join on a column whose type the compiler cannot resolve")
+
+    def _asof_key_coercions(self, node, build_keys, probe_keys):
         """`_join_key_coercions` for an ASOF join's ON keys: the same per-pair rule
-        (`_key_pair_target`), with the operands synthesised from the compiled legs'
-        types, because an ASOF node keeps only the key identities. Both legs must
-        have compiled."""
+        (`_key_pair_target`) over `_asof_column_type`'s types."""
         build_coercions = [None] * len(build_keys)
         probe_coercions = [None] * len(probe_keys)
         for position, (build_identity, probe_identity) in enumerate(zip(build_keys, probe_keys)):
-            build_ct, probe_ct = self._cts.get(build_identity), self._cts.get(probe_identity)
+            build_ct = self._asof_column_type(node, build_identity)
+            probe_ct = self._asof_column_type(node, probe_identity)
             pair = self._key_pair_target(build_identity, build_ct, probe_identity, probe_ct)
             if pair is None:
                 continue
             target_name, target = pair
-            if not _hashes_alike(build_ct, target):
+            if not _keys_alike(build_ct, target):
                 build_coercions[position] = (self._key_node(build_identity, build_ct), target_name, target)
-            if not _hashes_alike(probe_ct, target):
+            if not _keys_alike(probe_ct, target):
                 probe_coercions[position] = (self._key_node(probe_identity, probe_ct), target_name, target)
         return build_coercions, probe_coercions
 
@@ -6834,11 +6871,55 @@ class _Compiler:
         self.nplan.add_unnest_literal(p, literal_morsel, target_identity)
         return p, list(layout) + [target_identity]
 
+    def _compile_asof_build(self, nid):
+        """Compile an ASOF's build leg: ``(pipeline, layout, position)``.
+
+        Of the build rows tied on the match column the last in STORED order wins (ruled
+        2026-12-22). When the leg is a stored parquet table, read through nothing but
+        filters and projections, its scan is asked for each row's `$row_id` and
+        ``position`` is that column's identity in ``layout``; it belongs to the join, not
+        to the leg's output. Any other leg (a join, an aggregate, a sort...) has no stored
+        order: ``position`` is None and which tied row wins is arbitrary."""
+        projections = []
+        at = nid
+        while self.plan[at].kind in ("FilterNode", "ProjectionNode"):
+            if self.plan[at].kind == "ProjectionNode":
+                projections.append(at)
+            ((at, _target, _role),) = self.plan.ingoing_edges(at)
+        scan = self.plan[at]
+        if (scan.kind != "ParquetReadNode" or scan.step.node_type != LogicalPlanStepType.Scan
+                or scan.manifest is None):
+            return *self.compile_node(nid), None
+
+        from opteryx.constants.row_identity import ROW_ID
+        from opteryx.compiled.structures.expressions import LogicalColumn
+        from opteryx.types.logical_type import ColumnType
+
+        step = scan.step
+        if step.row_identity_files is None:
+            step.row_identity_files = tuple(scan.manifest.get_file_paths())
+        if step.row_id_bases is None and not _reads_row_id(scan):
+            # Only the ORDER is read, so a file whose row count is unknown needs no exact
+            # base: each file starts past any row the one before it could hold.
+            step.row_id_bases = tuple(i << 40 for i in range(len(step.row_identity_files)))
+        position = self.plan_context.columns.relation_column(
+            step.alias, ROW_ID, column_type=ColumnType(physical=DrakenType.INT64),
+            nullable=False, origin=[step.alias])
+        scan.columns = list(scan.columns) + [
+            LogicalColumn(node_type=NodeType.IDENTIFIER, source_column=ROW_ID,
+                          schema_column=position, arena=self.plan_context.expressions)]
+        self._stored_position_through.update((p, position.identity) for p in projections)
+        pipeline, layout = self.compile_node(nid)
+        # The plan is left as it was found.
+        scan.columns = [c for c in scan.columns if c.schema_column.identity != position.identity]
+        return pipeline, layout, position.identity
+
     def _compile_asof_join(self, nid, node):
         """ASOF JOIN: LEFT-preserving nearest-match by the MATCH_CONDITION column
         within optional USING equi partitions (mirrors the legacy operator's bisect
         semantics). LEFT leg = probe/preserved, RIGHT leg = build; per probe row
-        exactly one build match (or NULL build payload)."""
+        exactly one build match (or NULL build payload), the last in stored order of
+        those tied (`_compile_asof_build`)."""
         asof_left = node.step.asof_left_column
         asof_right = node.step.asof_right_column
         asof_op = node.step.asof_op
@@ -6856,7 +6937,7 @@ class _Compiler:
         # below reads each side's ColumnType out of the compiler's identity->type map,
         # which is populated as a node compiles — computing it any earlier saw an
         # empty map and silently coerced nothing.
-        bp, blayout = self.compile_node(legs["right"])
+        bp, blayout, position = self._compile_asof_build(legs["right"])
         for identity in right_cols:
             if identity not in blayout:
                 _unsupported("an ASOF build-side key the engine could not resolve here")
@@ -6876,7 +6957,7 @@ class _Compiler:
         # columns, so `blayout`/`playout` (payload and output) stay untouched and only
         # the match-column index moves onto the coerced column.
         # The ON keys take the equi-join key rule (_key_pair_target), cast the same way.
-        build_co, probe_co = self._asof_key_coercions(right_cols, left_cols)
+        build_co, probe_co = self._asof_key_coercions(node, right_cols, left_cols)
         bkeyout, build_keys = self._coerce_join_keys(bp, blayout, right_cols, build_co)
         pkeyout, probe_keys = self._coerce_join_keys(pp, playout, left_cols, probe_co)
         build_key_idx = [bkeyout.index(identity) for identity in build_keys]
@@ -6890,13 +6971,15 @@ class _Compiler:
         ref = self.nplan.new_join2_ref(self._key_id_wide(probe_keys, null_keys=False))
         self.nplan.set_current_identity(node.identity)  # own the asof build sink + probe
         self.nplan.set_current_display_name(node.kind)
-        # `blayout` is the leg's REAL output; `bmatchout` may carry a synthetic cast
+        # `blayout` is the leg's REAL output and the stored position its ties are ordered
+        # by, which stops here; `bmatchout` may carry a synthetic cast
         # column at the end. Payload and output use the former — letting the cast
         # column into the payload would emit a column the declared output layout does
         # not have, shifting every column after it — and only the match-column INDEX
         # uses the latter, because the sink reads that one off the INPUT morsel.
+        payload = [identity for identity in blayout if identity != position]
         build_types, build_logical, build_element = self._payload_types(
-            legs["right"], blayout)
+            legs["right"], payload)
         # The match column's type AFTER coercion decides how the native bisect orders
         # keys (64-bit numeric / DECIMAL128 / string-family). It is passed explicitly
         # rather than read out of `build_types`, because a coerced match column is a
@@ -6905,13 +6988,15 @@ class _Compiler:
         if asof_type is None:
             _unsupported("an ASOF match column whose type the compiler cannot resolve")
         asof_est_rows = node.join_output_rows_estimate
-        self.nplan.set_asof_build_sink(bp, build_key_idx, list(range(len(blayout))),
+        self.nplan.set_asof_build_sink(bp, build_key_idx,
+                                       [blayout.index(identity) for identity in payload],
                                        bmatchout.index(asof_right), ref,
                                        build_types, build_logical, build_element,
                                        asof_type.value,
                                        _estimate_to_int64(
                                            asof_est_rows,
-                                           "output-row estimate for the asof join"))
+                                           "output-row estimate for the asof join"),
+                                       -1 if position is None else bmatchout.index(position))
         self.nplan.set_current_identity(node.identity)  # probe op belongs to the join
         self.nplan.set_current_display_name(node.kind)
         self.nplan.add_asof_probe(pp, ref, probe_key_idx, list(range(len(playout))),
@@ -6919,7 +7004,7 @@ class _Compiler:
         # AsofProbeOperator emits build payload columns first, then probe payload —
         # the SYNTHETIC cast columns are excluded from both, so `SELECT *` is
         # unchanged by the coercion.
-        return pp, list(blayout) + list(playout)
+        return pp, payload + list(playout)
 
     def _compile_band_join(self, nid, node):
         """BAND JOIN: an INNER equi-join that additionally emits only the build rows

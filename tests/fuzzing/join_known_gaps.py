@@ -58,35 +58,6 @@ REGISTER: List[RegisteredDefect] = [
     # always fatal. A WrongAnswer entry is documentation plus a structural
     # exclusion, and is pinned by its own `test_wrong_answer_*` test.
     # ─────────────────────────────────────────────────────────────────────────
-    RegisteredDefect(
-        id="asof-tie-breaking-is-not-deterministic",
-        repro=(
-            "SELECT r0.name, r1.s_high FROM testdata.astronauts AS r0 ASOF JOIN "
-            "testdata.fuzzing.mixed AS r1 "
-            "MATCH_CONDITION(r0.undergraduate_major > r1.s_null)"
-        ),
-        error_type="WrongAnswer",
-        signature="",
-        detail=(
-            "An ASOF join whose match column has TIES returns a DIFFERENT matched row "
-            "on different executions of the identical SQL. `s_null` holds 9 distinct "
-            "values across 2,000 rows, so the nearest-match boundary is a large tie "
-            "group; five consecutive runs of the repro returned five different right "
-            "halves for the same left row:\n"
-            "  row-000211-020617 / row-001314-005f8b / row-000602-04bb31 /\n"
-            "  row-000211-020617 / row-000987-082f5b\n"
-            "The build's per-group ordering is a std::sort (not stable), and the rows "
-            "reach it in whatever order the parallel build combined them, so which "
-            "tied row lands on the bisect boundary varies run to run.\n"
-            "WHETHER a tie winner should be defined at all is the architect's call — "
-            "every tied row satisfies the MATCH_CONDITION, so no individual answer is "
-            "wrong. That the same query is not reproducible is the reportable part.\n"
-            "It also disarms every oracle that compares two executions, which is why "
-            "_applicable_oracles stands the multiset oracles down on an ASOF leg, "
-            "naming this entry.\n"
-            "Pinned by test_wrong_answer_asof_tie_breaking_is_still_unstable."
-        ),
-    ),
     # `asof-using-an-array-key-drops-every-row` was registered here. CLOSED by
     # removing the syntax: ASOF takes its equality keys in ON (architect,
     # 2026-10-10), where an ARRAY key is refused by the type check, and
@@ -113,30 +84,6 @@ REGISTER: List[RegisteredDefect] = [
             "The generator declines DECIMAL for theta conjuncts (_theta_conjunct) and "
             "only there, naming this entry. Delete both together if the restriction "
             "is ever lifted."
-        ),
-    ),
-    RegisteredDefect(
-        id="cross-type-temporal-asof-is-refused",
-        repro=(
-            "SELECT COUNT(*) FROM testdata.astronauts AS r0 ASOF JOIN "
-            "testdata.missions AS r1 MATCH_CONDITION(r0.death_date > r1.Lauched_at)"
-        ),
-        error_type="NotSupportedError",
-        signature="only numeric match columns are coerced",
-        detail=(
-            "A REFUSAL THAT REPLACED A SILENT WRONG ANSWER, pending a ruling.\n"
-            "An ASOF MATCH_CONDITION comparing DATE to TIMESTAMP used to run and emit "
-            "matches that violated it — 9 of 52 matched rows, e.g. death_date "
-            "1966-02-28 matched Lauched_at 1969-12-27 under `>`. Root cause is the "
-            "one the numeric coercion now fixes: DATE32 normalises to days, "
-            "TIMESTAMP64 to microseconds, and the two are not comparable.\n"
-            "It is refused rather than coerced because `find_compatible_type([DATE, "
-            "TIMESTAMP])` answers VARCHAR, which is not an ordering anyone asked for; "
-            "casting DATE to TIMESTAMP would be a coercion the EQUI key path does not "
-            "perform either, so it is a decision to take rather than a mechanical "
-            "extension of the numeric one.\n"
-            "Delete this entry if the temporal coercion is added — the fuzzer already "
-            "generates the shape and its match-condition oracle already checks it."
         ),
     ),
     RegisteredDefect(

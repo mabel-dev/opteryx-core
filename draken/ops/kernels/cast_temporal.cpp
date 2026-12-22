@@ -103,6 +103,25 @@ inline uint32_t fk_ts_count(const DrakenVector* v, bool phys) {
     return phys ? v->data_length : v->length;
 }
 
+// Is some ROW's value outside [-limit, limit], so that widening it wraps (year 9999 in
+// nanoseconds)? The first loop has no branch and sees NULL slots and dictionary values no
+// row uses, so a hit there is only a reason to look at the rows themselves.
+template <typename T>
+inline bool fk_ts_out_of_range(const DrakenVector* v, bool phys, int64_t limit) {
+    const T* const src = static_cast<const T*>(v->data);
+    const uint32_t* const sel = v->selection;
+    const uint32_t n = fk_ts_count(v, phys);
+    uint32_t suspect = 0u;
+    if (phys) for (uint32_t j = 0u; j < n; ++j) suspect |= (src[j] > limit) | (src[j] < -limit);
+    else      for (uint32_t j = 0u; j < n; ++j) suspect |= (src[sel[j]] > limit) | (src[sel[j]] < -limit);
+    if (!suspect) return false;
+    for (uint32_t i = 0u; i < v->length; ++i) {
+        if (v->validity != nullptr && !((v->validity[i >> 3] >> (i & 7u)) & 1u)) continue;
+        if (src[sel[i]] > limit || src[sel[i]] < -limit) return true;
+    }
+    return false;
+}
+
 // Finish a temporal cast's output buffer. Compressed (`phys`): `out` holds one
 // value per physical slot and the result keeps the operand's encoding. Dense:
 // one value per row, identity selection. Throws std::bad_alloc (callers run
@@ -239,6 +258,8 @@ VecResult draken_cast_date32_to_timestamp(void* ctx, const DrakenVector* v) {
         // wrap, _slot_to_pyobj, read a compressed result as one value per row. It
         // now densifies compressed slots before wrapping.)
         const bool phys = draken_is_compressed(v);
+        if (fk_ts_out_of_range<int32_t>(v, phys, INT64_MAX / mult))
+            return draken_error_sentinel("cast date32->timestamp: a date is outside the range of the timestamp unit");
         const uint32_t n = fk_ts_count(v, phys);
         const int32_t* src = static_cast<const int32_t*>(v->data);
         int64_t* out = static_cast<int64_t*>(draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t)));
@@ -842,7 +863,7 @@ inline void fk_ts_to_time64(const DrakenVector* v, int unit_code, int64_t* out) 
 // use, NOT cast_timestamp_ctx's older 1=ns..5=days numbering). Narrowing
 // (source finer than target, e.g. us->s) floors toward -inf for correctness on
 // pre-epoch timestamps; widening (source coarser, e.g. s->us) is an exact
-// multiply. Identity (src==dst) degrades to a copy. A compressed operand is
+// multiply, and an instant the finer unit cannot hold raises. Identity (src==dst) degrades to a copy. A compressed operand is
 // rescaled once per value and keeps its encoding.
 VecResult draken_cast_timestamp_rescale(void* ctx, const DrakenVector* v) {
     DRAKEN_KERNEL_TRY({
@@ -859,6 +880,8 @@ VecResult draken_cast_timestamp_rescale(void* ctx, const DrakenVector* v) {
         const TimestampUnit dst_unit = static_cast<TimestampUnit>(c->right_unit & 3);
 
         const bool phys = draken_is_compressed(v);
+        if (src_ticks < dst_ticks && fk_ts_out_of_range<int64_t>(v, phys, INT64_MAX / (dst_ticks / src_ticks)))
+            return draken_error_sentinel("cast timestamp rescale: a timestamp is outside the range of the finer unit");
         const uint32_t n = fk_ts_count(v, phys);
         int64_t* out = static_cast<int64_t*>(draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t)));
         if (!out) return draken_error_sentinel("Allocation failed");

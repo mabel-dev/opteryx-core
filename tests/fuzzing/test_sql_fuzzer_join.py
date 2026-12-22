@@ -42,8 +42,8 @@ an inconvenient failure.
 
 A WRONG ANSWER IS NEVER ABSORBED. The oracles raise `AssertionError`, and the
 register declines to match that type at all, so there is no path — none — by which
-a broken identity becomes a green run. The two known wrong answers here (NaN join
-keys, ASOF tie order) are handled the way the single-table fuzzer handles its own:
+a broken identity becomes a green run. The known wrong answer here (NaN join
+keys) is handled the way the single-table fuzzer handles its own:
 a `test_wrong_answer_*` test asserting the broken behaviour directly, plus a
 STRUCTURAL exclusion scoped to the query shape and naming its register entry, both
 of which disappear when the defect is fixed.
@@ -1140,15 +1140,9 @@ def _applicable_oracles(spec: JoinSpec):
             )
     else:
         oracles.append(("leg_order_invariance", check_leg_order_invariance))
-    # STRUCTURAL EXCLUSION for join_known_gaps/asof-tie-breaking-is-not-deterministic:
-    # an ASOF whose match column has ties returns a different tied row on different
-    # executions, so any oracle that runs the query TWICE and compares is comparing
-    # against noise. The ASOF oracles that remain are single-execution ones, which is
-    # where the real signal is anyway. Delete this with the register entry.
-    if not any(leg.is_asof for leg in spec.legs):
-        oracles.append(("tautology_invariance", check_tautology_invariance))
-        if spec.where:
-            oracles.append(("norec", check_norec))
+    oracles.append(("tautology_invariance", check_tautology_invariance))
+    if spec.where:
+        oracles.append(("norec", check_norec))
     return oracles
 
 
@@ -1581,27 +1575,3 @@ def test_regression_asof_coercion_does_not_leak_into_the_output():
         f"coercion column has leaked into the payload: {names}")
     assert not [name for name in names if "join key" in name], (
         f"a synthetic coercion column reached the output by name: {names}")
-
-
-def test_wrong_answer_asof_tie_breaking_is_still_unstable():
-    """Pins join_known_gaps/asof-tie-breaking-is-not-deterministic.
-
-    Asserts the INSTABILITY, so this pin is statistical: "I did not see it" is not
-    proof it is gone. Bounded attempts — a test that looped until it saw a difference
-    would hang once the tie order became deterministic.
-    """
-    query = (
-        "SELECT r0.name, r1.s_high FROM testdata.astronauts AS r0 ASOF JOIN "
-        "testdata.fuzzing.mixed AS r1 "
-        "MATCH_CONDITION(r0.undergraduate_major > r1.s_null)"
-    )
-    baseline = harness.result_multiset(query)
-    for _ in range(8):
-        if harness.result_multiset(query) != baseline:
-            return
-    raise AssertionError(
-        "9 executions of the same ASOF query returned identical results — the tie "
-        "order may now be deterministic. Confirm, then delete this test, the "
-        "`asof-tie-breaking-is-not-deterministic` register entry, and the ASOF "
-        "exclusion in _applicable_oracles()."
-    )

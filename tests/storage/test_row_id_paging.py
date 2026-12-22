@@ -175,6 +175,18 @@ def test_row_id_is_not_in_star_and_needs_the_flag(job_result):
         _rows(opteryx.session(), f"SELECT $row_id FROM {RELATION}")
 
 
+def test_asof_ties_go_to_the_last_stored_row_with_or_without_the_flag(job_result):
+    # The join asks the scan for its own row position; a statement reading $row_id too
+    # still gets its column.
+    last = len(job_result) - 1
+    asof = ("SELECT b.id{more} FROM (SELECT 1 AS one) AS a ASOF JOIN "
+            f"(SELECT 1 AS one, id{{inner}} FROM {RELATION}) AS b MATCH_CONDITION (a.one >= b.one)")
+    for _ in range(5):
+        assert _rows(opteryx.session(), asof.format(more="", inner="")) == [(job_result[last][0],)]
+        assert _rows(opteryx.session(row_id=True), asof.format(more=", b.p", inner=", $row_id AS p")) == [
+            (job_result[last][0], last)]
+
+
 def test_row_id_flag_must_be_a_bool():
     with pytest.raises(ProgrammingError):
         opteryx.session(row_id=1)
