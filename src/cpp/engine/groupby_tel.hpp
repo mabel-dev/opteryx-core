@@ -29,6 +29,8 @@ namespace opteryx::engine::groupby_tel {
     X(distinct_dict_morsels, 0)   /* DistinctSink morsels probed once per dictionary code */ \
     /* Adaptive raw mode and the radix-partitioned merge. */                               \
     X(raw_switches, 0)       /* worker stopped probing its local tables */                \
+    X(pack_switches, 0)      /* worker started appending {hash, count} (GBPack) */         \
+    X(pack_returns, 0)       /* ...and went back to its tables: mostly repeats */          \
     X(merge_bucketed, 0)     /* partitions merged through radix buckets */                \
     X(merge_buckets, 0)      /* buckets those partitions were split into */               \
     X(merge_width, 0)        /* threads GroupBySink finalize merged/emitted on (stored) */ \

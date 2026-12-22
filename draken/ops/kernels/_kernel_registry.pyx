@@ -22,6 +22,7 @@ Context allocation (for parameterized kernels):
 
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, int32_t, int64_t
 from libc.stddef cimport size_t
+from libcpp.vector cimport vector
 from cpython.ref cimport PyObject
 
 # C declarations from kernel_registry.h
@@ -71,6 +72,8 @@ cdef extern from "ops/kernels/kernel_registry.h":
 
     extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* nav,
                                                 size_t nav_len, int64_t index) except +
+    extraction_ctx* kernel_alloc_extraction_ctx_chain(uint16_t sub_op_code, const char* const* navs,
+                                                      const size_t* nav_lens, size_t n) except +
     in_list_ctx* kernel_alloc_in_list_ctx(const uint8_t* blob, size_t blob_len)
     void* kernel_alloc_like_any_ctx(const uint8_t* blob, size_t blob_len)
 
@@ -199,9 +202,13 @@ def alloc_binary_op_ctx(int op_code, int left_scale=0, int right_scale=0,
     return <unsigned long long>ctx
 
 
-def alloc_extraction_ctx(int sub_op_code, bytes nav=None, long long index=0):
+def alloc_extraction_ctx(int sub_op_code, bytes nav=None, long long index=0, tuple inner=()):
     """
     Allocate context for extraction operation with sub_op_code dispatch.
+
+    `inner` is for a JSON chain `x -> a -> b ->> c`: the paths of the `->` steps
+    under this one, innermost first (a, b), each bytes. They and `nav` (c) are
+    resolved into ONE path, so the document is parsed once.
 
     Everything the extraction kernels need is bound here, so the C ABI's `key`
     operand goes unused and BC_EXTRACTION pops exactly one vector.
@@ -221,11 +228,24 @@ def alloc_extraction_ctx(int sub_op_code, bytes nav=None, long long index=0):
     """
     cdef const char* nav_ptr = NULL
     cdef size_t nav_len = 0
+    cdef vector[const char*] chain_ptrs
+    cdef vector[size_t] chain_lens
+    cdef bytes step
+    cdef extraction_ctx* ctx
     if nav is not None:
         nav_ptr = <const char*>nav
         nav_len = <size_t>len(nav)
-    cdef extraction_ctx* ctx = kernel_alloc_extraction_ctx(
-        <uint16_t>sub_op_code, nav_ptr, nav_len, <int64_t>index)
+    if len(inner) > 0:
+        for step in inner:
+            chain_ptrs.push_back(<const char*>step)
+            chain_lens.push_back(<size_t>len(step))
+        chain_ptrs.push_back(nav_ptr)
+        chain_lens.push_back(nav_len)
+        ctx = kernel_alloc_extraction_ctx_chain(
+            <uint16_t>sub_op_code, chain_ptrs.data(), chain_lens.data(), chain_ptrs.size())
+    else:
+        ctx = kernel_alloc_extraction_ctx(
+            <uint16_t>sub_op_code, nav_ptr, nav_len, <int64_t>index)
     if ctx == NULL:
         return None
     return <unsigned long long>ctx

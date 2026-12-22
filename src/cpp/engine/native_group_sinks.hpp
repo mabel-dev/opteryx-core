@@ -2885,6 +2885,171 @@ struct UCDPartition {
     }
 };
 
+// ---- COUNT(DISTINCT): append, then dedup per partition ------------------------------
+// docs/UNGROUPED_COUNT_DISTINCT_APPEND_DEDUP_DESIGN.md. A worker whose sets keep meeting
+// new values stops probing them and appends the ids to per-partition buffers; finalize
+// dedups each partition once, in tables that fit L2.
+constexpr size_t kUCDAppendMinSet = 65536;             // ids in a worker's sets before it may append
+constexpr double kUCDAppendMinNew = 0.5;               // least distinct share worth appending
+constexpr size_t kUCDAppendFirstCheck = size_t(1) << 20;   // buffered ids before the first re-check
+constexpr size_t kUCDLeafIds = 4096;                   // ids per finalize dedup table
+using UCDWords = std::vector<uint64_t, draken::TrackedUninitAllocator<uint64_t>>;
+// One partition's appended ids, repeats included; a full segment is never copied.
+struct UCDBuf {
+    struct Seg { UCDWords w; size_t used = 0; };   // words
+    std::vector<Seg> segs;
+    size_t words = 0;      // used
+    size_t cap_words = 0;  // held
+    template <class Id> Id* run(size_t n) {        // room for n contiguous ids
+        const size_t need = n * (sizeof(Id) / 8);
+        if (segs.empty() || segs.back().w.size() - segs.back().used < need) {
+            size_t cap = segs.empty() ? 512 : std::min<size_t>(segs.back().w.size() * 2, 32768);
+            segs.emplace_back();
+            segs.back().w.resize(std::max(cap, need));
+            cap_words += segs.back().w.size();
+        }
+        Seg& g = segs.back();
+        Id* p = reinterpret_cast<Id*>(g.w.data() + g.used);
+        g.used += need; words += need;
+        return p;
+    }
+};
+template <class Id> inline uint64_t ucd_lo(const Id& h) {
+    if constexpr (sizeof(Id) == 8) return h; else return h.lo;
+}
+struct UCDScratch { UCDWords rows, table; };
+inline size_t ucd_leaf_slots(size_t ids) {
+    size_t cap = 64;
+    while (cap < ids * 2) cap *= 2;
+    return cap;
+}
+// Split `spans` by hash bits above the partition's into buckets of about kUCDLeafIds ids:
+// bucket b is ids [off[b], off[b + 1]) of sc.rows. sc.table is left big enough to hold any
+// bucket at half load. Returns the bucket count, 0 when there are no ids.
+template <class Id>
+size_t ucd_split(const std::vector<std::pair<const Id*, size_t>>& spans, UCDScratch& sc,
+                 std::array<size_t, 257>& off) {
+    constexpr size_t W = sizeof(Id) / 8;
+    constexpr int kShift = kGBPartShift + kGBPartBits;
+    size_t n = 0;
+    for (auto& s : spans) n += s.second;
+    if (n == 0) return 0;
+    int bits = 0;
+    while (bits < 8 && (n >> bits) > kUCDLeafIds) ++bits;
+    const size_t B = size_t(1) << bits, bm = B - 1;
+    off.fill(0);
+    for (auto& s : spans)
+        for (size_t i = 0; i < s.second; ++i) ++off[((ucd_lo(s.first[i]) >> kShift) & bm) + 1];
+    size_t widest = 0;
+    for (size_t b = 0; b < B; ++b) { widest = std::max(widest, off[b + 1]); off[b + 1] += off[b]; }
+    if (sc.rows.size() < n * W) { sc.rows = UCDWords(); sc.rows.resize(n * W); }
+    Id* rows = reinterpret_cast<Id*>(sc.rows.data());
+    std::array<size_t, 256> pos;
+    for (size_t b = 0; b < B; ++b) pos[b] = off[b];
+    for (auto& s : spans)
+        for (size_t i = 0; i < s.second; ++i)
+            rows[pos[(ucd_lo(s.first[i]) >> kShift) & bm]++] = s.first[i];
+    const size_t cap = ucd_leaf_slots(widest);
+    if (sc.table.size() < cap * W) { sc.table = UCDWords(); sc.table.resize(cap * W); }
+    return B;
+}
+// Distinct ids over `spans`, one bucket at a time in one small reused table.
+template <class Id>
+int64_t ucd_count_leaves(const std::vector<std::pair<const Id*, size_t>>& spans, UCDScratch& sc) {
+    std::array<size_t, 257> off;
+    const size_t B = ucd_split(spans, sc, off);
+    const Id* rows = reinterpret_cast<const Id*>(sc.rows.data());
+    Id* t = reinterpret_cast<Id*>(sc.table.data());
+    const Id zero{};
+    int64_t cnt = 0;
+    bool saw_zero = false;                          // zero marks an empty slot
+    for (size_t b = 0; b < B; ++b) {
+        const size_t m = off[b + 1] - off[b];
+        if (m == 0) continue;
+        const size_t cap = ucd_leaf_slots(m);
+        std::memset(static_cast<void*>(t), 0, cap * sizeof(Id));
+        const Id* r = rows + off[b];
+        for (size_t i = 0; i < m; ++i) {
+            const Id h = r[i];
+            if (h == zero) { saw_zero = true; continue; }
+            size_t k = ucd_lo(h) & (cap - 1);
+            while (!(t[k] == zero) && !(t[k] == h)) k = (k + 1) & (cap - 1);
+            cnt += (t[k] == zero);
+            t[k] = h;
+        }
+    }
+    return cnt + (saw_zero ? 1 : 0);
+}
+template <class Id>
+void ucd_add_spans(const UCDBuf& b, std::vector<std::pair<const Id*, size_t>>& spans) {
+    for (const UCDBuf::Seg& q : b.segs)
+        spans.emplace_back(reinterpret_cast<const Id*>(q.w.data()), q.used / (sizeof(Id) / 8));
+}
+// Move a buffer's ids into the set of the same partition and free the buffer.
+template <class Id>
+void ucd_fold(UCDBuf& b, UCDPartition& d, std::vector<uint8_t>& nb) {
+    for (UCDBuf::Seg& q : b.segs) {
+        const size_t n = q.used / (sizeof(Id) / 8);
+        if (nb.size() < n) nb.resize(n);
+        d.insert_run(reinterpret_cast<const Id*>(q.w.data()), nb.data(), n);
+        q.w = UCDWords();
+    }
+    b = UCDBuf();
+}
+// Estimate the distinct ids held in `buf` from four of the partitions; distinct_in(b)
+// counts one buffer's. One sample per group of ranks, so a few very common values (which
+// pile up in a few partitions) are weighed by the ids they really hold.
+template <class F>
+double ucd_sampled_distinct(const std::array<UCDBuf, kGBParts>& buf, F&& distinct_in) {
+    std::array<uint8_t, kGBParts> by;               // partitions, fullest first
+    for (size_t i = 0; i < kGBParts; ++i) by[i] = static_cast<uint8_t>(i);
+    std::sort(by.begin(), by.end(), [&](uint8_t x, uint8_t y) { return buf[x].words > buf[y].words; });
+    static constexpr size_t kRank[] = {0, 1, 4, 16, kGBParts};
+    double uniq = 0;
+    for (size_t g = 0; g < 4; ++g) {
+        const UCDBuf& b = buf[by[kRank[g]]];
+        if (b.words == 0) break;
+        size_t group = 0;
+        for (size_t r = kRank[g]; r < kRank[g + 1]; ++r) group += buf[by[r]].words;
+        uniq += static_cast<double>(distinct_in(b)) * static_cast<double>(group) /
+                static_cast<double>(b.words);
+    }
+    return uniq;
+}
+struct UCDAppend {                                  // one spec, one worker
+    std::array<UCDBuf, kGBParts> buf;
+    uint64_t offered = 0;                           // ids sent to the sets
+    size_t next_check = kUCDAppendFirstCheck;          // ids
+    bool on = false;                                // appending
+    bool settled = false;                           // went back to sets: never appends again
+    UCDScratch scratch;
+    // Once the buffers hold next_check ids, estimate how many are distinct from four of the
+    // partitions. Mostly repeats: fold every buffer into the sets and stay there. Otherwise
+    // look again at twice the size, so past the first check the buffers hold at most about
+    // four ids per distinct value.
+    template <class Id> void check(std::array<UCDPartition, kGBParts>& DP) {
+        size_t held = 0;
+        for (const UCDBuf& b : buf) held += b.words;
+        held /= sizeof(Id) / 8;
+        if (held < next_check) return;
+        std::vector<std::pair<const Id*, size_t>> spans;
+        const double uniq = ucd_sampled_distinct(buf, [&](const UCDBuf& b) {
+            spans.clear();
+            ucd_add_spans<Id>(b, spans);
+            return ucd_count_leaves<Id>(spans, scratch);
+        });
+        if (uniq >= kUCDAppendMinNew * static_cast<double>(held)) {
+            next_check = held * 2;
+            return;
+        }
+        std::vector<uint8_t> nb;
+        for (size_t i = 0; i < kGBParts; ++i) ucd_fold<Id>(buf[i], DP[i], nb);
+        scratch = UCDScratch();
+        on = false;
+        settled = true;
+    }
+};
+
 // AggSpec2::distinct_operand, ungrouped: fold one partition's distinct values into
 // the spec's cell (or MEDIAN state) with the SAME arithmetic the per-row paths use
 // (agg2_update's non-extreme branch, agg2_update_stddev, QuantileState::append), so
@@ -2937,6 +3102,7 @@ struct UngroupedAggLocal : LocalSinkState {
     // COUNT(DISTINCT): per-spec, hash-partitioned CarcharSet dedup on draken value
     // hashes (partitioned for the parallel union at finalize).
     std::vector<std::array<UCDPartition, kGBParts>> dparts;
+    std::vector<UCDAppend> dapp;   // COUNT(DISTINCT), per spec: ids appended, not yet deduped
     int64_t dbytes_reported = 0;   // this worker's share of UngroupedAggGlobal::dbytes
     std::vector<AggColMeta> meta;
     uint64_t rows_seen = 0;   // every input row, read only by a zero-key GROUP BY
@@ -2959,6 +3125,7 @@ struct UngroupedAggGlobal : GlobalSinkState {
     // per spec, per partition: queued worker tables (disjoint by hash — merged
     // AND counted in parallel at finalize, mirroring GroupBySink).
     std::vector<std::array<std::vector<UCDPartition>, kGBParts>> dpending;
+    std::vector<std::array<std::vector<UCDBuf>, kGBParts>> dappend;   // queued append buffers
     // COUNT(DISTINCT) spill: bytes the workers' sets hold (each worker publishes its
     // own), the spilled runs (one claim per (spec, partition) run), and each claim's
     // (spec, partition), parallel to the claims. dspill_tag under mtx.
@@ -3179,6 +3346,7 @@ struct UngroupedAggSink : Sink {
         for (size_t s = 0; s < specs.size(); ++s) {
             if (!d_spillable(s)) continue;
             for (const UCDPartition& d : l.dparts[s]) mine += d.bytes();
+            for (const UCDBuf& b : l.dapp[s].buf) mine += static_cast<int64_t>(b.cap_words * 8);
         }
         if (mine == 0 && l.dbytes_reported == 0) return;   // no COUNT(DISTINCT) state here
         const int64_t delta = mine - l.dbytes_reported;
@@ -3207,6 +3375,8 @@ struct UngroupedAggSink : Sink {
         // every worker spills at once, each holding its pile and the unit's encode
         // buffer — 128 MiB units held +2.4 GiB RSS at 4 workers (2026-12-09).
         constexpr size_t kUCDSpillUnitBytes = size_t(8) << 20;
+        std::vector<uint8_t> fold_nb;
+        for (UCDAppend& a : l.dapp) { a.next_check = kUCDAppendFirstCheck; a.offered = 0; }
         std::vector<MorselPtr> pile;
         std::vector<std::pair<uint32_t, uint8_t>> tags;
         size_t pile_bytes = 0;
@@ -3232,6 +3402,10 @@ struct UngroupedAggSink : Sink {
             if (!d_spillable(s)) continue;
             for (size_t p = 0; p < kGBParts; ++p) {
                 UCDPartition& d = l.dparts[s][p];
+                if (l.dapp[s].buf[p].words != 0) {   // a run holds distinct ids: dedup before writing
+                    if (specs[s].value_wide) ucd_fold<draken::ops::KeyId128>(l.dapp[s].buf[p], d, fold_nb);
+                    else ucd_fold<uint64_t>(l.dapp[s].buf[p], d, fold_nb);
+                }
                 const size_t n = d.size();
                 if (n == 0) continue;
                 if (n > UINT32_MAX) {
@@ -3286,6 +3460,7 @@ struct UngroupedAggSink : Sink {
             l.hlls.resize(specs.size());
             l.tds.resize(specs.size());
             l.dparts.resize(specs.size());
+            l.dapp.resize(specs.size());
             l.init = true;
         }
         uint32_t rows = in->num_rows();
@@ -3366,6 +3541,19 @@ struct UngroupedAggSink : Sink {
                         }
                         for (size_t p = 0; p < kGBParts; ++p) off[p + 1] += off[p];
                         const uint32_t nm = off[kGBParts];
+                        if (l.dapp[s].on) {
+                            std::array<Id*, kGBParts> w;
+                            for (size_t p = 0; p < kGBParts; ++p) {
+                                const uint32_t n = off[p + 1] - off[p];
+                                w[p] = n != 0 ? l.dapp[s].buf[p].template run<Id>(n) : nullptr;
+                            }
+                            for (uint32_t j = 0; j < skh.data_length; ++j)
+                                if (ref[j] != 0) *w[gb_part(skh.hashes[j])]++ = skh.hashes[j];
+                            l.dapp[s].template check<Id>(DP);
+                            cxx_morsel_delete(skh.owner);
+                            return true;
+                        }
+                        l.dapp[s].offered += nm;
                         std::vector<Id> sc(nm);
                         std::vector<uint8_t> nb(nm);
                         std::array<uint32_t, kGBParts> pos;
@@ -3378,12 +3566,32 @@ struct UngroupedAggSink : Sink {
                             const uint32_t n = off[p + 1] - off[p];
                             if (n != 0) DP[p].insert_run(sc.data() + off[p], nb.data() + off[p], n);
                         }
+                    } else if (l.dapp[s].on) {
+                        std::array<uint32_t, kGBParts> cn{};
+                        for (uint32_t i = 0; i < v.length; ++i)
+                            if (sort_row_valid(v, i)) ++cn[gb_part(skh.hashes[skh.codes[i]])];
+                        std::array<Id*, kGBParts> w;
+                        for (size_t p = 0; p < kGBParts; ++p)
+                            w[p] = cn[p] != 0 ? l.dapp[s].buf[p].template run<Id>(cn[p]) : nullptr;
+                        for (uint32_t i = 0; i < v.length; ++i) {
+                            if (!sort_row_valid(v, i)) continue;
+                            const Id h = skh.hashes[skh.codes[i]];
+                            *w[gb_part(h)]++ = h;
+                        }
+                        l.dapp[s].template check<Id>(DP);
                     } else {
                         for (uint32_t i = 0; i < v.length; ++i) {
                             if (!sort_row_valid(v, i)) continue;
                             const Id h = skh.hashes[skh.codes[i]];
                             DP[gb_part(h)].insert(h);
                         }
+                        l.dapp[s].offered += v.length;
+                    }
+                    if (!l.dapp[s].on && !l.dapp[s].settled) {
+                        size_t held = 0;
+                        for (const UCDPartition& d : DP) held += d.size();
+                        l.dapp[s].on = held >= kUCDAppendMinSet &&
+                            static_cast<double>(held) >= kUCDAppendMinNew * static_cast<double>(l.dapp[s].offered);
                     }
                     cxx_morsel_delete(skh.owner);
                     return true;
@@ -3520,6 +3728,7 @@ struct UngroupedAggSink : Sink {
             g.hlls.resize(specs.size());
             g.tds.resize(specs.size());
             g.dpending.resize(specs.size());
+            g.dappend.resize(specs.size());
             g.meta.resize(specs.size());
             g.init = true;
         }
@@ -3554,6 +3763,8 @@ struct UngroupedAggSink : Sink {
                 }
                 if (specs[s].fn == AggFn::CountDistinct || specs[s].distinct_operand) {
                     for (size_t part = 0; part < kGBParts; ++part) {
+                        if (l.dapp[s].buf[part].words != 0)
+                            g.dappend[s][part].push_back(std::move(l.dapp[s].buf[part]));
                         if (l.dparts[s][part].size() > 0)
                             g.dpending[s][part].push_back(
                                 std::move(l.dparts[s][part]));
@@ -3586,6 +3797,7 @@ struct UngroupedAggSink : Sink {
             g.hlls.resize(specs.size());
             g.tds.resize(specs.size());
             g.dpending.resize(specs.size());
+            g.dappend.resize(specs.size());
             g.meta.resize(specs.size());
         }
         // Exact quantiles: merge the workers' parked buffers into ONE, reserved at the
@@ -3682,7 +3894,8 @@ struct UngroupedAggSink : Sink {
                     continue;
                 for (size_t part = 0; part < kGBParts; ++part) {
                     const std::vector<size_t>* cl = claims_of(s, part);
-                    if (!g.dpending[s][part].empty() || (cl != nullptr && !cl->empty())) {
+                    for (const UCDBuf& b : g.dappend[s][part]) queued += b.words;
+                    if (!g.dpending[s][part].empty() || !g.dappend[s][part].empty() || (cl != nullptr && !cl->empty())) {
                         items.emplace_back(s, part);
                         for (const UCDPartition& d : g.dpending[s][part])
                             queued += d.size();
@@ -3698,6 +3911,7 @@ struct UngroupedAggSink : Sink {
                 std::atomic<size_t> next{0};
                 std::atomic<bool> read_failed{false};
                 auto worker = [&](unsigned) {
+                    UCDScratch scratch;
                     for (;;) {
                         size_t it = next.fetch_add(1);
                         if (it >= items.size() || read_failed.load(std::memory_order_relaxed)) break;
@@ -3706,15 +3920,41 @@ struct UngroupedAggSink : Sink {
                         auto& list = g.dpending[sp][part];
                         const std::vector<size_t>* cl = claims_of(sp, part);
                         const bool has_runs = cl != nullptr && !cl->empty();
+                        auto& bufs = g.dappend[sp][part];
+                        // One worker's set and nothing else is already the answer (below).
+                        const bool one_set = list.size() == 1 && bufs.empty();
+                        if (!specs[sp].distinct_operand && !has_runs && !one_set) {
+                            auto count = [&](auto tag) -> int64_t {
+                                using Id = decltype(tag);
+                                std::vector<std::pair<const Id*, size_t>> spans;
+                                std::vector<std::vector<Id>> held;
+                                for (const UCDPartition& d : list) {
+                                    if constexpr (sizeof(Id) == 8) {
+                                        spans.emplace_back(d.distinct.data(), d.distinct.size());
+                                    } else {
+                                        held.emplace_back();
+                                        held.back().reserve(d.seen_w.size());
+                                        d.seen_w.for_each([&](const Id& h) { held.back().push_back(h); });
+                                        spans.emplace_back(held.back().data(), held.back().size());
+                                    }
+                                }
+                                for (const UCDBuf& b : bufs) ucd_add_spans<Id>(b, spans);
+                                return ucd_count_leaves<Id>(spans, scratch);
+                            };
+                            dcounts[sp].fetch_add(specs[sp].value_wide ? count(draken::ops::KeyId128{})
+                                                                       : count(uint64_t{0}));
+                            list.clear();
+                            bufs.clear();
+                            continue;
+                        }
                         size_t total = 0;
                         for (const UCDPartition& d : list) total += d.size();
                         UCDPartition merged;
                         if (!list.empty()) merged = std::move(list[0]);
                         if (!has_runs) {
                             // Size the union once from the exact sum of worker sets: no doubling
-                            // rehashes. Q04 0.94x Mac / 0.94x x86 (2026-10-30 A/B); a largest-set
-                            // base on top measured nothing (0.999-1.011) and was dropped. Not with
-                            // spilled runs: their sum counts every repeat across spills.
+                            // rehashes. Not with spilled runs: their sum counts every repeat
+                            // across spills.
                             if (specs[sp].value_wide) {
                                 merged.seen_w.reserve(total);
                             } else {
@@ -3728,6 +3968,12 @@ struct UngroupedAggSink : Sink {
                             list[i] = UCDPartition();
                         }
                         if (has_runs) {
+                            std::vector<uint8_t> nb;
+                            for (UCDBuf& b : bufs) {
+                                if (specs[sp].value_wide) ucd_fold<draken::ops::KeyId128>(b, merged, nb);
+                                else ucd_fold<uint64_t>(b, merged, nb);
+                            }
+                            cnt = static_cast<int64_t>(merged.size());
                             for (size_t idx : *cl) {
                                 MorselPtr m;
                                 const size_t ncol = specs[sp].value_wide ? 2 : 1;
@@ -4979,6 +5225,112 @@ inline bool gb_spill_decode(const CxxMorsel& m, GBPartDataT<K>& P,
 }
 
 
+// ---- Packed COUNT(*): one integer key ------------------------------------------------
+// The integer key hash is a bijection, so {hash, count} is a whole group. A worker whose
+// tables keep meeting new keys stops probing them and appends one entry per distinct key of
+// each morsel to COUNT(DISTINCT)'s append buffers (UCDBuf); finalize sums each partition
+// once, in tables that fit L2, and rebuilds the key values from the hashes.
+// MEASURED 2026-12-22 (x86, 4 workers): ClickBench Q15 595 -> 238 ms, Q35 633 -> 246 ms,
+// peak RSS 0.64x.
+struct GBCount { uint64_t lo; int64_t n; };         // key hash, rows (never 0)
+using GBCountSpans = std::vector<std::pair<const GBCount*, size_t>>;
+constexpr uint64_t gb_odd_inverse(uint64_t c) {     // Newton: correct bits double each round
+    uint64_t x = c;
+    for (int i = 0; i < 6; ++i) x *= 2 - c * x;
+    return x;
+}
+constexpr uint64_t kGBHashInverse = gb_odd_inverse(MIX_HASH_CONSTANT);
+static_assert(kGBHashInverse * MIX_HASH_CONSTANT == 1);
+// simd_hash_i64 undone: h = y ^ (y >> 32), y = key * MIX_HASH_CONSTANT + 1.
+inline uint64_t gb_key_of_hash(uint64_t h) { return ((h ^ (h >> 32)) - 1) * kGBHashInverse; }
+inline bool gb_pack_key_type(DrakenType t) {
+    return t == DRAKEN_INT8 || t == DRAKEN_INT16 || t == DRAKEN_INT32 || t == DRAKEN_INT64
+        || t == DRAKEN_UINT8 || t == DRAKEN_UINT16 || t == DRAKEN_UINT32 || t == DRAKEN_UINT64;
+}
+// Sum the counts of equal hashes over `spans` (one partition). emit(table, slots, groups)
+// sees each bucket's finished table; a slot with n == 0 is empty.
+template <class Emit>
+void gb_sum_counts(const GBCountSpans& spans, UCDScratch& sc, Emit&& emit) {
+    std::array<size_t, 257> off;
+    const size_t B = ucd_split(spans, sc, off);
+    const GBCount* rows = reinterpret_cast<const GBCount*>(sc.rows.data());
+    GBCount* t = reinterpret_cast<GBCount*>(sc.table.data());
+    for (size_t b = 0; b < B; ++b) {
+        const size_t m = off[b + 1] - off[b];
+        if (m == 0) continue;
+        const size_t cap = ucd_leaf_slots(m);
+        std::memset(static_cast<void*>(t), 0, cap * sizeof(GBCount));
+        const GBCount* e = rows + off[b];
+        size_t groups = 0;
+        for (size_t i = 0; i < m; ++i) {
+            const uint64_t h = e[i].lo;
+            size_t k = h & (cap - 1);
+            while (t[k].n != 0 && t[k].lo != h) k = (k + 1) & (cap - 1);
+            groups += t[k].n == 0;
+            t[k].lo = h;
+            t[k].n += e[i].n;
+        }
+        emit(static_cast<const GBCount*>(t), cap, groups);
+    }
+}
+struct GBPack {                                     // one worker
+    std::array<UCDBuf, kGBParts> buf;               // GBCount entries
+    uint64_t offered = 0;                           // keys sent to the tables since the last flush
+    size_t next_check = kUCDAppendFirstCheck;       // entries
+    int8_t eligible = -1;                           // -1 = undecided
+    bool on = false;                                // appending
+    bool settled = false;                           // went back to tables: never appends again
+    bool used = false;                              // ever appended: the sketch missed those keys
+    size_t reported = 0;                            // this worker's share of queued_bytes
+    UCDScratch scratch;
+    std::vector<uint32_t> cnt;                      // per code: rows (one morsel)
+    UCDWords runs;                                  // dense morsels: one entry per run of a key
+    size_t bytes() const {
+        size_t w = 0;
+        for (const UCDBuf& b : buf) w += b.cap_words;
+        return w * 8;
+    }
+    void compact() {                                // one entry per key within each partition
+        GBCountSpans spans;
+        for (UCDBuf& b : buf) {
+            if (b.words == 0) continue;
+            spans.clear();
+            ucd_add_spans<GBCount>(b, spans);
+            UCDBuf d;
+            gb_sum_counts(spans, scratch, [&d](const GBCount* t, size_t slots, size_t groups) {
+                GBCount* w = d.run<GBCount>(groups);
+                for (size_t k = 0; k < slots; ++k) if (t[k].n != 0) *w++ = t[k];
+            });
+            b = std::move(d);
+        }
+    }
+    // UCDAppend::check's rule: once next_check entries are held, mostly repeats means sum
+    // them and stay on tables; otherwise look again at twice the size. True = went back.
+    bool check() {
+        size_t held = 0;
+        for (const UCDBuf& b : buf) held += b.words;
+        held /= sizeof(GBCount) / 8;
+        if (held < next_check) return false;
+        GBCountSpans spans;
+        const double uniq = ucd_sampled_distinct(buf, [&](const UCDBuf& b) {
+            spans.clear();
+            ucd_add_spans<GBCount>(b, spans);
+            size_t u = 0;
+            gb_sum_counts(spans, scratch, [&u](const GBCount*, size_t, size_t groups) { u += groups; });
+            return u;
+        });
+        if (uniq >= kUCDAppendMinNew * static_cast<double>(held)) {
+            next_check = held * 2;
+            return false;
+        }
+        compact();
+        scratch = UCDScratch();
+        on = false;
+        settled = true;
+        return true;
+    }
+};
+
 template <class K>
 struct GroupByLocalT : LocalSinkState {
     using GBPartData = GBPartDataT<K>;
@@ -5004,6 +5356,7 @@ struct GroupByLocalT : LocalSinkState {
     // ADAPTIVE RAW MODE (see kGBRawSwitchRatio): set at a flush (or from the planner's
     // estimate at make_local), never cleared.
     bool raw = false;
+    GBPack pack;                      // packed COUNT(*)
     size_t rows_since_flush = 0;      // rows since the last flush that asked the table (not the prev-row skips)
     uint64_t rows_total = 0;          // rows sunk by this worker
     // R4: this worker's distinct-group sketch over the hashes of its locally-new
@@ -5067,13 +5420,14 @@ struct GroupByGlobalT : GlobalSinkState {
     std::mutex mtx;
     // Queued worker partition DATA (deque: queuing never moves what is already queued).
     std::array<std::deque<GBPartData>, kGBParts> pending;
+    std::array<std::vector<UCDBuf>, kGBParts> packed;   // workers' GBCount buffers (GBPack)
     std::vector<AggColMeta> meta;
     std::vector<GBKind> kinds;
     std::vector<KeyColMeta> key_meta;
     bool has_rows = false;
     bool init = false;
     GBKmv kmv;   // R4: union of every worker's sketch (merged under mtx at flush/combine)
-    bool any_raw = false;   // a worker went raw: kmv is then a lower bound (raw rows are not fed)
+    bool any_raw = false;   // a worker went raw or packed: kmv is then a lower bound (those rows are not fed)
     // Per-partition distinct-group bound for the merge (finalize); SIZE_MAX = entries only.
     size_t merge_groups_bound = SIZE_MAX;
     // R9: the shared ticket table (created once, under mtx), the workers' lanes and
@@ -5090,7 +5444,7 @@ struct GroupByGlobalT : GlobalSinkState {
     std::vector<uint8_t> cd_repart;
     std::vector<std::vector<int64_t>> cd_count;
     opteryx::carchar::BasicCarcharIndex<K> cd_dir;
-    // Spill: `queued_bytes` is what `pending` holds (mtx). `spilling` latches when it
+    // Spill: `queued_bytes` is what `pending` and the workers' GBPacks hold (mtx). `spilling` latches when it
     // passes the sink's budget; `pending` stays as it is and from then workers write
     // their windows to `spill`. Each
     // spill claim is one partition's groups: spill_part[claim] names the partition.
@@ -5876,12 +6230,200 @@ struct GroupBySink : GroupBySinkBase {
         return true;
     }
 
+    // ---- Packed COUNT(*) (see GBPack) ----
+    bool pack_eligible(const GroupByLocal& l) const {
+        if (key_idx.size() != 1 || store_key_pos.size() != 1 || seed.groups != 0 || !l.has_rows
+                || !gb_pack_key_type(l.key_meta[0].type))
+            return false;
+        for (GBKind k : l.kinds) if (k != GBKind::Rows) return false;
+        return true;
+    }
+    void pack_start(GroupByLocal& l) {
+        l.pack.on = true;
+        l.pack.used = true;
+        gb_stats.pack_switches.fetch_add(1, std::memory_order_relaxed);
+    }
+    static void pack_store_key(GroupKeyColumn& c, uint64_t h) {
+        const uint64_t v = gb_key_of_hash(h);        // little-endian: the low bytes are the key
+        c.put_fixed(reinterpret_cast<const uint8_t*>(&v));
+    }
+    // A NULL key's hash is also some value's hash (E39 §8.4), so it must never be packed.
+    // The plan gives a nullable key the 128-bit id; one here breaks that.
+    static void pack_null_key(ErrCtx& err) {
+        err.code = 1;
+        err.msg = "GROUP BY: a NULL reached a key the plan proved non-null (E39: a nullable "
+                  "key takes the 128-bit id)";
+    }
+    void pack_sink(GroupByGlobal& g, GroupByLocal& l, const MorselPtr& in, uint32_t rows,
+                   ErrCtx& err) {
+        const uint8_t* valid = in->columns[key_idx[0]].view.validity;
+        if (valid != nullptr) {
+            for (uint32_t i = 0; i < rows; ++i)
+                if (!((valid[i >> 3] >> (i & 7)) & 1u)) { pack_null_key(err); return; }
+        }
+        GROUPBY_TEL_START(_hash_t0);
+        ShapedKeyHash skh;
+        if (!compute_key_ids_shaped(in, key_idx, skh, err)) return;
+        struct HmGuard {
+            CxxMorsel* m;
+            ~HmGuard() { cxx_morsel_delete(m); }
+        } _hm_guard{skh.owner};
+        GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _hash_t0);
+        GROUPBY_TEL_START(_probe_t0);
+        const uint64_t* H = skh.hashes;
+        const uint32_t* codes = skh.codes;
+        std::array<uint32_t, kGBParts> n{};
+        std::array<GBCount*, kGBParts> w;
+        auto reserve = [&] {
+            for (size_t p = 0; p < kGBParts; ++p)
+                w[p] = n[p] != 0 ? l.pack.buf[p].template run<GBCount>(n[p]) : nullptr;
+        };
+        if (skh.compressed()) {                      // one entry per code in use
+            const uint32_t D = skh.data_length;
+            // Few codes: four interleaved histograms, so repeats of one do not chain.
+            const uint32_t R = D <= 4096 ? 4 : 1;
+            l.pack.cnt.assign(static_cast<size_t>(D) * R, 0);
+            uint32_t* c = l.pack.cnt.data();
+            uint32_t i = 0;
+            if (R == 4) {
+                for (; i + 4 <= rows; i += 4) {
+                    ++c[codes[i]];
+                    ++c[D + codes[i + 1]];
+                    ++c[2 * D + codes[i + 2]];
+                    ++c[3 * D + codes[i + 3]];
+                }
+            }
+            for (; i < rows; ++i) ++c[codes[i]];
+            if (R == 4)
+                for (uint32_t d = 0; d < D; ++d) c[d] += c[D + d] + c[2 * D + d] + c[3 * D + d];
+            for (uint32_t d = 0; d < D; ++d) n[gb_part(H[d])] += c[d] != 0;
+            reserve();
+            for (uint32_t d = 0; d < D; ++d)
+                if (c[d] != 0) *w[gb_part(H[d])]++ = GBCount{H[d], static_cast<int64_t>(c[d])};
+        } else {                                     // one entry per run of a key
+            if (l.pack.runs.size() < size_t(rows) * 2) l.pack.runs.resize(size_t(rows) * 2);
+            GBCount* t = reinterpret_cast<GBCount*>(l.pack.runs.data());
+            uint32_t m = 0;
+            for (uint32_t i = 0; i < rows; ++i) {
+                const uint64_t h = H[codes[i]];
+                if (m != 0 && t[m - 1].lo == h) { t[m - 1].n += 1; continue; }
+                t[m++] = GBCount{h, 1};
+            }
+            for (uint32_t j = 0; j < m; ++j) ++n[gb_part(t[j].lo)];
+            reserve();
+            for (uint32_t j = 0; j < m; ++j) *w[gb_part(t[j].lo)]++ = t[j];
+        }
+        if (l.pack.check()) gb_stats.pack_returns.fetch_add(1, std::memory_order_relaxed);
+        if (spill_bytes != 0) pack_budget(g, l, err);
+        GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _probe_t0);
+    }
+    // Buffers count toward the spill budget. Past it, this worker turns its entries into an
+    // ordinary window and stays on tables, so spilling them is flush_locals' job.
+    void pack_budget(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
+        const size_t held = l.pack.bytes();
+        {
+            std::lock_guard<std::mutex> lk(g.mtx);
+            g.queued_bytes += held - l.pack.reported;
+            l.pack.reported = held;
+            if (g.queued_bytes < spill_bytes) return;
+            g.queued_bytes -= held;                  // flush_locals counts the window
+            l.pack.reported = 0;
+        }
+        l.pack.compact();
+        flush_locals(g, l, err);                     // the tables' own window first
+        if (err.code != 0) return;
+        for (size_t p = 0; p < kGBParts; ++p) {
+            const UCDBuf b = std::move(l.pack.buf[p]);
+            l.pack.buf[p] = UCDBuf();
+            if (b.words == 0) continue;
+            GBPartition& P = l.parts[p];
+            GBCountSpans spans;
+            ucd_add_spans<GBCount>(b, spans);
+            for (auto& q : spans)
+                for (size_t i = 0; i < q.second; ++i) {
+                    P.hashes.push_back(q.first[i].lo);
+                    P.grows.push_back(q.first[i].n);
+                    pack_store_key(P.keycols[0], q.first[i].lo);
+                }
+            P.ensure_lanes(specs.size());
+            if (P.cd.size() != specs.size()) init_cd(l, p, specs.size());
+            for (size_t s = 0; s < specs.size(); ++s) gb_lanes_resize(P.lanes[s], l.kinds[s], P.size());
+        }
+        l.pack.on = false;
+        l.pack.settled = true;
+        flush_locals(g, l, err);
+        l.rows_since_flush = 0;
+    }
+    // Merge and emit a partition some worker packed: its buffers and its ordinary windows,
+    // summed together. An armed top-k keeps only groups that can still win.
+    void pack_emit(GroupByGlobal& g, size_t p, UCDScratch& sc, std::vector<MorselPtr>& out_morsels,
+                   ErrCtx& err) {
+        GBCountSpans spans;
+        for (const UCDBuf& b : g.packed[p]) ucd_add_spans<GBCount>(b, spans);
+        size_t queued = 0;
+        for (const GBPartData& P : g.pending[p]) queued += P.size();
+        std::vector<GBCount> windows;
+        windows.reserve(queued);
+        for (const GBPartData& P : g.pending[p])
+            for (size_t e = 0; e < P.size(); ++e) {
+                if (P.keycols[0].row_is_null(e)) { pack_null_key(err); return; }
+                windows.push_back(GBCount{P.hashes[e], P.grows[e]});
+            }
+        if (queued != 0) spans.emplace_back(windows.data(), queued);
+        // Every aggregate is COUNT(*), so whichever leads the ORDER BY is the count.
+        const bool cut = topk_k > 0 && !topk_keys.empty() && !topk_keys[0].ascending;
+        const bool ties = topk_ties || topk_keys.size() > 1;
+        std::vector<GBCount> keep;
+        int64_t least = 1;                           // a smaller count cannot win
+        size_t trim_at = topk_k * 2 + 4096;
+        gb_sum_counts(spans, sc, [&](const GBCount* t, size_t slots, size_t) {
+            for (size_t k = 0; k < slots; ++k)
+                if (t[k].n >= least) keep.push_back(t[k]);
+            if (!cut || keep.size() < trim_at) return;
+            std::nth_element(keep.begin(), keep.begin() + static_cast<std::ptrdiff_t>(topk_k - 1),
+                             keep.end(),
+                             [](const GBCount& a, const GBCount& b) { return a.n > b.n; });
+            const int64_t kth = keep[topk_k - 1].n;
+            if (ties) {
+                least = kth;
+                std::erase_if(keep, [kth](const GBCount& e) { return e.n < kth; });
+            } else {
+                least = kth + 1;
+                keep.resize(topk_k);
+            }
+            trim_at = std::max(trim_at, keep.size() * 2);   // all tied: do not re-trim per bucket
+        });
+        g.packed[p].clear();
+        g.pending[p].clear();
+        GBPartition merged;
+        ready_partition(g, merged);
+        merged.hint_rows(keep.size());
+        for (const GBCount& e : keep) {
+            merged.hashes.push_back(e.lo);
+            merged.grows.push_back(e.n);
+            pack_store_key(merged.keycols[0], e.lo);
+        }
+        grow_lanes(g, merged);
+        finish_and_emit(g, merged, nullptr, out_morsels, err);
+    }
+
     // The flush trigger, plus the adaptive raw-mode decision it is the natural point
     // for: a flush is where the tables' size is compared to the rows that built them.
     // Groups only — COUNT(DISTINCT) pairs count toward the flush but say nothing
     // about how well the KEY probe deduplicates.
     void maybe_flush(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
         if (l.entries_total <= kGBFlushEntries) return;
+        if constexpr (!kWide) {
+            if (l.pack.eligible == 1 && !l.pack.settled
+                    && static_cast<double>(l.entries_total)
+                           >= kUCDAppendMinNew * static_cast<double>(l.pack.offered)) {
+                flush_locals(g, l, err);
+                l.rows_since_flush = 0;
+                pack_start(l);
+                return;
+            }
+            l.pack.offered = 0;
+        }
 
         if (!l.raw) {
             size_t groups = 0;
@@ -6325,6 +6867,16 @@ struct GroupBySink : GroupBySinkBase {
         // if a K128 workload shows tickets' win.
         if constexpr (kWide) l.ticket_mode = -1;
         else if (l.ticket_mode == 0) ticket_decide(g_, l);
+        if constexpr (!kWide) {
+            if (l.pack.eligible < 0) {
+                l.pack.eligible = pack_eligible(l) ? 1 : 0;
+                if (l.pack.eligible == 1 && l.raw) pack_start(l);   // the plan expects new keys
+            }
+            if (l.pack.on && l.ticket_mode != 1) {
+                pack_sink(g_, l, in, rows, err);
+                return SinkResult::CONTINUE;
+            }
+        }
         ShapedKeyIdOf<K> skh;
         bool dict_path = false;
         // A K128 key has a dictionary shape only as one compressed string column; any
@@ -6367,6 +6919,7 @@ struct GroupBySink : GroupBySinkBase {
             } _hm_guard{skh.owner};
 
             const uint32_t D = skh.data_length;
+            l.pack.offered += D;
             GROUPBY_TEL_START(_gbB_t0);
             // First occurrence of each code — the representative row whose key
             // VALUES a new group stores. Same representative the dense path would
@@ -6633,6 +7186,7 @@ struct GroupBySink : GroupBySinkBase {
         // dedups nothing — keys sorted per file (JSONBench `did`) miss on ~92% of probes
         // while groups/rows stays ~0.5, under kGBRawSwitchRatio.
         l.rows_since_flush -= rows - probes;
+        l.pack.offered += probes;
         }
 
         // Grow lanes ONCE per morsel to each partition's new entry count
@@ -6831,7 +7385,9 @@ struct GroupBySink : GroupBySinkBase {
         // paid ~1,500 times on a 100M-group query.
         std::lock_guard<std::mutex> lk(g.mtx);
         g.kmv.merge(l.kmv);
-        g.any_raw = g.any_raw || l.raw;
+        g.any_raw = g.any_raw || l.raw || l.pack.used;
+        for (size_t p = 0; p < kGBParts; ++p)
+            if (l.pack.buf[p].words != 0) g.packed[p].push_back(std::move(l.pack.buf[p]));
     }
 
     // ---- finalize merge -----------------------------------------------------------
@@ -7469,7 +8025,10 @@ struct GroupBySink : GroupBySinkBase {
     //      bucket at a time through a cache-sized table (see kGBMergeLeaf).
     void merge_and_emit_partition(GroupByGlobal& g, size_t p,
                                   std::vector<MorselPtr>& out_morsels,
-                                  ErrCtx& err) {
+                                  UCDScratch& pack_sc, ErrCtx& err) {
+        if constexpr (!kWide) {
+            if (!g.packed[p].empty()) { pack_emit(g, p, pack_sc, out_morsels, err); return; }
+        }
         auto& list = g.pending[p];
         if (list.empty()) return;
         const bool prof = gb_finalize_prof_on();
@@ -8621,6 +9180,7 @@ struct GroupBySink : GroupBySinkBase {
             size_t part_entries = 0;
             for (const GBPartData& pt : g.pending[p]) part_entries += pt.size();
             part_entries += static_cast<size_t>(g.spill_rows[p]);
+            for (const UCDBuf& b : g.packed[p]) part_entries += b.words / (sizeof(GBCount) / 8);
             biggest_part = std::max(biggest_part, part_entries);
             total_entries += part_entries;
             if (part_entries > 0) ++nonempty_parts;
@@ -8664,12 +9224,13 @@ struct GroupBySink : GroupBySinkBase {
         std::vector<ErrCtx> errs(nt);
         auto worker = [&](unsigned tid) {
             std::vector<MorselPtr> local_out;
+            UCDScratch pack_sc;
             std::unique_ptr<OperatorState> hst = having ? having->make_state() : nullptr;
             for (;;) {
                 size_t p = next_part.fetch_add(1);
                 if (p >= kGBParts) break;
                 if (!load_spilled(g, p, spill_claims[p], spill_masks, errs[tid])) break;
-                merge_and_emit_partition(g, p, local_out, errs[tid]);
+                merge_and_emit_partition(g, p, local_out, pack_sc, errs[tid]);
                 if (errs[tid].code != 0) break;
                 if (!apply_having_(local_out, hst.get(), errs[tid])) break;
                 // Handed to the output buffer per partition, never held to the end of

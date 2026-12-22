@@ -224,6 +224,8 @@ cdef extern from "engine/groupby_tel.hpp" namespace "opteryx::engine::groupby_te
         long long distinct_parvi_promotes
         long long distinct_dict_morsels
         long long raw_switches
+        long long pack_switches
+        long long pack_returns
         long long merge_bucketed
         long long merge_buckets
         long long merge_width

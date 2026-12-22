@@ -1,15 +1,16 @@
 # Ungrouped COUNT(DISTINCT) — Append, Then Dedup Per Partition — Design
 
-**Status:** Draft for architect review. Nothing is built; nothing in this document has
-been prototyped.
+**Status:** Built 2026-12-22 (`UCDAppend` in `src/cpp/engine/native_group_sinks.hpp`), with
+three differences from the text below. A worker starts with sets and appends only once they
+hold 65,536 ids that were mostly new; from 1M buffered ids it samples its buffers and goes
+back to sets if they are mostly repeats; finalize splits a partition into ~4,096-id leaves
+instead of building one pre-sized set. Mac, 4 workers: Q04 0.25x, Q05 0.56x. x86: 0.30x, 0.67x.
+The rest is the 2026-10-27 proposal, kept as written.
 **Date:** 2026-10-27
 **Trigger:** ClickBench Q04 (`SELECT COUNT(DISTINCT UserID) FROM hits`) is within a few
 percent of DuckDB (0.96x in the 2026-10-27 table). The dict-aware ingest change landed
 the same day (Q04 0.718x, Q05 0.704x of the previous build, Mac, 11 interleaved rounds)
 and left CarcharSet insert + resize at 77% of Q04's CPU.
-
-**Two rulings are needed before any build (§7): the pre-sizing ruling and the
-scatter-loss question.**
 
 ---
 

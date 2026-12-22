@@ -77,6 +77,11 @@ binary_op_ctx* kernel_alloc_binary_op_ctx(uint16_t op_code,
 // sub-ops. Throws std::invalid_argument on a malformed JSON path.
 extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* nav,
                                             size_t nav_len, int64_t index);
+// The same for a JSON sub-op whose path is a CHAIN: `x -> a -> b ->> c` binds as the
+// `n` paths a, b, c in that order, resolved one by one (each by the single-path rules)
+// and walked as one token list, so the document is parsed once.
+extraction_ctx* kernel_alloc_extraction_ctx_chain(uint16_t sub_op_code, const char* const* navs,
+                                                  const size_t* nav_lens, size_t n);
 
 // Allocate context for draken_time_bucket (magnitude/unit_kind/ts_unit — see
 // kernel_context.h). Allocate context for draken_date_format (ts_unit + the

@@ -1716,6 +1716,7 @@ cdef Py_ssize_t _linearize(
     cdef object _co_params
     cdef Py_ssize_t _co_i
     cdef object extr_op_str, extr_key, extr_callable, extr_key_vec
+    cdef tuple extr_inner
     cdef bint right_is_inlist_literal
     cdef object inlist_set_obj
     cdef int coerce_phys
@@ -3965,6 +3966,13 @@ cdef Py_ssize_t _linearize(
         _ensure_sql_types()
         extr_op_str = <object>node.value
         extr_key = <object>node.right.value if node.right != NULL else None
+        extr_inner = ()
+        if type(extr_key) is tuple:
+            # A collapsed chain (collapse_json_chains): the `->` steps, then this one.
+            # Indexed from the front: this module compiles with wraparound off.
+            n = len(extr_key) - 1
+            extr_inner = extr_key[:n]
+            extr_key = extr_key[n]
 
         # Resolve operand type from schema_column on the left operand node.
         left_sc = <object>node.left.schema_column if node.left.schema_column != NULL else None
@@ -4076,7 +4084,7 @@ cdef Py_ssize_t _linearize(
             fn_ptr, ctx_wrapper = _resolve_kernel_and_context(
                 _extr_kernel_names[sub_op],
                 alloc_extraction_ctx,
-                (sub_op, ctx_nav, ctx_index),
+                (sub_op, ctx_nav, ctx_index, extr_inner),
             )
             if fn_ptr is None:
                 raise ValueError(
@@ -4344,6 +4352,47 @@ def expand_case(node):
     return _memoized_rewrite(node, _expand_case_node)
 
 
+def collapse_json_chains(node, carried=frozenset()):
+    """PLAN-TIME tree rewrite: `x -> a -> b ->> c` becomes ONE extraction over `x` whose
+    path literal is the tuple (a, b, c) of UTF-8 paths, so the document is parsed once
+    where each step used to render its value and the next parse it again. Only `->`
+    steps fold in: `(x ->> a) ->> b` parses the STRING `x ->> a` yields, a different
+    operation. A step whose identity is in `carried` (a column the stream already
+    holds) is left as it is, to be loaded. Non-mutating."""
+    from opteryx.compiled.structures.expressions import Literal
+    from opteryx.compiled.structures.expressions import is_expression
+    from opteryx.compiled.structures.expressions import rewrite_children
+    from opteryx.expression import NodeType
+    from opteryx.types.logical_type import ARRAY
+    from opteryx.types.logical_type import VARCHAR
+
+    def _steps(path):
+        steps = path if type(path) is tuple else (path,)
+        return tuple(s if type(s) is bytes else s.encode("utf-8") for s in steps)
+
+    def _collapse(n, recurse):
+        if not is_expression(n):
+            return n
+        n = rewrite_children(n, recurse)
+        if n.node_type != NodeType.EXTRACTION_OPERATOR or n.value not in ("Arrow", "LongArrow"):
+            return n
+        inner = n.left
+        if (
+            inner is None
+            or inner.node_type != NodeType.EXTRACTION_OPERATOR
+            or inner.value != "Arrow"
+            or n.right is None or n.right.value is None
+            or inner.right is None or inner.right.value is None
+            or (inner.schema_column is not None and inner.schema_column.identity in carried)
+        ):
+            return n
+        path = Literal(value=_steps(inner.right.value) + _steps(n.right.value), arena=n.arena)
+        path.type = ARRAY(VARCHAR)   # the steps, as an array of paths
+        return n.with_fields(left=inner.left, right=path)
+
+    return _memoized_rewrite(node, _collapse)
+
+
 def _memoized_rewrite(node, rewrite_node):
     """Run a recursive tree rewrite with ONE result per input node. A plain
     rewrite_children walk rebuilds a shared subtree once per parent that reads it
@@ -4367,9 +4416,10 @@ def lower(node):
 
     CASE and BETWEEN are expanded FIRST — see `expand_case` and `expand_between`.
     This is the single entry point that builds the C node tree, so no consumer can
-    reach the executor with a CASE closure or a domain-blind range check."""
+    reach the executor with a CASE closure or a domain-blind range check. JSON `->`
+    chains are collapsed last — see `collapse_json_chains`."""
     cdef CompiledExpressionHandle handle = CompiledExpressionHandle()
-    handle._root = handle._arena.lower(expand_between(expand_case(node)))
+    handle._root = handle._arena.lower(collapse_json_chains(expand_between(expand_case(node))))
     return handle
 
 

@@ -1896,14 +1896,18 @@ class _Compiler:
             holders = []
             names = []
             for out_id, info in fusable:
+                # A collapsed chain's path is its steps as a tuple (collapse_json_chains).
                 path = info["path"]
+                inner = ()
+                if type(path) is tuple:
+                    inner, path = path[: len(path) - 1], path[len(path) - 1]
                 nav = path if isinstance(path, bytes) else str(path).encode("utf-8")
                 # BC_EXTR_JSON_PTR = 3 (`->`), BC_EXTR_JSON_KEY = 4 (`->>`) —
                 # compiled_expression.pxd's BCExtractionOpCode. Same allocator the
                 # single-extraction bind uses, so there is no second bind-time path
                 # for a JSON path to be resolved by.
                 sub_op = 3 if info["op"] == "Arrow" else 4
-                ctx_ptr = alloc_extraction_ctx(sub_op, nav, 0)
+                ctx_ptr = alloc_extraction_ctx(sub_op, nav, 0, inner)
                 if ctx_ptr is None:
                     raise NotSupportedError(
                         "Memory could not be allocated to read this JSON path. "
@@ -2645,7 +2649,11 @@ class _Compiler:
             # _hoist_array_operands. Narrow back to the original layout afterward: the
             # hoisted column is a filter-internal helper, not something anything above
             # the filter asked for.
-            condition = node.step.condition
+            from opteryx.compiled.expression.compiled_expression import collapse_json_chains
+
+            # Chains first, so `x->'a'->>'b'` and `x->'a'->>'c'` fuse as two paths over
+            # one parse of `x` — not as one `x->'a'` whose result each parses again.
+            condition = collapse_json_chains(node.step.condition, frozenset(layout))
             hoisted_layout = self._hoist_array_operands(p, [condition], list(layout))
             # A predicate with 2+ `->`/`->>` on one column (the shape jsonbench Q3/Q4/Q5
             # have) parses each document once per extraction. Fuse them to one parse;

@@ -761,26 +761,9 @@ binary_op_ctx* kernel_alloc_binary_op_ctx(uint16_t op_code,
     return ctx;
 }
 
-extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* nav,
-                                            size_t nav_len, int64_t index) {
-    const bool is_json = (sub_op_code == 3 /* BC_EXTR_JSON_PTR */ ||
-                          sub_op_code == 4 /* BC_EXTR_JSON_KEY */);
-    if (nav == nullptr) nav_len = 0u;
-
-    // JSON sub-ops resolve the ENTIRE path here, once per bind: dot-notation to an
-    // RFC 6901 pointer, the pointer split into tokens, ~0/~1 escapes applied, array
-    // indices parsed. None of it depends on the document, so the per-morsel kernel
-    // call is left with parse + container lookups + emit and no path work at all.
-    // The pointer string itself is then dead and is not stored.
-    //
-    // Non-JSON sub-ops navigate by `index` and keep their key bytes verbatim.
-    draken::ops::JsonPtrPath path;
-    if (is_json) {
-        const std::string converted = draken::ops::dotpath_to_jsonptr(nav, nav_len);
-        path    = draken::ops::tokenize_jsonptr(converted.data(), converted.size());
-        nav_len = 0u;
-    }
-
+// One allocation: [struct][nav_len key bytes][token text][tokens] (kernel_context.h).
+static extraction_ctx* extraction_ctx_build(uint16_t sub_op_code, const char* nav, size_t nav_len,
+                                            int64_t index, const draken::ops::JsonPtrPath& path) {
     const size_t blob_len   = path.blob.size();
     const size_t ntokens    = path.tokens.size();
     const size_t tokens_off = (sizeof(extraction_ctx) + nav_len + blob_len + 3u) & ~(size_t)3u;
@@ -802,6 +785,45 @@ extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* na
     if (ntokens > 0u)
         memcpy(base + tokens_off, path.tokens.data(), ntokens * sizeof(json_ptr_token));
     return ctx;
+}
+
+extraction_ctx* kernel_alloc_extraction_ctx_chain(uint16_t sub_op_code, const char* const* navs,
+                                                  const size_t* nav_lens, size_t n) {
+    draken::ops::JsonPtrPath path;
+    for (size_t s = 0u; s < n; ++s) {
+        const std::string converted =
+            draken::ops::dotpath_to_jsonptr(navs[s], navs[s] == nullptr ? 0u : nav_lens[s]);
+        const draken::ops::JsonPtrPath step =
+            draken::ops::tokenize_jsonptr(converted.data(), converted.size());
+        const uint32_t shift = static_cast<uint32_t>(path.blob.size());
+        path.blob += step.blob;
+        for (draken::ops::JsonPtrToken t : step.tokens) {
+            t.off += shift;
+            path.tokens.push_back(t);
+        }
+    }
+    return extraction_ctx_build(sub_op_code, nullptr, 0u, 0, path);
+}
+
+extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* nav,
+                                            size_t nav_len, int64_t index) {
+    const bool is_json = (sub_op_code == 3 /* BC_EXTR_JSON_PTR */ ||
+                          sub_op_code == 4 /* BC_EXTR_JSON_KEY */);
+    if (nav == nullptr) nav_len = 0u;
+
+    // JSON sub-ops resolve the ENTIRE path here, once per bind: dot-notation to an
+    // RFC 6901 pointer, the pointer split into tokens, ~0/~1 escapes applied, array
+    // indices parsed. None of it depends on the document, so the per-morsel kernel
+    // call is left with parse + container lookups + emit and no path work at all.
+    // The pointer string itself is then dead and is not stored.
+    //
+    // Non-JSON sub-ops navigate by `index` and keep their key bytes verbatim.
+    if (is_json) {
+        extraction_ctx* ctx = kernel_alloc_extraction_ctx_chain(sub_op_code, &nav, &nav_len, 1u);
+        if (ctx) ctx->index = index;
+        return ctx;
+    }
+    return extraction_ctx_build(sub_op_code, nav, nav_len, index, draken::ops::JsonPtrPath{});
 }
 
 in_list_ctx* kernel_alloc_in_list_ctx(const uint8_t* blob, size_t blob_len) {
