@@ -560,8 +560,7 @@ Sink changes (`native_group_sinks.hpp`):
   letting it grow overshot after a morsel jumped a window (Q32 RSS 12.1 → 16.7 GB).
 - Long-string key stores past 4 GB per partition now fail loud (were a silent u32 wrap).
 
-Remaining compile-time switches (temporary, removed once ruled): `OPTERYX_GB_FLUSH_RECONSTRUCT`
-(R3-off), `OPTERYX_GB_NO_SEG_HINT` (window-hint-off); `OPTERYX_GB_STRESS` is the test-only
+The ablation switches were removed 2026-12-23; `OPTERYX_GB_STRESS` is the test-only
 stress build (flush 8, merge leaf 2, raw switch 0.0) and stays.
 
 Tests: `make gb-block-store-test` (in `make q`, ASan/UBSan, includes cross-thread pool

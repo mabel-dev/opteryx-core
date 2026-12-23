@@ -1,5 +1,5 @@
 make clickbench-rugo                       3269ms    (23-DEC) [0.32x]
-make clickbench-vortex                     7226ms    (22-DEC) [1.85x]
+make clickbench-vortex                     7223ms    (23-DEC) [1.85x]
 make clickbench-skene                      4893ms    (14-DEC) [0.48x]
 make clickbench-canon                      4811ms    (14-DEC) [0.47x]
 make clickbench-canon-single               5180ms    (14-DEC) [0.51x]
@@ -7,7 +7,7 @@ make clickbench-rugo-extended              6146ms    (04-DEC) [0.33x]
 make clickbench-json                     427180ms    (12-OCT) [3-runs only] [396,240ms 07-NOV, 1 fail]
 make clickbench-avro                     140630ms    (12-OCT) [3-runs only]
 make clickbench-orc                        6486ms    (29-OCT)
-make clickbench-iceberg                    4280ms    (04-DEC)
+make clickbench-iceberg                    3759ms    (23-DEC)
 make tpch-sf1                             265.4ms    (07-NOV) [0.76x]
 make tpch-sf10                           1427.9ms    (06-DEC) [0.39x]
 make tpch-sf100                         18973.5ms    (07-NOV) [0.79x]

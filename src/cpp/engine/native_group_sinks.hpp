@@ -101,19 +101,6 @@
 #include "hllpp.h"               // HllppSketch — APPROX_COUNT_DISTINCT, global namespace
 #include "tdigest.h"             // td_histogram_t — APPROX_PERCENTILE, C API (third_party/tdigest-c)
 
-// ABLATION ARMS for the GROUP BY redesign (docs/GROUPBY_REDESIGN_2026_10_12.md §7):
-// R1–R3 are built together and then measured leave-one-out. Each switch restores the
-// pre-redesign behaviour of ONE part, compile-time so the arm costs nothing when off.
-// TEMPORARY — each is deleted, with its losing side, once its arm is ruled.
-//   OPTERYX_GB_FLUSH_RECONSTRUCT=1  R3-off: a flush builds fresh tables per window.
-//   OPTERYX_GB_NO_SEG_HINT=1        window-hint-off: a flush window's columns take the
-//                                   default first segment, not the last window's size.
-#ifndef OPTERYX_GB_FLUSH_RECONSTRUCT
-#define OPTERYX_GB_FLUSH_RECONSTRUCT 0
-#endif
-#ifndef OPTERYX_GB_NO_SEG_HINT
-#define OPTERYX_GB_NO_SEG_HINT 0
-#endif
 // STRESS BUILD (test-only, never a release build): OPTERYX_GB_STRESS=1 shrinks the
 // flush window, the merge leaf and the raw-mode switch so the ordinary test suites
 // drive every flush / raw-mode / radix-merge path on small data. The 2026-09-25
@@ -6288,16 +6275,11 @@ struct GroupBySink : GroupBySinkBase {
             const size_t window_groups = P.size();
             out.emplace_back(p, std::move(static_cast<GBPartData&>(P)));
             static_cast<GBPartData&>(P) = GBPartData();
-#if OPTERYX_GB_FLUSH_RECONSTRUCT
-            P = GBPartition();   // ABLATION ARM (temporary, R3-off): fresh tables per window
-#else
             P.clear_tables();
-#endif
             P.use_parvi = low_card && !l.raw;        // re-arm the gate
             P.use_mid = !l.mid_disabled && !l.raw;   // ...but never re-arm a lost cause
             type_keycols(P, l.key_meta);
             // The next window is sized like this one (lanes take it in ensure_lanes).
-#if !OPTERYX_GB_NO_SEG_HINT
             // Shrink only: a window that overshot (a flush is checked once per morsel,
             // and a morsel can add far more than one window's worth) must not size the
             // next one up — MEASURED, Q32 peak RSS 12.1 -> 16.7 GB when it did. Big
@@ -6305,9 +6287,6 @@ struct GroupBySink : GroupBySinkBase {
             P.seg_hint = std::min(window_groups + window_groups / 4,
                                   size_t(1) << kGBSegHintMaxLog2);
             P.hint_rows(P.seg_hint);
-#else
-            (void)window_groups;
-#endif
         }
         // Raw mode covers EVERY partition, not only the ones just flushed: a raw
         // partition never probes, so no front map may stay armed on it.
