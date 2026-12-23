@@ -8,7 +8,7 @@
 The planner renames the relations of a set operation's legs, a view and a CTE body, and
 names the relations a reader left unnamed. A type mismatch in a UNION leg was reported
 against `$union-Zt8Q.event_timestamp`, which the reader never wrote and cannot find.
-`$planets` is the only `$` relation a message may show (architect ruling 2026-12-23).
+`$planets` is the only `$` relation a message may show.
 """
 
 import os

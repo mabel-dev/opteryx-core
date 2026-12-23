@@ -8,7 +8,7 @@ Relation names as the reader wrote them.
 
 The planner renames relations (`$union-c3D4`, `$view-a1B2`) and mints others
 (`$subquery-x9Yz01`, `$shared-...`). `$planets` is the only `$` relation a reader may be
-shown (architect ruling 2026-12-23).
+shown.
 
 Messages are translated where a planning phase ends, not where they are raised: raise
 sites render names in many places, some compiled and without the PlanContext.
