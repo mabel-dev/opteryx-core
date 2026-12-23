@@ -14,6 +14,7 @@
 #include "metadata.hpp"
 #include "telemetry.hpp"
 #include "simd_gather.hpp"
+#include "string_intern_table.hpp"
 #include "simd_validity_bitmap.hpp"
 #include "type_widening.hpp"
 #include "thread_pool.hpp"
@@ -127,71 +128,6 @@ inline int32_t ReadPackedCode(const uint8_t* codes_array, size_t row_index,
   }
   return -1;
 }
-
-// ─── Open-addressed string intern table ──────────────────────────────────────
-// Replaces std::unordered_map<std::string, int32_t> for the per-column-chunk
-// unified dictionary on byte_array columns.  Designed for the parquet decode
-// hot path: PLAIN-encoded data pages call intern() per row, millions of times
-// for URL-shaped columns.  The std::unordered_map version dominates decode
-// CPU because each call does a heap-alloc'd std::string key + node lookup.
-//
-// Wins:
-//   - No per-call heap allocation: arena bytes are the canonical key storage;
-//     slots reference into the arena by (offset, length).
-//   - Open addressing with linear probing → one cache line per probe.
-//   - 8-byte-chunked FNV-style hash → ~3-5 ns per short URL-sized value.
-struct StringInternSlot {
-  uint64_t hash;
-  uint32_t arena_off;
-  int32_t  len;        // -1 = empty slot
-  int32_t  code;
-};
-
-struct StringInternTable {
-  std::vector<StringInternSlot> slots;
-  size_t mask = 0;     // capacity - 1; capacity is always a power of two
-  size_t used = 0;
-
-  inline bool empty() const { return used == 0; }
-
-  inline void clear() {
-    slots.clear();
-    mask = 0;
-    used = 0;
-  }
-
-  inline void resize_to(size_t new_capacity) {
-    std::vector<StringInternSlot> old = std::move(slots);
-    slots.assign(new_capacity, StringInternSlot{0, 0, -1, 0});
-    mask = new_capacity - 1;
-    for (const auto& s : old) {
-      if (s.len < 0) continue;
-      size_t b = s.hash & mask;
-      while (slots[b].len >= 0) b = (b + 1) & mask;
-      slots[b] = s;
-    }
-  }
-
-  // 8-byte-chunked FNV-1a–style hash; cheap and adequate for short keys.
-  static inline uint64_t hash_bytes(const char* data, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    size_t i = 0;
-    while (i + 8 <= len) {
-      uint64_t chunk;
-      std::memcpy(&chunk, data + i, 8);
-      h ^= chunk;
-      h *= 0x100000001b3ULL;
-      i += 8;
-    }
-    while (i < len) {
-      h ^= static_cast<uint8_t>(data[i]);
-      h *= 0x100000001b3ULL;
-      ++i;
-    }
-    h ^= h >> 32;
-    return h;
-  }
-};
 
 inline int32_t InternByteArrayToDictionary(
     const char* value_ptr,
@@ -1939,11 +1875,11 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // Nullable columns (max_definition_level > 0) continue to use the existing
     // dict_indices path because nulls are interleaved in the index stream.
     //
-    // prefer_dict (int only): when the caller wants the §11 "compressed"
-    // (Dict-shaped) representation for an int32/int64 dict column, bypass the
-    // rle resolve-to-values path so the dictionary + per-row codes survive
-    // (dict_int64_values/dict_int32_values + dict_indices). Float/string dict
-    // columns are unaffected — they keep the rle skip-dense path.
+    // prefer_dict (int and float): when the caller wants the §11 "compressed"
+    // (Dict-shaped) representation for an int32/int64/float32/float64 dict
+    // column, bypass the rle resolve-to-values path so the dictionary + per-row
+    // codes survive. String dict columns are unaffected — they keep the rle
+    // skip-dense path.
     // ── Selective decode ────────────────────────────────────────────────────
     // Under a row mask (scalar columns), every page emits ONLY its selected
     // rows: dict codes are decoded selectively (bit-packed groups with nothing

@@ -13,8 +13,9 @@
 // fixed from then on: a later row that does not fit goes to `value`, which is always right.
 //
 // Rules (architect rulings D3, D6, W6):
-//   * a row is parsed exactly as `->` / `->>` parse it (draken's flags and parse arena), so
-//     a row those operators read is a row this writes;
+//   * a row is parsed as `->` / `->>` parse it (draken's number rule and parse arena), with
+//     one difference: those operators stop at the end of the row's value, and this REFUSES
+//     a row with anything but whitespace after it - written, those bytes would be lost;
 //   * an object's members are written in name order; of members sharing a name the FIRST is
 //     kept (the one `->` returns) and the rest are dropped;
 //   * an integer literal in int64 range is the narrowest int that holds it; any other
@@ -471,13 +472,14 @@ class Shredder {
         int first_leaf = 0, end_leaf = 0;           // every leaf under the pair
     };
 
-    // Parse rows [begin, end) as `->` does and hand each root (null for a SQL NULL row) to `fn`.
+    // Parse rows [begin, end) and hand each root (null for a SQL NULL row) to `fn`. Numbers are
+    // read as `->` reads them; content after the value fails the row (no STOP_WHEN_DONE).
     template <typename Doc, typename Fn>
     static void each_row(const Doc* docs, const uint8_t* validity, size_t begin, size_t end, Fn fn) {
         size_t longest = 0;
         for (size_t r = begin; r < end; ++r)
             if (validity == nullptr || ((validity[r >> 3] >> (r & 7)) & 1)) longest = std::max<size_t>(longest, docs[r].len);
-        draken::ops::ReadPool pool(longest);
+        draken::ops::BasicReadPool<YYJSON_READ_NUMBER_AS_RAW> pool(longest);
         for (size_t r = begin; r < end; ++r) {
             if (validity != nullptr && !((validity[r >> 3] >> (r & 7)) & 1)) { fn(r, nullptr); continue; }
             yyjson_read_err err;

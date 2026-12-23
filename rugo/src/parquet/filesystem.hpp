@@ -422,7 +422,7 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
     tuning.max_host_connections = kFooterMaxHostConnections;
     std::vector<std::vector<uint8_t>> tails = footer_http_client().get_many(reqs, &tuning);
 
-    // Round 2: footers larger than the 64KB suffix window — fetch footer+suffix
+    // Round 2: footers larger than the suffix window (footer_suffix_bytes) — fetch footer+suffix
     // exactly, again via a suffix range so no file size is needed.
     std::vector<size_t> extra_remote;  // index into remote_idx
     std::vector<uint32_t> extra_len;

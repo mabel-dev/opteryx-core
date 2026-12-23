@@ -177,3 +177,69 @@ against the equivalent `top-k on GROUP BY ClientIP, then project` rewrite 142 ms
 8 of 9 rounds; identical top-10 counts and ClientIPs. About -7% on Q35, which would take
 it from ~1.12x to ~1.05x DuckDB. Not yet tried: fusing top-k through a row-preserving Projection in
 the optimizer (planner change, needs the architect), which is also what the rewrite emulates.
+
+## 13. Arm C (two-phase batched probe): KILLED at the gate (2026-12-23, Mac M5 Pro and i5-8500)
+
+Built as `CarcharIndex::probe_first` / `find_or_insert_ids` (the shape of
+`CarcharSet::mark_new`), used by the sink's pass B and by the merge's `map_probe`. Single thread,
+the engine's real tables, medians of 7 rotated rounds, identical checksums. The harness models the
+sink loop (64 partitions, Medius then Carchar, 65,536-group flush), not the engine itself.
+
+| stream | Mac: one / batched ns | ratio | i5: one / batched ns | ratio |
+|---|---|---|---|---|
+| sink, real `ClientIP` (Q35), 20M rows | 3.08 / 5.12 | 1.64 | 9.42 / 15.35 | 1.63 |
+| sink, real `RegionID`, 20M rows | 2.40 / 3.51 | 1.47 | 7.37 / 10.59 | 1.44 |
+| sink, all keys unique (Q32), 8M rows | 5.10 / 5.93 | 1.15 | 17.74 / 21.09 | 1.19 |
+| merge, `ClientIP` windows | 8.97 / 11.55 | 1.29 | 21.83 / 25.27 | 1.16 |
+| merge, all keys unique | 10.04 / 11.88 | 1.17 | 26.93 / 27.82 | 1.03 |
+
+The gate asked for >= 20% faster on the Q35 stream. Not in `main`.
+
+The same run compared Medius sizes (sink loop, ratio to 128 slots; `none` = no Medius):
+
+| stream | Mac: 512 slots | none | i5: 512 slots | none |
+|---|---|---|---|---|
+| `ClientIP` | 1.01 | 1.05 | 1.05 | 1.00 |
+| `RegionID` | 0.90 | 1.00 | 0.94 | 1.00 |
+| all keys unique | 1.05 | 1.02 | 1.02 | 0.99 |
+| uniform 4k groups | 1.09 | 1.33 | 1.16 | 1.25 |
+| uniform 8k / 12k / 20k | 0.80 / 0.77 / 0.82 | 1.01 / 1.04 / 1.03 | 0.85 / 0.69 / 0.83 | 0.97 / 0.98 / 0.99 |
+| uniform 30k / 60k | 1.07 / 1.07 | 1.04 / 1.03 | 1.02 / 1.01 | 0.99 / 0.99 |
+
+An interleaved ClickBench A/B of the same builds (28 GROUP BY queries, 10 rounds) could not separate
+any arm: single-round control totals ranged 0.28-4.4x with other applications running.
+512 slots went into `main` on this harness alone and was reverted the same day: see §14.
+Patch, harness and raw results: `scratch/gb_medius_batch_ab/`.
+
+## 14. Medius size on real queries: 128 slots (2026-12-23, Mac M5 Pro only)
+
+Interleaved A/B, same source, only the slot count differs. Median of per-round ratios to 128 slots,
+and rounds won by the larger size:
+
+| suite | 512 slots | 1024 slots |
+|---|---|---|
+| ClickBench, 43 queries, 12 rounds | 1.001 (6/12) | 0.994 (6/12) |
+| TPC-H SF1, 22 queries, 40 rounds | 1.005 (11/40) | 1.008 (11/40) |
+| JOB, 113 queries, 12 rounds (no GROUP BY: a control) | 1.009 (4/12) | not run |
+
+`GROUP BY <keys>` with `COUNT(*), SUM(ResolutionWidth)` over `hits`, 18 rounds, `none` = Medius never armed:
+
+| keys | groups | 128 / none | 512 / none | 512 / 128 |
+|---|---|---|---|---|
+| `AdvEngineID` (direct array) | 19 | 0.985 | 0.989 | 0.997 |
+| `RegionID` (direct array) | 9,040 | 0.982 | 0.986 | 0.997 |
+| `MobilePhoneModel, OS` | 546 | 0.971 | 0.992 | 1.000 |
+| `BrowserCountry, OS` | 1,839 | 0.976 | 0.975 | 1.002 |
+| `ParamCurrency, RegionID` | 9,335 | 0.980 | 0.987 | 1.018 |
+| `RegionID, AdvEngineID` | 14,872 | 0.966 | 0.978 | 1.009 |
+| `HitColor, RegionID` | 16,728 | 1.001 | 0.976 | 0.986 |
+| `RegionID, MobilePhoneModel` | 21,517 | 0.996 | 0.983 | 1.000 |
+| `RegionID, OS` | 63,467 | 0.991 | 0.972 | 0.987 |
+| `UserID` | 17.6M | 0.989 | 1.009 | 1.025 |
+
+- No size difference is outside the noise, including at 15k-21k groups, which overflow 128 and fit 512.
+  The tie goes to the smaller table.
+- Medius against none is at most ~3%, and the two keys that bypass it (the direct-array path) lean
+  1.5-1.8% the same way. Whether the tier still earns its place is open; `none` was not timed on x86.
+- 512 slots overflowed a 512 KiB macOS worker stack (SIGBUS) where the statistics seed held its 64
+  partitions as a local; that array is now on the heap.

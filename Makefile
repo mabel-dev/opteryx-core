@@ -354,7 +354,7 @@ st: ## Run skene regression suite (native C++ suite + Python binding/scan/dispat
 NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-test err-latch-test \
 	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
-	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test
+	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test string-intern-table-test
 
 nt: ## Run every native C++ test binary (runs them all; fails if any failed)
 	@status=0; failed=''; \
@@ -514,6 +514,16 @@ decoded-column-reset-test: ## Build and run the DecodedColumn::reset() completen
 	    -o decoded_column_reset_test
 	@$(NATIVE_TEST_DIR)/decoded_column_reset_test
 	$(call print_green,"✓ DecodedColumn reset completeness test passed")
+
+string-intern-table-test: ## Build and run the parquet string intern table lookup-length test
+	$(call print_blue,"Building and running string intern table test...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra \
+	    $(CURDIR)/rugo/src/parquet/string_intern_table_test.cpp \
+	    -o string_intern_table_test
+	@$(NATIVE_TEST_DIR)/string_intern_table_test
+	$(call print_green,"✓ String intern table test passed")
 
 chunk-cache-test: ## Build and run the chunk cache policy tests (S3-FIFO admission, cost-weighted CLOCK)
 	$(call print_blue,"Building and running chunk cache policy tests...")

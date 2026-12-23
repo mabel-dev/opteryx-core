@@ -223,7 +223,8 @@ void test_rendering() {
 }
 
 void test_refusals() {
-    for (const char* bad : {"1e999", "-1e999", "{not json", ""}) {
+    // The last three: a value with content after it, which `->` would stop before.
+    for (const char* bad : {"1e999", "-1e999", "{not json", "", "{\"a\":1}garbage", "{\"a\":1}{\"b\":2}", "1 2"}) {
         Rows rows;
         rows.text = {bad};
         rows.seal();
@@ -232,6 +233,14 @@ void test_refusals() {
         try { s.encode(rows.docs.data(), nullptr, 1); } catch (const std::runtime_error&) { threw = true; }
         check(threw, std::string("'") + bad + "' was not refused");
     }
+    // Whitespace after the value is not content.
+    Rows rows;
+    rows.text = {"{\"a\":1} \n\t"};
+    rows.seal();
+    Shredder s("data", ShredType{});
+    s.encode(rows.docs.data(), nullptr, 1);
+    std::string out;
+    check(unshredded(s, 0, out) && out == "{\"a\":1}", "trailing whitespace: got " + out);
 }
 
 // The JSONL reader refuses a record read as a VARIANT exactly when the encoder would:

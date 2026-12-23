@@ -2,14 +2,11 @@
 // src/cpp/engine/native_parquet_scan_source.hpp — a genuinely native (zero-Python)
 // parquet scan Source for the morsel-driven engine.
 //
-// This is NOT a nogil-annotated wrapper around the existing Cython scan
-// (opteryx/connectors/parquet_io/pool_reader.pyx's IpcRowGroupSource /
-// opteryx/operators/parquet_read/parquet_read.pyx's next_morsel). Those stay
-// exactly as they are, unmodified, for every query shape they already serve.
-// This is new, parallel infrastructure: get_morsel() below never constructs a
-// PyObject, never needs a Python thread state, and is safe to call concurrently
-// from any number of native worker threads with no GIL/attach cost whatsoever —
-// there is no Python to attach to.
+// This is the production single-pass parquet scan; there is no Cython scan beside
+// it (a scan it does not admit is refused at plan time). get_morsel() below never
+// constructs a PyObject, never needs a Python thread state, and is safe to call
+// concurrently from any number of native worker threads with no GIL/attach cost
+// whatsoever — there is no Python to attach to.
 //
 // What makes this possible: the parquet decode itself (rugo::ParquetIOPipeline,
 // rugo/src/parquet/io_pipeline.hpp) is already pure C++ and already thread-safe
@@ -22,11 +19,8 @@
 // VectorOwner straight to a CxxColumn, matching how every other native operator in
 // this engine already carries columns.
 //
-// Scope (first landing — fail loud, not silently, outside it):
-//   - Local files only: no GCS signed-URL rewrite, no prefetched-footer dicts.
-//   - Single-pass only: no pass-2 late-materialization masks.
-//   - No schema evolution: every projected column must be present in every
-//     scanned row group (a NativeScanPlan built from a uniform file set).
+// Scope (fail loud, not silently, outside it):
+//   - Single-pass only: two-pass late materialization is LatmatScanSource.
 //   - Fixed-width direct columns: DK_INT64/FLOAT32/FLOAT64/DK_BOOL (dense or
 //     dict-shaped, DK_BOOL dense) plus DECIMAL128, dense (DK_DECIMAL128) or
 //     dict-shaped (DK_DECIMAL128_DICT — pyarrow's default encoding for precision
@@ -502,11 +496,10 @@ struct NativeScanColumnBuilder {
         if (dk == rugo::DK_VARCHAR_DICT) {
             // Dict-shaped byte_array (build_direct_string_dict in io_pipeline.hpp):
             // data_length unique slots + a per-row uint32 codes selection, long
-            // values in `arena`. emit_dict_string_column copies slots+arena into the
-            // canonical [DrakenStringArena|slots|arena] consolidated block — a raw
+            // values in `arena`. emit_dict_string_column copies the slots into a
+            // [DrakenStringArena|slots] block and BORROWS the arena (no copy) — a raw
             // slot pointer is NOT a valid string vector `data` (str kernels read it
-            // as DrakenStringArena*). Arena offsets are relative, so the verbatim
-            // copy needs no rebasing.
+            // as DrakenStringArena*).
             uint32_t length = result.columns[i].length;
             uint32_t data_length = result.columns[i].data_length;
             size_t arena_len = result.columns[i].arena_len;

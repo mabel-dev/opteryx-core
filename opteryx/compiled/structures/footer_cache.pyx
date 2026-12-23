@@ -17,7 +17,9 @@ ParquetFooterBytesCache  — raw footer envelope bytes (16 MB MemoryPool).
 ParquetParsedFooterCache — parsed FileStats structs, shared by reference, byte-budgeted.
                            Avoids repeated Thrift deserialization.
 
-Both caches are keyed by the canonical file path (not signed URLs).
+The parsed cache is keyed by the original file path. The bytes cache is keyed by
+whatever its caller fetched by — on the remote path that is the signed fetch URL,
+so only the parsed cache dedupes across queries.
 Files are immutable, so cached entries never go stale.
 """
 

@@ -2518,8 +2518,8 @@ constexpr double kGBRawSwitchRatio = OPTERYX_GB_STRESS ? 0.0 : 0.9;
 // estimate is therefore a LOWER bound once a worker goes raw (the merge's counts are
 // exact and sizing never leans on it). Sink-side tables are never pre-sized from either
 // estimate (feedback_hashtable_sizing).
-// 64 partitions x 128 medius slots = 8,192 groups per worker; an estimate past 8x
-// that cannot be a medius-sized column however wrong the manifests are.
+// 64 partitions x 102 usable medius entries = ~6.5k groups per worker; an estimate past
+// 10x that is not a medius-sized column.
 constexpr int64_t kGBMidSkipNDV = 65536;
 using GBKmv = draken::KmvSketch1024<draken::KmvHashFamily::kDrakenVectorHash>;
 // Feed a locally-new group's hash to the worker's sketch: one compare against a
@@ -4823,14 +4823,15 @@ struct GBPartitionT : GBPartDataT<K> {
     using GBPartDataT<K>::lanes;
     opteryx::carchar::BasicCarcharIndex<K> index;
     opteryx::parvi::BasicParviMap<K> small;   // low-card front map (kGBParviGateNDV gate)
-    // MEDIUS (2026-08-14, unratified): the ladder was 64 -> unbounded, so every
+    // MEDIUS (2026-08-14): the ladder was 64 -> unbounded, so every
     // column above 64 distinct paid full CarcharIndex probe cost. duckdb and
     // clickhouse both special-case this band and size it 8k-20k (see
-    // medius.hpp for the sourced numbers). 512 slots PER PARTITION x 64
-    // partitions covers a ~26k-distinct column while each map stays 8 KB and
-    // L1-resident. Armed unconditionally — no NDV estimate is trusted; a column
-    // that outgrows it simply promotes, exactly as parvi does.
-    opteryx::medius::MediusMap<128, K> mid;   // FOOTPRINT TEST: 2KB/partition instead of 8KB
+    // medius.hpp for the sourced numbers). 128 slots PER PARTITION x 64
+    // partitions covers a ~6.5k-distinct column in 128 KB per worker (256 KB for 128-bit
+    // keys). Armed unless the planner's estimate is past kGBMidSkipNDV; a column that
+    // outgrows it simply promotes, exactly as parvi does. 512 and 1024 slots gained
+    // nothing on real queries: docs/GROUPBY_PROBE_EXPERIMENT_DESIGN.md §14.
+    opteryx::medius::MediusMap<128, K> mid;
     bool use_mid = true;
     bool use_parvi = false;           // armed by GroupBySink when the NDV estimate is low
     // First-segment rows for this partition's next flush window: the size its last
@@ -5372,7 +5373,7 @@ struct GBPack {                                     // one worker
 // of only the referred rows when that is smaller, and finalize reads values for surviving
 // groups alone. Only the first row of a run of equal keys is hashed.
 // MEASURED 2026-12-22 (x86, 4 workers): ClickBench Q16 1860 -> 812 ms, Q12 671 -> 351 ms,
-// Q14 750 -> 420 ms, Q16 peak RSS 0.74x; Q33 (spills) 1.03-1.05x.
+// Q14 750 -> 420 ms, Q16 peak RSS 0.74x; Q33 (spills) 1.02x.
 // Appending stays cheaper than a string table far below GBPack's 0.5: URL at 0.22 distinct
 // ran 1.9x faster packed.
 constexpr double kGBWideMinNew = 0.05;
@@ -5498,6 +5499,7 @@ struct GBWide {                                     // one worker
     bool on = false, settled = false, used = false;
     size_t kept_bytes = 0;                          // of `kept`
     size_t reported = 0;                            // this worker's share of queued_bytes
+    bool half_full = false;                         // queued_bytes was past half the budget
     UCDScratch scratch;
     // One morsel's entries: the row each refers to, its rows, its id.
     std::vector<uint32_t> head, num;
@@ -5854,7 +5856,7 @@ struct GroupBySink : GroupBySinkBase {
         }
         gb_stats.planner_ndv.store(planner_ndv, std::memory_order_relaxed);
         if (planner_ndv > kGBMidSkipNDV) {
-            // Far above medius' 8k-per-worker reach: never arm it (see kGBMidSkipNDV).
+            // Far above medius' ~6.5k-per-worker reach: never arm it (see kGBMidSkipNDV).
             l->mid_disabled = true;
             for (auto& P : l->parts) P.use_mid = false;
             gb_stats.mid_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -6742,17 +6744,18 @@ struct GroupBySink : GroupBySinkBase {
         }
         GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _h0);
         GROUPBY_TEL_START(_p0);
-        // Keep the key columns, or only the entries' rows of them when that is smaller.
+        // Keep the key columns, or only the entries' rows of them when that is under 75% of the
+        // size - or smaller at all, once half the spill budget is held: copying costs less than
+        // spilling, but always copying slowed Q12 (no spill) by 20%.
         size_t whole = 0, part = 0;
         bool can = true;
         for (size_t j = 0; j < store_col_idx.size(); ++j) {
             const DrakenVector& v = in->columns[store_col_idx[j]].view;
             whole += v.type == DRAKEN_NULL ? 0 : draken_vector_nbytes(&v);
-            if (draken_is_compressed(&v)) whole += size_t(rows) * sizeof(uint32_t);
             can = can && gbw_can_gather(v);
             if (can) part += gbw_gather_estimate(v, m);
         }
-        const bool gather = can && part * 4 < whole * 3;
+        const bool gather = can && (w.half_full ? part < whole : part * 4 < whole * 3);
         const uint32_t refs = gather ? m : rows;
         const uint64_t base = g.next_ref.fetch_add(refs, std::memory_order_relaxed);
         if (base + refs > kGBWideMaxRows) { w.on = false; w.settled = true; return false; }
@@ -6785,6 +6788,7 @@ struct GroupBySink : GroupBySinkBase {
                 std::lock_guard<std::mutex> lk(g.mtx);
                 g.queued_bytes += held - w.reported;
                 w.reported = held;
+                w.half_full = g.queued_bytes >= spill_bytes / 2;
                 over = g.queued_bytes >= spill_bytes || g.spilling.load(std::memory_order_relaxed);
             }
             if (over) wide_stop(g, l, err);
@@ -9000,7 +9004,11 @@ struct GroupBySink : GroupBySinkBase {
         std::vector<K> hashes;
         if (!compute_key_ids(keys, cols, hashes, err, key_pack)) return false;
 
-        std::array<GBPartition, kGBParts> parts;
+        // Heap: 64 partitions hold their front maps inline (hundreds of KB), and a macOS
+        // worker thread's whole stack is 512 KiB.
+        const auto parts_owner =
+            std::make_unique_for_overwrite<std::array<GBPartition, kGBParts>>();
+        std::array<GBPartition, kGBParts>& parts = *parts_owner;
         std::array<bool, kGBParts> touched{};
         for (size_t i = 0; i < G; ++i) {
             const K h = hashes[i];

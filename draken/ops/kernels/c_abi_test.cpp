@@ -689,17 +689,7 @@ void test_draken_cast_int64_to_timestamp() { int64_t d[] = {1000000}; DrakenVect
 void test_draken_cast_bool_to_string() { uint8_t d[] = {0}; DrakenVector* v = create_bool_vector(d, 1); VecResult r = draken_cast_bool_to_string(nullptr, v); assert(!is_error(r) && r.type == DRAKEN_VARCHAR && r.length == 1); free_vector(v); draken_free(r.data); }
 // Phase 9c: float64→string is now REAL (Ryu) — assert VARCHAR result, free block.
 void test_draken_cast_float64_to_string() { double d[] = {1.5}; DrakenVector* v = create_float64_vector(d, 1); VecResult r = draken_cast_float64_to_string(nullptr, v); assert(!is_error(r) && r.type == DRAKEN_VARCHAR && r.length == 1); free_vector(v); draken_free(r.data); }
-void test_draken_cast_string_to_int64() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_VARCHAR; VecResult r = draken_cast_string_to_int64(nullptr, v); free(v); }
 
-void test_draken_cast_string_to_bool() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_VARCHAR; VecResult r = draken_cast_string_to_bool(nullptr, v); free(v); }
-void test_draken_cast_date32_to_int64() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_DATE32; VecResult r = draken_cast_date32_to_int64(nullptr, v); free(v); }
-void test_draken_cast_date32_to_timestamp() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_DATE32; VecResult r = draken_cast_date32_to_timestamp(nullptr, v); free(v); }
-void test_draken_cast_timestamp_to_int64() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_TIMESTAMP64; VecResult r = draken_cast_timestamp_to_int64(nullptr, v); free(v); }
-void test_draken_cast_timestamp_to_string() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_TIMESTAMP64; VecResult r = draken_cast_timestamp_to_string(nullptr, v); free(v); }
-void test_draken_cast_timestamp_to_date32() { DrakenVector* v = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(v, 0, sizeof(DrakenVector)); v->type = DRAKEN_TIMESTAMP64; VecResult r = draken_cast_timestamp_to_date32(nullptr, v); free(v); }
-void test_draken_cast_to_varchar() { int64_t d[] = {1}; DrakenVector* v = create_int64_vector(d, 1); VecResult r = draken_cast_to_varchar(nullptr, v); free_vector(v); }
-void test_draken_cast_to_date() { int64_t d[] = {1}; DrakenVector* v = create_int64_vector(d, 1); VecResult r = draken_cast_to_date(nullptr, v); free_vector(v); }
-void test_draken_cast_to_decimal() { int64_t d[] = {1}; DrakenVector* v = create_int64_vector(d, 1); VecResult r = draken_cast_to_decimal(nullptr, v); free_vector(v); }
 // test_draken_cast_to_array / _to_vector / _to_varchar_with_length: defined with the
 // direct-coverage tests below (they need those helpers).
 void test_draken_string_concat() { DrakenVector* l = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); DrakenVector* r = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(l, 0, sizeof(DrakenVector)); memset(r, 0, sizeof(DrakenVector)); VecResult res = draken_string_concat(nullptr, l, r); free(l); free(r); }
@@ -1909,6 +1899,154 @@ static void expect_unimplemented(cast_fn fn, const char* why) {
     draken_error_message_clear();
     free_vector(v);
 }
+// --- the ten tests that used to call their kernel and assert nothing -------------------
+
+// Optional '-' then digits, nothing else; the int64 bounds are exact.
+void test_draken_cast_string_to_int64() {
+    binary_op_ctx c{}, t{};
+    t.safe = 1;
+    run_str_cast<int64_t>(draken_cast_string_to_int64, &c, &t, DRAKEN_VARCHAR, DRAKEN_INT64,
+                          "42", 42, "-7", -7, "x1");
+    run_str_cast<int64_t>(draken_cast_string_to_int64, &c, &t, DRAKEN_VARCHAR, DRAKEN_INT64,
+                          "9223372036854775807", INT64_MAX, "-9223372036854775808", INT64_MIN,
+                          "9223372036854775808");
+    run_str_cast_dict<int64_t>(draken_cast_string_to_int64, &c, DRAKEN_VARCHAR, DRAKEN_INT64,
+                               "0", 0, "-15", -15);
+    for (const char* bad : {"", "-", "+5", " 5", "5 ", "1.0", "1e3", "-9223372036854775809"}) {
+        const char* rows[1] = {bad};
+        DrakenVector* v = make_string_dense(rows, 1, DRAKEN_VARCHAR);
+        expect_error(draken_cast_string_to_int64(&c, v));
+        free_string_vec(v);
+    }
+}
+
+// true/false/1/0/yes/no/on/off, letters in either case; anything else raises (TRY_CAST: NULL).
+void test_draken_cast_string_to_bool() {
+    binary_op_ctx c{}, t{};
+    t.safe = 1;
+    const struct { const char* text; bool want; } tokens[] = {
+        {"true", true}, {"TRUE", true}, {"1", true}, {"yes", true}, {"On", true},
+        {"false", false}, {"False", false}, {"0", false}, {"NO", false}, {"off", false},
+    };
+    for (const auto& tok : tokens) {
+        const char* rows[3] = {tok.text, "maybe", tok.text};
+        DrakenVector* v = null_mid(make_string_dense(rows, 3, DRAKEN_VARCHAR));
+        VecResult r = draken_cast_string_to_bool(&c, v);
+        CHECK(!is_error(r)); CHECK(r.type == DRAKEN_BOOL); CHECK(r.length == 3);
+        CHECK(!res_null(r, 0) && bool_at(r, 0) == tok.want);
+        CHECK(res_null(r, 1));                       // the NULL row's "maybe" is never judged
+        CHECK(!res_null(r, 2) && bool_at(r, 2) == tok.want);
+        free_res(r); free_string_vec(v);
+    }
+    for (const char* bad : {"maybe", "", "t", "2", "true "}) {
+        const char* rows[2] = {"yes", bad};
+        DrakenVector* v = make_string_dense(rows, 2, DRAKEN_VARCHAR);
+        expect_error(draken_cast_string_to_bool(&c, v));
+        VecResult r = draken_cast_string_to_bool(&t, v);
+        CHECK(!is_error(r)); CHECK(bool_at(r, 0)); CHECK(res_null(r, 1));
+        free_res(r); free_string_vec(v);
+    }
+    DrakenVector* d = str_dict("on", "off", DRAKEN_VARCHAR);
+    VecResult r = draken_cast_string_to_bool(&c, d);
+    CHECK(!is_error(r)); CHECK(r.length == 5); CHECK(r.data_length == 2);
+    for (uint32_t i = 0; i < 5; ++i) CHECK(bool_at(r, i) == (kDict[i] == 0));
+    free_res(r); free_string_vec(d);
+}
+
+// DATE32 -> INT64: the day number, widened.
+void test_draken_cast_date32_to_int64() {
+    run_cast<int32_t, int64_t>(draken_cast_date32_to_int64, NOCTX, DRAKEN_DATE32, DRAKEN_INT64,
+                               19000, 19000, -1, -1, NOBAD);
+    run_cast_dict<int32_t, int64_t>(draken_cast_date32_to_int64, NOCTX, DRAKEN_DATE32, DRAKEN_INT64,
+                                    0, 0, 365, 365);
+}
+
+// DATE32 -> TIMESTAMP64: midnight of the day in the ctx's unit (none: microseconds).
+void test_draken_cast_date32_to_timestamp() {
+    const struct { int unit; int64_t per_day; uint8_t ts_unit; } units[] = {
+        {0, 86400000000LL, 2}, {2, 86400000000LL, 2}, {3, 86400000LL, 1}, {4, 86400LL, 0},
+        {1, 86400000000000LL, 3},
+    };
+    for (const auto& u : units) {
+        cast_timestamp_ctx c{};
+        c.unit = u.unit;
+        DrakenVector* v = null_mid(dense<int32_t>({2, 7, -1}, DRAKEN_DATE32));
+        VecResult r = draken_cast_date32_to_timestamp(u.unit == 0 ? nullptr : &c, v);
+        CHECK(!is_error(r)); CHECK(r.type == DRAKEN_TIMESTAMP64); CHECK(r.ts_unit == u.ts_unit);
+        const int64_t first = 2 * u.per_day, last = -u.per_day;
+        check_row<int64_t>(r, 0, &first); check_row<int64_t>(r, 1, nullptr); check_row<int64_t>(r, 2, &last);
+        free_res(r); free_vector(v);
+    }
+    // A date the unit cannot hold: INT32_MAX days in nanoseconds.
+    cast_timestamp_ctx ns{};
+    ns.unit = 1;
+    DrakenVector* far = dense<int32_t>({1, INT32_MAX}, DRAKEN_DATE32);
+    expect_error(draken_cast_date32_to_timestamp(&ns, far));
+    free_vector(far);
+}
+
+// TIMESTAMP64 -> INT64: the stored ticks, whatever their unit.
+void test_draken_cast_timestamp_to_int64() {
+    run_cast<int64_t, int64_t>(draken_cast_timestamp_to_int64, NOCTX, DRAKEN_TIMESTAMP64, DRAKEN_INT64,
+                               1700000000000000LL, 1700000000000000LL, -9, -9, NOBAD);
+    run_cast_dict<int64_t, int64_t>(draken_cast_timestamp_to_int64, NOCTX, DRAKEN_TIMESTAMP64,
+                                    DRAKEN_INT64, 0, 0, 5, 5);
+}
+
+// TIMESTAMP64 -> VARCHAR: "YYYY-MM-DDTHH:MM:SS.ffffff"; no ctx reads the ticks as microseconds.
+void test_draken_cast_timestamp_to_string() {
+    run_cast_to_str<int64_t>(draken_cast_timestamp_to_string, nullptr, DRAKEN_TIMESTAMP64, DRAKEN_VARCHAR,
+                             0, "1970-01-01T00:00:00.000000", 1000001, "1970-01-01T00:00:01.000001");
+    run_cast_to_str<int64_t>(draken_cast_timestamp_to_string, nullptr, DRAKEN_TIMESTAMP64, DRAKEN_VARCHAR,
+                             -1, "1969-12-31T23:59:59.999999", 86400000000LL, "1970-01-02T00:00:00.000000");
+    run_cast_to_str_dict<int64_t>(draken_cast_timestamp_to_string, nullptr, DRAKEN_TIMESTAMP64, DRAKEN_VARCHAR,
+                                  0, "1970-01-01T00:00:00.000000", 1, "1970-01-01T00:00:00.000001");
+    format_ctx* seconds = kernel_alloc_format_ctx(0 /* s */, nullptr, 0, 0);
+    run_cast_to_str<int64_t>(draken_cast_timestamp_to_string, seconds, DRAKEN_TIMESTAMP64, DRAKEN_VARCHAR,
+                             86400, "1970-01-02T00:00:00.000000", -1, "1969-12-31T23:59:59.000000");
+    kernel_free_context(seconds);
+}
+
+// TIMESTAMP64 -> DATE32: the day, floored (a pre-epoch instant is the day before).
+void test_draken_cast_timestamp_to_date32() {
+    run_cast<int64_t, int32_t>(draken_cast_timestamp_to_date32, uctx(2, 0), DRAKEN_TIMESTAMP64, DRAKEN_DATE32,
+                               86400000000LL + 5, 1, -1, -1, NOBAD);
+    run_cast<int64_t, int32_t>(draken_cast_timestamp_to_date32, uctx(0, 0), DRAKEN_TIMESTAMP64, DRAKEN_DATE32,
+                               86400 * 3, 3, -86401, -2, NOBAD);
+    run_cast_dict<int64_t, int32_t>(draken_cast_timestamp_to_date32, uctx(2, 0), DRAKEN_TIMESTAMP64,
+                                    DRAKEN_DATE32, 0, 0, 86400000000LL, 1);
+}
+
+// The to-VARCHAR dispatcher: a string is handed back as it is, the rest go to their casts.
+void test_draken_cast_to_varchar() {
+    const char* rows[2] = {"a", "bc"};
+    DrakenVector* s = make_string_dense(rows, 2, DRAKEN_VARCHAR);
+    VecResult same = draken_cast_to_varchar(nullptr, s);
+    CHECK(!is_error(same)); CHECK(same.data == s->data);    // borrowed: nothing of `same` to free
+    free_string_vec(s);
+    run_cast_to_str<int64_t>(draken_cast_to_varchar, nullptr, DRAKEN_INT64, DRAKEN_VARCHAR, 1, "1", -20, "-20");
+    run_cast_to_str<int32_t>(draken_cast_to_varchar, nullptr, DRAKEN_INT32, DRAKEN_VARCHAR, 7, "7", -8, "-8");
+    run_cast_to_str<int32_t>(draken_cast_to_varchar, nullptr, DRAKEN_DATE32, DRAKEN_VARCHAR,
+                             0, "1970-01-01", 19000, "2022-01-08");
+    DrakenVector* u = dense<uint64_t>({1u}, DRAKEN_UINT64);   // a type the dispatcher has no arm for
+    expect_error(draken_cast_to_varchar(nullptr, u));
+    free_vector(u);
+}
+
+// The to-DATE dispatcher hands a DATE32 back and has no other arm built.
+void test_draken_cast_to_date() {
+    DrakenVector* d = dense<int32_t>({1, 2}, DRAKEN_DATE32);
+    VecResult same = draken_cast_to_date(nullptr, d);
+    CHECK(!is_error(same)); CHECK(same.data == d->data);    // borrowed
+    free_vector(d);
+    expect_unimplemented(draken_cast_to_date, "Int to DATE32 not yet implemented");
+    DrakenVector* t = dense<int64_t>({1}, DRAKEN_TIMESTAMP64);
+    expect_error(draken_cast_to_date(nullptr, t));
+    free_vector(t);
+}
+
+void test_draken_cast_to_decimal() { expect_unimplemented(draken_cast_to_decimal, "DECIMAL cast not yet implemented"); }
+
 void test_draken_cast_to_vector() { expect_unimplemented(draken_cast_to_vector, "VECTOR cast not yet implemented"); }
 void test_draken_cast_to_varchar_with_length() {
     expect_unimplemented(draken_cast_to_varchar_with_length, "VARCHAR(length) cast not yet implemented");

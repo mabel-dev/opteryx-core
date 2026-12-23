@@ -10,7 +10,7 @@
 
 // Medius — the MIDDLE TIER of the group-key container ladder.
 //
-// Parvi (tiny, 64 slots) -> MEDIUS (bounded, 512 slots) -> Carchar (unbounded).
+// Parvi (tiny, 64 slots) -> MEDIUS (bounded, 128 slots) -> Carchar (unbounded).
 // Named 2026-08-14 by the architect to sit alongside its siblings.
 //
 // Before this, the native GROUP BY sink had exactly two tiers:
@@ -29,17 +29,15 @@
 //   clickhouse FixedHashTable key8/key16, direct index, NO hashing . 256/65,536
 //   us         kGBParviGateNDV ..............................            64
 //
-// SIZING — why 512 slots and not 16,384.
+// SIZING — why 128 slots.
 // The sink partitions by `hash >> kGBPartShift` into kGBParts = 64 partitions,
 // and each partition owns its own front map. A column with N total distinct
-// values therefore spreads ~N/64 per partition. To cover a 16k-cardinality
-// column each partition needs ~256 live entries; at a 0.8 load factor that is
-// 320 slots, rounded up to the next power of two = 512. So:
-//     512 slots * 16 B/slot   =   8 KB per partition   (L1-resident)
-//     x 64 partitions         = 512 KB per worker thread
-//     usable                  = 409 entries/partition ~= 26k distinct overall
-// A literal 16,384-slot map PER PARTITION would be 256 KB each and 16 MB per
-// worker — it would evict itself and every input buffer around it.
+// values therefore spreads ~N/64 per partition:
+//     128 slots * 16 B/slot   =   2 KB per partition
+//     x 64 partitions         = 128 KB per worker thread (rows scatter over all 64)
+//     usable                  = 102 entries/partition ~= 6.5k distinct overall
+// 512 slots (~26k distinct, 512 KB) won an isolated probe loop at 8k-20k groups but no
+// real query (2026-12-23, docs/GROUPBY_PROBE_EXPERIMENT_DESIGN.md §14).
 //
 // LAYOUT — one merged array, per H16 (carchar_index.hpp). `hashes_` and
 // `payload_refs_` used to be separate allocations there, costing two random
@@ -69,7 +67,7 @@ enum class MediusInsert : std::uint8_t {
 };
 
 // K: a 64-bit hash, or the E39 128-bit identity (see carchar::BasicCarcharIndex).
-template <std::size_t Capacity = 512, class K = std::uint64_t>
+template <std::size_t Capacity = 128, class K = std::uint64_t>
 class MediusMap {
     static_assert((Capacity & (Capacity - 1U)) == 0U, "Capacity must be a power of two");
     static_assert(Capacity >= 64, "Capacity below 64 is ParviMap's band");

@@ -19,7 +19,7 @@ static void check(bool ok, const char* what) {
 int main() {
     // 1. Identity: same key must always return the same id, never a new one.
     {
-        MediusMap<512> m;
+        MediusMap<128> m;
         std::mt19937_64 rng(12345);
         std::unordered_map<uint64_t, int64_t> oracle;
         int64_t next = 0;
@@ -50,9 +50,9 @@ int main() {
     // 2. Wrap-around: keys deliberately landing in the LAST group, where the
     //    control padding is the only thing preventing a duplicate.
     {
-        MediusMap<512> m;
+        MediusMap<128> m;
         std::vector<uint64_t> keys;
-        for (uint64_t j = 0; j < 200; ++j) keys.push_back((511ULL - (j % 16)) | (j << 32));
+        for (uint64_t j = 0; j < 200; ++j) keys.push_back((127ULL - (j % 16)) | (j << 32));
         std::unordered_map<uint64_t, int64_t> oracle;
         int64_t next = 0;
         for (uint64_t k : keys) {
@@ -70,7 +70,7 @@ int main() {
 
     // 3. Bounded: must report kFull at the threshold and NEVER exceed it.
     {
-        MediusMap<512> m;
+        MediusMap<128> m;
         int64_t next = 0; bool saw_full = false;
         for (uint64_t k = 1; k <= 5000; ++k) {
             int64_t got = -1;
@@ -87,10 +87,10 @@ int main() {
 
     // 4. Promotion: drain_into must preserve every (key -> id) exactly.
     {
-        MediusMap<512> m;
+        MediusMap<128> m;
         std::unordered_map<uint64_t, int64_t> oracle;
         int64_t next = 0;
-        for (uint64_t k = 1; k <= 300; ++k) {
+        for (uint64_t k = 1; k <= 100; ++k) {
             int64_t got = -1;
             uint64_t key = k * 0xD6E8FEB86659FD93ULL;
             if (m.find_or_insert_id(key, next, got) == MediusInsert::kInserted) {

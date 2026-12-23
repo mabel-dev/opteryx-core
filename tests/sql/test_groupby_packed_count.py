@@ -43,7 +43,8 @@ _SQL = """SELECT
  CASE WHEN g % 3 = 0 THEN NULL ELSE CAST(g AS VARCHAR) END AS short_text,
  CONCAT('a phrase held by many rows ', CAST(g % 7 AS VARCHAR)) AS common_text,
  CASE WHEN g % 100 = 0 THEN 'the most common phrase of all' ELSE CAST(g AS VARCHAR) END AS skewed_text,
- CAST(g AS DECIMAL(38, 2)) AS decimal_key
+ CAST(g AS DECIMAL(38, 2)) AS decimal_key,
+ CONCAT('https://example.com/a/long/path/', CAST(g - CASE WHEN g % 5 = 0 THEN 1 ELSE 0 END AS VARCHAR)) AS paired_text
  FROM generate_series({lo}, {hi}) AS g"""
 
 
@@ -251,6 +252,41 @@ def test_spill_while_packing(dataset, keys):
         assert got["switches"] == "1", result.stdout
         leftovers = [f for _, _, files in os.walk(root) for f in files]
         assert leftovers == [], leftovers
+
+
+def test_spill_keeps_only_the_entries_rows(dataset):
+    """Every fifth row repeats the key before it, so an entry's rows are ~80% of a morsel's: copied
+    out only once half the budget is held."""
+    with tempfile.TemporaryDirectory() as root:
+        script = textwrap.dedent(
+            f"""
+            import os, sys
+            os.environ["KVSTORE_LOCATION"] = {root!r}
+            sys.path.insert(1, {REPO!r})
+            import opteryx
+            from opteryx import config
+            from opteryx.connectors import DiskConnector
+
+            opteryx.register_workspace("ws_packed_count", DiskConnector)
+            config.MAX_EXECUTION_WORKERS = 1
+            config.GROUPBY_SPILL_BYTES = 64 * 1024 * 1024
+            session = opteryx.session()
+            got = []
+            for m in session.execute_to_morsels("SELECT paired_text, COUNT(*) FROM {dataset} GROUP BY paired_text"):
+                got.extend(zip(*(m.column(name).to_pylist() for name in m.column_names)))
+            want = [(f"https://example.com/a/long/path/{{g}}", 2 if g % 5 == 4 else 1)
+                    for g in range(1, {TOTAL} + 1) if g % 5 != 0]
+            print("same", sorted(got) == sorted(want))
+            print("units", session.telemetry.get("spill", {{"units_written": 0}})["units_written"])
+            print("switches", session.telemetry["groupby_diagnostics"][0]["pack_switches"])
+            """
+        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=600)
+        assert result.returncode == 0, result.stderr
+        got = dict(line.split(" ", 1) for line in result.stdout.strip().splitlines())
+        assert got["same"] == "True", result.stdout
+        assert int(got["units"]) >= 1, result.stdout
+        assert got["switches"] == "1", result.stdout
 
 
 if __name__ == "__main__":  # pragma: no cover

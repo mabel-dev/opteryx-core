@@ -4296,22 +4296,20 @@ class _Compiler:
 
     def _native_scan_plan(self, scan):
         """Plan-time setup for the zero-Python scan Source (NativeParquetScanSource)
-        when this scan is PROVABLY within its increment-1 scope, else None and the
-        scan stays on the trampoline Source. This is a static physical-plan choice
-        made once here, from schema + footer metadata — whichever Source is built
-        is the one that runs; there is no runtime fallback (an unsupported column
-        kind reaching the native Source is a gate bug and fails the query loud).
+        when this scan is PROVABLY within its scope, else None with the reason in
+        `scan_residual_reasons` — `_compile_scan` then raises NativeScanRefusedError
+        (no trampoline fallback, ruled 2026-10-03). This is a static physical-plan
+        choice made once here, from schema + footer metadata; there is no runtime
+        fallback (an unsupported column kind reaching the native Source is a gate
+        bug and fails the query loud).
 
-        Scope: local files, plus remote files the connector's filesystem can rewrite
-        to a signed fetch URL (an unsignable remote path stays on the trampoline —
-        the C++ fetches carry no auth header); columns that are numeric (schema INT64/FLOAT32/FLOAT64 —
-        parquet int32 widens to INT64 on decode) or string (VARCHAR/NVARCHAR/
-        VARBINARY, decoded natively via the DK_VARCHAR / DK_VARCHAR_DICT /
-        DK_POOL-string paths — WP-01); no scan-pushed LIMIT (R2, still open); and
-        the footer gate (native_scan_rejection) proves every column of every row
-        group eligible — a column a file lacks (schema evolution) is recorded and
-        read as NULL from that file (`_null_fill_type`), no DECIMAL/temporal/BOOL
-        logical types. A scan-fused TopN hint (R3) is admitted (see below) — it is
+        Scope: local files, plus remote files the connector's filesystem can sign or
+        bearer-authenticate (the C++ fetches carry no auth of their own); the column
+        kinds `_classify_scan_columns` admits; and the footer gate
+        (native_scan_rejection) proves every column of every row group eligible — a
+        column a file lacks (schema evolution) is recorded and read as NULL from
+        that file (`_null_fill_type`). A scan-pushed LIMIT is enforced natively
+        (R2, below). A scan-fused TopN hint (R3) is admitted (see below) — it is
         ignored, not honoured, because the real sort/limit already happens in a
         downstream native operator regardless of scan source.
 
@@ -4320,11 +4318,10 @@ class _Compiler:
         The scan reads the READ-SET (projected ∪ predicate-input columns) so a
         role-3 filter-only column is decoded and available to the filter, and
         EMITS only the projection (via a trailing Select when read-set ⊋ emit-set).
-        Row-group / bloom PRUNING stays at the scan — the same
-        `extract_predicate_stats` triples the trampoline path uses are passed to
-        `open_native_scan_plan`, so bytes-read / row-groups-scanned are unchanged.
+        Row-group / bloom PRUNING stays at the scan — the
+        `extract_predicate_stats` triples are passed to `open_native_scan_plan`.
         A predicate that does not lower to a c-native span fails CLOSED (returns
-        None → trampoline Source keeps the predicate on the old path).
+        None → the scan is refused).
 
         A2 — zero-projection COUNT(*) WITH a pushed predicate: emit-set is empty
         (`scan.columns` is `[]`), read-set is role-3 predicate columns only. This
@@ -4336,9 +4333,9 @@ class _Compiler:
         needed; only this guard had to stop bailing early. The bare
         `COUNT(*)` no-predicate shape never reaches this method — it is rewritten
         to a manifest-count literal upstream by `StatisticsOnlyResponseStrategy`
-        — so a zero-projection scan with NO predicate reaching here has no
-        read-set to build from and stays on the trampoline (see the guard
-        above)."""
+        — so a zero-projection scan with NO predicate reaching here is one the
+        rewrite could not answer; it is answered from footer row counts with
+        zero-column morsels (R1, below)."""
         from opteryx import config
         from opteryx.connectors.parquet_io.pool_reader import native_scan_rejection
         from opteryx.connectors.parquet_io.io_tuning import resolve_coalesce_tuning

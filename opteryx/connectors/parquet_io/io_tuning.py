@@ -5,16 +5,9 @@ These are the `VariableOwner.USER` half of the reader variables — what
 SET through `variables.resolve`, so what `SHOW VARIABLES` advertises and what
 the engine runs cannot drift.
 
-This module exists because there are TWO scan paths that must agree:
-
-* the native path (`open_native_scan_plan`, the production default), reached
-  from `managers/execution/compiler.py`; and
-* the trampoline operator (`operators/parquet_read/parquet_read.pyx`).
-
-Until 2026-09-16 only the trampoline resolved them, so every one of these SETs
-was inert on the production path. Duplicating the resolution in the compiler
-would have been the obvious fix and the wrong one — two copies drift. Both
-callers now resolve here.
+This module is the one place they are resolved: both native scan plans in
+`managers/execution/compiler.py` (`_native_scan_plan`, `_latmat_scan_plan`)
+call it, so neither carries its own copy to drift.
 
 SCOPE: every value here is resolved PER SCAN, from that scan's variables. The
 tuning structures they feed are per-scan too — `set_http_tuning` /

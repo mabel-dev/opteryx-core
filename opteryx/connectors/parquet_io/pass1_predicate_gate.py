@@ -34,9 +34,9 @@ alongside the column.
 Refusing is free — the consumer already evaluates the identical program itself
 whenever the survivor mask comes back empty.
 
-Both registration sites call this: the native `LatmatScanSource` plan
-(`managers/execution/compiler.py::_latmat_scan_plan`) and the trampoline scan
-(`operators/parquet_read/parquet_read.pyx`). One rule, not two.
+Both registration sites in `managers/execution/compiler.py` call this: the
+`LatmatScanSource` plan (`_latmat_scan_plan`) and the single-pass scan's worker
+prefilter (`_arm_scan_prefilter`). One rule, not two.
 """
 
 from __future__ import annotations

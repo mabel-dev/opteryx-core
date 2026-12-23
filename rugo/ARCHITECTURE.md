@@ -20,12 +20,12 @@ Internal architecture reference for the Parquet, JSONL, and CSV readers.
 |------|---------|
 | Physical types | int32, int64, float32, float64, boolean, byte_array, int96 (→ TIMESTAMP ns), fixed_len_byte_array (DECIMAL, width 1..16) |
 | Compression | UNCOMPRESSED, SNAPPY, GZIP, ZSTD, LZ4_RAW |
-| Encodings | PLAIN, dictionary pages (PLAIN_DICTIONARY / RLE_DICTIONARY), DELTA_BINARY_PACKED, DELTA_BYTE_ARRAY |
+| Encodings | PLAIN, dictionary pages (PLAIN_DICTIONARY / RLE_DICTIONARY), RLE (boolean), DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, ALP |
 | Input | in-memory bytes / memoryview, with column selection |
 
 ### Design notes
 
-- DATA_PAGE (V1) is the primary decode path. DATA_PAGE_V2 is not handled.
+- DATA_PAGE (V1) and DATA_PAGE_V2 are both decoded.
 - INT96 is converted to int64 nanoseconds at decode (the spec assigns it exactly one
   meaning) and the schema reports it as `timestamp[ns]`. FIXED_LEN_BYTE_ARRAY decodes
   only as DECIMAL (width 1..16).
@@ -57,8 +57,8 @@ Internal architecture reference for the Parquet, JSONL, and CSV readers.
 | `metadata.{hpp,cpp}` | Footer parse; no column data read |
 | `decode.{hpp,cpp}` | Top-level decode dispatch |
 | `decode_column.cpp` | Per-column-chunk decode coordinator |
-| `decode_encodings.{hpp,cpp}` | PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_BYTE_ARRAY |
-| `decode_page.{hpp,cpp}` | DATA_PAGE (V1) framing and repetition/definition levels |
+| `decode_encodings.{hpp,cpp}` | PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, ALP |
+| `decode_page.{hpp,cpp}` | DATA_PAGE (V1 and V2) framing and repetition/definition levels |
 | `compression.{hpp,cpp}` | UNCOMPRESSED / SNAPPY / GZIP / ZSTD / LZ4_RAW decompression |
 | `bloom_filter.{hpp,cpp}` | Bloom filter probe for row-group skip |
 | `../../third_party/{zstd,lz4,snappy}` | Vendored compression libs (repo-root; shared by both wheels) |
