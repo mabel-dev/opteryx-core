@@ -64,6 +64,7 @@ from opteryx.planner.logical_planner import LogicalPlan
 
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner import RecursiveCteDefinition
+from opteryx.planner.reader_names import written_name
 from opteryx.compiled.structures.expressions import Wildcard
 from opteryx.compiled.structures.expressions import rewrite_children
 from opteryx.compiled.structures.plan_steps import steps_with
@@ -352,6 +353,9 @@ def rename_relations(plan: LogicalPlan, prefix: str = VIEW_ALIAS_PREFIX, *, plan
         # `_candidates`), done here too because this runs BEFORE binding, on a
         # spliced CTE/view/set-op-leg copy the binder never sees pre-rename.
         old = node.alias.lower()
+        plan_context.written_names[alias] = plan_context.written_names.get(
+            node.alias, written_name(node.alias)
+        )
         relations[old] = None if old in relations else alias
         declared[nid] = (old, alias)
         # Scan-like uuids are re-minted so each copy's readers are unique. A Subquery's

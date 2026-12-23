@@ -19,6 +19,22 @@ These are wired into the commit and release process. You do not normally run the
 
 Wheels are built in CI, never locally. macOS releases are arm64-only; Intel/x86_64 macOS wheels are not built or released.
 
+## Testing the engine by hand
+
+`gui/` runs SQL on the engine in this checkout, keeps a history of the SQL (never the results), and shows the benchmark runs in `tests/performance`. `testdata.*` and `scratch.*` are local; every other workspace is the live catalog. Statements that change something ask first.
+
+```bash
+alias gui="python /path/to/opteryx-core/dev/gui"
+```
+
+| Command | Purpose |
+|--------|---------|
+| `gui` | Open the window |
+| `gui sql "SELECT ..."` | Run SQL; `gui sql -` reads it from stdin, `--yes` runs a change without asking |
+| `gui history [text]`, `gui rerun <number>` | Find past SQL, and run it again |
+| `gui bench [text]`, `gui bench <number>` | List benchmark runs, or show one against the last run from another commit and the best one |
+| `gui bench run [target]` | Run a benchmark with its `make` target, or list the ones that can be run |
+
 ## Build and source hygiene
 
 | Script | Purpose |

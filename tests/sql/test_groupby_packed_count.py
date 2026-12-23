@@ -1,10 +1,11 @@
 """
-GROUP BY one non-null integer key with only COUNT(*): the packed path (native_group_sinks.hpp,
-GBPack).
+GROUP BY with only COUNT(*): the packed paths (native_group_sinks.hpp) - GBPack for one
+non-null integer key, GBWide for string, nullable and multi-column keys.
 
 A worker starts with hash tables. Once a window of them was mostly new keys it appends
-{key hash, count} entries instead, and finalize sums them and rebuilds the keys from the
-hashes. At 1M entries it samples them: mostly repeats sends it back to the tables for good.
+{key hash, count} entries instead, and finalize sums them. GBPack rebuilds the keys from the
+hashes; GBWide reads them from rows it kept. At 1M entries a worker samples them: mostly
+repeats sends it back to the tables for good.
 The answer must not depend on which of these a worker went through, nor on a spill part-way.
 
 One worker, so that a 3M-row input reaches every switch. Each test also checks the
@@ -28,14 +29,21 @@ FILES = 3
 ROWS = 1_000_000
 TOTAL = FILES * ROWS
 
-# The key columns; _key() mirrors them. repeating_key is spread out so that its range is too
-# wide for the direct-array path.
+# The key columns; _key() mirrors them. repeating_key and few_key are cycles: morsels arrive in
+# any order, and any first two fill a window with mostly new keys while the whole input is
+# mostly repeats. They are spread out so that their range is too wide for the direct array.
 _SQL = """SELECT
  g - 1500000 AS signed_key,
  CAST(g * 1000 + 1000000000 AS UINT32) AS unsigned_key,
- (CASE WHEN g <= 200000 THEN g ELSE g % 40000 END) * 1000003 AS repeating_key,
+ g % 150000 * 1000003 AS repeating_key,
  CASE WHEN g % 3 = 0 THEN NULL ELSE g END AS nullable_key,
- CASE WHEN g % 100 = 0 THEN g % 700 ELSE g END AS skewed_key
+ CASE WHEN g % 100 = 0 THEN g % 700 ELSE g END AS skewed_key,
+ CASE WHEN g % 80000 = 0 THEN NULL ELSE g % 80000 * 1000003 END AS few_key,
+ CONCAT('https://example.com/a/long/path/', CAST(g AS VARCHAR)) AS long_text,
+ CASE WHEN g % 3 = 0 THEN NULL ELSE CAST(g AS VARCHAR) END AS short_text,
+ CONCAT('a phrase held by many rows ', CAST(g % 7 AS VARCHAR)) AS common_text,
+ CASE WHEN g % 100 = 0 THEN 'the most common phrase of all' ELSE CAST(g AS VARCHAR) END AS skewed_text,
+ CAST(g AS DECIMAL(38, 2)) AS decimal_key
  FROM generate_series({lo}, {hi}) AS g"""
 
 
@@ -43,9 +51,15 @@ def _key(column, g):
     return {
         "signed_key": g - 1_500_000,
         "unsigned_key": g * 1000 + 1_000_000_000,
-        "repeating_key": (g if g <= 200_000 else g % 40_000) * 1_000_003,
+        "repeating_key": g % 150_000 * 1_000_003,
         "nullable_key": None if g % 3 == 0 else g,
         "skewed_key": g % 700 if g % 100 == 0 else g,
+        "few_key": None if g % 80_000 == 0 else g % 80_000 * 1_000_003,
+        "long_text": f"https://example.com/a/long/path/{g}",
+        "short_text": None if g % 3 == 0 else str(g),
+        "common_text": f"a phrase held by many rows {g % 7}",
+        "skewed_text": "the most common phrase of all" if g % 100 == 0 else str(g),
+        "decimal_key": g,
     }[column]
 
 
@@ -100,6 +114,22 @@ def _group_all(dataset, column, workers=1):
     return dict(rows), switches, returns
 
 
+def _check_wide(dataset, columns, workers=1):
+    """Every group of a string, nullable or multi-column key against the source rows."""
+    keys = ", ".join(columns)
+    rows, switches, returns = _query(f"SELECT {keys}, COUNT(*) FROM {dataset} GROUP BY {keys}", workers)
+    text = [i for i, c in enumerate(columns) if c.endswith("_text")]
+    got = {}
+    for row in rows:
+        key = list(row[:-1])
+        for i in text:
+            key[i] = key[i].decode() if isinstance(key[i], bytes) else key[i]
+        assert tuple(key) not in got, "a key was emitted twice"
+        got[tuple(key)] = row[-1]
+    assert got == Counter(tuple(_key(c, g) for c in columns) for g in range(1, TOTAL + 1))
+    return switches, returns
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 @pytest.mark.parametrize("column", ["signed_key", "unsigned_key", "skewed_key"])
 def test_mostly_new_keys_are_packed(dataset, column, workers):
@@ -109,16 +139,52 @@ def test_mostly_new_keys_are_packed(dataset, column, workers):
     assert returns == 0
 
 
-def test_keys_that_start_repeating_go_back_to_tables(dataset):
+def test_keys_that_mostly_repeat_go_back_to_tables(dataset):
     got, switches, returns = _group_all(dataset, "repeating_key")
     assert got == _expected("repeating_key")
     assert (switches, returns) == (1, 1)
 
 
-def test_a_nullable_key_is_never_packed(dataset):
-    got, switches, _ = _group_all(dataset, "nullable_key")
-    assert got == _expected("nullable_key")
-    assert switches == 0
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ["nullable_key"],  # the 128-bit id: GBPack never sees a NULL
+        ["long_text"],
+        ["short_text"],
+        ["decimal_key"],
+        ["signed_key", "common_text"],
+        ["common_text", "short_text", "nullable_key"],
+        ["signed_key", "few_key"],
+    ],
+    ids="-".join,
+)
+def test_wide_keys_are_packed(dataset, columns):
+    switches, returns = _check_wide(dataset, columns)
+    assert (switches, returns) == (1, 0)
+
+
+def test_wide_keys_with_four_workers(dataset):
+    switches, returns = _check_wide(dataset, ["signed_key", "short_text"], workers=4)
+    assert switches >= 1
+    assert returns == 0
+
+
+def test_wide_keys_that_mostly_repeat_go_back_to_tables(dataset):
+    assert _check_wide(dataset, ["few_key"]) == (1, 1)
+
+
+def test_wide_top_k_and_having(dataset):
+    sql = f"SELECT skewed_text, COUNT(*) AS c FROM {dataset} GROUP BY skewed_text"
+    expected = Counter(_key("skewed_text", g) for g in range(1, TOTAL + 1))
+    top = ("the most common phrase of all", TOTAL // 100)
+    for tail in ("ORDER BY c DESC LIMIT 1", "HAVING COUNT(*) > 1"):
+        rows, switches, _ = _query(f"{sql} {tail}")
+        assert switches == 1
+        assert rows == [top]
+    # The key breaks the tie among the ~3M keys counted once.
+    rows, switches, _ = _query(f"{sql} ORDER BY c DESC, skewed_text LIMIT 5000")
+    assert switches == 1
+    assert rows == sorted(expected.items(), key=lambda kv: (-kv[1], kv[0]))[:5000]
 
 
 def test_top_k_by_count(dataset):
@@ -145,8 +211,9 @@ def test_least_common_and_having(dataset):
     assert sorted(rows) == sorted((k, c) for k, c in expected.items() if c > 1)
 
 
-def test_spill_while_packing(dataset):
-    """A budget the packed entries pass part-way: they become ordinary spilled windows."""
+@pytest.mark.parametrize("keys", ["signed_key", "signed_key, short_text"])
+def test_spill_while_packing(dataset, keys):
+    """A budget the packed entries pass part-way: later rows go to disk."""
     with tempfile.TemporaryDirectory() as root:
         script = textwrap.dedent(
             f"""
@@ -161,11 +228,15 @@ def test_spill_while_packing(dataset):
             config.MAX_EXECUTION_WORKERS = 1
             config.GROUPBY_SPILL_BYTES = 16 * 1024 * 1024
             session = opteryx.session()
-            sql = "SELECT signed_key, COUNT(*) FROM {dataset} GROUP BY signed_key"
+            sql = "SELECT {keys}, COUNT(*) FROM {dataset} GROUP BY {keys}"
             keys = []
             for m in session.execute_to_morsels(sql):
-                key, count = (m.column(name).to_pylist() for name in m.column_names)
+                key, *text, count = (m.column(name).to_pylist() for name in m.column_names)
                 assert set(count) == {{1}}
+                for column in text:
+                    for k, t in zip(key, column):
+                        g = k + 1500000
+                        assert t == (None if g % 3 == 0 else str(g)), (k, t)
                 keys.extend(key)
             print("same", sorted(keys) == list(range(1 - 1500000, {TOTAL} + 1 - 1500000)))
             print("units", session.telemetry.get("spill", {{"units_written": 0}})["units_written"])

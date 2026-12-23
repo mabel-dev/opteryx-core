@@ -163,7 +163,9 @@ def test_refused_options(jsonl, options, message):
     [
         ({"columns": ["data", "kind"]}, "only column"),
         ({"columns": ["data"], "predicates": [("data", "==", "x")]}, "no predicates"),
-        ({"columns": ["data"], "explicit_schema": {"data": "VARCHAR"}}, "only schema"),
+        ({"columns": ["data"], "explicit_schema": {"data": "VARCHAR"}}, "is VARIANT"),
+        ({"columns": ["data", "other->>'a'"]}, "only column"),
+        ({"columns": ["data"], "predicates": [("kind", "==", "x")]}, "only column"),
         ({"whole_record": "data->>'a'"}, "plain name"),
         ({"whole_record": ""}, "non-empty"),
     ],
@@ -172,6 +174,16 @@ def test_the_context_refuses_what_a_whole_record_cannot_mean(kwargs, message):
     kwargs.setdefault("whole_record", "data")
     with pytest.raises(ValueError, match=message):
         prepare_jsonl_context(**kwargs)
+
+
+def test_the_context_takes_paths_into_the_whole_record():
+    prepare_jsonl_context(
+        whole_record="data",
+        columns=["data", "data->>'kind'", "data->'commit'->>'collection'"],
+        predicates=[("data->>'kind'", "==", "commit")],
+        explicit_schema={"data": "VARIANT", "data->>'kind'": "NVARCHAR",
+                         "data->'commit'->>'collection'": "NVARCHAR"},
+    )
 
 
 def test_written_as_a_shredded_parquet_variant(jsonl, tmp_path):

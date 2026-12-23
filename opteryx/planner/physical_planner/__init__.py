@@ -55,6 +55,7 @@ from opteryx.planner.physical_planner.execution_estimates import group_count_est
 from opteryx.planner.physical_planner.execution_estimates import group_key_ranges
 from opteryx.planner.physical_planner.execution_estimates import join_output_rows_estimate
 from opteryx.planner.plan_context import PlanContext
+from opteryx.planner.reader_names import reports_written_names
 from opteryx.compiled.structures.plan_steps import steps_with
 
 # Inverse of a comparison op, for normalizing `literal OP column` to
@@ -1157,6 +1158,7 @@ _DISPATCH = {
 }
 
 
+@reports_written_names
 def create_physical_plan(logical_plan, query_properties, plan_context: PlanContext) -> PhysicalPlan:
     """The physical plan of `logical_plan`, and of each of the query's shared CTE
     bodies into `plan_context.physical_shared_ctes` (dependencies first — the plan

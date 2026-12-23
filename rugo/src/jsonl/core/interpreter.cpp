@@ -126,7 +126,8 @@ inline bool escaped_key_equals(const uint8_t* k, uint32_t klen, const char* sub,
     return sub_len == 0 || std::memcmp(decoded.data(), sub, sub_len) == 0;
 }
 
-// Find a ONE-LEVEL nested key inside an already-bounded object container and report its
+// Find a nested key inside an already-bounded object container (and, for a chain, each
+// further key inside the object the one before it names) and report its
 // value's span. `open_idx`/`close_idx` are the container's own index entries (its '{' and
 // matching '}') as returned by bound_container. Walks only the index — the same bytes
 // the SIMD scan already classified — so reading `commit.collection` costs a fraction of the
@@ -154,7 +155,9 @@ inline bool find_nested_field(
     uint8_t sub_first,
     uint32_t& out_start,
     uint32_t& out_width,
-    ValueType& out_type) {
+    ValueType& out_type,
+    const NestedKey* rest = nullptr,   // a chain: the keys after `sub`, read inside its value
+    uint32_t n_rest = 0) {
 
     const uint8_t* buf = w.buf;
     if (w.at(open_idx) != '{') return false;  // an array has no keys
@@ -225,6 +228,11 @@ inline bool find_nested_field(
                 const size_t cidx = bound_container(w, j, close_byte + 1, closed, cpos);
                 if (!closed || cidx >= close_idx) return false;   // malformed/overrunning
                 if (wanted) {
+                    // A chain reads its next key inside this value, and stops here either
+                    // way: a later member of the same name is not the one `->` selects.
+                    if (n_rest != 0)
+                        return find_nested_field(w, j, cidx, rest->p, rest->len, rest->first,
+                                                 out_start, out_width, out_type, rest + 1, n_rest - 1);
                     out_start = p;
                     out_width = cpos - p + 1;
                     out_type  = (t == '[') ? ValueType::Array : ValueType::Object;
@@ -233,7 +241,7 @@ inline bool find_nested_field(
                 j  = cidx;          // skip the whole container — this is the depth guard
                 st = AFTER_VALUE;
             } else if (t == ',') {
-                if (wanted) return emit_scalar(colon_pos, p);
+                if (wanted) return n_rest == 0 && emit_scalar(colon_pos, p);   // a scalar has no keys
                 st = KEY_EXPECT;
             }
             break;
@@ -241,6 +249,7 @@ inline bool find_nested_field(
         case VALUE_STR_IN:
             if (t == '"') {
                 if (wanted) {
+                    if (n_rest != 0) return false;   // a string has no keys
                     out_start = val_start;
                     out_width = p - val_start;
                     out_type  = ValueType::String;
@@ -258,7 +267,7 @@ inline bool find_nested_field(
 
     // The wanted key was the container's LAST member and its unquoted scalar value is
     // terminated by the closing '}' rather than by a comma.
-    if (st == VALUE_EXPECT && wanted) return emit_scalar(colon_pos, close_byte);
+    if (st == VALUE_EXPECT && wanted) return n_rest == 0 && emit_scalar(colon_pos, close_byte);
     return false;
 }
 
@@ -437,6 +446,18 @@ struct MapBuilder {
         return w->next < 0 ? nullptr : &(*proj->columns)[static_cast<size_t>(w->next)];
     }
 
+    // Paths into the whole record only (MapProjection::decode_keys): the key in hand holds
+    // an escape, so it is compared decoded. Out of line: escaped keys are rare.
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void match_escaped_key(const uint8_t* key) {
+        if constexpr (kColumns) {
+            for (const WantedColumn& w : *proj->columns)
+                if (escaped_key_equals(key, key_width, w.name, w.len)) { cur_col = &w; return; }
+        }
+    }
+
     // Exact match of the key in hand against the wanted set — a one-lookup reject on the
     // key's first byte and width, the ordinal hint, then length + first-byte reject and
     // memcmp over the set. No hashing. Forced inline: once per top-level key, a call was
@@ -448,6 +469,10 @@ struct MapBuilder {
         if constexpr (kColumns) {
             cur_col = nullptr;
             const uint8_t* key = buffer + key_start;
+            if (proj->decode_keys && key_width != 0 && std::memchr(key, '\\', key_width) != nullptr) {
+                match_escaped_key(key);
+                return;
+            }
             if (key_width == 0 || !first_wanted[key[0]] ||
                 (key_width < 64 ? !((width_mask >> key_width) & 1u) : !any_wide))
                 return;
@@ -510,8 +535,14 @@ struct MapBuilder {
     inline bool commit_field() {
         bool stop = false;
         if constexpr (kColumns) {
-            for (const WantedColumn* w = cur_col; w != nullptr && !record_dead; w = next_in_group(w))
-                stop |= w->sub_len ? resolved_missing(w) : stage(w, value_start, value_width, value_type, 0);
+            for (const WantedColumn* w = cur_col; w != nullptr && !record_dead; w = next_in_group(w)) {
+                // A top-level key read as a path into the whole record (slot != 0) is a
+                // nested value: JSON null there is a NULL cell, as find_nested_field's is.
+                const bool null_path = w->slot != 0 && value_type == ValueType::Null &&
+                    value_width == 4 && std::memcmp(buffer + value_start, "null", 4) == 0;
+                stop |= (w->sub_len || null_path) ? resolved_missing(w)
+                                                  : stage(w, value_start, value_width, value_type, w->slot);
+            }
         } else {
             rs.spans.emplace_back(key_start, key_width, value_start, value_width, value_type,
                                   static_cast<uint16_t>(ordinal), 0);
@@ -536,14 +567,15 @@ struct MapBuilder {
             bool stop = false;
             for (const WantedColumn* w = cur_col; w != nullptr && !record_dead; w = next_in_group(w)) {
                 if (w->sub_len == 0) {
-                    stop |= stage(w, start, close - start + 1, t, 0);
+                    stop |= stage(w, start, close - start + 1, t, w->slot);
                     continue;
                 }
                 if (res_gen[w->out] == rec_gen) continue;  // a repeated key: already resolved
                 uint32_t nstart = 0, nwidth = 0;
                 ValueType ntype = ValueType::Unknown;
                 stop |= find_nested_field(win, open_idx, close_idx,
-                                          w->sub, w->sub_len, w->sub_first, nstart, nwidth, ntype)
+                                          w->sub, w->sub_len, w->sub_first, nstart, nwidth, ntype,
+                                          w->rest, w->n_rest)
                     ? stage(w, nstart, nwidth, ntype, w->slot)
                     : resolved_missing(w);
             }
@@ -623,6 +655,7 @@ struct MapBuilder {
     // Resolve nested column `c` to the unquoted scalar member value running from ':' to
     // `end`: exactly find_nested_field's emit_scalar (empty or `null` = resolved missing).
     inline bool nested_scalar(const WantedColumn* c, uint32_t colon_pos, uint32_t end) {
+        if (c->n_rest != 0) return resolved_missing(c);   // a chain: a scalar has no keys
         uint32_t vs = colon_pos + 1;
         while (vs < end && is_ws(buffer[vs])) ++vs;
         if (vs >= end) return resolved_missing(c);
@@ -697,9 +730,21 @@ struct MapBuilder {
                     uint32_t cpos = 0;
                     const size_t cidx = bound_container(w, j, buffer_length, closed, cpos);
                     if (!closed) { at = cidx; return -1; }
-                    for (int h = 0; h < nhit && !record_dead; ++h)
-                        fin |= stage(hit[h], p, cpos - p + 1,
-                                     t == '[' ? ValueType::Array : ValueType::Object, hit[h]->slot);
+                    for (int h = 0; h < nhit && !record_dead; ++h) {
+                        const WantedColumn* c = hit[h];
+                        if (c->n_rest == 0) {
+                            fin |= stage(c, p, cpos - p + 1,
+                                         t == '[' ? ValueType::Array : ValueType::Object, c->slot);
+                            continue;
+                        }
+                        // A chain: its remaining keys are read inside this bounded value.
+                        uint32_t ns = 0, nw = 0;
+                        ValueType nt = ValueType::Unknown;
+                        fin |= find_nested_field(w, j, cidx, c->rest->p, c->rest->len, c->rest->first,
+                                                 ns, nw, nt, c->rest + 1, c->n_rest - 1)
+                            ? stage(c, ns, nw, nt, c->slot)
+                            : resolved_missing(c);
+                    }
                     if (fin) { tail_from = cpos + 1; tail_depth = 2; return 1; }
                     j = cidx;
                     st = AFTER_VALUE;
@@ -713,7 +758,9 @@ struct MapBuilder {
             case VALUE_STR_IN:
                 if (t == '"') {
                     for (int h = 0; h < nhit && !record_dead; ++h)
-                        fin |= stage(hit[h], val_start, p - val_start, ValueType::String, hit[h]->slot);
+                        fin |= hit[h]->n_rest != 0
+                            ? resolved_missing(hit[h])   // a chain: a string has no keys
+                            : stage(hit[h], val_start, p - val_start, ValueType::String, hit[h]->slot);
                     if (fin) { tail_from = p + 1; tail_depth = 2; return 1; }
                     st = AFTER_VALUE;
                 }

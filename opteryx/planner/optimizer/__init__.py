@@ -35,6 +35,7 @@ from opteryx.exceptions import InvalidInternalStateError
 from opteryx.models import QueryTelemetry
 from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.plan_context import PlanContext
+from opteryx.planner.reader_names import reports_written_names
 from opteryx.planner.optimizer.plan_validator import validate_plan
 from opteryx.planner.optimizer.strategies import (
     BooleanSimplificationStrategy,
@@ -554,6 +555,7 @@ class OptimizerVisitor:
 
 
 
+@reports_written_names
 def do_optimizer(
     plan: LogicalPlan,
     telemetry: QueryTelemetry,

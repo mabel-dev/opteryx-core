@@ -258,6 +258,8 @@ def _operand_label(operand) -> str:
         if operand.source is None:
             return operand.value
         return f"{operand.source}.{operand.value}"
+    if operand.node_type == NodeType.SUBQUERY:
+        return "subquery"
     return format_expression(operand)
 
 

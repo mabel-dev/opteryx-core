@@ -48,6 +48,7 @@ from opteryx.models import rewrite_children
 from opteryx.operators.window.helpers import FRAMED_AGGREGATE_FUNCTIONS
 from opteryx.operators.window.helpers import WINDOW_FUNCTIONS
 from opteryx.planner.logical_planner import LogicalPlanStepType
+from opteryx.planner.reader_names import reports_written_names
 from opteryx.utils.cancellation import cancellable
 from opteryx.utils.cancellation import raise_if_cancelled
 
@@ -8321,6 +8322,7 @@ class _Compiler:
         return self._names.get(identity, identity)
 
 
+@reports_written_names
 def compile_to_native(plan, pool=None, warnings=None, write_spec=None):
     """Compile ``plan`` into a runnable ``(NativePlan, PyMorselQueue, scan_sources)``.
     ``scan_sources`` maps each parquet scan node identity to the Source it was wired

@@ -135,10 +135,12 @@ def visit_subquery(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
     # Now you can check if there are any duplicates and take action accordingly
     if duplicates:
         from opteryx.exceptions import AmbiguousIdentifierError
+        from opteryx.planner.reader_names import written_name
 
+        where = f"subquery '{node.alias}'" if written_name(node.alias) else "a subquery"
         raise AmbiguousIdentifierError(
             identifier=duplicates,
-            message=f"Column name collision in subquery '{node.alias}'; Column(s) {', '.join(duplicates)} is ambiguous in the outer query, use AS to provide unique names for these columns.",
+            message=f"Column name collision in {where}; Column(s) {', '.join(duplicates)} is ambiguous in the outer query, use AS to provide unique names for these columns.",
         )
 
     # A subquery exposes its SELECT list and nothing else. The plan feeding this node

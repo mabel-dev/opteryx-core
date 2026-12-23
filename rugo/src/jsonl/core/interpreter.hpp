@@ -21,6 +21,13 @@ namespace rugo::_jsonl {
 // columns. pred_idx is the index into MapProjection::predicates when this column carries an
 // inline-evaluated predicate, else -1. `out` is its capture slot: < MapProjection::ncols for
 // an output column (its index in the output), beyond for a predicate-only column.
+// One further key of a nested chain (`key->'a'->'b'`: b), read inside the value before it.
+struct NestedKey {
+    const char* p;
+    uint32_t    len;
+    uint8_t     first;   // p[0], for fast reject
+};
+
 struct WantedColumn {
     const char* name;
     uint32_t    len;
@@ -28,7 +35,7 @@ struct WantedColumn {
     int         pred_idx;  // predicate index, or -1
     uint32_t    out = 0;   // capture slot
 
-    // Optional ONE-LEVEL nested sub-key (nested_column.hpp): when `sub_len` is non-zero,
+    // Optional nested sub-key (nested_column.hpp): when `sub_len` is non-zero,
     // the wanted value is not this key's value but the value of `sub` INSIDE it
     // (`commit->>'collection'`). The container's bytes are then never materialised — the
     // same marker walk that bounds the container also matches the sub-key inside it and
@@ -40,6 +47,10 @@ struct WantedColumn {
     uint32_t    sub_len = 0;
     uint8_t     sub_first = 0;  // sub[0], for fast reject
     uint8_t     slot = 0;       // FieldSpan::slot for this column's spans (0 = top-level)
+    // A chain's keys after `sub`: the value wanted is the last one's, each read inside the
+    // OBJECT the key before it names (anything else there resolves to nothing).
+    const NestedKey* rest = nullptr;
+    uint32_t         n_rest = 0;
 
     // Several wanted columns can share one top-level key (`commit->>'a'`, `commit->>'b'`,
     // and `commit` itself). The key is matched once; `next` chains to the next wanted
@@ -74,6 +85,10 @@ struct MapProjection {
     // The capture slot that takes each accepted record's whole `{…}` span
     // (ParseContext::whole_record), or -1.
     int32_t                          whole_slot = -1;
+    // The wanted columns are paths into the whole record (`data->>'kind'`): a top-level key
+    // written with an escape (`"k\u0069nd"`) is compared DECODED, as `->` reads it. Off for
+    // every other read, where a column is its key's bytes as written.
+    bool                             decode_keys = false;
 };
 
 // A copied column's bytes (ColumnMap::arena): a growable buffer whose resize() leaves new

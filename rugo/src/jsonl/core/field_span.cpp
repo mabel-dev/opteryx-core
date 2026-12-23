@@ -44,7 +44,10 @@ InterpreterResult interpret_range(
     std::vector<WantedColumn> wanted_cols;
     std::vector<ColumnSpec> specs;
     std::vector<const std::string*> wanted_names;  // full requested name per wanted column
+    std::vector<std::vector<NestedKey>> chains;    // a chain column's further keys; never moves
+    bool record_paths = false;                     // a wanted column is a path into the whole record
     specs.reserve(columns.size() + prepared_predicates.size());
+    chains.reserve(columns.size() + prepared_predicates.size());
     auto find_col = [&](const std::string& name) -> int {
         for (size_t k = 0; k < wanted_names.size(); ++k)
             if (*wanted_names[k] == name) return static_cast<int>(k);
@@ -52,14 +55,32 @@ InterpreterResult interpret_range(
     };
     auto add_col = [&](const std::string& name, int pred_idx, uint32_t out) {
         specs.push_back(parse_column_spec(name));
-        const ColumnSpec& sp = specs.back();
+        ColumnSpec& sp = specs.back();
+        // A path into the whole_record column: the container is the RECORD, so the
+        // path's first key is a top-level key and the rest step into its value. With
+        // nothing left to step into, the column is that key's own value, rendered as a
+        // nested one is (`sub` empty; its spans still carry the nested slot).
+        if (sp.nested && !context.whole_record.empty() && sp.key == context.whole_record) {
+            record_paths = true;
+            sp.key = std::move(sp.sub);
+            sp.sub.clear();
+            if (!sp.rest.empty()) {
+                sp.sub = std::move(sp.rest.front());
+                sp.rest.erase(sp.rest.begin());
+            }
+        }
         WantedColumn w{sp.key.data(), static_cast<uint32_t>(sp.key.size()),
                        sp.key.empty() ? uint8_t(0) : uint8_t(sp.key[0]), pred_idx, out};
         if (sp.nested) {
             w.sub       = sp.sub.data();
             w.sub_len   = static_cast<uint32_t>(sp.sub.size());
-            w.sub_first = static_cast<uint8_t>(sp.sub[0]);
+            w.sub_first = sp.sub.empty() ? uint8_t(0) : static_cast<uint8_t>(sp.sub[0]);
             w.slot      = nested_slot(context, name);
+            chains.emplace_back();
+            for (const std::string& k : sp.rest)
+                chains.back().push_back({k.data(), static_cast<uint32_t>(k.size()), static_cast<uint8_t>(k[0])});
+            w.rest   = chains.back().data();
+            w.n_rest = static_cast<uint32_t>(sp.rest.size());
         }
         wanted_cols.push_back(w);
         wanted_names.push_back(&name);
@@ -109,7 +130,7 @@ InterpreterResult interpret_range(
     // No early exit for a whole record: its span is only known once the line is parsed.
     const MapProjection proj{&wanted_cols, &prepared_predicates, &pred_slot, columns.size(), &copy,
                              /*early_exit=*/!context.projected_columns.empty() && whole_slot < 0,
-                             whole_slot};
+                             whole_slot, /*decode_keys=*/record_paths};
     ColumnMap map = build_columns(buffer_data, buffer_length, proj, range_start, lines);
 
     // bytes_consumed = byte after the range's last newline (backward scan — newline near

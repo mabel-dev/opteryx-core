@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -10,10 +11,11 @@
 #include "markers.hpp"
 #include "parse_context.hpp"
 
-// Nested column requests: one level into a top-level object, named with SQL's own
-// extraction notation — `key->>'sub'` (the value as text) and `key->'sub'` (the value as
-// JSON). The record walk (interpreter.cpp) emits a span for the sub-value directly, so the
-// container is never materialised and never re-parsed downstream.
+// Nested column requests: into a top-level object, named with SQL's own extraction
+// notation — `key->>'sub'` (the value as text) and `key->'sub'` (the value as JSON) — and
+// further by a chain of `->` steps, `key->'a'->'b'->>'c'`, each key read inside the object
+// the one before it names. The record walk (interpreter.cpp) emits a span for the value
+// directly, so no container on the way is materialised or re-parsed downstream.
 //
 // A nested span's key bytes are its CONTAINER's key (`key`), which every nested column on
 // that container shares, so spans are told apart by FieldSpan::slot instead: each distinct
@@ -26,20 +28,22 @@ namespace rugo::_jsonl {
 struct ColumnSpec {
     std::string key;        // the top-level key (the whole name when not nested)
     std::string sub;        // the key inside it (nested only)
+    std::vector<std::string> rest;   // a chain's further keys, each inside the one before
     bool nested  = false;
     bool as_json = false;   // `->`: JSON text; `->>`: text, a JSON string unquoted
 };
 
-// Parse a single-quoted SQL literal occupying s[at..] to the END of `s` ('' escapes a
-// quote). False if s[at] is not a quote or anything trails the closing quote.
-inline bool parse_quoted_literal_to_end(const std::string& s, size_t at, std::string& out) {
+// Parse the single-quoted SQL literal starting at s[at] ('' escapes a quote); `end` is the
+// index after its closing quote. False if s[at] is not a quote or the literal never closes.
+inline bool parse_quoted_literal(const std::string& s, size_t at, std::string& out, size_t& end) {
     if (at >= s.size() || s[at] != '\'') return false;
     out.clear();
     size_t i = at + 1;
     while (i < s.size()) {
         if (s[i] == '\'') {
             if (i + 1 < s.size() && s[i + 1] == '\'') { out.push_back('\''); i += 2; continue; }
-            return i + 1 == s.size();
+            end = i + 1;
+            return true;
         }
         out.push_back(s[i]);
         ++i;
@@ -47,21 +51,41 @@ inline bool parse_quoted_literal_to_end(const std::string& s, size_t at, std::st
     return false;  // unterminated
 }
 
-// `key->>'sub'` / `key->'sub'` -> nested; anything else is a plain top-level name. The
-// first `->`/`->>` whose remainder is exactly one quoted literal wins, so a key that
-// itself contains `->` still parses. An empty key or sub-key is refused rather than read
-// as a plain name: it is a malformed request, not a column called that.
+// The steps `->'a'->'b'->>'c'` occupying s[p..] to the END of `s`: every step but the
+// last is `->`; `text` says whether the last is `->>`. False if s[p..] is anything else.
+inline bool parse_steps(const std::string& s, size_t p, std::vector<std::string>& keys, bool& text) {
+    keys.clear();
+    for (;;) {
+        if (s.compare(p, 2, "->") != 0) return false;
+        text = p + 2 < s.size() && s[p + 2] == '>';
+        std::string key;
+        size_t end = 0;
+        if (!parse_quoted_literal(s, p + (text ? 3 : 2), key, end)) return false;
+        keys.push_back(std::move(key));
+        if (end == s.size()) return true;
+        if (text) return false;   // `->>` yields text: nothing steps into it
+        p = end;
+    }
+}
+
+// `key->>'sub'` / `key->'sub'` / `key->'a'->>'b'` -> nested; anything else is a plain
+// top-level name. The first `->` whose remainder is exactly a run of steps wins, so a key
+// that itself contains `->` still parses. An empty key or step is refused rather than
+// read as a plain name: it is a malformed request, not a column called that.
 inline ColumnSpec parse_column_spec(const std::string& s) {
     ColumnSpec c;
+    std::vector<std::string> keys;
+    bool text = false;
     for (size_t p = s.find("->"); p != std::string::npos; p = s.find("->", p + 1)) {
-        const bool text = (p + 2 < s.size() && s[p + 2] == '>');
-        std::string sub;
-        if (!parse_quoted_literal_to_end(s, p + (text ? 3 : 2), sub)) continue;
-        if (p == 0 || sub.empty())
+        if (!parse_steps(s, p, keys, text)) continue;
+        bool empty = p == 0;
+        for (const std::string& k : keys) empty |= k.empty();
+        if (empty)
             throw std::invalid_argument(
                 "read_jsonl: nested column '" + s + "' needs a non-empty key and sub-key");
         c.key = s.substr(0, p);
-        c.sub = std::move(sub);
+        c.sub = std::move(keys[0]);
+        c.rest.assign(std::make_move_iterator(keys.begin() + 1), std::make_move_iterator(keys.end()));
         c.nested = true;
         c.as_json = !text;
         return c;

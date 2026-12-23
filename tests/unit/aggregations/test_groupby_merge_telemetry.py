@@ -1,5 +1,5 @@
 """GROUP BY telemetry says how wide the finalize merge ran, what CPU it used, and
-whether est_groups is only a lower bound (raw-mode rows never reach the sketch)."""
+whether est_groups is only a lower bound (raw-mode and packed rows never reach the sketch)."""
 import sys
 from pathlib import Path
 
@@ -12,18 +12,19 @@ import opteryx
 ROWS = 6_000_000
 
 
-def _groupby(key):
+def _groupby(key, aggregate="COUNT(*)"):
     session = opteryx.session()
-    sql = f"SELECT {key} AS k, COUNT(*) AS c FROM generate_series(1, {ROWS}) AS g GROUP BY {key}"
+    sql = f"SELECT {key} AS k, {aggregate} AS c FROM generate_series(1, {ROWS}) AS g GROUP BY {key}"
     groups = sum(m.num_rows for m in session.execute_to_morsels(sql))
     (diagnostics,) = session.telemetry["groupby_diagnostics"]
     return groups, diagnostics
 
 
-def test_near_unique_keys_flag_the_estimate_as_a_lower_bound():
-    groups, gb = _groupby("g")
+@pytest.mark.parametrize("aggregate, switches", [("COUNT(*)", "pack_switches"), ("MAX(g)", "raw_switches")])
+def test_near_unique_keys_flag_the_estimate_as_a_lower_bound(aggregate, switches):
+    groups, gb = _groupby("g", aggregate)
     assert groups == ROWS
-    assert gb["raw_switches"] > 0, gb
+    assert gb[switches] > 0, gb
     assert gb["est_groups_is_lower_bound"] == 1, gb
     assert gb["est_groups"] < ROWS / 2, gb
     assert gb["merge_width"] >= 1, gb

@@ -14,6 +14,7 @@ from opteryx.managers.virtual_datasets import derived
 from opteryx.models import LogicalColumn
 from opteryx.planner.binder.binder import inner_binder, merge_schemas
 from opteryx.planner.binder.binding_context import BindingContext
+from opteryx.planner.reader_names import restore_written_names
 from opteryx.planner.relation_resolver import SYNTHETIC_ALIAS_PREFIXES
 from opteryx.types.schema import RelationSchema
 from opteryx.models import current_name_of
@@ -125,7 +126,8 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                     output_name = schema_col.name
                     origin = schema_col.origin
                     if name_counts[schema_col.name] > 1 and origin and len(origin) == 1:
-                        output_name = f"{origin[0]}.{schema_col.name}"
+                        relation = restore_written_names(origin[0], context.plan_context)
+                        output_name = f"{relation}.{schema_col.name}"
                         collision_qualified.add(output_name)
                     output_columns.append(
                         LogicalColumn(
@@ -170,6 +172,7 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
         ):
             qualified_outputs[len(output_columns)] = column_name
             column_name = new_col.source_column
+        column_name = restore_written_names(column_name, context.plan_context)
         output_columns.append(
             LogicalColumn(
                 node_type=NodeType.IDENTIFIER,

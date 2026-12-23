@@ -136,6 +136,137 @@ def test_chained_extraction(data):
     _same_both_ways(f"SELECT id, (c -> 'o') ->> 'z' AS z FROM {data}")
 
 
+DEEP = [
+    r'{"id":1,"c":{"o":{"z":"deep","n":7,"p":{"q":[1,2],"t":"x"}}}}',
+    r'{"id":2,"c":{"o":"scalar"}}',
+    r'{"id":3,"c":{"o":null}}',
+    r'{"id":4,"c":{"o":[{"z":1}]}}',
+    r'{"id":5,"c":{}}',
+    r'{"id":6,"c":{"o":{"z":null,"p":{"t":"esc \"q\" \/ \n"}}}}',
+    r'{"id":7,"c":{"o":"first","o":{"z":"second o"}}}',
+    r'{"id":8,"c":{"o":{"z":"a","z":"b"}}}',
+    r'{"id":9,"c":{"o":{"p":{"t":{"deep":{"er":true}}}}}}',
+    r'{"id":10,"c":{"x":1,"o":{"z":"member after"}}}',
+    r'{"id":11,"c":{"o":{"n":5}}}',
+    r'{"id":12,"c":{"\u006f":{"z":"escaped key"}}}',
+    r'{"id":13,"c":{"o":{"p":{"t":1.10},"n":1e3}}}',
+]
+
+
+@pytest.fixture
+def deep(tmp_path):
+    path = tmp_path / "deep.jsonl"
+    path.write_text("\n".join(DEEP) + "\n")
+    return f"READ_JSONL('{path}')"
+
+
+def test_chains_are_read_by_the_scan(deep):
+    """`c -> 'o' ->> 'z'` is one column of the scan: neither `c` nor `c -> 'o'` is read."""
+    rows, asked = _same_both_ways(
+        f"SELECT id, c->'o'->>'z' AS z, c->'o'->'p'->>'t' AS t, c->'o'->'p'->'q' AS q, "
+        f"c->'o'->>'n' AS n, c->'o'->'p'->'t'->'deep'->>'er' AS er FROM {deep}"
+    )
+    assert {
+        "c->'o'->>'z'", "c->'o'->'p'->>'t'", "c->'o'->'p'->'q'", "c->'o'->>'n'",
+        "c->'o'->'p'->'t'->'deep'->>'er'",
+    } <= asked["columns"]
+    assert not {"c", "c->'o'", "c->'o'->'p'"} & asked["columns"]
+    by_id = {row[0]: row[1:] for row in rows}
+    assert by_id[1] == ("deep", "x", "[1,2]", "7", None)
+    for row in (2, 3, 4, 5):                      # a scalar, null, an array, nothing: no keys
+        assert by_id[row] == (None,) * 5
+    assert by_id[6][:2] == (None, 'esc "q" / \n')
+    assert by_id[7][0] is None                    # the FIRST `o` is the one `->` selects
+    assert by_id[8][0] == "a"
+    assert by_id[9][4] == "true"
+    assert by_id[10][0] == "member after"
+    assert by_id[11][3] == "5"
+    assert by_id[12][0] == "escaped key"
+    assert by_id[13][1] == "1.10" and by_id[13][3] == "1e3"   # numbers keep their source token
+
+
+def test_filters_and_groups_on_chains(deep):
+    rows, asked = _same_both_ways(f"SELECT id FROM {deep} WHERE c->'o'->>'z' = 'deep'")
+    assert rows == [(1,)]
+    assert "c->'o'->>'z'" in asked["predicates"]
+    rows, _ = _same_both_ways(f"SELECT id FROM {deep} WHERE c->'o'->'p'->>'t' IS NOT NULL")
+    assert [r[0] for r in rows] == [1, 13, 6, 9]   # sorted by repr
+    rows, _ = _same_both_ways(
+        f"SELECT c->'o'->>'z' AS z, COUNT(*) FROM {deep} GROUP BY c->'o'->>'z'"
+    )
+    assert dict(rows)[None] == 9   # every row but 1, 8, 10 and 12
+
+
+def test_text_then_text_is_not_a_chain(data):
+    """`(c ->> 'o') ->> 'z'` parses the string `c ->> 'o'` yields: only that is pushed."""
+    rows, asked = _same_both_ways(f"SELECT id, (c->>'o')->>'z' AS z FROM {data}")
+    assert "c->>'o'" in asked["columns"]
+    assert not any(name.startswith("c->>'o'->") for name in asked["columns"])
+    assert dict(rows)[7] == "deep"                # the text of an object is JSON, which parses
+
+
+@pytest.mark.parametrize("spec", ["c->''->>'z'", "c->'o'->>''", "->'o'->>'z'"])
+def test_a_chain_with_an_empty_step_is_refused(tmp_path, spec):
+    from rugo import jsonl
+
+    with pytest.raises(ValueError, match="non-empty key and sub-key"):
+        list(jsonl.read_jsonl(b'{"c":{"o":{"z":1}}}\n', columns=[spec]))
+
+
+WHOLE = [
+    r'{"id":1,"kind":"commit","n":1.10,"flag":true,"c":{"col":"post","o":{"z":"deep"}},"nothing":null,"txt":"null","arr":[1,2]}',
+    r'{"id":2,"kind":"identity","c":"scalar"}',
+    r'{"id":3,"kind":"esc \"q\" \/ \n","c":null}',
+    r'{"id":4}',
+    r'{"id":5,"kind":"commit","kind":"second kind","c":{"col":"like"}}',
+    r'{"id":6,"k\u0069nd":"escaped key","c":{"col":"post","o":[1]}}',
+]
+
+
+@pytest.fixture
+def whole(tmp_path):
+    path = tmp_path / "whole.jsonl"
+    path.write_text("\n".join(WHOLE) + "\n")
+    return f"READ_JSONL('{path}', as_variant => 'data')"
+
+
+def test_paths_into_the_whole_record_are_read_by_the_scan(whole):
+    """`data ->> 'kind'` is a top-level key of the record; `data` itself is not read."""
+    rows, asked = _same_both_ways(
+        f"SELECT data->>'id' AS id, data->>'kind' AS kind, data->>'n' AS n, data->'flag' AS flag, "
+        f"data->'c'->>'col' AS col, data->'c'->'o'->>'z' AS z, data->'c' AS c, "
+        f"data->>'nothing' AS nothing, data->>'txt' AS txt, data->'arr' AS arr FROM {whole}"
+    )
+    assert {"data->>'kind'", "data->'c'->>'col'", "data->'c'->'o'->>'z'", "data->'c'"} <= asked["columns"]
+    assert "data" not in asked["columns"]
+    by_id = {row[0]: row[1:] for row in rows}
+    assert by_id["1"] == ("commit", "1.10", "true", "post", "deep", '{"col":"post","o":{"z":"deep"}}',
+                          None, "null", "[1,2]")
+    assert by_id["2"][3:6] == (None, None, '"scalar"')      # a string has no keys
+    assert by_id["3"][0] == 'esc "q" / \n' and by_id["3"][5] is None
+    assert by_id["4"] == (None,) * 9
+    assert by_id["5"][0] == "commit"                         # the FIRST `kind`
+    assert by_id["6"][0] == "escaped key" and by_id["6"][4] is None
+
+
+def test_filters_on_whole_record_paths_push_into_the_reader(whole):
+    rows, asked = _same_both_ways(f"SELECT data->>'id' AS id FROM {whole} WHERE data->>'kind' = 'commit'")
+    assert rows == [("1",), ("5",)]
+    assert "data->>'kind'" in asked["predicates"]
+    rows, asked = _same_both_ways(
+        f"SELECT data->>'id' AS id FROM {whole} WHERE data->'c'->>'col' = 'post' AND data->>'kind' IS NOT NULL"
+    )
+    assert rows == [("1",), ("6",)]
+    rows, _ = _same_both_ways(f"SELECT data->>'kind' AS k, COUNT(*) FROM {whole} GROUP BY data->>'kind'")
+    assert dict(rows)["commit"] == 2 and dict(rows)[None] == 1
+
+
+def test_the_whole_record_beside_a_path_into_it(whole):
+    rows, asked = _same_both_ways(f"SELECT data, data->>'kind' AS kind FROM {whole} WHERE data->>'id' = '2'")
+    assert rows == [('{"id":2,"kind":"identity","c":"scalar"}', "identity")]
+    assert {"data", "data->>'kind'"} <= asked["columns"]
+
+
 def test_subquery_and_order_and_aggregates(data):
     _same_both_ways(
         f"SELECT col FROM (SELECT c ->> 'col' AS col FROM {data}) AS t WHERE col = 'post'"

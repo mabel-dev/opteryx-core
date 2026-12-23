@@ -2928,14 +2928,14 @@ inline size_t ucd_leaf_slots(size_t ids) {
 // bucket at half load. Returns the bucket count, 0 when there are no ids.
 template <class Id>
 size_t ucd_split(const std::vector<std::pair<const Id*, size_t>>& spans, UCDScratch& sc,
-                 std::array<size_t, 257>& off) {
+                 std::array<size_t, 257>& off, size_t leaf = kUCDLeafIds) {
     constexpr size_t W = sizeof(Id) / 8;
     constexpr int kShift = kGBPartShift + kGBPartBits;
     size_t n = 0;
     for (auto& s : spans) n += s.second;
     if (n == 0) return 0;
     int bits = 0;
-    while (bits < 8 && (n >> bits) > kUCDLeafIds) ++bits;
+    while (bits < 8 && (n >> bits) > leaf) ++bits;
     const size_t B = size_t(1) << bits, bm = B - 1;
     off.fill(0);
     for (auto& s : spans)
@@ -5247,32 +5247,67 @@ inline bool gb_pack_key_type(DrakenType t) {
     return t == DRAKEN_INT8 || t == DRAKEN_INT16 || t == DRAKEN_INT32 || t == DRAKEN_INT64
         || t == DRAKEN_UINT8 || t == DRAKEN_UINT16 || t == DRAKEN_UINT32 || t == DRAKEN_UINT64;
 }
-// Sum the counts of equal hashes over `spans` (one partition). emit(table, slots, groups)
+// Sum the counts of equal keys over `spans` (one partition). emit(table, slots, groups)
 // sees each bucket's finished table; a slot with n == 0 is empty.
-template <class Emit>
-void gb_sum_counts(const GBCountSpans& spans, UCDScratch& sc, Emit&& emit) {
+template <class E, class Emit>
+void gb_sum_counts(const std::vector<std::pair<const E*, size_t>>& spans, UCDScratch& sc,
+                   Emit&& emit, size_t leaf = kUCDLeafIds) {
     std::array<size_t, 257> off;
-    const size_t B = ucd_split(spans, sc, off);
-    const GBCount* rows = reinterpret_cast<const GBCount*>(sc.rows.data());
-    GBCount* t = reinterpret_cast<GBCount*>(sc.table.data());
+    const size_t B = ucd_split(spans, sc, off, leaf);
+    const E* rows = reinterpret_cast<const E*>(sc.rows.data());
+    E* t = reinterpret_cast<E*>(sc.table.data());
     for (size_t b = 0; b < B; ++b) {
         const size_t m = off[b + 1] - off[b];
         if (m == 0) continue;
         const size_t cap = ucd_leaf_slots(m);
-        std::memset(static_cast<void*>(t), 0, cap * sizeof(GBCount));
-        const GBCount* e = rows + off[b];
+        std::memset(static_cast<void*>(t), 0, cap * sizeof(E));
+        const E* e = rows + off[b];
         size_t groups = 0;
         for (size_t i = 0; i < m; ++i) {
-            const uint64_t h = e[i].lo;
-            size_t k = h & (cap - 1);
-            while (t[k].n != 0 && t[k].lo != h) k = (k + 1) & (cap - 1);
-            groups += t[k].n == 0;
-            t[k].lo = h;
-            t[k].n += e[i].n;
+            size_t k = e[i].lo & (cap - 1);
+            if constexpr (std::is_same_v<E, GBCount>) {
+                while (t[k].n != 0 && t[k].lo != e[i].lo) k = (k + 1) & (cap - 1);
+                groups += t[k].n == 0;
+                t[k].lo = e[i].lo;
+                t[k].n += e[i].n;
+            } else {
+                while (t[k].n != 0 && !(t[k].lo == e[i].lo && t[k].hi == e[i].hi)) k = (k + 1) & (cap - 1);
+                if (t[k].n == 0) { t[k] = e[i]; ++groups; }
+                else t[k].n += e[i].n;
+            }
         }
-        emit(static_cast<const GBCount*>(t), cap, groups);
+        emit(static_cast<const E*>(t), cap, groups);
     }
 }
+// The groups a finalize partition emits: all of them, or those that can still be among the
+// `k` largest counts (ties: every group level with the k-th stays, for a later key to order).
+template <class E>
+struct GBKeep {
+    size_t k;
+    bool cut, ties;
+    std::vector<E> rows;
+    uint64_t least = 1;                             // a smaller count cannot win
+    size_t trim_at = k * 2 + 4096;
+    void add(const E* t, size_t slots) {
+        for (size_t i = 0; i < slots; ++i)
+            if (static_cast<uint64_t>(t[i].n) >= least) rows.push_back(t[i]);
+        if (cut && rows.size() >= trim_at) trim();
+    }
+    void trim() {
+        if (!cut || rows.size() <= k) return;
+        std::nth_element(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(k - 1), rows.end(),
+                         [](const E& a, const E& b) { return a.n > b.n; });
+        const auto kth = rows[k - 1].n;
+        if (ties) {
+            least = static_cast<uint64_t>(kth);
+            std::erase_if(rows, [kth](const E& e) { return e.n < kth; });
+        } else {
+            least = static_cast<uint64_t>(kth) + 1;
+            rows.resize(k);
+        }
+        trim_at = std::max(trim_at, rows.size() * 2);   // all tied: do not re-trim per bucket
+    }
+};
 struct GBPack {                                     // one worker
     std::array<UCDBuf, kGBParts> buf;               // GBCount entries
     uint64_t offered = 0;                           // keys sent to the tables since the last flush
@@ -5331,6 +5366,192 @@ struct GBPack {                                     // one worker
     }
 };
 
+// ---- Packed COUNT(*): 128-bit keys -----------------------------------------------------
+// GBPack for a KeyId128, which cannot be turned back into its key: an entry also refers to
+// a row that holds the key's values. The worker keeps each morsel's key columns, or a copy
+// of only the referred rows when that is smaller, and finalize reads values for surviving
+// groups alone. Only the first row of a run of equal keys is hashed.
+// MEASURED 2026-12-22 (x86, 4 workers): ClickBench Q16 1860 -> 812 ms, Q12 671 -> 351 ms,
+// Q14 750 -> 420 ms, Q16 peak RSS 0.74x; Q33 (spills) 1.03-1.05x.
+// Appending stays cheaper than a string table far below GBPack's 0.5: URL at 0.22 distinct
+// ran 1.9x faster packed.
+constexpr double kGBWideMinNew = 0.05;
+constexpr size_t kGBWideLeafIds = 2048;
+constexpr uint64_t kGBWideMaxRows = 0xF0000000ull;  // row references and counts are 32 bits
+struct GBRef { uint64_t lo, hi; uint32_t n, ref; };
+static_assert(sizeof(GBRef) == 24);
+struct GBRef64 { uint64_t lo, hi, n, ref; };        // finalize only: 2^32 rows or more
+using GBRefSpans = std::vector<std::pair<const GBRef*, size_t>>;
+// A key column's values at chosen rows, copied out: what a morsel keeps when that is
+// smaller than its columns.
+struct GBGather {
+    std::vector<uint8_t, draken::TrackedUninitAllocator<uint8_t>> data, arena;
+    std::vector<uint8_t> validity;
+    DrakenStringArena sa{};
+    DrakenVector v{};
+    size_t bytes() const { return data.capacity() + arena.capacity() + validity.capacity(); }
+};
+struct GBKept {                                     // one morsel's stored keys
+    uint64_t base; uint32_t rows;
+    std::vector<CxxColumn> cols;                    // retained; or, when empty,
+    std::vector<std::unique_ptr<GBGather>> got;     // copied out
+    const DrakenVector& key(size_t j) const { return cols.empty() ? got[j]->v : cols[j].view; }
+};
+inline bool gbw_can_gather(const DrakenVector& v) {
+    return draken_is_string_family(v.type) || v.type == DRAKEN_INT64 || v.type == DRAKEN_INT32
+        || v.type == DRAKEN_INT16 || v.type == DRAKEN_INT8 || v.type == DRAKEN_UINT64
+        || v.type == DRAKEN_UINT32 || v.type == DRAKEN_UINT16 || v.type == DRAKEN_UINT8
+        || v.type == DRAKEN_DATE32 || v.type == DRAKEN_TIMESTAMP64;
+}
+inline size_t gbw_width(DrakenType t) {
+    switch (t) {
+        case DRAKEN_INT8: case DRAKEN_UINT8: return 1;
+        case DRAKEN_INT16: case DRAKEN_UINT16: return 2;
+        case DRAKEN_INT32: case DRAKEN_UINT32: case DRAKEN_DATE32: return 4;
+        case DRAKEN_INT64: case DRAKEN_UINT64: case DRAKEN_TIMESTAMP64: return 8;
+        default: return sizeof(DrakenStringSlot);
+    }
+}
+// What gathering m rows would hold (strings: the arena in proportion to the values taken).
+inline size_t gbw_gather_estimate(const DrakenVector& v, uint32_t m) {
+    size_t b = size_t(m) * gbw_width(v.type);
+    if (draken_is_string_family(v.type)) {
+        const size_t used = static_cast<const DrakenStringArena*>(v.data)->arena_used;
+        b += v.data_length > m ? static_cast<size_t>(double(used) * m / v.data_length) : used;
+    }
+    return b;
+}
+inline std::unique_ptr<GBGather> gbw_gather(const DrakenVector& v, const uint32_t* row, uint32_t m,
+                                            std::vector<uint32_t>& moved) {
+    auto g = std::make_unique<GBGather>();
+    const size_t W = gbw_width(v.type);
+    g->data.resize(size_t(m) * W);
+    const uint32_t* s = v.selection;
+    auto fixed = [&](auto tag) {
+        using T = decltype(tag);
+        const T* d = static_cast<const T*>(v.data);
+        T* o = reinterpret_cast<T*>(g->data.data());
+        for (uint32_t j = 0; j < m; ++j) o[j] = d[s[row[j]]];
+    };
+    if (draken_is_string_family(v.type)) {
+        const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
+        DrakenStringSlot* o = reinterpret_cast<DrakenStringSlot*>(g->data.data());
+        // A dictionary value's long bytes are copied once: moved[code] = new offset + 1.
+        const bool dict = draken_is_compressed(&v);
+        if (dict) moved.assign(v.data_length, 0);
+        size_t need = 0;
+        for (uint32_t j = 0; j < m; ++j) {
+            const uint32_t c = s[row[j]];
+            o[j] = sa->slots[c];
+            const uint32_t len = o[j].inl.length;
+            if (len <= STR_INLINE_MAX) continue;
+            if (v.validity != nullptr && !((v.validity[row[j] >> 3] >> (row[j] & 7)) & 1u)) {
+                std::memset(static_cast<void*>(o + j), 0, sizeof(*o));
+                continue;
+            }
+            if (dict && moved[c] != 0) { o[j].ext.arena_offset = moved[c] - 1; continue; }
+            if (dict) moved[c] = static_cast<uint32_t>(need) + 1;
+            o[j].ext.arena_offset = static_cast<uint32_t>(need);
+            need += len;
+        }
+        g->arena.resize(need);
+        size_t at = 0;                               // the same walk, now with the space
+        if (dict) moved.assign(v.data_length, 0);
+        for (uint32_t j = 0; j < m; ++j) {
+            const uint32_t len = o[j].inl.length;
+            if (len <= STR_INLINE_MAX) continue;
+            const uint32_t c = s[row[j]];
+            if (dict && moved[c]) continue;
+            if (dict) moved[c] = 1;
+            std::memcpy(g->arena.data() + at, sa->arena + sa->slots[c].ext.arena_offset, len);
+            at += len;
+        }
+        g->sa = *sa;
+        g->sa.slots = o;
+        g->sa.arena = g->arena.data();
+        g->sa.length = m;
+        g->sa.arena_used = g->sa.arena_cap = need;
+        g->sa.null_bitmap = nullptr;
+        g->sa.owns_buffers = 0;
+    } else if (W == 8) fixed(uint64_t{});
+    else if (W == 4) fixed(uint32_t{});
+    else if (W == 2) fixed(uint16_t{});
+    else fixed(uint8_t{});
+    if (v.validity != nullptr) {
+        g->validity.assign((size_t(m) + 7) / 8, 0);
+        for (uint32_t j = 0; j < m; ++j)
+            g->validity[j >> 3] |= static_cast<uint8_t>(((v.validity[row[j] >> 3] >> (row[j] & 7)) & 1u) << (j & 7));
+    }
+    g->v = v;
+    g->v.data = draken_is_string_family(v.type) ? static_cast<void*>(&g->sa) : static_cast<void*>(g->data.data());
+    g->v.selection = draken_identity_sel(m);
+    g->v.data_length = g->v.length = m;
+    g->v.validity = g->validity.empty() ? nullptr : g->validity.data();
+    g->v.flags = 0;
+    return g;
+}
+struct GBWide {                                     // one worker
+    std::array<UCDBuf, kGBParts> buf;               // GBRef entries
+    std::vector<GBKept> kept;
+    size_t next_check = kUCDAppendFirstCheck;       // entries
+    int8_t eligible = -1;                           // as in GBPack
+    bool on = false, settled = false, used = false;
+    size_t kept_bytes = 0;                          // of `kept`
+    size_t reported = 0;                            // this worker's share of queued_bytes
+    UCDScratch scratch;
+    // One morsel's entries: the row each refers to, its rows, its id.
+    std::vector<uint32_t> head, num;
+    std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>> ids;
+    std::vector<uint8_t> diff;                      // gbw_mark
+    std::vector<uint32_t> cnt, rep;                 // per code of a compressed key: rows, first row
+    std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>> dict;
+    std::vector<uint32_t> moved;                    // gbw_gather
+    size_t bytes() const { size_t n = 0; for (const UCDBuf& b : buf) n += b.cap_words; return n * 8 + kept_bytes; }
+    size_t held() const { size_t n = 0; for (const UCDBuf& b : buf) n += b.words; return n / 3; }
+    // Whether the entries, once next_check are held, are mostly repeats.
+    bool repeats() {
+        const size_t h = held();
+        if (h < next_check) return false;
+        GBRefSpans sp;
+        const double u = ucd_sampled_distinct(buf, [&](const UCDBuf& b) {
+            sp.clear(); ucd_add_spans<GBRef>(b, sp);
+            size_t c = 0;
+            gb_sum_counts(sp, scratch, [&c](const GBRef*, size_t, size_t g) { c += g; }, kGBWideLeafIds);
+            return c;
+        });
+        if (u >= kGBWideMinNew * static_cast<double>(h)) { next_check = h * 2; return false; }
+        return true;
+    }
+};
+// diff[i] = 1 where row i may hold another key than row i - 1 (never 0 when it does).
+inline void gbw_mark(const DrakenVector& v, uint32_t n, uint8_t* diff) {
+    if (v.type == DRAKEN_NULL) return;
+    const uint32_t* s = v.selection;
+    if (v.validity != nullptr) {
+        auto ok = [&](uint32_t i) { return (v.validity[i >> 3] >> (i & 7)) & 1u; };
+        for (uint32_t i = 1; i < n; ++i) diff[i] |= ok(i) != ok(i - 1);
+    }
+    auto by_value = [&](auto tag, const void* p) {
+        using T = decltype(tag);
+        const T* d = static_cast<const T*>(p);
+        for (uint32_t i = 1; i < n; ++i) diff[i] |= d[s[i]] != d[s[i - 1]];
+    };
+    if (!draken_is_compressed(&v)) {
+        if (draken_is_string_family(v.type)) {
+            const uint64_t* w = reinterpret_cast<const uint64_t*>(static_cast<const DrakenStringArena*>(v.data)->slots);
+            for (uint32_t i = 1; i < n; ++i) {
+                const size_t a = size_t(s[i]) * 2, b = size_t(s[i - 1]) * 2;
+                diff[i] |= ((w[a] ^ w[b]) | (w[a + 1] ^ w[b + 1])) != 0;
+            }
+            return;
+        }
+        if (v.type == DRAKEN_INT64 || v.type == DRAKEN_TIMESTAMP64) return by_value(uint64_t{}, v.data);
+        if (v.type == DRAKEN_INT32 || v.type == DRAKEN_DATE32) return by_value(uint32_t{}, v.data);
+        if (v.type == DRAKEN_INT16) return by_value(uint16_t{}, v.data);
+    }
+    for (uint32_t i = 1; i < n; ++i) diff[i] |= s[i] != s[i - 1];
+}
+
 template <class K>
 struct GroupByLocalT : LocalSinkState {
     using GBPartData = GBPartDataT<K>;
@@ -5357,6 +5578,7 @@ struct GroupByLocalT : LocalSinkState {
     // estimate at make_local), never cleared.
     bool raw = false;
     GBPack pack;                      // packed COUNT(*)
+    GBWide wp;                        // packed COUNT(*), 128-bit keys
     size_t rows_since_flush = 0;      // rows since the last flush that asked the table (not the prev-row skips)
     uint64_t rows_total = 0;          // rows sunk by this worker
     // R4: this worker's distinct-group sketch over the hashes of its locally-new
@@ -5420,6 +5642,11 @@ struct GroupByGlobalT : GlobalSinkState {
     std::mutex mtx;
     // Queued worker partition DATA (deque: queuing never moves what is already queued).
     std::array<std::deque<GBPartData>, kGBParts> pending;
+    std::array<std::vector<UCDBuf>, kGBParts> wpacked;  // workers' GBRef buffers (GBWide)
+    std::vector<GBKept> kept;             // the rows they refer to; sorted by base at finalize
+    std::vector<uint32_t> kept_at;        // ref >> 16 -> first `kept` that may hold it
+    std::atomic<uint64_t> next_ref{0};    // next unused row reference
+    uint64_t rows_in = 0;                 // rows sunk by every combined worker
     std::array<std::vector<UCDBuf>, kGBParts> packed;   // workers' GBCount buffers (GBPack)
     std::vector<AggColMeta> meta;
     std::vector<GBKind> kinds;
@@ -6023,6 +6250,22 @@ struct GroupBySink : GroupBySinkBase {
         g.init = true;
     }
 
+    // Send every later window to disk (g.mtx held). What is queued stays in memory — it is
+    // the budget's worth. Draining it was one worker compressing all of it alone (profiled
+    // 2026-11-12: 4.5 of 10.5 s on TPC-H SF100 Q18).
+    void start_spilling(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
+        if (spill_env == nullptr || spill_env->root.empty()) {
+            err.code = 1;
+            err.msg = "GROUP BY state passed GROUPBY_SPILL_BYTES and spill is "
+                      "not configured: set KVSTORE_LOCATION to a local "
+                      "directory (file:// or a bare path)";
+            return;
+        }
+        g.spill.configure(spill_env);
+        g.spill.set_label("GROUP BY spill");
+        g.spill_stride = l.spill_stride;
+        g.spilling.store(true, std::memory_order_release);
+    }
     void flush_locals(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
         // R3 (docs/GROUPBY_REDESIGN_2026_10_12.md): a flush queues each partition's
         // DATA and keeps its tables, cleared in place, for the next window — no fresh
@@ -6086,20 +6329,8 @@ struct GroupBySink : GroupBySinkBase {
                 }
                 out.clear();
                 if (can_spill && g.queued_bytes >= spill_bytes) {
-                    if (spill_env == nullptr || spill_env->root.empty()) {
-                        err.code = 1;
-                        err.msg = "GROUP BY state passed GROUPBY_SPILL_BYTES and spill is "
-                                  "not configured: set KVSTORE_LOCATION to a local "
-                                  "directory (file:// or a bare path)";
-                        return;
-                    }
-                    g.spill.configure(spill_env);
-                    g.spill.set_label("GROUP BY spill");
-                    g.spill_stride = l.spill_stride;
-                    // The queue stays in memory — it is the budget's worth. Draining it
-                    // was one worker compressing all of it alone (profiled 2026-11-12:
-                    // 4.5 of 10.5 s on TPC-H SF100 Q18); only later windows go to disk.
-                    g.spilling.store(true, std::memory_order_release);
+                    start_spilling(g, l, err);
+                    if (err.code != 0) return;
                 }
             }
         }
@@ -6356,6 +6587,11 @@ struct GroupBySink : GroupBySinkBase {
     }
     // Merge and emit a partition some worker packed: its buffers and its ordinary windows,
     // summed together. An armed top-k keeps only groups that can still win.
+    // Every aggregate is COUNT(*), so whichever leads the ORDER BY is the count.
+    template <class E> GBKeep<E> counts_kept() const {
+        return {topk_k, topk_k > 0 && !topk_keys.empty() && !topk_keys[0].ascending,
+                topk_ties || topk_keys.size() > 1, {}};
+    }
     void pack_emit(GroupByGlobal& g, size_t p, UCDScratch& sc, std::vector<MorselPtr>& out_morsels,
                    ErrCtx& err) {
         GBCountSpans spans;
@@ -6370,39 +6606,320 @@ struct GroupBySink : GroupBySinkBase {
                 windows.push_back(GBCount{P.hashes[e], P.grows[e]});
             }
         if (queued != 0) spans.emplace_back(windows.data(), queued);
-        // Every aggregate is COUNT(*), so whichever leads the ORDER BY is the count.
-        const bool cut = topk_k > 0 && !topk_keys.empty() && !topk_keys[0].ascending;
-        const bool ties = topk_ties || topk_keys.size() > 1;
-        std::vector<GBCount> keep;
-        int64_t least = 1;                           // a smaller count cannot win
-        size_t trim_at = topk_k * 2 + 4096;
-        gb_sum_counts(spans, sc, [&](const GBCount* t, size_t slots, size_t) {
-            for (size_t k = 0; k < slots; ++k)
-                if (t[k].n >= least) keep.push_back(t[k]);
-            if (!cut || keep.size() < trim_at) return;
-            std::nth_element(keep.begin(), keep.begin() + static_cast<std::ptrdiff_t>(topk_k - 1),
-                             keep.end(),
-                             [](const GBCount& a, const GBCount& b) { return a.n > b.n; });
-            const int64_t kth = keep[topk_k - 1].n;
-            if (ties) {
-                least = kth;
-                std::erase_if(keep, [kth](const GBCount& e) { return e.n < kth; });
-            } else {
-                least = kth + 1;
-                keep.resize(topk_k);
-            }
-            trim_at = std::max(trim_at, keep.size() * 2);   // all tied: do not re-trim per bucket
-        });
+        GBKeep<GBCount> keep = counts_kept<GBCount>();
+        gb_sum_counts(spans, sc, [&](const GBCount* t, size_t slots, size_t) { keep.add(t, slots); });
+        keep.trim();
         g.packed[p].clear();
         g.pending[p].clear();
         GBPartition merged;
         ready_partition(g, merged);
-        merged.hint_rows(keep.size());
-        for (const GBCount& e : keep) {
+        merged.hint_rows(keep.rows.size());
+        for (const GBCount& e : keep.rows) {
             merged.hashes.push_back(e.lo);
             merged.grows.push_back(e.n);
             pack_store_key(merged.keycols[0], e.lo);
         }
+        grow_lanes(g, merged);
+        finish_and_emit(g, merged, nullptr, out_morsels, err);
+    }
+
+    // ---- Packed COUNT(*), 128-bit keys (see GBWide) ----
+    bool wide_eligible(const GroupByLocal& l) const {
+        if (seed.groups != 0 || !l.has_rows || key_idx.empty()) return false;
+        for (GBKind k : l.kinds) if (k != GBKind::Rows) return false;
+        return true;
+    }
+    // Ids of the rows in wp.head, equal to compute_key_ids' for those rows.
+    bool wide_ids(GroupByLocal& l, const MorselPtr& in, uint32_t rows, ErrCtx& err) {
+        GBWide& w = l.wp;
+        const uint32_t m = static_cast<uint32_t>(w.head.size());
+        if (w.ids.size() < m) w.ids.resize(std::max<size_t>(m, rows));
+        KeyId128* out = w.ids.data();
+        const uint32_t* head = w.head.data();
+        const bool one = key_idx.size() == 1;
+        bool whole = key_pack.n_cols != 0;           // hash every row, as the tables do
+        for (size_t c : key_idx) {
+            const DrakenType t = in->columns[c].view.type;
+            whole = whole || t == DRAKEN_UUID || t == DRAKEN_DECIMAL128
+                    || (one && !draken_is_string_family(t));
+        }
+        if (whole) {
+            if (!compute_key_ids(in, key_idx, l.mk_hash, err, key_pack)) return false;
+            for (uint32_t j = 0; j < m; ++j) out[j] = l.mk_hash[head[j]];
+            return true;
+        }
+        static const draken::ops::KeyId128Ctx ctx;
+        namespace aes = draken::aes;
+        if (!one) std::memset(static_cast<void*>(out), 0, size_t(m) * sizeof(KeyId128));
+        for (size_t c = 0; c < key_idx.size(); ++c) {
+            const DrakenVector& v = in->columns[key_idx[c]].view;
+            const auto wk = ctx.combine_key(static_cast<uint32_t>(c));
+            const auto null_v = aes::words(ctx.null_id.lo, ctx.null_id.hi);
+            auto fold = [&](auto&& comp) {
+                for (uint32_t j = 0; j < m; ++j) {
+                    const uint32_t i = head[j];
+                    const bool null = v.type == DRAKEN_NULL
+                        || (v.validity != nullptr && !((v.validity[i >> 3] >> (i & 7)) & 1u));
+                    const auto x = null ? null_v : comp(i);
+                    aes::store(out + j, one ? x : ctx.combine_v(aes::load(out + j), x, wk));
+                }
+            };
+            if (v.type == DRAKEN_NULL) { fold([&](uint32_t) { return null_v; }); continue; }
+            const uint32_t* s = v.selection;
+            if (draken_is_string_family(v.type)) {
+                const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
+                if (sa->payloads_elided) { err.code = 1; err.msg = "GROUP BY: a string key's bytes were not materialized"; return false; }
+                if (draken_is_compressed(&v) && v.data_length <= m) {
+                    if (w.dict.size() < v.data_length) w.dict.resize(v.data_length);
+                    KeyId128* d = w.dict.data();
+                    for (uint32_t k = 0; k < v.data_length; ++k) d[k] = ctx.string_id(&sa->slots[k], sa->arena);
+                    fold([&](uint32_t i) { return aes::load(d + s[i]); });
+                } else {
+                    fold([&](uint32_t i) { const KeyId128 x = ctx.string_id(&sa->slots[s[i]], sa->arena); return aes::words(x.lo, x.hi); });
+                }
+                continue;
+            }
+            auto ints = [&](auto tag) {
+                using T = decltype(tag);
+                const T* d = static_cast<const T*>(v.data);
+                fold([&](uint32_t i) {
+                    const uint64_t y = static_cast<uint64_t>(static_cast<int64_t>(d[s[i]])) * MIX_HASH_CONSTANT + 1;
+                    return aes::words(y ^ (y >> 32), 0);
+                });
+            };
+            if (v.type == DRAKEN_INT64) { ints(int64_t{}); continue; }
+            if (v.type == DRAKEN_INT32) { ints(int32_t{}); continue; }
+            if (v.type == DRAKEN_INT16) { ints(int16_t{}); continue; }
+            l.cd_vhash.resize(rows);
+            if (draken_hash_view_rows(&v, l.cd_vhash.data()) != 0) {
+                err.code = 1;
+                err.msg = "GROUP BY: a key column's type has no hash";
+                return false;
+            }
+            fold([&](uint32_t i) { return aes::words(l.cd_vhash[i], 0); });
+        }
+        return true;
+    }
+    // False: not taken (more rows than 32 bits can refer to); the tables take the morsel.
+    bool wide_sink(GroupByGlobal& g, GroupByLocal& l, const MorselPtr& in, uint32_t rows, ErrCtx& err) {
+        GBWide& w = l.wp;
+        if (l.rows_total > kGBWideMaxRows) { w.on = false; w.settled = true; return false; }
+        GROUPBY_TEL_START(_h0);
+        uint32_t m = 0;
+        const DrakenVector& k0 = in->columns[key_idx[0]].view;
+        if (key_idx.size() == 1 && draken_is_string_family(k0.type) && draken_is_compressed(&k0)
+                && !static_cast<const DrakenStringArena*>(k0.data)->payloads_elided) {
+            // One compressed string key: one entry per code in use.
+            static const draken::ops::KeyId128Ctx ctx;
+            const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(k0.data);
+            const uint32_t D = k0.data_length;       // code D: NULL
+            w.cnt.assign(size_t(D) + 1, 0);
+            w.rep.resize(size_t(D) + 1);
+            for (uint32_t i = 0; i < rows; ++i) {
+                const bool null = k0.validity != nullptr && !((k0.validity[i >> 3] >> (i & 7)) & 1u);
+                const uint32_t c = null ? D : k0.selection[i];
+                if (w.cnt[c]++ == 0) w.rep[c] = i;
+            }
+            w.head.resize(size_t(D) + 1);
+            w.num.resize(size_t(D) + 1);
+            if (w.ids.size() < size_t(D) + 1) w.ids.resize(size_t(D) + 1);
+            for (uint32_t c = 0; c <= D; ++c) {
+                if (w.cnt[c] == 0) continue;
+                w.head[m] = w.rep[c];
+                w.num[m] = w.cnt[c];
+                w.ids[m++] = c == D ? ctx.null_id : ctx.string_id(&sa->slots[c], sa->arena);
+            }
+        } else {
+            w.diff.assign(rows, 0);
+            w.diff[0] = 1;
+            for (size_t c : key_idx) gbw_mark(in->columns[c].view, rows, w.diff.data());
+            w.head.resize(rows);
+            for (uint32_t i = 0; i < rows; ++i) { w.head[m] = i; m += w.diff[i]; }
+            w.head.resize(m);
+            if (!wide_ids(l, in, rows, err)) return true;
+            w.num.resize(m);
+            for (uint32_t j = 0; j < m; ++j) w.num[j] = (j + 1 < m ? w.head[j + 1] : rows) - w.head[j];
+        }
+        GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _h0);
+        GROUPBY_TEL_START(_p0);
+        // Keep the key columns, or only the entries' rows of them when that is smaller.
+        size_t whole = 0, part = 0;
+        bool can = true;
+        for (size_t j = 0; j < store_col_idx.size(); ++j) {
+            const DrakenVector& v = in->columns[store_col_idx[j]].view;
+            whole += v.type == DRAKEN_NULL ? 0 : draken_vector_nbytes(&v);
+            if (draken_is_compressed(&v)) whole += size_t(rows) * sizeof(uint32_t);
+            can = can && gbw_can_gather(v);
+            if (can) part += gbw_gather_estimate(v, m);
+        }
+        const bool gather = can && part * 4 < whole * 3;
+        const uint32_t refs = gather ? m : rows;
+        const uint64_t base = g.next_ref.fetch_add(refs, std::memory_order_relaxed);
+        if (base + refs > kGBWideMaxRows) { w.on = false; w.settled = true; return false; }
+        const KeyId128* id = w.ids.data();
+        std::array<uint32_t, kGBParts> n{};
+        std::array<GBRef*, kGBParts> to;
+        for (uint32_t j = 0; j < m; ++j) ++n[gb_part(id[j])];
+        for (size_t p = 0; p < kGBParts; ++p) to[p] = n[p] != 0 ? w.buf[p].template run<GBRef>(n[p]) : nullptr;
+        for (uint32_t j = 0; j < m; ++j)
+            *to[gb_part(id[j])]++ = GBRef{id[j].lo, id[j].hi, w.num[j], static_cast<uint32_t>(base + (gather ? j : w.head[j]))};
+        GBKept k{base, refs, {}, {}};
+        for (size_t c : store_col_idx) {
+            if (gather) {
+                k.got.push_back(gbw_gather(in->columns[c].view, w.head.data(), m, w.moved));
+                w.kept_bytes += k.got.back()->bytes();
+            } else {
+                k.cols.push_back(in->columns[c]);
+            }
+        }
+        if (!gather) w.kept_bytes += whole;
+        w.kept.push_back(std::move(k));
+        GROUPBY_TEL_ACCUM(gb_stats.probe_ns, _p0);
+        if (w.repeats()) {
+            gb_stats.pack_returns.fetch_add(1, std::memory_order_relaxed);
+            wide_convert(g, l, err);
+        } else if (spill_bytes != 0) {
+            const size_t held = w.bytes();
+            bool over;
+            {
+                std::lock_guard<std::mutex> lk(g.mtx);
+                g.queued_bytes += held - w.reported;
+                w.reported = held;
+                over = g.queued_bytes >= spill_bytes || g.spilling.load(std::memory_order_relaxed);
+            }
+            if (over) wide_stop(g, l, err);
+        }
+        return true;
+    }
+    // The budget is full: what the worker packed stays in memory, as flush_locals' queue
+    // does, and its later rows go through the tables, whose windows now go to disk.
+    void wide_stop(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
+        l.wp.on = false;
+        l.wp.settled = true;
+        l.rows_since_flush = 0;
+        if (!spill_decide(l)) return;
+        std::lock_guard<std::mutex> lk(g.mtx);
+        publish_meta(g, l);
+        if (!g.spilling.load(std::memory_order_relaxed)) start_spilling(g, l, err);
+    }
+    // Mostly repeats: the worker's entries become an ordinary window, its kept keys are
+    // released, and it stays on tables.
+    void wide_convert(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
+        {
+            std::lock_guard<std::mutex> lk(g.mtx);
+            g.queued_bytes -= l.wp.reported;         // flush_locals counts the window
+            l.wp.reported = 0;
+        }
+        flush_locals(g, l, err);
+        if (err.code != 0) return;
+        GBRefSpans sp;
+        auto find = [&](uint32_t ref) -> const GBKept& {
+            auto it = std::upper_bound(l.wp.kept.begin(), l.wp.kept.end(), uint64_t(ref),
+                                       [](uint64_t x, const GBKept& k) { return x < k.base; });
+            return *(it - 1);
+        };
+        for (size_t p = 0; p < kGBParts; ++p) {
+            UCDBuf& b = l.wp.buf[p];
+            if (b.words == 0) continue;
+            GBPartition& P = l.parts[p];
+            sp.clear(); ucd_add_spans<GBRef>(b, sp);
+            gb_sum_counts(sp, l.wp.scratch, [&](const GBRef* t, size_t cap, size_t) {
+                for (size_t k = 0; k < cap; ++k) {
+                    if (t[k].n == 0) continue;
+                    P.hashes.push_back(K{t[k].lo, t[k].hi});
+                    P.grows.push_back(t[k].n);
+                    const GBKept& q = find(t[k].ref);
+                    for (size_t j = 0; j < P.keycols.size(); ++j)
+                        P.keycols[j].append_row(q.key(j), static_cast<uint32_t>(t[k].ref - q.base), err, "");
+                }
+            }, kGBWideLeafIds);
+            if (err.code != 0) return;
+            b = UCDBuf();
+            P.ensure_lanes(specs.size());
+            if (P.cd.size() != specs.size()) init_cd(l, p, specs.size());
+            for (size_t s = 0; s < specs.size(); ++s) gb_lanes_resize(P.lanes[s], l.kinds[s], P.size());
+        }
+        l.wp.kept.clear();
+        l.wp.kept_bytes = 0;
+        l.wp.scratch = UCDScratch();
+        l.wp.on = false;
+        l.wp.settled = true;
+        if (err.code == 0) flush_locals(g, l, err);
+        l.rows_since_flush = 0;
+    }
+    // Finalize, before the merge threads: put `kept` in reference order and index it.
+    void wide_ready(GroupByGlobal& g) {
+        std::sort(g.kept.begin(), g.kept.end(), [](const GBKept& a, const GBKept& b) { return a.base < b.base; });
+        g.kept_at.assign((g.next_ref.load() >> 16) + 1, 0);
+        size_t i = 0;
+        for (size_t b = 0; b < g.kept_at.size(); ++b) {
+            while (i < g.kept.size() && g.kept[i].base + g.kept[i].rows <= (uint64_t(b) << 16)) ++i;
+            g.kept_at[b] = static_cast<uint32_t>(i);
+        }
+    }
+    void wide_emit(GroupByGlobal& g, size_t p, UCDScratch& sc, std::vector<MorselPtr>& out_morsels, ErrCtx& err) {
+        size_t wn = 0;
+        for (const GBPartData& P : g.pending[p]) wn += P.size();
+        if (g.rows_in > 0xFFFFFFFFull || g.next_ref.load() + wn > 0xFFFFFFFFull)
+            wide_emit_as<GBRef64>(g, p, sc, out_morsels, err);
+        else
+            wide_emit_as<GBRef>(g, p, sc, out_morsels, err);
+    }
+    template <class E>
+    void wide_emit_as(GroupByGlobal& g, size_t p, UCDScratch& sc, std::vector<MorselPtr>& out_morsels, ErrCtx& err) {
+        using N = decltype(E::n);
+        std::vector<std::pair<const E*, size_t>> sp;
+        std::vector<E> win;
+        if constexpr (sizeof(E) == sizeof(GBRef)) {
+            for (const UCDBuf& b : g.wpacked[p]) ucd_add_spans<GBRef>(b, sp);
+        } else {
+            GBRefSpans narrow;
+            for (const UCDBuf& b : g.wpacked[p]) ucd_add_spans<GBRef>(b, narrow);
+            for (auto& q : narrow)
+                for (size_t i = 0; i < q.second; ++i)
+                    win.push_back(E{q.first[i].lo, q.first[i].hi, q.first[i].n, q.first[i].ref});
+        }
+        std::deque<GBPartData> wins = std::move(g.pending[p]);
+        g.pending[p].clear();
+        const uint64_t R = g.next_ref.load();        // window rows are referenced from here up
+        std::vector<uint64_t> wbase;
+        uint64_t next = R;
+        for (const GBPartData& P : wins) {
+            wbase.push_back(next);
+            for (size_t e = 0; e < P.size(); ++e) {
+                const K h = P.hashes[e];
+                win.push_back(E{h.lo, h.hi, static_cast<N>(P.grows[e]), static_cast<N>(next++)});
+            }
+        }
+        if (!win.empty()) sp.emplace_back(win.data(), win.size());
+        GBKeep<E> keep = counts_kept<E>();
+        gb_sum_counts(sp, sc, [&](const E* t, size_t slots, size_t) { keep.add(t, slots); }, kGBWideLeafIds);
+        keep.trim();                                 // before any key value is read
+        g.wpacked[p].clear();
+        GBPartition merged;
+        ready_partition(g, merged);
+        merged.hint_rows(keep.rows.size());
+        std::vector<std::pair<uint32_t, uint32_t>> at;   // (source, row); windows follow the kept
+        at.reserve(keep.rows.size());
+        const uint32_t NK = static_cast<uint32_t>(g.kept.size());
+        for (const E& e : keep.rows) {
+            merged.hashes.push_back(K{e.lo, e.hi});
+            merged.grows.push_back(static_cast<int64_t>(e.n));
+            if (e.ref < R) {
+                size_t i = g.kept_at[e.ref >> 16];
+                while (g.kept[i].base + g.kept[i].rows <= e.ref) ++i;
+                at.emplace_back(static_cast<uint32_t>(i), static_cast<uint32_t>(e.ref - g.kept[i].base));
+            } else {
+                const size_t i = static_cast<size_t>(std::upper_bound(wbase.begin(), wbase.end(), uint64_t(e.ref)) - wbase.begin()) - 1;
+                at.emplace_back(NK + static_cast<uint32_t>(i), static_cast<uint32_t>(e.ref - wbase[i]));
+            }
+        }
+        for (size_t j = 0; j < merged.keycols.size(); ++j)
+            for (auto [src, row] : at) {
+                if (src < NK) merged.keycols[j].append_row(g.kept[src].key(j), row, err, "");
+                else merged.keycols[j].append_from(wins[src - NK].keycols[j], row, err);
+                if (err.code != 0) return;
+            }
         grow_lanes(g, merged);
         finish_and_emit(g, merged, nullptr, out_morsels, err);
     }
@@ -6420,6 +6937,17 @@ struct GroupBySink : GroupBySinkBase {
                 flush_locals(g, l, err);
                 l.rows_since_flush = 0;
                 pack_start(l);
+                return;
+            }
+            l.pack.offered = 0;
+        } else {
+            if (l.wp.eligible == 1 && !l.wp.settled
+                    && static_cast<double>(l.entries_total)
+                           >= kUCDAppendMinNew * static_cast<double>(l.pack.offered)) {
+                flush_locals(g, l, err);
+                l.rows_since_flush = 0;
+                l.wp.on = l.wp.used = true;
+                gb_stats.pack_switches.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             l.pack.offered = 0;
@@ -6875,6 +7403,14 @@ struct GroupBySink : GroupBySinkBase {
             if (l.pack.on && l.ticket_mode != 1) {
                 pack_sink(g_, l, in, rows, err);
                 return SinkResult::CONTINUE;
+            }
+        } else {
+            if (l.wp.eligible < 0) {
+                l.wp.eligible = wide_eligible(l) ? 1 : 0;
+                if (l.wp.eligible == 1 && l.raw) l.wp.on = l.wp.used = true;
+            }
+            if (l.wp.on) {
+                if (wide_sink(g_, l, in, rows, err) || err.code != 0) return SinkResult::CONTINUE;
             }
         }
         ShapedKeyIdOf<K> skh;
@@ -7385,7 +7921,12 @@ struct GroupBySink : GroupBySinkBase {
         // paid ~1,500 times on a 100M-group query.
         std::lock_guard<std::mutex> lk(g.mtx);
         g.kmv.merge(l.kmv);
-        g.any_raw = g.any_raw || l.raw || l.pack.used;
+        g.any_raw = g.any_raw || l.raw || l.pack.used || l.wp.used;
+        for (size_t p = 0; p < kGBParts; ++p)
+            if (l.wp.buf[p].words != 0) g.wpacked[p].push_back(std::move(l.wp.buf[p]));
+        g.rows_in += l.rows_total;
+        for (GBKept& k : l.wp.kept) g.kept.push_back(std::move(k));
+        l.wp.kept.clear();
         for (size_t p = 0; p < kGBParts; ++p)
             if (l.pack.buf[p].words != 0) g.packed[p].push_back(std::move(l.pack.buf[p]));
     }
@@ -8028,6 +8569,8 @@ struct GroupBySink : GroupBySinkBase {
                                   UCDScratch& pack_sc, ErrCtx& err) {
         if constexpr (!kWide) {
             if (!g.packed[p].empty()) { pack_emit(g, p, pack_sc, out_morsels, err); return; }
+        } else {
+            if (!g.wpacked[p].empty()) { wide_emit(g, p, pack_sc, out_morsels, err); return; }
         }
         auto& list = g.pending[p];
         if (list.empty()) return;
@@ -9180,6 +9723,7 @@ struct GroupBySink : GroupBySinkBase {
             size_t part_entries = 0;
             for (const GBPartData& pt : g.pending[p]) part_entries += pt.size();
             part_entries += static_cast<size_t>(g.spill_rows[p]);
+            for (const UCDBuf& b : g.wpacked[p]) part_entries += b.words / 3;
             for (const UCDBuf& b : g.packed[p]) part_entries += b.words / (sizeof(GBCount) / 8);
             biggest_part = std::max(biggest_part, part_entries);
             total_entries += part_entries;
@@ -9220,6 +9764,7 @@ struct GroupBySink : GroupBySinkBase {
             if (fit < nt) nt = static_cast<unsigned>(fit);
         }
         if (nt < 1) nt = 1;
+        if constexpr (kWide) wide_ready(g);
         std::atomic<size_t> next_part{0};
         std::vector<ErrCtx> errs(nt);
         auto worker = [&](unsigned tid) {

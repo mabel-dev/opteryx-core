@@ -42,6 +42,7 @@ class PlanContext:
         "statistics_estimated_by_optimizer",
         "collision_qualified_outputs",
         "folded_scans",
+        "written_names",
     )
 
     def __init__(self) -> None:
@@ -107,3 +108,6 @@ class PlanContext:
         # manifest. Gone from the plan, still a dataset the query read: the meter
         # bills each the minimum and lists its relation (design D9).
         self.folded_scans: list = []
+        # renamed relation -> the name the reader wrote, None if they wrote none. Filled by
+        # relation_resolver.rename_relations, read by planner/reader_names.py.
+        self.written_names: dict = {}

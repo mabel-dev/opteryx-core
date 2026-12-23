@@ -32,10 +32,12 @@ eligible strategy, meaning all applicable rewrites have been exhausted.
 from opteryx.models import QueryTelemetry
 from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.plan_rewriter.rewriter import PlanRewriterVisitor
+from opteryx.planner.reader_names import reports_written_names
 
 __all__ = ["do_plan_rewrite"]
 
 
+@reports_written_names
 def do_plan_rewrite(
     plan: LogicalPlan,
     telemetry: QueryTelemetry,

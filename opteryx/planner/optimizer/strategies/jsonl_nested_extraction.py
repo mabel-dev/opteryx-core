@@ -7,8 +7,9 @@
 Optimization Rule - JSONL Nested Extraction
 
 Type: Heuristic
-Goal: Read `col ->> 'key'` / `col -> 'key'` out of a READ_JSONL object column at
-      SCAN time, instead of materialising the whole object and re-parsing it per row
+Goal: Read `col ->> 'key'` / `col -> 'key'`, and chains of them, out of a READ_JSONL
+      object column at SCAN time, instead of materialising the whole object and
+      re-parsing it per row
 
 Order:
     After:  the expression rewrites (the extraction nodes are in their final form).
@@ -24,9 +25,10 @@ Rewrite:
 
 ``SELECT commit ->> 'collection' ... FROM READ_JSONL(...)`` read every record's whole
 ``commit`` object as VARIANT text, then parsed that text again (yyjson, once per
-extraction) in execution. rugo can read one level into an object directly — the
-column named ``commit->>'collection'`` is the sub-value, found by the same marker walk
-that bounds the container (rugo/src/jsonl/core/nested_column.hpp) — and renders it
+extraction) in execution. rugo can read into an object directly — the column named
+``commit->>'collection'`` is the sub-value, found by the same marker walk that bounds
+the container (rugo/src/jsonl/core/nested_column.hpp), and ``commit->'record'->>'text'``
+is read the same way one object further in — and renders it
 byte-identically to draken's ``->`` / ``->>`` (verified against them; see
 tests/rugo/test_jsonl_nested_columns.py).
 
@@ -43,11 +45,16 @@ bound identity:
 
 Eligibility — the answer can never change
 -----------------------------------------
+* An `as_variant` column is the whole record: a path into it reads a top-level key
+  (`data ->> 'kind'`), and on into that key's value (`data -> 'commit' ->> 'op'`).
 * The operand is a READ_JSONL column bound VARIANT: rugo materialises exactly a
   JSON object (or array) for it, so walking into it is walking into the same value
   draken would parse. A VARCHAR column holding JSON TEXT is a string to rugo, and
   is left alone.
-* The path is ONE object-key token in draken's resolution (draken/ops/json_path.h):
+* CHAINS are taken: any number of `->` steps, the last of which may be `->>`.
+  `(a ->> 'b') ->> 'c'` is not a chain - it parses the STRING `a ->> 'b'` yields,
+  a different operation - and is left alone.
+* Each step is ONE object-key token in draken's resolution (draken/ops/json_path.h):
   not empty, no ``$`` or ``/`` prefix, no ``.`` or ``[`` (each would split it into
   several tokens), and not an RFC 6901 array index (``0`` | ``[1-9][0-9]*``), which
   on an array container would select an element where rugo's object-only walk
@@ -151,9 +158,22 @@ class ScanExtractionStrategy(OptimizationStrategy):
         raise NotImplementedError
 
     def _steps(self, expression, sources):
-        """(the source IDENTIFIER, [(operator, key), ...]) when `expression` is an
-        extraction this strategy pushes, else None."""
-        raise NotImplementedError
+        """(the source IDENTIFIER, [(operator, key), ...]) when `expression` is a chain
+        of key steps over a source column - every step but the last a `->` - else None."""
+        steps = []
+        node = expression
+        while True:
+            step = _key_step(node)
+            if step is None or (node is not expression and step[0] != "->"):
+                return None
+            steps.append(step)
+            node = node.left
+            if node is None or node.node_type != NodeType.EXTRACTION_OPERATOR:
+                break
+        if not _reads_source(node, sources):
+            return None
+        steps.reverse()
+        return node, steps
 
     def _record(self, node: PlanStep, specs: dict) -> None:
         """Add {out identity: rugo name} to the scan step's physical-name map."""
@@ -255,7 +275,7 @@ class ScanExtractionStrategy(OptimizationStrategy):
 
 
 class JsonlNestedExtractionStrategy(ScanExtractionStrategy):
-    """Push one-level `->` / `->>` over READ_JSONL object columns into the scan."""
+    """Push `->` ... `->` / `->>` chains over READ_JSONL object columns into the scan."""
 
     counter = "optimization_jsonl_nested_extraction"
 
@@ -265,26 +285,18 @@ class JsonlNestedExtractionStrategy(ScanExtractionStrategy):
         for nid, node in plan.nodes(True):
             if node.node_type != LogicalPlanStepType.FunctionDataset or node.function != "READ_JSONL":
                 continue
-            # shortcut: an `as_variant` column is the whole record, so `data->'k'` is the top-level
-            # key `k`, which rugo has no `->` spec for; read whole. Upgrade if JSONBench reads JSONL.
-            if node.jsonl_whole_record is not None:
-                continue
             physical = node.jsonl_physical_by_identity or {}
             for column in node.schema.columns:
                 column_type = column.column_type
+                # A name holding `->` could not be told from a path by the scan.
                 if (
                     column_type is not None
                     and column_type.physical == DrakenType.VARIANT
                     and column.identity in physical
+                    and "->" not in physical[column.identity]
                 ):
                     sources[column.identity] = (nid, physical[column.identity])
         return sources
-
-    def _steps(self, expression, sources):
-        step = _key_step(expression)
-        if step is None or not _reads_source(expression.left, sources):
-            return None
-        return expression.left, [step]
 
     def _record(self, node: PlanStep, specs: dict) -> None:
         physical = dict(node.jsonl_physical_by_identity or {})

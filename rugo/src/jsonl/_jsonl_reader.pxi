@@ -113,6 +113,7 @@ cdef extern from "core/interpreter.hpp" namespace "rugo::_jsonl":
 cdef extern from "core/nested_column.hpp" namespace "rugo::_jsonl":
     # A nested column request: `key->>'sub'` (as_json false) / `key->'sub'` (as_json true).
     struct ColumnSpec:
+        string key
         bint nested
         bint as_json
     ColumnSpec parse_column_spec(const string& s) except +
@@ -299,7 +300,9 @@ cdef dict _fill_parse_context(
     context.intern_nested_text = intern_nested_text
 
     # whole_record (READ_JSONL's `as_variant`): one VARIANT column holding each record's
-    # whole text. It is the only column there is, so nothing else may be asked of it.
+    # whole text. It is the only column there is: the others that may be asked for are
+    # PATHS into it (`data->>'kind'`, `data->'commit'->>'collection'`), each a nested
+    # column whose container is the record.
     if whole_record is not None:
         if type(whole_record) is not str or not whole_record:
             raise ValueError("read_jsonl: whole_record must be a non-empty column name")
@@ -308,17 +311,23 @@ cdef dict _fill_parse_context(
                 f"read_jsonl: whole_record {whole_record!r} is a nested-column name; "
                 "it must be a plain name"
             )
-        if columns and any(col != whole_record for col in columns):
+        whole_bytes = whole_record.encode('utf-8')
+        asked = list(columns or []) + [p[0] for p in predicates or []] + list(dict(explicit_schema or {}))
+        for col in asked:
+            if col == whole_record:
+                continue
+            path_spec = parse_column_spec(col.encode('utf-8'))
+            if not path_spec.nested or <bytes>path_spec.key != whole_bytes:
+                raise ValueError(
+                    f"read_jsonl: with whole_record {whole_record!r} the only columns are it "
+                    f"and paths into it; asked for {col!r}"
+                )
+        if any(p[0] == whole_record for p in predicates or []):
+            raise ValueError("read_jsonl: the whole_record column takes no predicates")
+        if explicit_schema and dict(explicit_schema).get(whole_record, "VARIANT") != "VARIANT":
             raise ValueError(
-                f"read_jsonl: with whole_record {whole_record!r} that is the only column; "
-                f"asked for {list(columns)!r}"
-            )
-        if predicates:
-            raise ValueError("read_jsonl: whole_record takes no predicates")
-        if explicit_schema and dict(explicit_schema) != {whole_record: "VARIANT"}:
-            raise ValueError(
-                f"read_jsonl: with whole_record {whole_record!r} the only schema is "
-                f"{{{whole_record!r}: 'VARIANT'}}; got {dict(explicit_schema)!r}"
+                f"read_jsonl: the whole_record column {whole_record!r} is VARIANT; "
+                f"got {dict(explicit_schema)[whole_record]!r}"
             )
         context.whole_record = whole_record.encode('utf-8')
         context.explicit_schema[context.whole_record] = b"VARIANT"

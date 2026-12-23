@@ -857,6 +857,21 @@ def _literal_display(value, column_type):
     return value
 
 
+_ISO_DATE = re.compile(r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])")
+
+
+def _temporal_literal_cast(node, other_type: str) -> Optional[str]:
+    """The CAST that makes a date written as a string comparable with a DATE or
+    TIMESTAMP, or None when `node` is not one."""
+    if node.node_type != 42 or node.type is None:
+        return None
+    target = other_type.split("[")[0]
+    text = _literal_display(node.value, node.type)
+    if target not in ("DATE", "TIMESTAMP") or type(text) is not str:
+        return None
+    return f"CAST('{text}' AS {target})" if _ISO_DATE.fullmatch(text) else None
+
+
 class IncompatibleTypesError(SqlError):
     """
     Raised when attempting to join fields of incompatible types.
@@ -916,13 +931,18 @@ class IncompatibleTypesError(SqlError):
                 )
             )
         elif self.left_column or self.right_column:
+            cast = (
+                _temporal_literal_cast(left_node, right_type)
+                or _temporal_literal_cast(right_node, left_type)
+                or "CAST(column AS type)"
+            )
             super().__init__(
                 compose(
                     f"{_format_col(left_type, left_node, left_column)} and "
                     f"{_format_col(right_type, right_node, right_column)} cannot be "
                     f"compared, because their types do not match",
                     f"Cast one side to match the other with "
-                    f"{md_code('CAST(column AS type)')}",
+                    f"{md_code(cast)}",
                 )
             )
         else:

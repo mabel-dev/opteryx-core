@@ -24,10 +24,6 @@ Rewrite:
 The rewrite itself is JsonlNestedExtractionStrategy's (ScanExtractionStrategy); the
 contract is docs/parquet_variant_design.md section 4.3. What differs:
 
-* CHAINS are taken: any number of `->` steps, the last of which may be `->>`.
-  `(a ->> 'b') ->> 'c'` is not a chain - it parses the STRING `a ->> 'b'` yields,
-  a different operation - and is left alone. Each step is one object key, by
-  the JSONL strategy's rule (`_key_step`).
 * The scan answers the path per file, from how that file holds the column: its
   shredded columns where the path is shredded, the binary value where it is not,
   and - a file that holds the column as a string of JSON text, how a table's
@@ -57,8 +53,6 @@ from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner import PlanStep
 
 from .jsonl_nested_extraction import ScanExtractionStrategy
-from .jsonl_nested_extraction import _key_step
-from .jsonl_nested_extraction import _reads_source
 
 # Fields that only RECORD what other fields reference: an aggregate's `columns` lists every
 # identifier inside its aggregates (binder/aggregate.py), and a scan's lists what it emits.
@@ -96,22 +90,6 @@ class ParquetVariantExtractionStrategy(ScanExtractionStrategy):
                 ):
                     sources[column.identity] = (nid, column.name)
         return sources
-
-    def _steps(self, expression, sources):
-        steps = []
-        node = expression
-        while True:
-            step = _key_step(node)
-            if step is None or (node is not expression and step[0] != "->"):
-                return None
-            steps.append(step)
-            node = node.left
-            if node is None or node.node_type != NodeType.EXTRACTION_OPERATOR:
-                break
-        if not _reads_source(node, sources):
-            return None
-        steps.reverse()
-        return node, steps
 
     def _record(self, node: PlanStep, specs: dict) -> None:
         physical = dict(node.parquet_physical_by_identity or {})

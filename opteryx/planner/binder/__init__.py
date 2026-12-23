@@ -35,6 +35,7 @@ from opteryx.planner.binder.binding_context import BindingContext
 from opteryx.planner.binder.common import BinderVisitor
 from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner import apply_visibility_filters
+from opteryx.planner.reader_names import reports_written_names
 
 
 def _check_recursive_leg_types(name: str, anchor_schema, term_schema) -> None:
@@ -119,6 +120,7 @@ def _finish_lazy_scans(steps, plan_context) -> None:
         ]
 
 
+@reports_written_names
 def do_bind_phase(
     plan: LogicalPlan,
     execution_context=None,
