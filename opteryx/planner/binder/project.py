@@ -8,6 +8,7 @@ from typing import Tuple
 
 from opteryx.compiled.structures.expressions import expressions_with
 from opteryx.compiled.structures.plan_steps import PlanStep
+from opteryx.exceptions import UnexpectedDatasetReferenceError
 from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
 from opteryx.managers.virtual_datasets import derived
@@ -351,6 +352,9 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
                     # Track shared schemas for cleanup after loop
                     if is_shared_match:
                         shared_schema_names.append(name)
+
+            if not found_match:
+                raise UnexpectedDatasetReferenceError(dataset=table_name)
 
             # Clean up shared schemas after processing
             for shared_name in shared_schema_names:

@@ -3780,7 +3780,10 @@ def create_node_relation(relation: dict, *, plan_context):
                 values_step = FunctionDatasetStep(
                     function="VALUES"
                 )
-                values_step.alias = subquery["alias"]["name"]["value"]
+                alias = subquery["alias"]
+                values_step.alias = (
+                    f"$values-{random_string(6)}" if alias is None else alias["name"]["value"]
+                )
                 values_step.values = [
                     tuple(logical_planner_builders.build(value, plan_context=plan_context) for value in row["content"])
                     for row in subquery["subquery"]["body"]["Values"]["rows"]
@@ -3789,7 +3792,7 @@ def create_node_relation(relation: dict, *, plan_context):
                 # columns are `column_1` .. `column_n`, n from the first row; the
                 # binder holds every row, and a column list, to that width.
                 values_step.column_aliases = tuple(
-                    col["name"]["value"] for col in subquery["alias"]["columns"]
+                    col["name"]["value"] for col in (alias["columns"] if alias else ())
                 ) or tuple(
                     f"column_{i}" for i in range(1, len(values_step.values[0]) + 1)
                 )
