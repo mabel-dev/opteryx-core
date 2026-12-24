@@ -381,6 +381,37 @@ std::string FixedWidthPageTooShort(int32_t values, size_t bytes, size_t width) {
          std::to_string(values) + " values of " + std::to_string(width) + " bytes";
 }
 
+// Level encodings a V1 page may use: RLE (3) and the deprecated BIT_PACKED (4).
+// Asked only for a level the column has. Empty when admitted.
+std::string PageLevelEncodingError(int32_t encoding, const char* level,
+                                   const std::string& col_name) {
+  if (encoding == 3 || encoding == 4) return std::string();
+  return std::string("unsupported ") + level + " level encoding " +
+         std::to_string(encoding) + " (" + EncodingToString(encoding) +
+         ") for column '" + col_name + "': levels are RLE or BIT_PACKED";
+}
+
+std::string BitPackedLevelsTooShort(int32_t values, size_t bytes, const char* level) {
+  return "page holds " + std::to_string(bytes) + " bytes, too few for " +
+         std::to_string(values) + " BIT_PACKED " + level + " levels";
+}
+
+// Every decode failure states a reason: a bare `return` reaches the user as "no
+// reason recorded". Cold and out of line, so the per-value checks stay cheap.
+[[gnu::cold, gnu::noinline]] void FailDecode(DecodedColumn& result, const char* reason) {
+  if (result.error_message.empty()) result.error_message = reason;
+}
+
+// Step over a PLAIN byte_array value's 4-byte length to its payload. False when
+// the length or the payload does not fit the page.
+inline bool NextPlainStringLength(const uint8_t*& p, const uint8_t* end, int32_t& length) {
+  if (end - p < 4) return false;
+  length = ReadLE32(p);
+  p += 4;
+  return length >= 0 && length <= end - p;
+}
+constexpr const char* kPlainStringOverrun = "PLAIN string runs past the end of its page";
+
 std::string DeltaPageTooShort(int32_t decoded, int32_t values) {
   return "DELTA_BINARY_PACKED page decoded " + std::to_string(decoded) + " of " +
          std::to_string(values) + " values";
@@ -1234,7 +1265,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       if (dict_page_header.page_type == 2) {  // DICTIONARY_PAGE
         result.dict_ordered = dict_page_header.dictionary_is_sorted;
         size_t dict_header_size = dict_header_in.p - dict_ptr;
-        if (dict_header_size > (size_t)(dict_end_ptr - dict_ptr)) return;
+        if (dict_header_size > (size_t)(dict_end_ptr - dict_ptr))
+          return FailDecode(result, "dictionary page header runs past the column chunk");
 
         size_t dict_compressed_size = dict_page_header.compressed_page_size;
         const uint8_t *dict_compressed_data = dict_ptr + dict_header_size;
@@ -1302,7 +1334,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             result.error_message = e.what();
             return;
           } catch (...) {
-            return;
+            return FailDecode(result, "unknown error decompressing the dictionary page");
           }
         }
 
@@ -1475,7 +1507,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // -----------------------------------------------------------------
     if (target_col->data_page_offset < 0 ||
         (uint64_t)target_col->data_page_offset >= file_size) {
-      return;
+      return FailDecode(result, "data page offset lies outside the column chunk");
     }
 
     // Compute the end of the column chunk (upper bound for cursor).
@@ -2527,28 +2559,63 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           }
         }
 
-        // Repetition levels: RLE/bit-packed with a 4-byte LE length prefix.
-        if (target_col->max_repetition_level > 0) {
-          if (data_size < 4) return;
+        if (target_col->max_repetition_level > 0)
+          result.error_message = PageLevelEncodingError(
+              page_header.repetition_level_encoding, "repetition", target_col->name);
+        if (result.error_message.empty() && target_col->max_definition_level > 0)
+          result.error_message = PageLevelEncodingError(
+              page_header.definition_level_encoding, "definition", target_col->name);
+        if (!result.error_message.empty()) break;
+
+        // Repetition levels: RLE/bit-packed with a 4-byte LE length prefix, or
+        // BIT_PACKED with none.
+        if (target_col->max_repetition_level > 0 &&
+            page_header.repetition_level_encoding == 4) {
+          const int64_t used = DecodeBitPackedLevels(
+              data_ptr, data_size, page_values, rep_bit_width, page_rep_levels);
+          if (used < 0) {
+            result.error_message = BitPackedLevelsTooShort(page_values, data_size, "repetition");
+            break;
+          }
+          data_ptr  += used;
+          data_size -= (size_t)used;
+          all_rep_levels.append(page_rep_levels.data(), page_rep_levels.size());
+        } else if (target_col->max_repetition_level > 0) {
+          if (data_size < 4) return FailDecode(result, "repetition levels run past the end of the page");
           uint32_t rep_payload_bytes = ReadLE32(data_ptr);
           size_t   rep_slice_size    = 4 + (size_t)rep_payload_bytes;
-          if (rep_slice_size > data_size) return;
+          if (rep_slice_size > data_size)
+            return FailDecode(result, "repetition levels run past the end of the page");
           size_t bytes_consumed_rep = 0;
           int32_t decoded_rep = DecodeRLEBitPackedIndicesWithConsumption(
               data_ptr, rep_slice_size,
               page_values, rep_bit_width, page_rep_levels, bytes_consumed_rep);
-          if (decoded_rep != page_values) return;
+          if (decoded_rep != page_values)
+            return FailDecode(result, "repetition levels do not decode to the page's value count");
           data_ptr  += rep_slice_size;
           data_size -= rep_slice_size;
           all_rep_levels.append(page_rep_levels.data(), page_rep_levels.size());
         }
 
-        // Definition levels: RLE/bit-packed with a 4-byte LE length prefix.
-        if (target_col->max_definition_level > 0) {
-          if (data_size < 4) return;
+        // Definition levels: the same two forms.
+        if (target_col->max_definition_level > 0 &&
+            page_header.definition_level_encoding == 4) {
+          const int64_t used = DecodeBitPackedLevels(
+              data_ptr, data_size, page_values, def_bit_width, def_levels);
+          if (used < 0) {
+            result.error_message = BitPackedLevelsTooShort(page_values, data_size, "definition");
+            break;
+          }
+          flush_deferred_def_levels();
+          data_ptr  += used;
+          data_size -= (size_t)used;
+          all_def_levels.append(def_levels.data(), def_levels.size());
+        } else if (target_col->max_definition_level > 0) {
+          if (data_size < 4) return FailDecode(result, "definition levels run past the end of the page");
           uint32_t level_payload_bytes = ReadLE32(data_ptr);
           size_t   level_slice_size    = 4 + (size_t)level_payload_bytes;
-          if (level_slice_size > data_size) return;
+          if (level_slice_size > data_size)
+            return FailDecode(result, "definition levels run past the end of the page");
           // Probe the RLE header BEFORE expanding — the whole point is to not
           // build the array we are about to prove constant. The probe spans the
           // stream after the 4-byte prefix.
@@ -2565,7 +2632,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             int32_t decoded_levels = DecodeRLEBitPackedIndicesWithConsumption(
                 data_ptr, level_slice_size,
                 page_values, def_bit_width, def_levels, bytes_consumed);
-            if (decoded_levels != page_values) return;
+            if (decoded_levels != page_values)
+              return FailDecode(result, "definition levels do not decode to the page's value count");
             all_def_levels.append(def_levels.data(), def_levels.size());
           }
           data_ptr  += level_slice_size;
@@ -2598,7 +2666,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           int32_t decoded_rep = DecodeRLEBitPackedIndicesNoPrefix(
               rep_region, (size_t)rep_len, page_values, rep_bit_width,
               page_rep_levels);
-          if (decoded_rep != page_values) return;
+          if (decoded_rep != page_values)
+            return FailDecode(result, "repetition levels do not decode to the page's value count");
           all_rep_levels.append(page_rep_levels.data(), page_rep_levels.size());
         }
 
@@ -2616,7 +2685,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             int32_t decoded_levels = DecodeRLEBitPackedIndicesNoPrefix(
                 def_region, (size_t)def_len, page_values, def_bit_width,
                 def_levels);
-            if (decoded_levels != page_values) return;
+            if (decoded_levels != page_values)
+              return FailDecode(result, "definition levels do not decode to the page's value count");
             all_def_levels.append(def_levels.data(), def_levels.size());
           }
         }
@@ -2968,7 +3038,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       // null: dictionary page has 0 entries and present_count is 0.
       // This is valid because no dictionary indices are consumed.
       if (encoding_requires_dictionary && dict_size == 0 && present_count > 0) {
-        return;
+        return FailDecode(result, "dictionary-encoded page in a column chunk with no dictionary entries");
       }
 
       if (page_uses_dictionary) {
@@ -2990,13 +3060,14 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             int32_t decoded = DecodeRLEBitPackedIndicesToRuns(
                 data_ptr, data_size, present_count, bit_width, run_codes, run_counts);
             RUGO_TEL_ACCUM(result.stats.rle_ns, _rle_t0);
-            if (decoded != present_count) return; }
+            if (decoded != present_count)
+              return FailDecode(result, "page holds fewer dictionary codes than present values"); }
 
           if (int64_dict_mode) {
             const int32_t dict_sz = (int32_t)result.dict_int64_values.size();
             for (size_t r = 0; r < run_codes.size(); ++r) {
               const int32_t code = run_codes[r];
-              if (code < 0 || code >= dict_sz) return;
+              if (code < 0 || code >= dict_sz) return FailDecode(result, "dictionary code out of range");
               const int64_t val = result.dict_int64_values[code];
               const int32_t cnt = run_counts[r];
               if (!result.rle_int64_values.empty() &&
@@ -3017,7 +3088,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             const int32_t dict_sz = (int32_t)result.dict_int32_values.size();
             for (size_t r = 0; r < run_codes.size(); ++r) {
               const int32_t code = run_codes[r];
-              if (code < 0 || code >= dict_sz) return;
+              if (code < 0 || code >= dict_sz) return FailDecode(result, "dictionary code out of range");
               const int64_t val = result.is_unsigned
                   ? (int64_t)(uint32_t)result.dict_int32_values[code]
                   : (int64_t)result.dict_int32_values[code];
@@ -3034,7 +3105,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             const int32_t dict_sz = (int32_t)result.dict_float64_values.size();
             for (size_t r = 0; r < run_codes.size(); ++r) {
               const int32_t code = run_codes[r];
-              if (code < 0 || code >= dict_sz) return;
+              if (code < 0 || code >= dict_sz) return FailDecode(result, "dictionary code out of range");
               const double  val  = result.dict_float64_values[code];
               const int32_t cnt  = run_counts[r];
               if (!result.rle_float64_values.empty() &&
@@ -3050,7 +3121,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             const int32_t dict_sz = (int32_t)result.dict_float32_values.size();
             for (size_t r = 0; r < run_codes.size(); ++r) {
               const int32_t code = run_codes[r];
-              if (code < 0 || code >= dict_sz) return;
+              if (code < 0 || code >= dict_sz) return FailDecode(result, "dictionary code out of range");
               const double  val  = (double)result.dict_float32_values[code];
               const int32_t cnt  = run_counts[r];
               if (!result.rle_float64_values.empty() &&
@@ -3066,7 +3137,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             const uint8_t* str_arena = result.string_dict_arena.data();
             for (size_t r = 0; r < run_codes.size(); ++r) {
               const int32_t code = run_codes[r];
-              if (code < 0 || code >= dict_sz) return;
+              if (code < 0 || code >= dict_sz) return FailDecode(result, "dictionary code out of range");
               const int32_t cnt  = run_counts[r];
               // Page-boundary merge via code comparison (avoids O(len) memcmp).
               if (!result.rle_str_lens.empty() && result.rle_last_code == code) {
@@ -3142,7 +3213,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   : DecodeRLEBitPackedIndicesNoPrefix(
                         data_ptr, data_size, present_count, bit_width, indices);
               RUGO_TEL_ACCUM(result.stats.rle_ns, _rle_t0);
-              if (decoded != present_count) { return; } }
+              if (decoded != present_count) {
+                return FailDecode(result, "page holds fewer dictionary codes than present values"); } }
 
             // Compacted dictionary: the page's codes are in dictionary order;
             // every surviving code must land on a passing entry.
@@ -3190,7 +3262,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 }
                 for (int32_t k = 0; k < page_sel_rows; ++k) {
                   const int32_t code = indices[k];
-                  if (code < 0 || code >= (int32_t)dict_size) return;
+                  if (code < 0 || code >= (int32_t)dict_size)
+                    return FailDecode(result, "dictionary code out of range");
                   WritePackedCode(result.dict_codes_array.data(), row_offset + k,
                                   code, result.code_width);
                 }
@@ -3199,9 +3272,11 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 for (int32_t i = 0; i < page_values && i < (int32_t)def_levels.size(); ++i) {
                   if (!page_sel_mask[i]) continue;
                   if (def_levels[i] == max_def) {
-                    if (code_idx >= (int32_t)indices.size()) return;
+                    if (code_idx >= (int32_t)indices.size())
+                      return FailDecode(result, "page holds fewer dictionary codes than present values");
                     const int32_t code = indices[code_idx++];
-                    if (code < 0 || code >= (int32_t)dict_size) return;
+                    if (code < 0 || code >= (int32_t)dict_size)
+                      return FailDecode(result, "dictionary code out of range");
                     WritePackedCode(result.dict_codes_array.data(), row_offset + out,
                                     code, result.code_width);
                   }
@@ -3216,7 +3291,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               }
             } else if (!result.dict_codes_array.empty() && page_uses_dictionary) {
               // Scatter sparse indices into full-width packed codes array
-              if (indices.size() != (size_t)present_count) return;
+              if (indices.size() != (size_t)present_count)
+                return FailDecode(result, "page holds fewer dictionary codes than present values");
               int32_t max_def = target_col->max_definition_level;
               int32_t code_idx = 0;
               int32_t row_offset = total_emitted;
@@ -3226,19 +3302,23 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 // is present, so the value stream is positional — code_idx == i.
                 // Walking the (empty) def_levels here would scatter NOTHING and
                 // leave every code at its zero placeholder.
-                if ((int32_t)indices.size() < page_values) return;
+                if ((int32_t)indices.size() < page_values)
+                  return FailDecode(result, "page holds fewer dictionary codes than present values");
                 for (int32_t i = 0; i < page_values; ++i) {
                   int32_t code = indices[i];
-                  if (code < 0 || code >= (int32_t)dict_size) return;
+                  if (code < 0 || code >= (int32_t)dict_size)
+                    return FailDecode(result, "dictionary code out of range");
                   WritePackedCode(result.dict_codes_array.data(), row_offset + i,
                                  code, result.code_width);
                 }
               } else {
               for (int32_t i = 0; i < page_values && i < (int32_t)def_levels.size(); ++i) {
                 if (def_levels[i] == max_def) {
-                  if (code_idx >= (int32_t)indices.size()) return;
+                  if (code_idx >= (int32_t)indices.size())
+                    return FailDecode(result, "page holds fewer dictionary codes than present values");
                   int32_t code = indices[code_idx++];
-                  if (code < 0 || code >= (int32_t)dict_size) return;
+                  if (code < 0 || code >= (int32_t)dict_size)
+                    return FailDecode(result, "dictionary code out of range");
                   WritePackedCode(result.dict_codes_array.data(), row_offset + i,
                                  code, result.code_width);
                 }
@@ -3329,7 +3409,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               // Codes already scattered into dict_codes_array; dict-only output.
             } else if (int32_dict_mode) {
               if (!batch_append_dict_indices(indices, (int32_t)result.dict_int32_values.size()))
-                return;
+                return FailDecode(result, "dictionary code out of range");
             } else {
               if (result.ext_int32) {
                 int32_t lo = indices.empty() ? 0 : indices[0];
@@ -3338,14 +3418,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   if (idx < lo) lo = idx;
                   if (idx > hi) hi = idx;
                 }
-                if (lo < 0 || hi >= (int32_t)result.dict_int32_values.size()) return;
+                if (lo < 0 || hi >= (int32_t)result.dict_int32_values.size())
+                  return FailDecode(result, "dictionary code out of range");
                 size_t n = indices.size();
                 for (size_t i = 0; i < n; ++i)
                   result.ext_int32[result.ext_written + i] = result.dict_int32_values[indices[i]];
                 result.ext_written += n;
               } else {
                 if (!validate_and_gather_int32(indices, result.int32_values))
-                  return;
+                  return FailDecode(result, "dictionary code out of range");
               }
             }
           } else if (result.type == "int64") {
@@ -3353,7 +3434,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               // Codes already scattered into dict_codes_array; dict-only output.
             } else if (int64_dict_mode) {
               if (!batch_append_dict_indices(indices, (int32_t)result.dict_int64_values.size()))
-                return;
+                return FailDecode(result, "dictionary code out of range");
             } else {
               if (result.ext_int64) {
                 int32_t lo = indices.empty() ? 0 : indices[0];
@@ -3362,28 +3443,29 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   if (idx < lo) lo = idx;
                   if (idx > hi) hi = idx;
                 }
-                if (lo < 0 || hi >= (int32_t)result.dict_int64_values.size()) return;
+                if (lo < 0 || hi >= (int32_t)result.dict_int64_values.size())
+                  return FailDecode(result, "dictionary code out of range");
                 size_t n = indices.size();
                 for (size_t i = 0; i < n; ++i)
                   result.ext_int64[result.ext_written + i] = result.dict_int64_values[indices[i]];
                 result.ext_written += n;
               } else {
                 if (!validate_and_gather_int64(indices, result.int64_values))
-                  return;
+                  return FailDecode(result, "dictionary code out of range");
               }
             }
           } else if (result.type == "byte_array") {
             if (result.dict_codes_array.empty()) {
               // Only append to dict_indices if not using packed codes
               if (!batch_append_dict_indices(indices, (int32_t)result.string_dict_lens.size()))
-                return;
+                return FailDecode(result, "dictionary code out of range");
             }
           } else if (result.type == "float32") {
             if (!result.dict_codes_array.empty()) {
               // Codes already scattered into dict_codes_array; dict-only output.
             } else if (float32_dict_mode) {
               if (!batch_append_dict_indices(indices, (int32_t)result.dict_float32_values.size()))
-                return;
+                return FailDecode(result, "dictionary code out of range");
             } else {
               if (result.ext_float32) {
                 int32_t lo = indices.empty() ? 0 : indices[0];
@@ -3392,14 +3474,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   if (idx < lo) lo = idx;
                   if (idx > hi) hi = idx;
                 }
-                if (lo < 0 || hi >= (int32_t)result.dict_float32_values.size()) return;
+                if (lo < 0 || hi >= (int32_t)result.dict_float32_values.size())
+                  return FailDecode(result, "dictionary code out of range");
                 size_t n = indices.size();
                 for (size_t i = 0; i < n; ++i)
                   result.ext_float32[result.ext_written + i] = result.dict_float32_values[indices[i]];
                 result.ext_written += n;
               } else {
                 if (!validate_and_gather_float32(indices, result.float32_values))
-                  return;
+                  return FailDecode(result, "dictionary code out of range");
               }
             }
           } else if (result.type == "float64") {
@@ -3407,7 +3490,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               // Codes already scattered into dict_codes_array; dict-only output.
             } else if (float64_dict_mode) {
               if (!batch_append_dict_indices(indices, (int32_t)result.dict_float64_values.size()))
-                return;
+                return FailDecode(result, "dictionary code out of range");
             } else {
               if (result.ext_float64) {
                 int32_t lo = indices.empty() ? 0 : indices[0];
@@ -3416,14 +3499,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                   if (idx < lo) lo = idx;
                   if (idx > hi) hi = idx;
                 }
-                if (lo < 0 || hi >= (int32_t)result.dict_float64_values.size()) return;
+                if (lo < 0 || hi >= (int32_t)result.dict_float64_values.size())
+                  return FailDecode(result, "dictionary code out of range");
                 size_t n = indices.size();
                 for (size_t i = 0; i < n; ++i)
                   result.ext_float64[result.ext_written + i] = result.dict_float64_values[indices[i]];
                 result.ext_written += n;
               } else {
                 if (!validate_and_gather_float64(indices, result.float64_values))
-                  return;
+                  return FailDecode(result, "dictionary code out of range");
               }
             }
           } else if (result.type == "int128") {
@@ -3435,7 +3519,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               // Codes already scattered into dict_codes_array; dict-only output.
             } else if (int128_dict_mode) {
               if (!batch_append_dict_indices(indices, (int32_t)result.dict_int128_values.size()))
-                return;
+                return FailDecode(result, "dictionary code out of range");
             }
           }
         }  // end dense path
@@ -3615,7 +3699,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           // The (possibly sorted) dictionary no longer exists — the flag
           // must not survive to describe the dense output.
           result.dict_ordered = false;
-          if (!_ok) return;
+          if (!_ok)
+            return FailDecode(result, "dictionary rows could not be expanded to values at a switch to a PLAIN page");
         }
         // ──────────────────────────────────────────────────────────────────
 
@@ -3629,6 +3714,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           else if (result.type == "int64")
             width = int96_stride > 0 ? (size_t)int96_stride
                     : flba_byte_width > 0 ? (size_t)flba_byte_width : 8;
+          else if (result.type == "int128") width = (size_t)flba_byte_width;
           const size_t value_bytes = (size_t)(data_end - data_ptr);
           if (width > 0 && !(is_int && page_encoding == 5) &&
               value_bytes < (size_t)present_count * width) {
@@ -3919,7 +4005,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             std::vector<std::string> page_strs;
             int32_t decoded = DecodeDeltaByteArray(data_ptr, data_size,
                                                     present_count, page_strs);
-            if (decoded != present_count) return;
+            if (decoded != present_count)
+              return FailDecode(result, "DELTA_BYTE_ARRAY page does not decode to its present value count");
             for (size_t si = 0; si < page_strs.size(); ++si) {
               if (page_vsel != nullptr && !page_vsel[si]) continue;
               append_value(page_strs[si].data(), page_strs[si].size());
@@ -3967,10 +4054,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               result.string_arena.append(data_ptr, (size_t)(data_end - data_ptr));
               result.string_offsets.reserve(result.string_offsets.size() + (size_t)present_count);
               result.string_lens.reserve(result.string_lens.size() + (size_t)present_count);
-              for (int32_t i = 0; i < present_count && data_ptr + 4 <= data_end; i++) {
-                int32_t length = ReadLE32(data_ptr);
-                data_ptr += 4;
-                if (length < 0 || data_ptr + length > data_end) break;
+              for (int32_t i = 0; i < present_count; i++) {
+                int32_t length;
+                if (!NextPlainStringLength(data_ptr, data_end, length))
+                  return FailDecode(result, kPlainStringOverrun);
                 result.string_offsets.push_back(
                     static_cast<uint32_t>(base + (size_t)(data_ptr - page_start)));
                 result.string_lens.push_back(length);
@@ -3993,11 +4080,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               int32_t*  lens = result.string_lens.data() + n0;
               uint8_t*  arena = result.string_arena.data();
               size_t a = a0;
-              int32_t k = 0;
-              for (; k < present_count && data_ptr + 4 <= data_end; ++k) {
-                const int32_t length = ReadLE32(data_ptr);
-                data_ptr += 4;
-                if (length < 0 || data_ptr + length > data_end) break;
+              for (int32_t k = 0; k < present_count; ++k) {
+                int32_t length;
+                if (!NextPlainStringLength(data_ptr, data_end, length))
+                  return FailDecode(result, kPlainStringOverrun);
                 const size_t keep = (size_t)length <= kStringStubInline ? (size_t)length
                                                                         : kStringStubPrefix;
                 offs[k] = static_cast<uint32_t>(a);
@@ -4007,15 +4093,13 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 a += keep;
                 data_ptr += length;
               }
-              result.string_offsets.resize_uninit(n0 + (size_t)k);
-              result.string_lens.resize_uninit(n0 + (size_t)k);
               result.string_arena.resize_uninit(a);
-              if (k > 0) result.payloads_stubbed = true;
+              if (present_count > 0) result.payloads_stubbed = true;
             } else
-            for (int32_t i = 0; i < present_count && data_ptr + 4 <= data_end; i++) {
-              int32_t length = ReadLE32(data_ptr);
-              data_ptr += 4;
-              if (data_ptr + length > data_end) break;
+            for (int32_t i = 0; i < present_count; i++) {
+              int32_t length;
+              if (!NextPlainStringLength(data_ptr, data_end, length))
+                return FailDecode(result, kPlainStringOverrun);
               if (page_vsel != nullptr && !page_vsel[i]) {
                 data_ptr += length;
                 continue;
@@ -4059,13 +4143,16 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             draken::AppendBuffer<int32_t> rle_vals;
             int32_t decoded = DecodeRLEBitPackedIndices(
                 data_ptr, data_size, present_count, 1, rle_vals);
-            if (decoded != present_count) return;
+            if (decoded != present_count)
+              return FailDecode(result, "RLE boolean page does not decode to its present value count");
             for (auto v : rle_vals)
               result.boolean_values.push_back((uint8_t)(v & 1));
           } else {
             // PLAIN: 1 bit per present value, LSB-first; bit index resets per page.
             const uint8_t *bool_start = data_ptr;
-            for (int32_t i = 0; i < present_count && bool_start + (i / 8) < data_end; i++) {
+            if (((int64_t)present_count + 7) / 8 > data_end - data_ptr)
+              return FailDecode(result, "PLAIN boolean page is too short for its present value count");
+            for (int32_t i = 0; i < present_count; i++) {
               uint8_t byte_value = bool_start[i / 8];
               result.boolean_values.push_back((byte_value >> (i % 8)) & 1);
             }
@@ -4352,6 +4439,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     } else {
       result.success = (total_collected > 0);
       if (result.success) pages.commit(file_size);
+      else FailDecode(result, "column chunk holds no decodable data page");
     }
 
     if (result.type == "byte_array" && result.payloads_stubbed) result.stats.ba_stub_chunks = 1;
@@ -4361,6 +4449,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     if (result.error_message.empty()) result.error_message = e.what();
   } catch (...) {
     result.success = false;
+    FailDecode(result, "unknown error decoding the column");
   }
 
   return;

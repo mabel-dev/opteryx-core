@@ -92,10 +92,6 @@ cdef extern from "morsels/cxx_morsel_c.h" nogil:
                                       const int32_t* const_col_idx,
                                       const DrakenVector* const* const_scalar_dv,
                                       uint32_t n_consts)
-    # Materialize every column of `m` into a fresh, plain-C++-owned VectorOwner —
-    # strips any Python-object (py_deleter) ownership before a StreamingScanSource
-    # -pulled morsel crosses into the native engine (see cxx_morsel_ops.cpp).
-    CxxMorsel* cxx_morsel_materialize_native_c(const CxxMorsel* m)
     # S-B.2 column select/reorder by identity name (bytes via ptr+len arrays).
     CxxMorsel* cxx_select_c(const CxxMorsel* m, const char** name_ptrs,
                             const uint32_t* name_lens, uint32_t n)

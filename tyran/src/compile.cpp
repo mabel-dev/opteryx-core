@@ -683,6 +683,7 @@ struct Nfa {
         std::vector<uint32_t> accepts;
     };
     std::vector<State> states;
+    bool reversed = false; // build the pattern backwards
 
     uint32_t add() {
         states.emplace_back();
@@ -696,6 +697,7 @@ struct Nfa {
         return {from, {to}};
     }
     Fragment concat(Fragment a, Fragment b) {
+        if (reversed) std::swap(a, b);
         for (uint32_t s : a.accepts) states[s].eps.push_back(b.start);
         return {a.start, std::move(b.accepts)};
     }
@@ -870,11 +872,34 @@ bool subset_construct(const Nfa& nfa, uint32_t start, size_t max_states,
 
 constexpr size_t kMaxTableStates = 512;
 
-// The pattern as a byte-DFA transition table (table_walk.h, blob version 3).
-bool build_table(Regexp* re, std::string& out) {
+// Whether a walk can run on and on over ordinary bytes: following each state's
+// target for most bytes comes back to a state already seen.
+bool runs_on(const std::vector<std::vector<int32_t>>& next) {
+    std::vector<uint8_t> seen(next.size(), 0);
+    for (int32_t state = 0; state >= 0;) {
+        if (seen[state]) return true;
+        seen[state] = 1;
+        std::map<int32_t, int> bytes_to;
+        for (const int32_t to : next[state]) ++bytes_to[to];
+        int32_t most = -1;
+        for (const auto& [to, bytes] : bytes_to)
+            if (bytes >= 128) most = to;
+        state = most;
+    }
+    return false;
+}
+
+// The pattern as a byte-DFA transition table (table_walk.h, blob version 3), or,
+// `reversed`, the table of an `x$` pattern backwards. `long_walk` is runs_on.
+bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     Anchored a;
     if (!split_anchors(re, a)) return false;
     Nfa nfa;
+    if (reversed) {
+        if (a.begin || !a.end || a.body.empty()) return false;
+        nfa.reversed = true;
+        std::swap(a.begin, a.end);
+    }
     Nfa::Fragment pattern;
     if (a.body.empty()) { // only anchors: `^`, `^$`
         const uint32_t s = nfa.add();
@@ -900,6 +925,7 @@ bool build_table(Regexp* re, std::string& out) {
     std::vector<std::vector<uint32_t>> sets;
     std::vector<std::vector<int32_t>> next; // -1: dead
     if (!subset_construct(nfa, start, kMaxTableStates, sets, next)) return false;
+    long_walk = runs_on(next);
     const size_t count = sets.size();
     std::vector<uint8_t> accepts(count, 0);
     for (size_t d = 0; d < count; ++d)
@@ -912,7 +938,7 @@ bool build_table(Regexp* re, std::string& out) {
     for (size_t d = 0; d < count; ++d) {
         for (int b = 0; b < 256; ++b)
             if (next[d][b] != static_cast<int32_t>(d)) escapes[d].push_back(static_cast<uint8_t>(b));
-        accelerated[d] = escapes[d].size() <= 3;
+        accelerated[d] = !reversed && escapes[d].size() <= 3;
     }
 
     // The prefilter pays only when the start state is not anchored (dead on
@@ -925,7 +951,8 @@ bool build_table(Regexp* re, std::string& out) {
 
     out.clear();
     out.push_back(3);
-    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] ? 4 : 0)));
+    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] ? 4 : 0) |
+                                    (reversed ? 8 : 0)));
     out.push_back(static_cast<char>(count & 0xFF));
     out.push_back(static_cast<char>(count >> 8));
     out.push_back(static_cast<char>(literal.size()));
@@ -955,6 +982,22 @@ bool build_table(Regexp* re, std::string& out) {
             out.push_back(static_cast<char>(entry >> 8));
         }
     return true;
+}
+
+// The table RLIKE walks. `x$` is settled by the subject's last bytes, so it is walked
+// from the end - unless its tail takes almost anything (`.*$`): that walk is the whole
+// subject, without the forward one's prefilter and skips.
+bool build_table(Regexp* re, std::string& out) {
+    std::string back;
+    bool back_long = false, unused = false;
+    const bool has_back = build_table(re, true, back, back_long);
+    if (has_back && !back_long) {
+        out = std::move(back);
+        return true;
+    }
+    if (build_table(re, false, out, unused)) return true;
+    out = std::move(back);
+    return has_back;
 }
 
 // Several patterns as ONE byte-DFA whose states carry a mask of the patterns
@@ -1065,6 +1108,9 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
     if (program.tier == Tier::kGeneral) {
         program.literals = required_literal(simplified);
         program.prefilter_len = static_cast<uint32_t>(program.literals.size());
+        std::string unused;
+        bool long_walk = false;
+        program.from_end = build_table(simplified, true, unused, long_walk) && !long_walk;
     }
 
     // RLIKE prefers the literal program, then the table, as the walkers it

@@ -20,7 +20,6 @@ from draken.morsels.morsel cimport Morsel, morsel_to_cxx, cxx_to_morsel
 # so a runtime import rather than a cimport; it is constructed once per node.
 from draken.morsels.morsel import MorselBatcher
 
-from draken.morsels.morsel cimport cxx_morsel_from_vectors_sp, cxx_select_sp
 from draken.morsels.cxx_morsel cimport CxxMorsel, MorselState, ErrCtx, cxx_morsel_new_eos, cxx_morsel_delete
 from draken.morsels.cxx_morsel cimport cxx_morsel_nbytes
 from draken.morsels.cxx_morsel cimport cxx_slice_c, cxx_hash_c, cxx_take_c, cxx_cast_column_c
@@ -3008,7 +3007,7 @@ cdef class NativePlan:
         # WP-11: `decimal_columns` routes int64-backed DECIMAL DK_POOL columns to
         # the decimal decoder; `logical_coerce` carries the DATE/TIMESTAMP/TIME/
         # DECIMAL retag kind + unit / precision-scale so those projections land
-        # byte-identically to the trampoline scan.
+        # with their logical type.
         # R6: `array_columns` does the same job for ARRAY (parquet LIST) columns —
         # they always land DK_POOL (repetition levels ⇒ no direct kind), and the
         # flag is what distinguishes that blob from the decimal / varchar pool

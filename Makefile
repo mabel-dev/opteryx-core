@@ -752,8 +752,10 @@ kernel-parity: ## Build and run Phase 9a C ABI parity test
 	  clang -std=c11 -O3 -w $(DRAKEN_KERNEL_INCLUDES) -c $(DRAKEN_KERNEL_C_SRCS)
 	@cd $(NATIVE_TEST_DIR)/kernel-parity && \
 	  clang++ -std=c++20 -O3 -w $(DRAKEN_KERNEL_INCLUDES) \
+	    -I$(CURDIR)/third_party/re2 \
 	    $(CURDIR)/draken/ops/kernels/c_abi_test.cpp \
 	    $(DRAKEN_KERNEL_SRCS) \
+	    $(TYRAN_COMPILER_SRCS) \
 	    $(NATIVE_TEST_DIR)/kernel-parity/*.o \
 	    -o c_abi_test
 	@$(NATIVE_TEST_DIR)/kernel-parity/c_abi_test
@@ -807,6 +809,14 @@ DRAKEN_KERNEL_SRCS := \
 	$(CURDIR)/draken/simd/simd_hash.cpp \
 	$(CURDIR)/draken/simd/simd_env.cpp \
 	$(CURDIR)/draken/simd/cpu_features.cpp
+
+# tyran's compiler and the RE2 parser it uses, for the kernel tests that need a compiled
+# pattern. Mirrors tyran_extensions in build_common.py - keep them in step.
+TYRAN_COMPILER_SRCS := \
+	$(CURDIR)/tyran/src/compile.cpp \
+	$(addprefix $(CURDIR)/third_party/re2/re2/,parse.cc regexp.cc simplify.cc tostring.cc \
+	  perl_groups.cc unicode_casefold.cc unicode_groups.cc stringpiece.cc) \
+	$(addprefix $(CURDIR)/third_party/re2/util/,rune.cc strutil.cc)
 
 # C (not C++) TUs. The vendored mabel codecs are C99 and do NOT compile as C++
 # (designated initializers, char-array init rules), so they get their own pass

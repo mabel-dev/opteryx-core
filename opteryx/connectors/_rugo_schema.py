@@ -432,7 +432,7 @@ def rugo_to_relation_schema(
             # array<timestamp[ms]> element comes back as the canonical TIMESTAMP
             # (us). Re-attach the file's real unit — same reason as the scalar
             # branch above; the parquet reader retags the ARRAY's child with it
-            # (parquet_read.pyx's _sp_array_ts_unit_map).
+            # (LC_ARRAY_TIMESTAMP).
             if (
                 _ct is not None
                 and _ts_unit is not None

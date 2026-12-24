@@ -783,9 +783,7 @@ def _check_predicate_values(predicates: Sequence[Predicate], domains) -> None:
 
 def _coerce_temporal_columns(morsel, unit_map: dict, date_set: set):
     """Retag/reinterpret INT64 columns that carry a Parquet TIMESTAMP or DATE
-    annotation to DRAKEN_TIMESTAMP64/DATE32, mirroring the schema-driven
-    coercion the SQL engine's own scan applies
-    (opteryx/operators/parquet_read/parquet_read.pyx). The IPC/direct decode
+    annotation to DRAKEN_TIMESTAMP64/DATE32. The IPC/direct decode
     paths serialise DATE/TIMESTAMP as their bare physical INT64 stream — the
     logical type never crosses the wire — so this reinterpret has to happen
     here, against the file's own schema, once per morsel."""

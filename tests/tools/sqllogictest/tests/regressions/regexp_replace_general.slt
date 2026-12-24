@@ -110,5 +110,5 @@ SELECT REGEXP_REPLACE(name, '(a)', '\2') FROM $planets
 query error unknown escape
 SELECT REGEXP_REPLACE(name, 'a', '\n') FROM $planets
 
-query error must be a constant
+query error could not be reduced to a constant
 SELECT REGEXP_REPLACE(name, 'a', name) FROM $planets

@@ -666,9 +666,8 @@ def collect_plan_telemetry(plan: PhysicalPlan) -> dict:
             #
             # A scan node's "in" side is a SOURCE — it has no upstream — so
             # `records_out`/`bytes_out` are the only real readings the engine
-            # produces for it, and both the native and trampoline paths derive
-            # `rows_read`/`bytes_processed` from those same output counters
-            # above. Left alone, that makes "in" a bare copy of "out": never
+            # produces for it, and `rows_read`/`bytes_processed` are derived
+            # from those same output counters above. Left alone, that makes "in" a bare copy of "out": never
             # the actual post-pruning, pre-filter count a reader would expect
             # on the left of a TABLE SCAN. Two better numbers already exist and
             # are preferred here when present:

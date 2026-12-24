@@ -53,10 +53,6 @@ CxxMorsel* cxx_mask_with_consts_c(const CxxMorsel* m, const DrakenVector* mask,
                                   const DrakenVector* const* const_scalar_dv,
                                   uint32_t n_consts);
 
-// Rebuild every column as a plain-C++-owned VectorOwner (strips py_deleter
-// ownership before a morsel crosses into a nogil engine Source).
-CxxMorsel* cxx_morsel_materialize_native_c(const CxxMorsel* m);
-
 // Every column whose string arena is BORROWED (VectorOwner::arena_source — its own,
 // or that of the column a lazily filtered view borrows its data from) rebuilt
 // with an arena of its own holding only the bytes it references; every other

@@ -175,8 +175,7 @@ cdef class CsvReadNode(ReaderNode):
             # Emit the same shape the parquet scan's equivalent path emits: a genuine
             # ZERO-COLUMN morsel whose row count rides on `zero_col_rows`, which is
             # what `select([])` produces (draken's cxx_morsel_ops.h) and exactly the
-            # contract UngroupedAggSink's CountStar reads -- see parquet_read.pyx's
-            # `_next_cxx` ("No output columns ... Emit a genuine ZERO-COLUMN morsel").
+            # contract UngroupedAggSink's CountStar reads.
             # Building `Morsel.from_vectors([], [])` here instead would report
             # num_rows == 0 and silently turn COUNT(*) into 0, which is worse than the
             # loud failure this replaces.

@@ -36,7 +36,12 @@ PageHeader ParsePageHeader(TInput &in) {
         case 2:  // encoding
           header.encoding = ReadI32(in);
           break;
-        // fields 3/4 (definition/repetition level encodings) are not needed.
+        case 3:  // definition_level_encoding
+          header.definition_level_encoding = ReadI32(in);
+          break;
+        case 4:  // repetition_level_encoding
+          header.repetition_level_encoding = ReadI32(in);
+          break;
         default:
           SkipField(in, dph_fh.type);
           break;
@@ -127,5 +132,8 @@ PageHeader ParsePageHeader(TInput &in) {
   // page loop or walk it backwards out of the chunk.
   if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0)
     throw std::runtime_error("Parquet page header: negative page size (corrupt file)");
+  // The value count sizes buffers and is subtracted from row counts.
+  if (header.num_values < 0)
+    throw std::runtime_error("Parquet page header: negative value count (corrupt file)");
   return header;
 }

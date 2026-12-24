@@ -110,6 +110,9 @@ struct Program {
     // without them cannot match, whatever the tier.
     uint32_t prefilter_len = 0;
     bool anchored_start = false; // the pattern can only match at offset 0
+    // Every match ends at the end of the subject, and walking back from there settles
+    // most subjects within a few bytes: find looks nowhere else first.
+    bool from_end = false;
     bool has_template = false;
     uint32_t group_count = 0; // capture groups, not counting the whole match
     std::vector<Inst> insts;

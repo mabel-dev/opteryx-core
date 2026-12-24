@@ -373,8 +373,8 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         predicate_rewriter had already normalised it into a UNARY_OPERATOR. That
         was a shape accident, not a capability boundary. PARQUET deliberately does
         NOT set it: its pushed predicate routes through `_native_scan_plan`, which
-        DECLINES to StreamingScanSource on a program it cannot lower c-natively, so
-        widening it changes scan ROUTING and needs its own measurement.
+        REFUSES the scan on a program it cannot lower c-natively, so widening it
+        changes which scans run at all and needs its own measurement.
 
         This REVERSES the earlier decline (architect ruling, 2026-08-21). That
         decline's rationale — "a reader-side row filter serializes work the

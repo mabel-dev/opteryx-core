@@ -72,10 +72,7 @@ from cpython.ref cimport PyObject
 from draken.draken_native import vector_null_from_length
 
 # Zero-copy attach of the IPV4 logical-type descriptor to a UINT32 Vector. Used
-# for the FILE-declared IPv4 fill-in below; it is the same function the
-# catalog-driven retag in parquet_read.pyx (`_uint32_to_ipv4`) calls, so a
-# column reconstructed from the file's annotation is indistinguishable from one
-# the catalog declared.
+# for the FILE-declared IPv4 fill-in below.
 from draken.draken_native import vector_retag_uint32_as_ipv4 as _retag_ipv4
 
 # Stage 4b: wrap worker-built direct string slots into a VARCHAR Vector. Mirrors
@@ -160,9 +157,8 @@ cdef _refuse_nested_group_column(const RowGroupStats* rg, const string& name, st
         if rg.columns[i].name.compare(0, prefix.size(), prefix) == 0:
             raise NotImplementedError(
                 f"column '{name.decode('utf-8')}' of {path} is a nested parquet column (a STRUCT or "
-                "MAP, or a LIST of them) that the native scan could not take: it is rendered "
-                "as JSON text only there, and this scan fell to the trampoline, which cannot "
-                "decode it; refusing to return NULLs for it"
+                "MAP, or a LIST of them) that this reader cannot decode; "
+                "refusing to return NULLs for it"
             )
 
 
@@ -440,10 +436,8 @@ cdef inline Vector _attach_file_logical(MorselRef* result, size_t i, Vector vec)
     catalog declaration reads an IPv4 column back as a bare uint32 — well
     formed, wrong type, no error.
 
-    THE CATALOG STILL WINS (ratified 2026-08-19): the catalog-driven retag in
-    parquet_read.pyx runs after this on the assembled row group and re-attaches
-    IPV4 for every column it declares, which is idempotent. This only fills in
-    where the catalog declares no descriptor at all.
+    THE CATALOG STILL WINS (ratified 2026-08-19): this only fills in where the
+    catalog declares no descriptor at all.
 
     Absent (kind 0) — every file written before the writer emitted an
     annotation — returns the vector untouched: absent means "don't know", never
@@ -1039,50 +1033,9 @@ cdef class CppIOPipeline:
         with nogil:
             self.pipeline.submit_row_group(path_str, rg_idx, col_names_vec, col_stats_vec)
 
-    cdef submit_work_native_masked(self, str cpp_path, int rg_idx, list column_names, const RowGroupStats* rg, bytes row_mask):
-        """Submit a row group with a per-row mask using C++ ColumnStats directly."""
-        cdef vector[string] col_names_vec
-        cdef vector[ColumnStats] col_stats_vec
-        cdef vector[uint8_t] mask_vec
-        cdef string path_str = cpp_path.encode('utf-8')
-        cdef string cpp_col_name
-        cdef Py_ssize_t i
-        cdef Py_ssize_t num_rows = <Py_ssize_t>rg.num_rows
-        cdef Py_ssize_t packed_len = (num_rows + 7) >> 3
-        cdef const uint8_t* mask_ptr = <const uint8_t*>row_mask
-
-        # Schema evolution: keep names and stats strictly parallel (push the name
-        # only when its stat is found) — the consumer realigns + NULL-fills.
-        for col_name in column_names:
-            cpp_col_name = col_name.encode('utf-8')
-            for i in range(rg.columns.size()):
-                if rg.columns[i].name == cpp_col_name:
-                    col_names_vec.push_back(cpp_col_name)
-                    col_stats_vec.push_back(rg.columns[i])
-                    break
-            else:
-                _refuse_nested_group_column(rg, cpp_col_name, cpp_path)
-
-        if num_rows > 0 and len(row_mask) < packed_len:
-            raise ValueError(
-                f"row mask for row group {rg_idx} is too short: "
-                f"expected at least {packed_len} packed bytes for {num_rows} rows, "
-                f"got {len(row_mask)}"
-            )
-
-        # Pass-1 stores a bit-packed bitmap; the native parquet decoder expects
-        # one byte per logical row, so expand it here before handing off.
-        mask_vec.resize(num_rows)
-        for i in range(num_rows):
-            mask_vec[i] = (mask_ptr[i >> 3] >> (i & 7)) & 1
-
-        with nogil:
-            self.pipeline.submit_row_group(path_str, rg_idx, col_names_vec, col_stats_vec, mask_vec)
-
-    cdef submit_block_native(self, str cpp_path, const FileStats* fs, list rg_idxs, list column_names, list row_masks):
+    cdef submit_block_native(self, str cpp_path, const FileStats* fs, list rg_idxs, list column_names):
         """Submit the row groups `rg_idxs` of one file as ONE fetch block, using
-        C++ ColumnStats directly. `row_masks` is None (decode every row) or a
-        list parallel to `rg_idxs` of bit-packed pass-1 masks. Same
+        C++ ColumnStats directly. Same
         names/stats lockstep as submit_work_native; a projected column absent
         from ANY member makes the block ineligible for grouping here — the
         consumer's NULL-fill realignment needs the names per row group — so
@@ -1092,12 +1045,10 @@ cdef class CppIOPipeline:
         cdef vector[vector[ColumnStats]] stats_vec
         cdef vector[vector[uint8_t]] masks_vec
         cdef vector[ColumnStats] one
-        cdef vector[uint8_t] mask_vec
         cdef string path_str = cpp_path.encode('utf-8')
         cdef string cpp_col_name
         cdef size_t i
-        cdef Py_ssize_t r, num_rows, packed_len, k
-        cdef const uint8_t* mask_ptr
+        cdef Py_ssize_t k
         cdef const RowGroupStats* rg
         for col_name in column_names:
             col_names_vec.push_back(col_name.encode('utf-8'))
@@ -1116,20 +1067,6 @@ cdef class CppIOPipeline:
                 )
             idx_vec.push_back(<int>rg_idxs[k])
             stats_vec.push_back(one)
-            if row_masks is not None:
-                num_rows = <Py_ssize_t>rg.num_rows
-                packed_len = (num_rows + 7) >> 3
-                if num_rows > 0 and len(<bytes>row_masks[k]) < packed_len:
-                    raise ValueError(
-                        f"row mask for row group {rg_idxs[k]} is too short: "
-                        f"expected at least {packed_len} packed bytes for {num_rows} rows, "
-                        f"got {len(<bytes>row_masks[k])}"
-                    )
-                mask_ptr = <const uint8_t*><bytes>row_masks[k]
-                mask_vec.resize(num_rows)
-                for r in range(num_rows):
-                    mask_vec[r] = (mask_ptr[r >> 3] >> (r & 7)) & 1
-                masks_vec.push_back(mask_vec)
         with nogil:
             self.pipeline.submit_block(path_str, idx_vec, col_names_vec, stats_vec, masks_vec)
 
@@ -2156,7 +2093,12 @@ cdef bint _rg_passes_predicates_native(const RowGroupStats& rg, const vector[str
 
 
 cdef class IpcRowGroupSource:
-    """Native single-pass row-group driver: owns the C++ pipeline lifecycle and
+    """TEST HARNESS, kept on purpose (ruled 2026-12-23): no production caller. The
+    SQL scan is NativeParquetScanSource; this, `open_ipc_source` and
+    `iter_row_groups_ipc` are how tests/ and dev/bench_remote_io.py drive the
+    rugo IO pipeline directly. Do not delete as dead code.
+
+    Native single-pass row-group driver: owns the C++ pipeline lifecycle and
     feeds decoded row groups one at a time WITHOUT a Python generator frame.
 
     ``open_ipc_source`` does the once-per-scan planning (footer fetch, work-item
@@ -2191,7 +2133,6 @@ cdef class IpcRowGroupSource:
     cdef int next_to_submit
     cdef int results_received
     cdef bint _closed
-    cdef list masks                      # pass-2: bit-packed survival mask per work item (else None)
     # Fetch-block id per work item (parallel to work_items): consecutive items
     # with the same path and id are one pipeline submission, fetched together.
     # Inferred per file from the footer's chunk offsets (infer_fetch_blocks);
@@ -2219,10 +2160,8 @@ cdef class IpcRowGroupSource:
     cdef int footer_disk_cache_hits
     # Row groups excluded by pushed-predicate min/max + bloom pruning at plan
     # time (open_ipc_source), before any work item is submitted for decode.
-    # Stays 0 for a pass-2 source (open_pass2_source) — pass-1 already chose
-    # the row groups, so pass-2 does no pruning of its own. `public` so the
-    # trampoline scan (parquet_read.pyx, which holds this as `object`) can
-    # read it as a plain attribute, same as `n_items`'s `row_group_count`.
+    # `public` so callers read it as a plain attribute, same as `n_items`'s
+    # `row_group_count`.
     cdef public int pruned_row_group_count
 
     def __cinit__(self):
@@ -2235,7 +2174,6 @@ cdef class IpcRowGroupSource:
         self.results_received = 0
         self.n_items = 0
         self.in_flight_limit = 0
-        self.masks = None
         self.block_ids = None
         self._mtx = new cpp_mutex()
         self.footer_cache_hits = -1
@@ -2254,7 +2192,7 @@ cdef class IpcRowGroupSource:
 
     def diagnostics(self):
         """IO-pipeline counters (GCS/HTTP request count, retries, latency
-        histogram, worker_blocked_ns) for this trampoline scan — the same surface
+        histogram, worker_blocked_ns) for this source — the same surface
         NativeScanPlan.diagnostics() exposes on the native path. Returns {} once the
         pipeline is gone. Read BEFORE close() drops the pipeline reference.
 
@@ -2325,8 +2263,7 @@ cdef class IpcRowGroupSource:
         self.pipeline.submit_block_native(
             cpp_path, self.footer_map[0][path_bytes_cpp].get(),
             [self.work_items[idx][1] for idx in range(first, last)],
-            self.column_names,
-            None if self.masks is None else [self.masks[idx] for idx in range(first, last)])
+            self.column_names)
 
     cdef void _submit_one(self, int idx):
         """Submit one work item to the C++ pipeline. Called OUTSIDE the cursor
@@ -2341,14 +2278,6 @@ cdef class IpcRowGroupSource:
         cdef list column_stats_dicts
         cdef list present_names
         cdef object meta, rg_meta, col_meta, col_name
-        if self.masks is not None:
-            # Pass-2 late materialization: decode only surviving rows (the
-            # bit-packed mask from pass-1) — always the native-footer path.
-            path_bytes_cpp = path.encode('utf-8')
-            rg_ptr = &deref(self.footer_map[0][path_bytes_cpp]).row_groups[rg_idx]
-            self.pipeline.submit_work_native_masked(
-                cpp_path, rg_idx, self.column_names, rg_ptr, self.masks[idx])
-            return
         if self.prefetched_footers and path in self.prefetched_footers:
             meta = self.prefetched_footers[path]
             rg_meta = meta["row_groups"][rg_idx]
@@ -2896,7 +2825,7 @@ cdef tuple _acquire_remote_footers(
     keying the persistent caches by the fetch URL would bust them on every query.
 
     `footer_map`, when non-NULL, additionally receives each parsed footer keyed by
-    original path (the trampoline's `IpcRowGroupSource` convention). Pass NULL when
+    original path (the `IpcRowGroupSource` convention). Pass NULL when
     the caller keys its own map differently — `open_native_scan_plan` keys by FETCH
     url, because the C++ Source uses `work_items[i].first` for BOTH the footer_map
     lookup and the `submit_row_group` fetch — or needs no map at all
@@ -3432,7 +3361,9 @@ cpdef IpcRowGroupSource open_ipc_source(
     int fetch_ahead_min_blocks=0,
     int remote_decode_workers=0,
 ):
-    """Plan a single-pass scan: fetch footers, prune row groups, size the pool,
+    """Test harness entry point, kept on purpose — see `IpcRowGroupSource`.
+
+    Plan a single-pass scan: fetch footers, prune row groups, size the pool,
     and create the C++ pipeline. Returns a started IpcRowGroupSource; the caller
     drives it with next_vectors() and releases it with close(). A source with
     n_items == 0 is returned for empty/fully-pruned scans (close() still safe).
@@ -3656,114 +3587,6 @@ cpdef IpcRowGroupSource open_ipc_source(
         for cname, needles in int_not_needles.items():
             if needles:
                 src.pipeline.add_int_not_needles(cname, needles)
-    return src
-
-
-cpdef IpcRowGroupSource open_pass2_source(
-    filesystem,
-    work_items,
-    column_names,
-    int decode_workers=0,
-    file_sizes=None,
-    connector=None,
-    query_id=None,
-    footer_bytes_cache=None,
-    null_fillers=None,
-    string_types=None,
-    http_tuning=None,
-    int in_flight_limit_override=0,
-    coalesce_tuning=None,
-    int fetch_ahead=0,
-    int fetch_ahead_min_blocks=0,
-    int remote_decode_workers=0,
-):
-    """Pass-2 late-materialization driver: decode only the surviving rows of the
-    pre-determined ``work_items`` (``(path, rg_idx, mask_bytes)`` from pass-1).
-
-    Returns an IpcRowGroupSource configured with explicit work items + per-row-group
-    masks — no footer pruning (pass-1 already chose the row groups). The masked
-    submit + the thread-safe next_vectors() consume are shared with the single-pass
-    driver. Pass-1 already fetched the footers, so these are cache hits.
-
-    ``string_types``: see `open_ipc_source`."""
-    if decode_workers <= 0:
-        raise ValueError(
-            f"open_pass2_source needs a resolved decode width, got {decode_workers}; "
-            "pass the scan's pass-1 width"
-        )
-
-    cdef IpcRowGroupSource src = IpcRowGroupSource()
-    src.column_names = list(column_names)
-    src.column_names_bytes = [c.encode('utf-8') for c in src.column_names]
-    src.column_null_fillers = list(null_fillers) if null_fillers is not None else None
-    src.column_string_types = (
-        dict(zip(src.column_names_bytes, string_types)) if string_types is not None else None
-    )
-    src.prefetched_footers = None
-    src.footer_map = new ParquetFooterMap()
-
-    # Was an inlined copy of _sign_paths; folded back onto the shared helper so the
-    # signs_urls check cannot be honoured in one place and missed in the other.
-    cdef dict orig_to_cpp
-    cdef dict cpp_to_orig
-    orig_to_cpp, cpp_to_orig = _sign_paths(filesystem, [w[0] for w in work_items])
-    src.orig_to_cpp = orig_to_cpp
-    src.cpp_to_orig = cpp_to_orig
-    cdef dict versions = _object_versions(filesystem, [w[0] for w in work_items])
-    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
-
-    cdef string path_bytes_cpp
-    cdef const uint8_t* footer_buf_ptr
-    cdef size_t footer_buf_size
-    cdef list wi = []
-    cdef list masks = []
-    cdef ParquetFooterRef footer
-    for path, rg_idx, mask_bytes in work_items:
-        wi.append((path, rg_idx))
-        masks.append(bytes(mask_bytes))
-        path_bytes_cpp = path.encode('utf-8')
-        if src.footer_map[0].count(path_bytes_cpp) == 0:
-            footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), epoch)
-            if footer.get() == NULL:
-                envelope, _ = _read_footer_payload(
-                    orig_to_cpp.get(path, path),
-                    file_sizes.get(path, -1) if file_sizes else -1,
-                    footer_bytes_cache,
-                    _native_auth_header(filesystem),
-                    _vkey(orig_to_cpp.get(path, path), versions, path),
-                )
-                footer_buf_ptr = <const uint8_t*>envelope
-                footer_buf_size = len(envelope)
-                footer = _PARSED_FOOTER_CACHE.put(
-                    _vkey(path, versions, path),
-                    _parse_footer_nogil(footer_buf_ptr, footer_buf_size), epoch)
-            src.footer_map[0][path_bytes_cpp] = footer
-    src.work_items = wi
-    src.masks = masks
-    src.n_items = len(wi)
-    if src.n_items == 0:
-        return src
-    src._assign_blocks()
-    # Same order as the single-pass path: validate the configured depth, then gate.
-    _validate_fetch_ahead(remote_decode_workers, fetch_ahead, in_flight_limit_override)
-    fetch_ahead = _gated_fetch_ahead(
-        fetch_ahead, fetch_ahead_min_blocks,
-        _count_remote_fetch_blocks(wi, src.block_ids,
-                                   [src._rg_num_rows(p, rg) for p, rg in wi]),
-    )
-    src.in_flight_limit = max(1, _submission_window(
-        decode_workers, remote_decode_workers, fetch_ahead, in_flight_limit_override))
-    src.pipeline = CppIOPipeline(
-        decode_workers=decode_workers,
-        queue_capacity=1024,
-        pool_size=256*1024*1024,
-        http_tuning=http_tuning,
-        coalesce_tuning=coalesce_tuning,
-        auth_header=_native_auth_header(filesystem),
-        fetch_ahead=fetch_ahead if _any_remote_path([p for p, _, _ in work_items]) else 0,
-        cache_versions=(None if versions is None else
-                        {orig_to_cpp.get(p, p): versions[p] for p, _, _ in work_items}),
-    )
     return src
 
 
@@ -4156,10 +3979,8 @@ cpdef NativeScanPlan open_native_scan_plan(
       ORIGINAL path. A signed URL carries an expiring signature, so keying the
       persistent caches by it would miss on every query.
 
-    Signing happens HERE, at plan time, rather than at first-morsel like the
-    trampoline's `_ensure_scan_started`. That lengthens the window between signing
-    and last use by the plan→execute gap; the signature lifetime must still cover
-    the query, exactly as it must on the trampoline path.
+    Signing happens HERE, at plan time. That puts the plan→execute gap between
+    signing and last use; the signature lifetime must cover the query.
 
     ``pool`` (Gap #3 Phase 2b): the query's exec ``CppThreadPool``, if the caller
     has one available (see ``execute_native``/``compile_to_native``). When given,
@@ -4452,7 +4273,7 @@ cpdef NativeScanPlan open_native_scan_plan(
     # No in-flight override reaches this path (see the parameter list); the
     # window is auto = workers + 2, widened to cover the fetch pool when
     # fetch-ahead is on — _submission_window also rejects an inert depth.
-    # Same order as the trampoline paths: validate the configured depth, then gate.
+    # Validate the configured depth, then gate.
     _validate_fetch_ahead(remote_decode_workers, fetch_ahead, 0)
     fetch_ahead = _gated_fetch_ahead(
         fetch_ahead, fetch_ahead_min_blocks,
@@ -4662,8 +4483,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     footer's physical/logical types — which the compiler carries into the refusal,
     so a rejected scan says WHY instead of a bare "footer_gate".
 
-    Proves, from parsed footers (cache-warmed — not wasted work when the answer
-    is False, the trampoline path needs the same footers), that EVERY projected
+    Proves, from parsed footers (cache-warmed), that EVERY projected
     column in EVERY row group of EVERY file:
       - is present, and
       - has a footer physical/logical type that provably decodes to a shape the
@@ -4700,7 +4520,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     holds the base as anything else — docs/parquet_variant_design.md §4.3).
     Everything else — MAP, STRUCT/json, int96, other fixed_len_byte_array — has no
     `expected_kinds` spelling at all and so refuses
-    at the first loop below; those scans stay on the trampoline Source.
+    at the first loop below; those scans are refused.
 
     Encoding is deliberately NOT checked: for single-pass (mask-free) decode,
     plain, pure-dict (prefer_dict) and mixed dict+plain chunks all land on
@@ -4740,7 +4560,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     # Every width preserves itself on decode — signed as DK_INT{8,16,32,64},
     # unsigned as DK_UINT{8,16,32,64} (see direct_kind_for in io_pipeline.hpp:
     # a bare physical int32 narrows to DK_INT32 rather than widening) — all
-    # byte-identical to the trampoline (pool_reader _wrap_direct) and the
+    # byte-identical between `IpcRowGroupSource` (_wrap_direct) and the
     # native Source (draken_type_for).
     cdef string group_err
     cdef string s_int8 = b"int8"
@@ -4995,7 +4815,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                         # never a byte_array carrying "json".
                         # Reject fixed_len_byte_array, and MAP/DECIMAL/struct/ENUM
                         # annotations — those decode nested/decimal, not a string
-                        # vector, so they stay on the trampoline (fail-closed). LIST
+                        # vector, so they are refused (fail-closed). LIST
                         # is rejected HERE too, and that is not the R6 relaxation: an
                         # "array<...>"-annotated column is classified kind "array" by
                         # the compiler, never "varchar", so reaching this branch with
@@ -5070,8 +4890,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                         # `::TIMESTAMP[s]` → 2013, `[ms]` → 1970-01-16, `[us]` →
                         # 1970-01-01), and the native decode path is already
                         # unit-parametrized (`logical_coerce` → LC_TIMESTAMP + unit →
-                        # build_temporal_column), byte-identically to the trampoline's
-                        # `_coerce_vectors`. Anything OTHER than a temporal or bare-int64
+                        # build_temporal_column). Anything OTHER than a temporal or bare-int64
                         # annotation still fails closed.
                         if csp.logical_type.size() != 0 and \
                                 csp.logical_type != s_int64 and \
@@ -5110,7 +4929,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                     # A projected STRUCT/MAP has no chunk of its own name — its leaves are
                     # `<name>.<leaf>`. The native scan expands and renders it as JSON text
                     # (rugo/src/parquet/nested_json.hpp) when its leaves are renderable;
-                    # otherwise the gate refuses and the trampoline raises loudly.
+                    # otherwise the gate refuses.
                     if kinds[k] == "varchar" and _has_group_chunks(rgp, wanted[<size_t>k]):
                         if rg_i == 0:
                             declared_nodes.clear()
@@ -5121,7 +4940,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                             if not group_renderable(fsp[0], wanted[<size_t>k], group_err,
                                                     &declared_nodes if declared_nodes.size() != 0 else NULL):
                                 # No other path can decode a STRUCT/MAP, so refuse HERE with the
-                                # precise reason rather than fall to a trampoline that cannot. With a
+                                # precise reason. With a
                                 # declared shape this is also where a file that cannot be matched to
                                 # the table's fields (no field ids, a different kind under an id)
                                 # is refused.
@@ -5168,6 +4987,8 @@ def iter_row_groups_ipc(
     int remote_decode_workers=0,
 ):
     """
+    Test harness entry point, kept on purpose — see `IpcRowGroupSource`.
+
     C++ Parquet IO pipeline: read + decode + serialize all in C++, no Python in hot path.
     Supports local files (POSIX), HTTP/HTTPS (libcurl), and GCS gs:// (rewritten to
     signed HTTPS URLs at submission time so C++ libcurl needs no auth headers).

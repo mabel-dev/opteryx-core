@@ -315,8 +315,7 @@ cdef class ScanRowGroup:
     """Typed row-group scan metadata: replaces the old dict of ~40 telemetry
     keys (__path__, __bytes_fetched__, __time_read_ranges_ns__, etc.).
 
-    Populated by parquet scan paths (pool_reader.pyx, reader.py) and consumed
-    by the operator (parquet_read.pyx) via merge_row_group_metadata. The dict
+    Populated by parquet scan paths (pool_reader.pyx, reader.py). The dict
     of {col_name: Vector} data columns is still separate; this is pure metadata."""
     cdef readonly str path
     cdef readonly int rg_idx

@@ -2024,8 +2024,8 @@ class PredicatePushdownStrategy(OptimizationStrategy):
         # metadata-only (UNARY_OPERATOR), then commit both unconditionally. Whether a
         # non-selective unary predicate (e.g. `col <> ''`) is worth two-pass /
         # late-materialization is no longer this strategy's call to make — the scan
-        # operator computes its own per-predicate selectivity estimate and gates
-        # two_pass_eligible on it directly (parquet_read.pyx), regardless of whether
+        # plan computes its own per-predicate selectivity estimate and gates two-pass
+        # on it directly (compiler.py `_latmat_scan_plan`), regardless of whether
         # the predicate is unary or comparison. Requiring a selective companion here
         # was a coarser stand-in for that check before it existed; it now just forces
         # a lone unary predicate into a redundant standalone Filter node after the scan.

@@ -15,8 +15,8 @@
 //      search in priority order that records every (instruction, position) it
 //      has tried, so it never tries one twice (RE2's BitState), when insts x
 //      span fits its bitmap; otherwise a thread-list simulation in priority
-//      order. Skipped when the caller wants no group. An anchored pattern skips
-//      the DFAs: step 3 (BitState or the simulation) tries its one position.
+//      order. Skipped when the caller wants no group. A one-pass pattern
+//      anchored at the start needs only that walk, from offset 0.
 // Linear in the subject length for a given program, no backtracking, and it
 // gives RE2's answer (leftmost match, first alternative wins, greedy unless
 // written lazy). In a loop whose body can match empty it gives Perl's: an
@@ -171,6 +171,7 @@ private:
     // Step 3 run only from `begin`, over a match known to end at `limit`.
     bool find_anchored(const uint8_t* subject, size_t length, size_t begin, size_t limit,
                        size_t* caps, uint32_t slot_count);
+    bool find_at_end(const uint8_t* subject, size_t length, size_t start, size_t* caps, uint32_t slot_count);
     // find's step 3 for a match the DFAs found ending at `end`, beginning at or
     // after `floor`.
     bool find_groups(const uint8_t* subject, size_t length, size_t floor, size_t end, size_t* caps,
@@ -180,6 +181,11 @@ private:
     // find_anchored for a one-pass program: one step per byte of [begin, limit).
     bool find_onepass(const uint8_t* subject, size_t length, size_t begin, size_t limit,
                       size_t* caps, uint32_t slot_count) const;
+
+    // find for a program anchored at the start, and its one-pass walk.
+    bool find_at_start(const uint8_t* subject, size_t length, size_t start, size_t* caps,
+                       uint32_t slot_count);
+    bool find_onepass_first(const uint8_t* subject, size_t length, size_t* caps, uint32_t slot_count);
 
     // The step tier's find: only at offset 0, and every match spans the subject.
     bool find_steps(const uint8_t* subject, size_t length, size_t start, size_t* caps,
@@ -208,6 +214,9 @@ private:
 
     // Where a match can begin: no empty match, and its first byte is in first_.
     bool can_skip_ = false;
+    // find goes to find_fast: any tier but the general one, or a pattern anchored
+    // at either end. One flag, because a second test in find costs `a*` 7%.
+    bool find_fast_;
     int first_single_ = -1; // the only such byte, or -1
     uint8_t first_[256] = {};
 
@@ -238,17 +247,23 @@ private:
     // one action: the captures it saves, the assertions it needs, the next node.
     // Built on the first find_anchored that wants groups.
     struct OnePassAction {
-        uint32_t next;       // the node after the byte (a match action: unused)
+        uint32_t next;       // the row of the node after the byte (a match action: unused)
         uint32_t save_begin; // into onepass_saves_
         uint32_t save_count;
         uint32_t asserts;    // bit k: Assert kind k must hold where the action is taken
+        // Against its node's own match (find_onepass_first):
+        bool below_match;    // that match is preferred to taking the byte
+        bool outranks_match; // there is none, or the byte leads for certain to a preferred one
     };
+    bool onepass_holds(const OnePassAction& act, const uint8_t* subject, size_t length, size_t pos) const;
+    void onepass_save(const OnePassAction& act, size_t pos, size_t* caps, uint32_t slot_count) const;
     enum class OnePass : uint8_t { kUnbuilt, kYes, kNo };
     OnePass onepass_ = OnePass::kUnbuilt;
     uint8_t onepass_class_[256] = {}; // bytes no instruction tells apart share a class
     uint32_t onepass_classes_ = 0;
-    std::vector<int32_t> onepass_table_; // node * classes + class -> action; -1: no match
-    std::vector<int32_t> onepass_match_; // per node: the action that reaches kMatch, or -1
+    bool onepass_runs_on_ = false; // a node without a match loops on most bytes (`^[^?]*`)
+    std::vector<int32_t> onepass_table_; // row + class -> action, or kPlainMove | row; -1: no match
+    std::vector<int32_t> onepass_match_; // building only: per node, the action that reaches kMatch, or -1
     std::vector<OnePassAction> onepass_actions_;
     std::vector<uint32_t> onepass_saves_; // capture slots, in the order the path saves them
 

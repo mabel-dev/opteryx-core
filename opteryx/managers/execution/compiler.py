@@ -664,8 +664,7 @@ _LC_DATE = 3
 _LC_TIMEOFDAYSTAMP = 4
 # R6: ARRAY whose ELEMENT is a TIMESTAMP — the parquet list<timestamp> leaf decodes
 # as physical int64 and the IPC wire format carries no logical type, so the CHILD
-# vector needs the same unit-carrying retag the scalar case gets. Mirrors the
-# trampoline scan's `_sp_array_ts_unit_map` (parquet_read.pyx coerce op kind 4).
+# vector needs the same unit-carrying retag the scalar case gets.
 _LC_ARRAY_TIMESTAMP = 5
 # IPV4 refines UINT32 rather than completing a parameterized physical type, so the
 # wire carries a plain unsigned integer and nothing in the footer says "address".
@@ -752,8 +751,7 @@ def _widen_target(sc, pt):
 
 def _wp11_unit(sc):
     """draken unit code (0=s,1=ms,2=us,3=ns) for a TIMESTAMP read-set column, from
-    its schema logical unit; defaults to microseconds (matches the trampoline scan's
-    "us" fallback in _sp_timestamp_unit_map)."""
+    its schema logical unit; defaults to microseconds."""
     ct = sc.column_type
     lg = ct.logical if ct is not None else None
     if lg is None or lg.unit is None:
@@ -764,12 +762,11 @@ def _wp11_unit(sc):
 def _r6_array_element_coerce(sc):
     """R6: packed logical-coercion for an ARRAY read-set column (0 = none).
 
-    The ONLY element coercion the trampoline scan performs is ARRAY<TIMESTAMP>:
-    `_sp_array_ts_unit_map` in parquet_read.pyx retags the INT64 leaf to
-    TIMESTAMP64 with the ELEMENT's unit, because parquet stores a list<timestamp>
-    leaf as physical int64 and the IPC list format carries no logical type. Every
-    other element type (including ARRAY<DATE>, which the trampoline also leaves as
-    its raw int32 leaf) passes through untouched — parity, not judgement."""
+    The ONLY element coercion the scan performs is ARRAY<TIMESTAMP>: the INT64
+    leaf is retagged to TIMESTAMP64 with the ELEMENT's unit, because parquet stores
+    a list<timestamp> leaf as physical int64 and the IPC list format carries no
+    logical type. Every other element type (including ARRAY<DATE>, left as its raw
+    int32 leaf) passes through untouched."""
     ct = sc.column_type
     element = ct.element if ct is not None else None
     if element is None or element.physical != DrakenType.TIMESTAMP64:
@@ -785,7 +782,7 @@ def _wp11_logical_coerce(sc, pt):
     retag; return None for any other physical type, and None (fail-closed) for an
     int64-backed DECIMAL whose plan-time precision/scale is missing or out of the
     int64 range (>18) — the native decimal wire format carries no descriptor, so
-    without a valid plan-time precision/scale the scan must stay on the trampoline.
+    without a valid plan-time precision/scale the scan is refused.
 
     Parquet TIME is NOT handled here: it reaches the ordinary int path (see
     native_scan_rejection's "int" footer branch, which admits a time-annotated int
@@ -1580,11 +1577,11 @@ class _Compiler:
         return bc
 
     def _lower_scan_predicate(self, predicates):
-        """Lower a scan-PUSHED predicate — the ONE admission point for the three
-        plans that consume one (`_native_scan_plan`'s relocated ExprFilter, both
-        latmat pass-1 spans, and the trampoline scan's `compiled_predicate`).
+        """Lower a scan-PUSHED predicate — the ONE admission point for the
+        plans that consume one (`_native_scan_plan`'s relocated ExprFilter and both
+        latmat pass-1 spans).
 
-        Those three gate c-nativeness themselves and DECLINE to a broader path when
+        Those gate c-nativeness themselves and DECLINE to a broader path when
         it fails — that is a routing decision, not a refusal. Bool-finalness is not
         routable: every path that consumes a predicate needs a mask, so a program
         that does not end in one is unrunnable everywhere and belongs to the user as
@@ -1619,10 +1616,8 @@ class _Compiler:
     def _compose_predicate_nodes(self, predicates):
         """AND-compose a list of pushed predicate nodes into one right-leaning tree.
 
-        The SOLE composer for a pushed predicate: both the relocated native filter
-        (`_native_scan_plan`) and the trampoline scan's `compiled_predicate` (bound
-        in `_compile_scan`) lower this same tree through `_lower_scan_predicate`, so
-        the two paths run identical bytecode. The scan used to re-compose and re-lower
+        The SOLE composer for a pushed predicate: every consumer lowers this same
+        tree through `_lower_scan_predicate`. The scan used to re-compose and re-lower
         the predicate itself at execute() time, skipping the rewrite chain — which
         silently returned wrong rows for off-scale decimal compares. `predicates`
         is non-empty (the caller guards)."""
@@ -3802,7 +3797,7 @@ class _Compiler:
                         DrakenType.VARIANT):
                 # WP-01: string columns decode natively (DK_VARCHAR / DK_VARCHAR_DICT
                 # / DK_POOL string). Carry the declared physical type so the native
-                # Source tags each vector byte-identically to the trampoline path.
+                # Source tags each vector with it.
                 # VARIANT is German-string storage holding JSON text (buffers.h), so
                 # it is a string column here, tagged VARIANT like every other.
                 kinds.append("varchar")
@@ -4093,8 +4088,7 @@ class _Compiler:
             bounds pass 1's live set (one sort key + one row position per survivor,
             held across the barrier until the boundary is known).
 
-        There is no runtime abandon-after-N counterpart to the parquet trampoline's
-        `parquet_late_materialization_abandon_after`: the native parquet Source has
+        There is no runtime abandon-after-N: the native parquet Source has
         none either, and skene's per-file barrier has no incremental point at which
         to abandon. The two plan-time gates above are the guards, and the bounded
         worst case above is why that is enough.
@@ -4365,8 +4359,7 @@ class _Compiler:
         # the whole scan). This is a correctness obligation, not just an I/O win:
         # LimitPushdownStrategy REMOVES the Limit node when it pushes into a scan,
         # so nothing downstream truncates. Row identity is unspecified for a
-        # LIMIT without ORDER BY, and the trampoline is equally order-
-        # nondeterministic at dop>1, so no guarantee is lost.
+        # LIMIT without ORDER BY, so no guarantee is lost.
         # R3 (fused_topn) — CLOSED. `scan._topn_sort_name`/`_topn_limit` is a
         # decode-skip HINT: the downstream HeapSortNode always compiles to a real
         # native `set_topn_sink` operator (see the HeapSortNode branch below in
@@ -4375,10 +4368,9 @@ class _Compiler:
         # feeds it. So the hint never changes WHICH rows reach the client — only
         # how much gets decoded to find them.
         #
-        # With NO predicate, no late-materialization happens on either path (it
-        # requires a pushed WHERE — see `two_pass_eligible` in parquet_read.pyx),
-        # so a plain single-pass native scan is exactly equivalent; that sub-case
-        # was admitted by A3.
+        # With NO predicate, no late-materialization happens (it requires a pushed
+        # WHERE — see `_latmat_scan_plan`), so a plain single-pass native scan is
+        # exactly equivalent; that sub-case was admitted by A3.
         #
         # WITH a predicate the decode-skip is load-bearing — ClickBench Q24
         # (`SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT
@@ -4388,17 +4380,15 @@ class _Compiler:
         # now handled NATIVELY, by LatmatScanSource, and is routed BEFORE this
         # method (`_compile_scan` → `_latmat_scan_plan`), so it never reaches
         # here. What still arrives here carrying a topn hint AND a predicate is
-        # the set of shapes where the trampoline would not have late-materialized
-        # either (no pass-2-only columns, or the manifest selectivity estimate
-        # says the predicate does not prune enough) — for those a single-pass
-        # native scan is the same work the trampoline would have done.
+        # the set of shapes `_latmat_scan_plan` declined (no pass-2-only columns,
+        # or the manifest selectivity estimate says the predicate does not prune
+        # enough) — two passes would not pay, so the single-pass scan runs them.
         manifest = scan.manifest
         if manifest is None:
             # R7a: no manifest at all. Structurally defensive — a bind that never
             # read one (see the schema_only bind, which sets manifest=None ON
             # PURPOSE) tells us nothing about what the connector holds, so there is
-            # no file list to plan a native scan from and the trampoline's own
-            # `read_morsels` generator is the only thing that can answer.
+            # no file list to plan a native scan from; the scan is refused.
             self.scan_residual_reasons[scan.identity] = "no_manifest"
             return None
         # A ZERO-FILE manifest is NOT the R7a case and must not be conflated with
@@ -4423,11 +4413,8 @@ class _Compiler:
         predicates = scan.predicates
 
         # WP-02 fail-closed gate: lower the AND-composed pushed predicate to a
-        # c-native span (the VERBATIM tree the trampoline lowers). Not lowerable →
-        # None → StreamingScanSource keeps the predicate. build_bytecode cannot
-        # raise here — the trampoline already builds the identical bytecode
-        # unconditionally at execute time — so `bytecode_is_all_c_native` is the
-        # only "not lowerable" signal and no try/except is needed. (A non-bool-final
+        # c-native span. Not lowerable → None → the scan is refused;
+        # `bytecode_is_all_c_native` is the only "not lowerable" signal. (A non-bool-final
         # predicate raises out of `_lower_scan_predicate` and never reaches this
         # routing decision — there is no path it could be routed TO.)
         filter_bc = None
@@ -4488,9 +4475,7 @@ class _Compiler:
                     file_sizes.setdefault(entry.file_path, size)
         # Resolved once and shared by the gate and the plan below: the filesystem
         # supplies the signed-URL rewrite that makes a remote (gs://) scan eligible,
-        # and the connector type picks the IO worker budget. Same helper the
-        # trampoline's `_ensure_scan_started` uses, so the two paths cannot disagree
-        # about which filesystem a scan has.
+        # and the connector type picks the IO worker budget.
         filesystem, connector_type = resolve_scan_filesystem(scan.connector, paths)
         # CAST(<path> AS INT64) read straight from the shredded integer leaf, where every
         # file's footer proves no row can need the cast (docs/parquet_variant_path_read_design.md
@@ -4623,8 +4608,7 @@ class _Compiler:
                             f"type ({_physical_type(read_scs[k]).name}) cannot be filled "
                             "with NULL — the file decides it")
                         return None
-        # Pruning triples — identical to the trampoline path's `_sp_predicate_stats`
-        # so row groups excluded / bytes read are unchanged. Only pruning; the
+        # Pruning triples. Only pruning; the
         # per-row residual is the relocated ExprFilter, not the scan.
         # A pushed path's values are no chunk's own, so a predicate reading one ends range
         # settlement and coverage. It still prunes: rugo tests it on the path's destination
@@ -4690,8 +4674,7 @@ class _Compiler:
             paths,
             names,
             # Remote scans are admitted now that the gate accepts signable paths, so the
-            # worker budget branches on the connector type exactly as the trampoline path
-            # does — a remote scan (GCS, S3) is latency-bound and wants the wider budget.
+            # worker budget branches on the connector type — a remote scan (GCS, S3) is latency-bound and wants the wider budget.
             decode_workers=_resolve_var(
                 "parquet_gcs_io_workers",
                 scan.properties.variables,
@@ -4894,13 +4877,9 @@ class _Compiler:
         those rows. It replaces the trampoline's `_run_pass1` / `_apply_topn` /
         `_combine_pass1_pass2_row_group`, which drove this same algorithm from Python.
 
-        **Eligibility deliberately mirrors the trampoline's own `two_pass_eligible`
-        + `topn_active` (parquet_read.pyx::_ensure_scan_started).** That is the whole
-        safety argument for returning None: every shape refused here is a shape the
-        trampoline would NOT have late-materialized either, so it falls through to
-        the ordinary single-pass native scan doing exactly the work the trampoline
-        would have done — never a silent loss of a decode-skip. In particular the
-        selectivity gate is replicated, because a weak predicate makes two passes
+        Returning None is safe: every shape refused here falls through to the
+        ordinary single-pass native scan, which gives the same answer in one pass.
+        The selectivity gate is one such refusal, because a weak predicate makes two passes
         cost more than one (and it is also what bounds pass-1's live survivor set).
 
         Returns a tuple of everything `_compile_scan` needs, or None.
@@ -4972,10 +4951,9 @@ class _Compiler:
         p2_scs = [sc for sc in projected_scs if sc.name not in p1_seen]
         if not p2_scs:
             # Nothing left for pass 2 to fetch — one pass reads everything anyway.
-            # (The trampoline refuses the same way: `bool(_pass2_names)`.)
             return None
 
-        # ── the selectivity gate, mirrored from parquet_read.pyx ────────────────────
+        # ── the selectivity gate ────────────────────────────────────────────────────
         # `predicates` is a list of separately-pushed conjuncts (implicitly ANDed),
         # so each is estimated on its own and combined multiplicatively — passing the
         # list to estimate_selectivity would silently return the 1.0 "unknown"
@@ -5324,8 +5302,7 @@ class _Compiler:
         # R3: the composed `WHERE ... ORDER BY ... LIMIT` shape gets the two-pass
         # late-materialization Source. Tried FIRST — it is a strictly narrower shape
         # than the single-pass path below, and when it declines the scan falls through
-        # to that path, which is exactly the work the trampoline would have done for
-        # the shapes it declines on. See `_latmat_scan_plan`.
+        # to that path. See `_latmat_scan_plan`.
         # Merge-on-read deletes: the single-pass native Source applies them as a
         # row admission (DeleteAdmission — deleted rows are never decoded). The
         # two-pass latmat Source has no admission, so it declines them.

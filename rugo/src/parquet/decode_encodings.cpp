@@ -535,6 +535,34 @@ int32_t DecodeRLEBitPackedIndicesWithConsumption(const uint8_t *data, size_t dat
 }
 
 // ---------------------------------------------------------------------------
+// DecodeBitPackedLevels (deprecated BIT_PACKED, V1 levels only)
+// ---------------------------------------------------------------------------
+
+int64_t DecodeBitPackedLevels(const uint8_t *data, size_t data_size,
+                              int32_t num_values, int bit_width,
+                              draken::AppendBuffer<int32_t> &levels) {
+  if (num_values < 0 || bit_width <= 0 || bit_width > 24) return -1;
+  const size_t bytes = ((size_t)num_values * (size_t)bit_width + 7) / 8;
+  if (bytes > data_size) return -1;
+
+  levels.clear();
+  levels.resize_fill((size_t)num_values, 0);
+  int32_t *out = levels.data();
+  const uint32_t mask = (1U << bit_width) - 1;
+  uint32_t acc = 0;   // low `have` bits are unread
+  int have = 0;
+  for (int32_t i = 0; i < num_values; i++) {
+    while (have < bit_width) {
+      acc = (acc << 8) | *data++;
+      have += 8;
+    }
+    have -= bit_width;
+    out[i] = (int32_t)((acc >> have) & mask);
+  }
+  return (int64_t)bytes;
+}
+
+// ---------------------------------------------------------------------------
 // DecodeRLEBitPackedIndicesNoPrefix
 // Same as DecodeRLEBitPackedIndices but data points directly at the RLE
 // stream (no 4-byte length prefix).  The bit_width byte has already been

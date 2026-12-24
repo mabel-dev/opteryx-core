@@ -9,7 +9,10 @@
 //
 // Blob format (little-endian):
 //   u8  version (=3)
-//   u8  flags   bit0 anchored_start, bit1 anchored_end, bit2 start state accelerated
+//   u8  flags   bit0 anchored_start, bit1 anchored_end, bit2 start state accelerated,
+//               bit3 reversed: the table is of the pattern backwards, walked from the
+//               subject's last byte to its first (`x$`: most rows die in a byte or
+//               two). It has no accelerated state, and accepts early.
 //   u16 num_states
 //   u8  lit_len (0 = no prefilter)
 //   u8  pad
@@ -57,6 +60,7 @@ struct DfaProgram {
     uint16_t num_states;
     bool has_end;
     bool start_accel;
+    bool reversed;
     bool interleave;          // match_all walks rows through match_rows<kLanes>
 };
 
@@ -93,6 +97,7 @@ inline int decode(const uint8_t* blob, size_t blob_len, DfaProgram* p) {
     p->num_states = num_states;
     p->has_end = (flags & 0x02) != 0;
     p->start_accel = (flags & 0x04) != 0;
+    p->reversed = (flags & 0x08) != 0;
     // Interleave only programs that walk most of every row byte by byte: an
     // accelerated state hands its bytes to find_escape, and an anchored start
     // dies within a few bytes — both break the lockstep so often that the
@@ -188,9 +193,25 @@ inline int walk(const DfaProgram* p, const uint8_t* c, const uint8_t* end, uint3
     return (p->has_end && accepts(p, state)) ? 1 : 0;
 }
 
+// Walk a reversed program from `end` back to `s`.
+inline int walk_back(const DfaProgram* p, const uint8_t* s, const uint8_t* end) {
+    const uint16_t* const table = p->table;
+    uint32_t state = 0;
+    while (end > s) {
+        state = table[(state << 8) + *--end];
+        if (state >= kSpecial) return state != kDead;
+    }
+    return 0;
+}
+
 // Walk a decoded program over one subject. Returns 1/0 for match/no-match.
 inline int match(const DfaProgram* p, const uint8_t* s, uint32_t slen) {
     const uint8_t* const end = s + slen;
+    if (p->reversed) {
+        const uint8_t* unused;
+        const int v = begin(p, s, end, &unused);
+        return v >= 0 ? v : walk_back(p, s, end);
+    }
     const uint8_t* c = nullptr;
     const int v = begin(p, s, end, &c);
     return v >= 0 ? v : walk(p, c, end, 0);

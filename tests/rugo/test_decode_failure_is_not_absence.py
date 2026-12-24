@@ -15,6 +15,7 @@ located with a minimal compact-thrift page-header parser, not a parquet reader.
 import io
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -157,8 +158,117 @@ def test_decode_column_from_chunk_failure_raises():
         rp.decode_column_from_chunk(chunk, col_stats)
 
 
+def _sweep_files():
+    """Small uncompressed files that between them reach every decode path's checks."""
+    n = 40
+    data = {
+        "i32": pa.array([i % 5 for i in range(n)], type=pa.int32()),
+        "i64": pa.array([i * 1_000_003 for i in range(n)], type=pa.int64()),
+        "f32": pa.array([i % 7 / 2 for i in range(n)], type=pa.float32()),
+        "f64": pa.array([i % 3 / 4 for i in range(n)], type=pa.float64()),
+        "str": pa.array([f"value-{i % 6}" for i in range(n)]),
+        "bool": pa.array([i % 3 == 0 for i in range(n)]),
+        "dec": pa.array([Decimal(i % 4) for i in range(n)], type=pa.decimal128(30, 0)),
+        "list": pa.array([[i, None][: i % 3] for i in range(n)], type=pa.list_(pa.int64())),
+    }
+    for name, values in data.items():
+        nulls = pa.array([None if i % 4 == 1 else v for i, v in enumerate(values.to_pylist())],
+                         type=values.type)
+        for column, nullable in ((values, False), (nulls, True)):
+            for version in ("1.0", "2.0"):
+                for encoding in ("dict", "PLAIN", "spill"):
+                    if encoding != "dict" and name in ("list", "dec"):
+                        continue
+                    if encoding == "spill" and name == "bool":
+                        encoding = "RLE"
+                    kw = {"use_dictionary": True}
+                    if encoding == "spill":  # dictionary pages, then PLAIN ones
+                        kw |= {"dictionary_pagesize_limit": 16, "write_batch_size": 8,
+                               "data_page_size": 16}
+                    elif encoding != "dict":
+                        kw = {"use_dictionary": False, "column_encoding": {name: encoding}}
+                    sink = io.BytesIO()
+                    schema = pa.schema([pa.field(name, column.type, nullable=nullable)])
+                    pq.write_table(pa.table({name: column}, schema=schema), sink,
+                                   compression="none", data_page_version=version, **kw)
+                    yield f"{name}-{encoding}-v{version}-{nullable}", sink.getvalue()
+
+
+def _corrupt(values, pattern, at, value, **kw):
+    """A one-column file with the byte `at` past the only match of `pattern` replaced."""
+    sink = io.BytesIO()
+    pq.write_table(pa.table({"x": values}), sink, compression="none", **kw)
+    raw = bytearray(sink.getvalue())
+    assert raw.count(pattern) == 1
+    raw[raw.index(pattern) + at] = value
+    return bytes(raw)
+
+
+@pytest.mark.parametrize(
+    "corrupt, reason",
+    [
+        # Each of these used to read out of bounds, or return wrong values with no error.
+        (
+            # DictionaryPageHeader num_values 5 -> -3: a negative copy length.
+            _corrupt(pa.array([1, 2, 3, 4, 5]), b"\x4c\x15\x0a\x15", 2, 0x05),
+            "negative value count",
+        ),
+        (
+            # PLAIN page after dictionary pages: a negative string length passed the bound.
+            _corrupt(
+                pa.array([f"value-{i % 6}" for i in range(39)] + ["last-one"]),
+                b"last-one", -1, 0xFF, dictionary_pagesize_limit=16, write_batch_size=8,
+                data_page_size=16, write_statistics=False,
+            ),
+            "PLAIN string runs past the end of its page",
+        ),
+        (
+            # Dictionary codes relabelled PLAIN: too few bytes for 13-byte decimals -> all 0.
+            _corrupt(
+                pa.array([Decimal(i % 4) for i in range(40)], type=pa.decimal128(30, 0)),
+                b"\x15\x10\x15\x06\x15\x06", 1, 0x00,
+            ),
+            "too few for 40 values of 13 bytes",
+        ),
+        (
+            # Booleans: num_values 40 -> 60 at the same page size.
+            _corrupt(
+                pa.array([True] * 40), b"\x2c\x15\x50\x15\x00", 2, 0x78,
+                use_dictionary=False, column_encoding={"x": "PLAIN"}, write_statistics=False,
+            ),
+            "PLAIN boolean page is too short|definition levels",
+        ),
+    ],
+    ids=["negative_count", "negative_string_length", "short_decimal_page", "short_boolean_page"],
+)
+def test_corrupt_page_is_refused(corrupt, reason):
+    with pytest.raises(RuntimeError, match=reason):
+        for _ in rparquet.read_parquet(corrupt):
+            pass
+
+
+def test_every_decode_failure_states_a_reason():
+    failures = 0
+    for label, good in _sweep_files():
+        assert sum(m.num_rows for m in rparquet.read_parquet(good)) == 40, label
+        footer = len(good) - 8 - int.from_bytes(good[-8:-4], "little")
+        for at in range(4, footer):
+            for value in (0x00, 0xFF, good[at] ^ 0x01, good[at] ^ 0x10):
+                if value == good[at]:
+                    continue
+                bad = good[:at] + bytes([value]) + good[at + 1 :]
+                try:
+                    for _ in rparquet.read_parquet(bad):
+                        pass
+                except Exception as err:
+                    failures += 1
+                    assert "no reason recorded" not in str(err), (label, at, value)
+    assert failures > 1000
+
+
 if __name__ == "__main__":
     test_corrupt_column_raises_instead_of_being_dropped()
     test_absent_column_is_still_left_out()
     test_decode_column_from_chunk_failure_raises()
+    test_every_decode_failure_states_a_reason()
     print("✅ okay")

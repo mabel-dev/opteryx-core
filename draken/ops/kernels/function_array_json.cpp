@@ -1615,7 +1615,7 @@ VecResult draken_sort(void* ctx, const DrakenVector* const* args, uint32_t nargs
                 // above is exactly that shape). They are absent because they are
                 // unreachable, not unorderable: rugo cannot decode a
                 // parquet list<decimal> at all, and only the timestamp leaf is
-                // retagged on the way in (parquet_read.pyx) — a list<date>/
+                // retagged on the way in (the scan's LC_ARRAY_TIMESTAMP) — a list<date>/
                 // list<time> leaf still arrives as plain INT64 and is ordered
                 // correctly by the int64 arm above. Adding arms for child types
                 // nothing can produce would be unreachable code; each would also

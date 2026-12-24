@@ -20,6 +20,7 @@ sys.setdlopenflags(_flags)
 
 from opteryx.connectors.parquet_io.pool_reader import fetch_column_chunk_info
 from opteryx.connectors.parquet_io.pool_reader import fetch_column_stats_many
+# Test harness, kept on purpose (no production caller) — see IpcRowGroupSource.
 from opteryx.connectors.parquet_io.pool_reader import iter_row_groups_ipc as iter_row_groups
 
 __all__ = [

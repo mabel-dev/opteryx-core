@@ -629,8 +629,7 @@ struct LatmatScanSource : Source {
             }
 
             // Find this result's pass-1 partner. Results come back in completion
-            // order, so (path, rg_idx) is the key — the same pairing the trampoline's
-            // `_combine_pass1_pass2_row_group` does with its p1 cache.
+            // order, so (path, rg_idx) is the key.
             auto wit = g.work_index.find(work_key(result.path, result.unit_idx));
             if (wit == g.work_index.end()) {
                 err.code = 1;

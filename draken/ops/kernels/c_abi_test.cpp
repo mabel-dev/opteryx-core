@@ -12,7 +12,10 @@
 #include "ops/kernels/kernel_registry.h"
 #include "core/buffers.h"
 #include "core/alloc.h"
+#include "tyran/compile.h"
+#include "tyran/program.h"
 #include <cassert>
+#include <algorithm>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
@@ -3718,13 +3721,166 @@ void test_draken__match_against_index() {
     kernel_free_context(m);
 }
 
-// --- RLIKE / REGEXP_* / LIKE ANY: refusal paths only -----------------------------
-// These five kernels take a PLAN-TIME compiled operand (a tyran program, or the
-// LIKE ANY matcher blob). Their producers — tyran/src/compile.cpp (RE2) and
-// vector_like_any_compile.pyx — are not part of this standalone build, so a
-// matching test cannot be written here. They are deliberately NOT listed under
-// their kernel names: the coverage check keeps reporting them as untested. What
-// can be checked is that each refuses a blob it cannot decode instead of guessing.
+// --- RLIKE / REGEXP_* / LIKE ANY -------------------------------------------------
+// These five kernels take a PLAN-TIME compiled operand. The regex programs come from
+// tyran's own compiler, linked into this test. The LIKE ANY compiler is Cython
+// (vector_like_any_compile.pyx), so its blob is encoded here from the format that
+// module documents.
+static DrakenVector* program_vec(const std::string& blob, uint32_t n) {
+    DrakenVector* v = make_string_constant(std::string(blob.size(), 'x').c_str(), n, DRAKEN_VARBINARY);
+    auto* sa = static_cast<DrakenStringArena*>(v->data);
+    CHECK(blob.size() > STR_INLINE_MAX);
+    memcpy(sa->arena, blob.data(), blob.size());
+    str_init_extern(&sa->slots[0], sa->arena, static_cast<uint32_t>(blob.size()), 0);
+    return v;
+}
+static DrakenVector* regex(const char* pattern, uint32_t n, const char* replacement = nullptr) {
+    std::string blob, error;
+    const std::string_view text = replacement ? replacement : "";
+    if (!tyran::compile(pattern, replacement ? &text : nullptr, blob, error)) throw std::runtime_error(error);
+    return program_vec(blob, n);
+}
+static DrakenVector* match_regex(const char* pattern, uint32_t n, tyran::Tier tier) {
+    std::string blob, error;
+    if (!tyran::compile_for_match(pattern, blob, error)) throw std::runtime_error(error);
+    tyran::Program program;
+    CHECK(tyran::decode(reinterpret_cast<const uint8_t*>(blob.data()), blob.size(), program, error));
+    CHECK(program.tier == tier);                      // the walk this pattern is here to cover
+    return program_vec(blob, n);
+}
+void test_draken_rlike() {
+    func_fn fn = reg("draken_rlike");
+    Pool p;
+    binary_op_ctx like = opctx(0), not_like = opctx(1);
+    DrakenVector* s = p.s(with_nulls(strs({"hello", "x", "say hello to the world", ""}), {1, 0, 1, 1}));
+    using tyran::Tier;
+    expect_bools(call(fn, &like, {s, p.s(match_regex("hello.*world", 4, Tier::kLiteralProgram))}), {0, -1, 1, 0});
+    expect_bools(call(fn, &like, {s, p.s(match_regex("^[a-h]el+o$", 4, Tier::kTable))}), {1, -1, 0, 0});
+    expect_bools(call(fn, &like, {s, p.s(match_regex("\\bto\\b", 4, Tier::kGeneral))}), {0, -1, 1, 0});
+    expect_bools(call(fn, &not_like, {s, p.s(match_regex("^[a-h]el+o$", 4, Tier::kTable))}), {0, -1, 1, 1});
+    DrakenVector* d = p.s(str_dict("cat", "a dog longer than twelve", DRAKEN_VARCHAR));
+    expect_bools(call(fn, &like, {d, p.s(match_regex("d[aeiou]g", 5, Tier::kTable))}), {0, 1, 0, 1, 1});
+    DrakenVector* none = p.s(with_nulls(make_string_constant("", 4, DRAKEN_VARBINARY), {0, 0, 0, 0}));
+    expect_bools(call(fn, &like, {s, none}), {-1, -1, -1, -1});     // a NULL pattern
+}
+void test_draken__tyran_replace() {
+    func_fn fn = reg("draken__tyran_replace");
+    Pool p;
+    DrakenVector* s = p.s(with_nulls(strs({"banana", "x", "no match in this long value", ""}), {1, 0, 1, 1}));
+    expect_strs(call(fn, nullptr, {s, p.s(regex("an", 4, "<>"))}), DRAKEN_VARCHAR,
+                {"b<><>a", nullptr, "no match in this long value", ""});
+    expect_strs(call(fn, nullptr, {s, p.s(regex("(a)(n)", 4, "\\2\\1-a longer template"))}), DRAKEN_VARCHAR,
+                {"bna-a longer templatena-a longer templatea", nullptr, "no match in this long value", ""});
+    expect_strs(call(fn, nullptr, {s, p.s(regex("[aeiou]+", 4, ""))}), DRAKEN_VARCHAR,
+                {"bnn", nullptr, "n mtch n ths lng vl", ""});
+    // the whole value matches and the answer is one group: a slice of the input
+    DrakenVector* url = p.s(str_dict("https://www.opteryx-engine.app/docs", "not a url at all", DRAKEN_VARCHAR));
+    expect_strs(call(fn, nullptr, {url, p.s(regex("^https?://(?:www\\.)?([^/]+)/.*$", 5, "\\1"))}), DRAKEN_VARCHAR,
+                {"opteryx-engine.app", "not a url at all", "opteryx-engine.app", "not a url at all", "not a url at all"}, 2);
+    expect_error(call(fn, nullptr, {s, p.s(regex("an", 4))}));   // compiled without a template
+}
+void test_draken__tyran_extract() {
+    func_fn fn = reg("draken__tyran_extract");
+    Pool p;
+    DrakenVector* s = p.s(with_nulls(strs({"id=42", "x", "none", "key=a value longer than twelve"}), {1, 0, 1, 1}));
+    DrakenVector* pattern = p.s(regex("([a-z]+)=(.*)", 4));
+    DrakenVector* g0 = p.f(konst<int64_t>(0, 4, DRAKEN_INT64));
+    DrakenVector* g2 = p.f(konst<int64_t>(2, 4, DRAKEN_INT64));
+    DrakenVector* g3 = p.f(konst<int64_t>(3, 4, DRAKEN_INT64));
+    expect_strs(call(fn, nullptr, {s, pattern, g0}), DRAKEN_VARCHAR,
+                {"id=42", nullptr, nullptr, "key=a value longer than twelve"});
+    expect_strs(call(fn, nullptr, {s, pattern, g2}), DRAKEN_VARCHAR,
+                {"42", nullptr, nullptr, "a value longer than twelve"});
+    expect_error(call(fn, nullptr, {s, pattern, g3}));           // the pattern has two groups
+    // a group the match did not use is NULL
+    DrakenVector* d = p.s(str_dict("ab", "a", DRAKEN_VARCHAR));
+    DrakenVector* g1 = p.f(konst<int64_t>(1, 5, DRAKEN_INT64));
+    expect_strs(call(fn, nullptr, {d, p.s(regex("a(b)?", 5)), g1}), DRAKEN_VARCHAR,
+                {"b", nullptr, "b", nullptr, nullptr}, 2);
+}
+void test_draken__tyran_count() {
+    func_fn fn = reg("draken__tyran_count");
+    Pool p;
+    DrakenVector* s = p.s(with_nulls(strs({"banana", "x", "a value with an a", ""}), {1, 0, 1, 1}));
+    expect_vals<int64_t>(call(fn, nullptr, {s, p.s(regex("a", 4))}), DRAKEN_INT64, {3, NUL, 4, 0});
+    expect_vals<int64_t>(call(fn, nullptr, {s, p.s(regex("ana", 4))}), DRAKEN_INT64, {1, NUL, 0, 0});  // no overlaps
+    DrakenVector* d = p.s(str_dict("a1b22", "none", DRAKEN_VARCHAR));
+    expect_vals<int64_t>(call(fn, nullptr, {d, p.s(regex("[0-9]+", 5))}), DRAKEN_INT64, {2, 0, 2, 0, 0}, 2);
+}
+
+// The compile_like_any blob; `contains` is one needle, whose automaton state is the
+// number of its bytes matched so far.
+struct LikeSet {
+    uint8_t flags = 0;                                // 1 = ILIKE, 2 = NOT ... ALL, 4 = ALL
+    bool has_null = false;
+    std::vector<std::string> exact, prefix, suffix, glob;
+    std::string contains;
+};
+static void* like_any_ctx_of(const LikeSet& set) {
+    std::string b;
+    auto u32 = [&b](uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<char>(v >> (8 * i))); };
+    b.push_back(1); b.push_back(static_cast<char>(set.flags)); b.push_back(0); b.push_back(set.has_null);
+    for (const auto* bucket : {&set.exact, &set.prefix, &set.suffix, &set.glob}) {
+        u32(static_cast<uint32_t>(bucket->size()));
+        for (const std::string& x : *bucket) { u32(static_cast<uint32_t>(x.size())); b += x; }
+    }
+    const std::string& needle = set.contains;
+    const uint32_t states = needle.empty() ? 0u : static_cast<uint32_t>(needle.size()) + 1u;
+    u32(states);
+    if (states) {
+        std::string accept((states + 7u) / 8u, '\0');
+        accept[(states - 1u) >> 3] |= static_cast<char>(1u << ((states - 1u) & 7u));
+        b += accept;
+        for (uint32_t st = 0; st < states; ++st)
+            for (int c = 0; c < 256; ++c) {
+                const std::string seen = needle.substr(0, st) + static_cast<char>(c);
+                uint32_t next = std::min<uint32_t>(states - 1u, st + 1u);
+                while (next && seen.compare(seen.size() - next, next, needle, 0, next) != 0) --next;
+                u32(next);
+            }
+    }
+    void* c = kernel_alloc_like_any_ctx(reinterpret_cast<const uint8_t*>(b.data()), static_cast<uint32_t>(b.size()));
+    CHECK(c != nullptr);
+    return c;
+}
+void test_draken_like_any() {
+    func_fn fn = reg("draken_like_any");
+    Pool p;
+    DrakenVector* s = p.s(with_nulls(strs({"apple", "x", "a long banana sundae", "Cherry", "nab"}), {1, 0, 1, 1, 1}));
+    auto run = [&](const LikeSet& set, std::initializer_list<int> want) {
+        void* c = like_any_ctx_of(set);
+        expect_bools(call(fn, c, {s}), want);
+        kernel_free_context(c);
+    };
+    LikeSet set; set.exact = {"apple"};
+    run(set, {1, -1, 0, 0, 0});
+    set = {}; set.prefix = {"Che"}; set.suffix = {"ab"};
+    run(set, {0, -1, 0, 1, 1});
+    set = {}; set.contains = "nana";
+    run(set, {0, -1, 1, 0, 0});
+    set = {}; set.glob = {"a%e"};
+    run(set, {1, -1, 1, 0, 0});
+    set.flags = 2;                                    // NOT LIKE ALL
+    run(set, {0, -1, 0, 1, 1});
+    set.flags = 4; set.glob = {"a%e", "%pp%"};        // LIKE ALL
+    run(set, {1, -1, 0, 0, 0});
+    set = {}; set.flags = 1; set.prefix = {"cherry"}; // ILIKE
+    run(set, {0, -1, 0, 1, 0});
+    set = {}; set.exact = {"apple"}; set.has_null = true;
+    run(set, {1, -1, -1, -1, -1});                    // a miss beside a NULL pattern is UNKNOWN
+    set.flags = 4;
+    run(set, {-1, -1, 0, 0, 0});                      // under ALL it is the hit that is UNKNOWN
+
+    // ARRAY subject: any element matches; a NULL element never does
+    DrakenVector* child = p.s(with_nulls(strs({"pear", "apple", "apple"}), {1, 1, 0}));
+    DrakenVector* rows = p.f(with_nulls(make_array_parent({0, 2, 2, 3, 3}, kIdent, 4), {1, 1, 1, 0}));
+    set = {}; set.exact = {"apple"};
+    void* c = like_any_ctx_of(set);
+    expect_bools(call(fn, c, {rows, child}), {1, 0, 0, -1});
+    expect_error(call(fn, c, {rows}));
+    kernel_free_context(c);
+}
+
 void test_rlike_refuses_what_it_cannot_decode() {
     func_fn fn = reg("draken_rlike");
     Pool p;
@@ -4024,6 +4180,11 @@ int main() {
         {"draken_cosine_similarity_index", test_draken_cosine_similarity_index},
         {"draken_cosine_distance_index", test_draken_cosine_distance_index},
         {"draken__match_against_index", test_draken__match_against_index},
+        {"draken_rlike", test_draken_rlike},
+        {"draken__tyran_replace", test_draken__tyran_replace},
+        {"draken__tyran_extract", test_draken__tyran_extract},
+        {"draken__tyran_count", test_draken__tyran_count},
+        {"draken_like_any", test_draken_like_any},
     };
 
     // Shape-parity tests (WP-03) — exercise existing kernels with dict/constant

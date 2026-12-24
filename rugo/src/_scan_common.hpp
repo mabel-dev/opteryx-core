@@ -764,11 +764,8 @@ static inline void pass1_run_predicate(MorselRef& result, const Pass1Pred& pred)
         // text this arm could set. Every other non-zero rc means the c-native VM does
         // not APPLY to these operands (compare
         // not-available for the pair of types, a NULL operand, a string result, an
-        // arena it could not take). That is a capability statement, not a fault, and
-        // the consumer's serial path is strictly more capable — the trampoline drops
-        // to the GIL Morsel VM for exactly these rcs. So decline (empty mask) and let
-        // the consumer answer, which is the SAME rule the main thread already applies
-        // in predicate_filter_and_mask_c_native: raise on 4, otherwise fall back.
+        // arena it could not take). That is a capability statement, not a fault. So
+        // decline (empty mask) and let the consumer answer.
         // Nothing is hidden — a consumer that is no more capable re-runs the identical
         // program and fails loud there.
         if (rc == 4) {

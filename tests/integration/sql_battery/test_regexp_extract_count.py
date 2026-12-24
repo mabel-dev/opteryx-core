@@ -128,7 +128,7 @@ def test_constant_expression_operands():
 
 @pytest.mark.parametrize("call", ["REGEXP_COUNT(s, s)", "REGEXP_REPLACE(s, 'a', s)"])
 def test_operand_that_varies_per_row_is_refused(call):
-    with pytest.raises(InvalidFunctionParameterError, match="must be a constant"):
+    with pytest.raises(InvalidFunctionParameterError, match="could not be reduced to a constant"):
         _column("SELECT %s FROM %%s" % call, ["ab"])
 
 

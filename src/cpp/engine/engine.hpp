@@ -1232,8 +1232,8 @@ public:
     // rugo IO pipeline — no GIL trampoline, no per-morsel thread attach. All the
     // borrowed pointers live on the caller's NativeScanPlan, which the NativePlan
     // holds alive for the whole run (closed only after the driver's done-event).
-    // Increment-1 scope: fixed-width numeric columns only — the plan-time gate
-    // (native_scan_supported) must have proven every projected column eligible;
+    // The plan-time gate (native_scan_rejection) must have proven every projected
+    // column eligible;
     // an unsupported kind reaching build_column is a gate bug and fails loud.
     // `pool` + `string_types` (parallel to column_names: declared string DrakenType,
     // 0 for non-string) widen this to string projections (WP-01): a DK_POOL string
@@ -1243,7 +1243,7 @@ public:
     // this to WP-11's decimal/temporal projections: `decimal_columns[i]` routes an
     // int64-backed DECIMAL DK_POOL column to the decimal decoder, and
     // `logical_coerce[i]` carries the retag kind + unit / precision-scale so
-    // DATE/TIMESTAMP/TIME/DECIMAL columns land byte-identically to the trampoline.
+    // DATE/TIMESTAMP/TIME/DECIMAL columns land with their logical type.
     // Both default null → the original numeric+string behaviour.
     // Skene scan: workers claim files from one atomic counter and decode them
     // independently (skene::read_morsel is a pure function over a buffer), so

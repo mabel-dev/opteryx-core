@@ -1616,10 +1616,15 @@ void CharClassBuilder::AddRangeFlags(
   }
 
   // If folding case, add fold-equivalent characters too.
-  if (parse_flags & Regexp::FoldCase)
-    AddFoldedRange(this, lo, hi, 0);
-  else
+  if (parse_flags & Regexp::FoldCase) {
+    // opteryx: fold into an empty class, then merge. AddFoldedRange stops at a
+    // range already present, so a|(?i:a) used to lose the A.
+    CharClassBuilder folded;
+    AddFoldedRange(&folded, lo, hi, 0);
+    AddCharClass(&folded);
+  } else {
     AddRange(lo, hi);
+  }
 }
 
 // Look for a group with the given name.

@@ -19,6 +19,11 @@ struct PageHeader {
   // BIT_PACKED=4 (deprecated), DELTA_BINARY_PACKED=5, DELTA_LENGTH_BYTE_ARRAY=6,
   // DELTA_BYTE_ARRAY=7, RLE_DICTIONARY=8, BYTE_STREAM_SPLIT=9, ALP=10.
   int32_t encoding               = 0;
+  // DATA_PAGE (V1) level encodings: RLE=3, or the deprecated BIT_PACKED=4. They
+  // describe bytes only for a column that HAS that level; some writers label an
+  // absent level BIT_PACKED. V2 levels are always RLE.
+  int32_t definition_level_encoding = 3;
+  int32_t repetition_level_encoding = 3;
   bool dictionary_is_sorted      = false;
 
   // DATA_PAGE_V2 (page_type == 3) fields. is_v2 is set only by the field-8

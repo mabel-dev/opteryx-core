@@ -160,8 +160,9 @@ def compile_regexp_call(function, resolved, *, telemetry, plan_context) -> None:
         if operand.node_type != NodeType.LITERAL:
             raise InvalidFunctionParameterError(
                 f"**{name}** argument {i + 1} (`{resolved.selected_overload.parameters[i].name}`) "
-                "must be a constant, but a column or an expression was given. It is consumed "
-                "when the query is compiled, once for the whole column, so it cannot vary per row."
+                "could not be reduced to a constant when the query was planned. It is compiled "
+                "once for the whole column, so it cannot be a column, and not every constant "
+                "expression can be evaluated that early; write the value as a literal."
             )
 
     values = [operand.value for operand in operands]

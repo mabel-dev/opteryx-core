@@ -13,6 +13,7 @@ constexpr uint32_t kMagic = 0x4E525954u; // "TYRN", little-endian
 constexpr uint16_t kVersion = 5; // 2: tiers; 3: prefilter_len; 4: steps; 5: walk
 constexpr uint8_t kFlagAnchoredStart = 1;
 constexpr uint8_t kFlagHasTemplate = 2;
+constexpr uint8_t kFlagFromEnd = 4;
 
 struct Header {
     uint32_t magic;
@@ -49,7 +50,8 @@ std::string serialize(const Program& program) {
     header.version = kVersion;
     header.tier = static_cast<uint8_t>(program.tier);
     header.flags = static_cast<uint8_t>((program.anchored_start ? kFlagAnchoredStart : 0) |
-                                        (program.has_template ? kFlagHasTemplate : 0));
+                                        (program.has_template ? kFlagHasTemplate : 0) |
+                                        (program.from_end ? kFlagFromEnd : 0));
     header.inst_count = static_cast<uint32_t>(program.insts.size());
     header.class_count = static_cast<uint32_t>(program.classes.size());
     header.group_count = program.group_count;
@@ -126,6 +128,7 @@ bool decode(const uint8_t* blob, size_t size, Program& out, std::string& error) 
     program.tier_arg = header.tier_arg;
     program.prefilter_len = header.prefilter_len;
     program.anchored_start = (header.flags & kFlagAnchoredStart) != 0;
+    program.from_end = (header.flags & kFlagFromEnd) != 0;
     program.has_template = (header.flags & kFlagHasTemplate) != 0;
     program.group_count = header.group_count;
 

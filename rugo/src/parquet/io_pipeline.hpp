@@ -3009,9 +3009,7 @@ class ParquetIOPipeline {
                 // int128 DECIMAL128 go direct as their physical kind. DATE and
                 // TIMESTAMP decode to a physical int32/int64 stream and are
                 // direct-eligible as DK_INT64; the consumer's schema-driven
-                // coercion (_coerce_vectors / _coerce_logical_types) reinterprets
-                // that INT64 vector to date32/timestamp identically to the pool
-                // representation (verified: make q / tpch / clickbench).
+                // coercion retags that INT64 vector to date32/timestamp.
                 //
                 // INT-BACKED DECIMAL (precision<=18) deliberately stays on the
                 // pool path: the pool serializer emits a representation the
@@ -3038,7 +3036,7 @@ class ParquetIOPipeline {
                     // declared width (DK_INT8/DK_INT16) — no consumer-side coercion —
                     // so they are direct-eligible. Without this they fell to DK_POOL,
                     // which the native scan Source cannot decode for a numeric column
-                    // (only the trampoline's pool deserializer could), so admitting
+                    // (only `IpcRowGroupSource`'s pool deserializer could), so admitting
                     // them to the native scan raised "unsupported column encoding".
                     lt == "int8" || lt == "int16" ||
                     lt == "float64" || lt == "float32" || lt == "boolean" ||
@@ -3119,7 +3117,8 @@ class ParquetIOPipeline {
                                                 pool_sink_.adopts_decoded_buffers);
                     if (!ok) {
                         std::lock_guard<std::mutex> _rl(res_mu); if (!result.success) return false; result.success = false;
-                        result.error = "draken_alloc failed for column: " + col_stats.name;
+                        result.error = "could not build column '" + col_stats.name +
+                                       "': out of memory, or its decoded buffers disagree";
                         return false;
                     }
                     cout.direct_kind = dk;
@@ -3251,14 +3250,11 @@ class ParquetIOPipeline {
                 // What changes is only WHICH pool encoding it leaves as —
                 // serialize_int64/serialize_int32 emit TAG_INT64_DICT (dictionary +
                 // per-row codes) instead of expanding the RLE runs to one int64 per
-                // row via serialize_rle_int_as_int64. Both consumers of that tag build
-                // a DECIMAL-tagged vector, never a bare INT64, so the historic
-                // "reinterpret trap" (tpch Q01 dec_mul type error, which came from a
-                // consumer taking a DIRECT DK_INT64 at face value) cannot recur:
-                // native scan -> build_pool_decimal_column's kTagInt64Dict branch
-                // (draken_vector_from_dict, DRAKEN_DECIMAL); trampoline scan ->
-                // INT64 dict vector + vector_reinterpret_as_decimal, which is
-                // shape-preserving and retags dict->dict.
+                // row via serialize_rle_int_as_int64. The native scan's consumer of that tag
+                // (build_pool_decimal_column's kTagInt64Dict branch: draken_vector_from_dict,
+                // DRAKEN_DECIMAL) builds a DECIMAL-tagged vector, never a bare INT64, so
+                // the historic "reinterpret trap" (tpch Q01 dec_mul type error, which came
+                // from a consumer taking a DIRECT DK_INT64 at face value) cannot recur.
                 // Armed under a row_mask too (pass-2, page pruning): the decoder
                 // compacts the codes to the survivors and the column stays
                 // Dict-shaped — see DecodeColumnFromChunk's contract in decode.hpp.

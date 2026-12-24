@@ -1560,48 +1560,6 @@ static CxxMorsel cxx_mask_with_consts(const CxxMorsel& m, const DrakenVector& ma
     return out;
 }
 
-// Rebuild every column of `m` as a fresh, plain-C++-owned VectorOwner (ordinary
-// `delete`, never nanobind's `py_deleter`) via an identity take — the same
-// vector_take_impl kernel cxx_mask uses, with idx[i]=i instead of a filtered
-// mask. Exists solely to strip Python-object ownership from a morsel about to
-// cross into a nogil-driven engine Source: cxx_from_vectors_list (below) wraps
-// a fresh shared_ptr<VectorOwner> around a Python-owned buffer via nb::cast,
-// and nanobind's shared_ptr caster attaches a py_deleter that does
-// `gil_scoped_acquire; Py_DECREF` on last-ref-drop — on free-threaded builds
-// gil_scoped_acquire attaches but does NOT serialize, so that decref can race a
-// concurrent Python-side read on another thread (the StreamingScanSource
-// trampoline's production SIGSEGV). Calling this once, right after a pulled
-// morsel is assembled and before it is handed to the C++ Source, makes the
-// morsel's lifetime pure-C++ regardless of how it was built (single-pass,
-// LATMAT/two-pass, or the empty-manifest fallback all funnel through the same
-// call site — see _scan_pull_run_inner in opteryx/operators/_operators.pyx).
-static CxxMorsel cxx_morsel_materialize_native(const CxxMorsel& m) {
-    CxxMorsel out;
-    out.names = m.names;
-    out.state = m.state;
-    if (m.columns.empty()) { out.zero_col_rows = m.zero_col_rows; return out; }
-    const uint32_t n = m.num_rows();
-    std::vector<int32_t> idx_vec(n);
-    for (uint32_t i = 0; i < n; ++i) idx_vec[i] = static_cast<int32_t>(i);
-    out.columns.reserve(m.columns.size());
-    for (const CxxColumn& col : m.columns) {
-        CxxColumn nc;
-        nc.own  = std::make_shared<VectorOwner>(vector_take_impl(*col.own, idx_vec.data(), n));
-        // idx_vec is the identity permutation (i -> i) — this is ownership-only
-        // reshuffling, not a reorder, so a row-sorted source stays row-sorted.
-        // Without this, a morsel pulled through the older Python-trampoline scan
-        // path (_scan_pull_run_inner in _operators.pyx, which always calls this
-        // before the morsel crosses into the C++ engine) would silently lose the
-        // flag even when the native scan producer set it.
-        if (col.own->vec.flags & DRAKEN_ROW_SORTED)
-            nc.own->vec.flags |= (col.own->vec.flags &
-                                  (DRAKEN_ROW_SORTED | DRAKEN_ROW_SORTED_DESC));
-        nc.view = nc.own->vec;
-        out.columns.push_back(std::move(nc));
-    }
-    return out;
-}
-
 // Keying hash over the group-key columns of a CxxMorsel → a 1-column CxxMorsel
 // holding the INT64 hash vector. Mirrors Morsel.hash_keys EXACTLY: single key →
 // shape-preserving (dict→dict) via hash_shaped_impl; multi key → dense mix
@@ -1736,9 +1694,6 @@ extern "C" CxxMorsel* cxx_mask_with_consts_c(
         const int32_t* const_col_idx, const DrakenVector* const* const_scalar_dv,
         uint32_t n_consts) {
     return new CxxMorsel(cxx_mask_with_consts(*m, *mask, const_col_idx, const_scalar_dv, n_consts));
-}
-extern "C" CxxMorsel* cxx_morsel_materialize_native_c(const CxxMorsel* m) {
-    return new CxxMorsel(cxx_morsel_materialize_native(*m));
 }
 
 // A borrowed-arena string column rebuilt with an arena of its own: its K physical

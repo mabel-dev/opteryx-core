@@ -35,9 +35,21 @@ PATTERNS = [
     "(a)(b)(c)", "(?:ab)+", "(a(b(c)))", "(?P<x>a+)(?P<y>b+)", "(a)?b", "(a)*b", "(a|(b))c",
     # flags
     "(?i)abc", "(?i)[a-c]+", "(?i:a)b", "(?s).", "(?s)a.c", "a(?i)b", "(?i)a(?-i)b",
+    # a folded letter whose lower case another alternative already added
+    "a|(?i:a)", "(?i:a)|a", "[ab]|(?i:b)", "(a|(?i:a))$", "a|b|(?i:[a-c])",
     # the shapes SQL users write
     r"^https?://(?:www\.)?([^/]+)/.*$", r"[?&]id=([^&]*)", r"^\s+|\s+$", "^0+",
     r"(\d{4})-(\d{2})-(\d{2})", r"\?.*$", "[^a-zA-Z0-9]",
+    # tried at offset 0 only: one walk (find_onepass_first), greedy, lazy and with
+    # assertions deciding where the match stops
+    "^([^/]+)", "^(a+)(b?)", "^(a)?(b)?(c)?", "^a+?", "^(a|b)*c", r"^([a-z]+)\b", "^(ab)*", "^a*$", "^[^X]*XB",
+    # and by the ordered DFA, then a search of the match: not one-pass
+    "^(.*)b", "^(.*?)b", "^(a|ab)(c|bcd)", "^(?:[a-c]+)?([a-c]+)", "^(a*)(a*)",
+    # settled from the end of the subject (Program::from_end, the reversed table)
+    "[ab]+$", "a|b$", "(a|b)$", "(a|ab)(c|bcd)$", "(a+)(b?)$", "a.{2}$", "a*b$", "(?:a|)b?$", "(b|a)*c$",
+    "[ab]+?$", "(a)|(b)$", "a.*[bc]$", "(?s)a.$", "x?$",
+    # and these are not: the tail takes almost anything
+    "[^a]*$", "a[^b]*$", "(a.*)$", "b(?s).*.$",
 ]
 # fmt: on
 
@@ -81,7 +93,7 @@ MATCH_TIERS = [
     ("a.{3}$", "table"), ("abc|", "table"), ("é", "literal-program"), (r"\xff+", "table"),
     # the table takes no assertions but the outer `^` / `$`, no folding, no huge DFA
     (r"\bab", "general"), ("(?m)^a", "general"), ("(?i)abc", "general"), ("$", "general"),
-    ("a.{12}$", "general"), ("(^a|b)", "general"), ("a(?i)b", "general"),
+    ("a.{12}b", "general"), ("a.{12}$", "table"), ("(^a|b)", "general"), ("a(?i)b", "general"),
 ]
 # fmt: on
 

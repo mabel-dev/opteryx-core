@@ -286,7 +286,7 @@ inline void run_worker_body(WorkerCtx* ctx) {
         uint64_t c0 = kMeasureCpu ? telem_cpu_now_ns() : 0;  // read order is fixed — see telem_cpu_now_ns
         // TC_SOURCE_PULL: same gap-closing rationale as TC_SINK above — this
         // is the ONLY per-morsel timing signal for a scan whose predicate is
-        // baked in rather than a separate Operator (GCS/trampoline scans).
+        // baked in rather than a separate Operator.
         TraceHandle sph = trace_begin(TC_SOURCE_PULL, src.node_id, 0, 0xFFFFFFFFu, ctx->w);
         uint64_t t0 = telem_now_ns();
         SourceResult sr = p.source->get_morsel(*ctx->gsrc, *lsrc, in, e);

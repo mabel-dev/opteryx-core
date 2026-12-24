@@ -2,11 +2,6 @@
 #
 # Cython rule: when a .pxd exists for a .pyx, ALL cdef class C attributes
 # MUST be declared here; the .pyx body can only add method implementations.
-#
-# parquet_read.pyx cimports:
-#   CppIOPipeline            (to hold a typed reference + call submit_work_native)
-#   _read_footer_payload     (cdef function → sequential footer fetch)
-#   (row-group pruning is internal to pool_reader.pyx: _prune_row_groups)
 
 from libc.stdint cimport uint8_t, int32_t, int64_t, uint32_t, uint64_t
 from libc.stddef cimport size_t
@@ -226,8 +221,7 @@ cdef class CppIOPipeline:
     # the copy is gone. Kept for the harness before/after comparison.
     cdef public uint64_t committed_bytes
     cdef submit_work_native(self, str cpp_path, int rg_idx, list column_names, const RowGroupStats* rg)
-    cdef submit_work_native_masked(self, str cpp_path, int rg_idx, list column_names, const RowGroupStats* rg, bytes row_mask)
-    cdef submit_block_native(self, str cpp_path, const FileStats* fs, list rg_idxs, list column_names, list row_masks)
+    cdef submit_block_native(self, str cpp_path, const FileStats* fs, list rg_idxs, list column_names)
 
 
 cdef tuple _read_footer_payload(

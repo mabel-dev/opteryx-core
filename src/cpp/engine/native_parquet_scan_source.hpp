@@ -32,7 +32,7 @@
 //     physically as int64 (DK_INT64/DICT) or DK_POOL; the plan flags it via
 //     `logical_coerce` (parallel to column_names) and build_column retags it to
 //     DRAKEN_DATE32 / TIMESTAMP64 / DECIMAL with the exact unit or precision/scale
-//     descriptor, byte-identically to the trampoline scan's `_coerce_vectors`.
+//     descriptor.
 //     DECIMAL128 (DK_DECIMAL128) is self-describing via ColumnOut.dec_* and needs
 //     no `logical_coerce` entry. BOOL is DK_BOOL dense. Parquet TIME is retagged
 //     TIME64 + LogicalKind::TIME (unit us) via LC_TIMEOFDAY: TIME is always
@@ -59,8 +59,8 @@
 //     column (DK_LIST, rugo/src/parquet/list_column.hpp) and native_list_column.hpp
 //     takes its buffers. Nested list<list<...>> included. The parent is a
 //     dense DRAKEN_ARRAY of int32 offsets whose VectorOwner::child_owner owns the
-//     element vector. An ARRAY<TIMESTAMP> leaf is retagged via LC_ARRAY_TIMESTAMP
-//     (the trampoline's `vector_retag_array_child_as_timestamp64`). MAP and STRUCT
+//     element vector. An ARRAY<TIMESTAMP> leaf is retagged via LC_ARRAY_TIMESTAMP.
+//     MAP and STRUCT
 //     stay fail-closed at the plan-time gate.
 // Planning (opening files, fetching footers, pruning row groups, sizing the
 // pool) stays exactly where the phase split puts it: Python, done once, before
@@ -116,7 +116,7 @@ extern "C" void cxx_morsel_delete(CxxMorsel* m);
 namespace opteryx::engine {
 
 // WP-11 per-column logical-coercion packing (parallel to column_names; 0 = none).
-// Mirrors the trampoline scan's `_sp_coerce_ops` exactly, packed into one int so it
+// Packed into one int so it
 // threads through the existing `vector<int>`-style plan→native channel:
 //   bits [0:4]  kind   0=none 1=decimal(int64-backed) 3=date32 4=timestamp64
 //                       5=array-with-timestamp-element
@@ -133,8 +133,7 @@ enum : int {
     LC_NONE = 0, LC_DECIMAL64 = 1, LC_DATE = 3, LC_TIMEOFDAYSTAMP = 4,
     // R6: ARRAY whose ELEMENT is a TIMESTAMP. The parquet list<timestamp> leaf
     // decodes as physical int64 and the IPC wire format carries no logical type,
-    // so the child needs the same unit-carrying retag the scalar case gets —
-    // mirroring the trampoline's `_sp_array_ts_unit_map` / op kind 4.
+    // so the child needs the same unit-carrying retag the scalar case gets.
     LC_ARRAY_TIMESTAMP = 5,
     // IPV4 REFINES an already-complete physical type (UINT32) instead of
     // completing a parameterized one, so the column decodes through the ordinary
@@ -200,8 +199,7 @@ struct NativeScanColumnBuilder {
     // WP-11: per-column packed logical-coercion plan (see the LC_* packing above),
     // parallel to column_names. null/empty → no temporal/decimal coercion (the
     // original numeric+string behaviour). Threaded from the plan-time schema so a
-    // projected DATE/TIMESTAMP/TIME/int64-DECIMAL column is retagged natively,
-    // byte-identically to the trampoline scan's `_coerce_vectors`.
+    // projected DATE/TIMESTAMP/TIME/int64-DECIMAL column is retagged natively.
     const std::vector<int>* logical_coerce = nullptr;
     // Per-projected-column DECLARED numeric width (parallel to column_names), 0 =
     // no widening for this column. A file may store a column NARROWER than the
@@ -283,8 +281,7 @@ struct NativeScanColumnBuilder {
             case rugo::DK_INTERVAL:   case rugo::DK_INTERVAL_DICT: return DRAKEN_INTERVAL;
             case rugo::DK_BOOL:                                   return DRAKEN_BOOL;
             // A1 (E33): preserve the exact declared width and signedness (dense + dict
-            // share the tag), byte-identical to the trampoline's _wrap_direct /
-            // _wrap_num_dict_direct.
+            // share the tag).
             case rugo::DK_UINT8:      case rugo::DK_UINT8_DICT:   return DRAKEN_UINT8;
             case rugo::DK_UINT16:     case rugo::DK_UINT16_DICT:  return DRAKEN_UINT16;
             case rugo::DK_UINT32:     case rugo::DK_UINT32_DICT:  return DRAKEN_UINT32;
@@ -316,8 +313,6 @@ struct NativeScanColumnBuilder {
     // WP-11: build a projected DATE / TIMESTAMP / TIME column from a direct/dict column.
     // TIME is the one that moves values: TIME64 + LogicalKind::TIME, rescaled from
     // the file's unit (ColumnOut::time_unit) to microseconds.
-    // Mirrors the trampoline scan's reinterpret_as_date32 /
-    // retag_int64_as_timestamp64 exactly:
     //   - DATE32 emits an int32 payload (per data_length, so dict-shaped columns
     //     convert the dictionary values and keep their codes) and carries no
     //     logical type,
@@ -480,7 +475,7 @@ struct NativeScanColumnBuilder {
                     return false;
                 // WP-11: int64-backed DECIMAL carries no scale on the wire; attach the
                 // plan-time-known precision/scale so a projected decimal reaches output
-                // byte-identically to the trampoline's `_int64_to_decimal(v, p, s)`.
+                // with its descriptor.
                 const int packed = coerce_for(i);
                 if (lc_kind(packed) == LC_DECIMAL64) {
                     LogicalType lt;
@@ -610,8 +605,7 @@ struct NativeScanColumnBuilder {
         if (dk == rugo::DK_DECIMAL128 || dk == rugo::DK_DECIMAL128_DICT) {
             // WP-11: DECIMAL128 carries its precision/scale on the footer (rugo's
             // parse_decimal_ps fills ColumnOut.dec_*); attach it so a projected
-            // decimal128 reaches output byte-identically to the trampoline's
-            // `_wrap_direct` → set_decimal_descriptor(dec_precision, dec_scale).
+            // decimal128 reaches output with its descriptor.
             LogicalType lt;
             lt.kind = LogicalKind::DECIMAL;
             lt.precision = result.columns[i].dec_precision;
@@ -798,14 +792,11 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // LimitPushdownStrategy pushes a LIMIT into a scan it REMOVES the Limit node
     // from the plan (limit_pushdown.py::_apply_to_scan → remove_node(heal=True)),
     // so there is no downstream LimitOperator left to truncate. The scan is the
-    // only thing enforcing it — exactly as the trampoline's `_records_to_read`
-    // slice in `_commit_morsel_cxx` already does.
+    // only thing enforcing it.
     //
     // Pushdown only happens for a scan with NO pushed predicate (limit_pushdown
     // refuses on `scan_node.predicates`) and no OFFSET, so "the first N rows in
-    // whatever order the row groups complete" is a valid answer — the trampoline
-    // is equally order-nondeterministic at dop>1 (concurrent `_single_pass_next`
-    // pulls commit under `_scan_mtx` in completion order, not file order).
+    // whatever order the row groups complete" is a valid answer.
     int64_t row_limit;
 
     // Runtime min/max join filter — OWNED, appended at plan time by

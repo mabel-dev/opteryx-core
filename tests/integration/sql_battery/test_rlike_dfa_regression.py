@@ -244,8 +244,9 @@ def _matching(pattern):
 def test_rlike_beyond_the_dfa_compiler_runs_on_tyran():
     """What the DFA compiler does not take runs on tyran's general matcher
     (docs/TYRAN_REGEX_ENGINE_DESIGN.md) instead of being refused."""
-    # a.{9}$ needs the DFA to remember the last 9 bytes -> 2^9 states > cap.
     assert _matching("a.{9}$") == ["abcdefghij"]
+    # a.{12}b needs the DFA to remember the last 12 bytes -> 2^12 states > cap.
+    assert _matching("a.{12}b") == []
     assert _matching("(?i)ABC") == ["ABCDEFGHIJ", "abcdefghij"]
 
 
@@ -258,7 +259,8 @@ def test_rlike_table_state_cap_boundary():
         return tyran.Regex(tyran.compile(pattern, match_only=True)).tier
 
     assert tier(b"a.{3}$") == "table"
-    assert tier(b"a.{12}$") == "general"
+    assert tier(b"a.{12}$") == "table"  # walked from the end: one state per byte
+    assert tier(b"a.{12}b") == "general"
 
 
 if __name__ == "__main__":  # pragma: no cover

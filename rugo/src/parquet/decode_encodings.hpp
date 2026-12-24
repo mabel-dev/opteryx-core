@@ -48,6 +48,14 @@ int32_t DecodeRLEBitPackedIndicesWithConsumption(const uint8_t *data, size_t dat
                                                  draken::AppendBuffer<int32_t> &indices,
                                                  size_t &bytes_consumed);
 
+// DATA_PAGE (V1) levels in the deprecated BIT_PACKED encoding: no length prefix,
+// ceil(num_values * bit_width / 8) bytes, each value packed from the MOST
+// significant bit down (the reverse of the RLE hybrid's bit-packed runs).
+// Returns the bytes read, or -1 when the page is too short to hold them.
+int64_t DecodeBitPackedLevels(const uint8_t *data, size_t data_size,
+                              int32_t num_values, int bit_width,
+                              draken::AppendBuffer<int32_t> &levels);
+
 // Variant with no 4-byte length prefix: data points directly at the RLE stream.
 int32_t DecodeRLEBitPackedIndicesNoPrefix(const uint8_t *data, size_t data_size,
                                           int32_t num_values, int bit_width,
