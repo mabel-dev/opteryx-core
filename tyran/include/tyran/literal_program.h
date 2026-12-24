@@ -59,6 +59,8 @@
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define TYRAN_LITERAL_PROGRAM_NEON 1
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 namespace tyran::literal_program {
@@ -199,6 +201,68 @@ inline const uint8_t* search_literal(const uint8_t* bp, const uint8_t* limit,
     if (len >= 2) return search_neon(bp, limit, lit, len);
 #endif
     return search_memchr(bp, limit, lit, len);
+}
+
+// The bit that separates a lower-case letter from its upper case; 0 for other bytes,
+// so (x | case_bit(l)) == l is an ASCII case-insensitive compare with `l`.
+inline uint8_t case_bit(uint8_t l) { return l >= 'a' && l <= 'z' ? 0x20 : 0; }
+
+inline bool equal_folded(const uint8_t* s, const uint8_t* lit, uint32_t len) {
+    for (uint32_t k = 0; k < len; ++k)
+        if ((s[k] | case_bit(lit[k])) != lit[k]) return false;
+    return true;
+}
+
+// search_literal, ASCII case-insensitive, for a lower-case literal of len >= 1: 16
+// starts at a time where the first and the last byte line up, as search_neon.
+inline const uint8_t* search_folded(const uint8_t* bp, const uint8_t* limit,
+                                    const uint8_t* lit, uint32_t len) {
+    const uint32_t last = len - 1;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x16_t first_byte = vdupq_n_u8(lit[0]), first_bit = vdupq_n_u8(case_bit(lit[0]));
+    const uint8x16_t last_byte = vdupq_n_u8(lit[last]), last_bit = vdupq_n_u8(case_bit(lit[last]));
+    const auto scan_block = [&](const uint8_t* i) -> const uint8_t* {
+        const uint8x16_t eq = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(i), first_bit), first_byte),
+                                       vceqq_u8(vorrq_u8(vld1q_u8(i + last), last_bit), last_byte));
+        uint64_t bits = vget_lane_u64(
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+        while (bits != 0) {
+            const int lane = __builtin_ctzll(bits) >> 2;
+            if (equal_folded(i + lane, lit, len)) return i + lane;
+            bits &= ~(uint64_t{0xF} << (lane * 4));
+        }
+        return nullptr;
+    };
+#elif defined(__SSE2__)
+    const __m128i first_byte = _mm_set1_epi8(static_cast<char>(lit[0]));
+    const __m128i first_bit = _mm_set1_epi8(static_cast<char>(case_bit(lit[0])));
+    const __m128i last_byte = _mm_set1_epi8(static_cast<char>(lit[last]));
+    const __m128i last_bit = _mm_set1_epi8(static_cast<char>(case_bit(lit[last])));
+    const auto scan_block = [&](const uint8_t* i) -> const uint8_t* {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(i));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(i + last));
+        uint32_t bits = static_cast<uint32_t>(_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(_mm_or_si128(a, first_bit), first_byte),
+                          _mm_cmpeq_epi8(_mm_or_si128(b, last_bit), last_byte))));
+        for (; bits != 0; bits &= bits - 1) {
+            const int lane = __builtin_ctz(bits);
+            if (equal_folded(i + lane, lit, len)) return i + lane;
+        }
+        return nullptr;
+    };
+#endif
+#if defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__SSE2__)
+    if (limit - bp >= 16) {
+        const uint8_t* i = bp;
+        for (; i + 16 <= limit; i += 16)
+            if (const uint8_t* hit = scan_block(i)) return hit;
+        // The last 16 starts again, those already rejected included.
+        return i == limit ? nullptr : scan_block(limit - 16);
+    }
+#endif
+    for (const uint8_t* i = bp; i < limit; ++i)
+        if (equal_folded(i, lit, len)) return i;
+    return nullptr;
 }
 
 inline uint32_t read_u32(const uint8_t* p) {

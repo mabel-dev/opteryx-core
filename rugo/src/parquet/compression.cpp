@@ -3,6 +3,7 @@
 #include <sstream>
 #include <climits>
 #include <cstring>
+#include <memory>
 
 // Include vendored compression libraries
 #include "snappy.h"   // third_party/snappy (on the include path)
@@ -17,11 +18,19 @@ namespace compression {
 // Thread-local ZSTD decompression context: created once per OS thread,
 // reused for every ZSTD_decompressDCtx() call in that thread.  This avoids
 // the ~128 KB internal malloc that ZSTD_decompress() performs per call.
+//
+// Owned, so it is freed when the thread exits: every remote scan joins a decode
+// pool of its own, and a raw pointer here leaked ~96 KB per thread per scan.
 // ---------------------------------------------------------------------------
 namespace {
+    struct DCtxFree { void operator()(ZSTD_DCtx* d) const noexcept { ZSTD_freeDCtx(d); } };
+    struct InflaterFree {
+        void operator()(libdeflate_decompressor* d) const noexcept { libdeflate_free_decompressor(d); }
+    };
+
     ZSTD_DCtx* get_thread_dctx() {
-        static thread_local ZSTD_DCtx* dctx = ZSTD_createDCtx();
-        return dctx;
+        static thread_local std::unique_ptr<ZSTD_DCtx, DCtxFree> dctx(ZSTD_createDCtx());
+        return dctx.get();
     }
 
     // -----------------------------------------------------------------------
@@ -59,11 +68,12 @@ namespace {
     // libdeflate decompressor, one per OS thread like the ZSTD context above. It
     // holds no stream state between calls, only the decode tables it rebuilds.
     libdeflate_decompressor* get_thread_inflater() {
-        static thread_local libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+        static thread_local std::unique_ptr<libdeflate_decompressor, InflaterFree> d(
+            libdeflate_alloc_decompressor());
         if (d == nullptr) {
             throw std::runtime_error("GZIP decompression: out of memory");
         }
-        return d;
+        return d.get();
     }
 
     // -----------------------------------------------------------------------

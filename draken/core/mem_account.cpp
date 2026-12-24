@@ -174,6 +174,7 @@ void draken_mem_configure(int64_t container_bytes, int64_t reserve_bytes, int64_
     g_container.store(container_bytes, std::memory_order_relaxed);
     g_reserve.store(reserve_bytes, std::memory_order_relaxed);
     g_cache_budget.store(cache_budget_bytes, std::memory_order_relaxed);
+    g_clamp.store(-1, std::memory_order_relaxed);   // it was a share of the old budget
 }
 
 int64_t draken_mem_container(void) { return g_container.load(std::memory_order_relaxed); }

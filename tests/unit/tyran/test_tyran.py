@@ -37,6 +37,8 @@ PATTERNS = [
     "(?i)abc", "(?i)[a-c]+", "(?i:a)b", "(?s).", "(?s)a.c", "a(?i)b", "(?i)a(?-i)b",
     # a folded letter whose lower case another alternative already added
     "a|(?i:a)", "(?i:a)|a", "[ab]|(?i:b)", "(a|(?i:a))$", "a|b|(?i:[a-c])",
+    # case-insensitive on the table tier, with and without a literal to look for first
+    "(?i)ab.*c", "(?i)[ab]+c$", "(?i)^ab", "(?i)a@|b", "(?i:ab)c", "A(?i)bc", "(?i)xyz+", "(?i)(ab|bc)",
     # the shapes SQL users write
     r"^https?://(?:www\.)?([^/]+)/.*$", r"[?&]id=([^&]*)", r"^\s+|\s+$", "^0+",
     r"(\d{4})-(\d{2})-(\d{2})", r"\?.*$", "[^a-zA-Z0-9]",
@@ -91,9 +93,9 @@ MATCH_TIERS = [
     ("[aeiou]", "table"), ("a|ab", "table"), ("(a|ab)(c|bcd)", "table"), ("(?s)a.c", "table"),
     ("a{1,3}", "table"), (r"\d+", "table"), ("^$", "table"), ("^", "table"), (".*", "table"),
     ("a.{3}$", "table"), ("abc|", "table"), ("é", "literal-program"), (r"\xff+", "table"),
-    # the table takes no assertions but the outer `^` / `$`, no folding, no huge DFA
-    (r"\bab", "general"), ("(?m)^a", "general"), ("(?i)abc", "general"), ("$", "general"),
-    ("a.{12}b", "general"), ("a.{12}$", "table"), ("(^a|b)", "general"), ("a(?i)b", "general"),
+    # the table takes no assertions but the outer `^` / `$`, and no huge DFA
+    (r"\bab", "general"), ("(?m)^a", "general"), ("(?i)abc", "table"), ("$", "general"),
+    ("a.{12}b", "general"), ("a.{12}$", "table"), ("(^a|b)", "general"), ("a(?i)b", "table"),
 ]
 # fmt: on
 

@@ -32,10 +32,10 @@ from draken.morsels.morsel import Morsel
 import rugo
 from rugo.parquet import write_parquet
 
-# The substring IsTrustedRugoWriter (rugo/src/parquet/metadata.cpp) gates
+# The openings IsTrustedRugoWriter (rugo/src/parquet/metadata.cpp) gates
 # row-group sorting_columns on. Spelled out here rather than imported because
 # the point is to catch the Python and C++ sides disagreeing.
-TRUST_MARKER = "rugo"
+TRUST_PREFIXES = ("opteryx-rugo version ", "rugo version ")
 
 DISTRIBUTIONS = ("opteryx_core", "rugo")
 
@@ -74,9 +74,9 @@ def test_writer_id_spelling_follows_the_distribution():
 
 
 def test_writer_id_carries_the_trust_marker():
-    """A stamp without 'rugo' makes rugo distrust its own sortedness claims."""
-    assert TRUST_MARKER in rugo.__writer_id__
-    assert TRUST_MARKER in _created_by(_write_a_file())
+    """Any other stamp makes rugo distrust its own sortedness claims."""
+    assert rugo.__writer_id__.startswith(TRUST_PREFIXES)
+    assert _created_by(_write_a_file()).startswith(TRUST_PREFIXES)
 
 
 def test_version_is_still_the_standalone_rugo_version():

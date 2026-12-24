@@ -247,6 +247,33 @@ def test_corrupt_page_is_refused(corrupt, reason):
             pass
 
 
+@pytest.mark.parametrize("num_values", [None, -40, 2**32 + 40], ids=["absent", "negative", "over_int32"])
+def test_column_without_a_usable_value_count_is_refused(num_values):
+    """The count proves the page walk complete: without it a short column read as whole."""
+    sink = io.BytesIO()
+    pq.write_table(pa.table({"x": pa.array(range(40), type=pa.int64())}), sink,
+                   compression="none", use_dictionary=False, write_statistics=False)
+    data = sink.getvalue()
+    with tempfile.NamedTemporaryFile(suffix=".parquet") as f:
+        f.write(data)
+        f.flush()
+        stats = {**rp.read_rowgroup_stats(data)[0]["columns"][0],
+                 **fetch_column_chunk_info(f.name, 0, ["x"])["x"]}
+    base = stats["data_page_offset"]
+    chunk = data[base : base + stats["total_compressed_size"]]
+    assert rp.decode_column_from_chunk(chunk, stats) is not None
+    with pytest.raises(RuntimeError, match="no usable value count"):
+        rp.decode_column_from_chunk(chunk, {**stats, "num_values": num_values})
+
+
+def test_footer_with_a_negative_value_count_is_refused():
+    corrupt = _corrupt(pa.array([True] * 40), b"\x15\x00\x16\x50\x16", 3, 0x4F,
+                       use_dictionary=False, write_statistics=False)
+    with pytest.raises(RuntimeError, match="no usable value count"):
+        for _ in rparquet.read_parquet(corrupt):
+            pass
+
+
 def test_every_decode_failure_states_a_reason():
     failures = 0
     for label, good in _sweep_files():

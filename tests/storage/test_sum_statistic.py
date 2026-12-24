@@ -130,13 +130,14 @@ def test_parquet_footer_sums_reach_the_manifest(tmp_path):
     assert [manifest.cell(0, k)["footer"]["sum"] for k in range(len(_COLUMNS))] == _expected_sums(morsels)
 
 
-def test_a_foreign_writers_rugo_sum_is_not_trusted(tmp_path):
-    # Same bytes, but created_by no longer names rugo: the chunk keys are still
-    # there, and must be ignored - a sum is a claim only rugo's own files make.
+@pytest.mark.parametrize("writer", [b"opteryx-xxxx version", b"my-tool-rugo version"])
+def test_a_foreign_writers_rugo_sum_is_not_trusted(tmp_path, writer):
+    # Same bytes, but created_by is not rugo's (a tool that only mentions rugo
+    # included): the chunk keys are still there, and must be ignored - a sum is a claim only rugo's own files make.
     data = write_parquet(_morsels(600)[0], max_rows_per_row_group=250)
     marker = b"opteryx-rugo version"
     assert data.count(marker) == 1
-    forged = data.replace(marker, b"opteryx-xxxx version")
+    forged = data.replace(marker, writer)
     path = str(tmp_path / "forged.parquet")
     with open(path, "wb") as handle:
         handle.write(forged)

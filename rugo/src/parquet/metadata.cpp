@@ -1172,14 +1172,13 @@ CollectSchemaArtifacts(const std::vector<SchemaElement> &top_level,
       [&](size_t i) -> const std::string & { return columns[i].name; });
 }
 
-// Substring both rugo-emitted created_by variants share: the opteryx_core
-// wheel writes "opteryx-rugo version X.Y.Z (build N)", the standalone rugo
-// wheel writes "rugo version X.Y.Z" (see build_common.py:draken_rugo_extensions).
-// A substring match (not a fixed prefix) is deliberate — it survives either
-// format changing around this token without the two ever needing to be kept
-// in sync by hand, and no other real-world parquet writer's created_by string
-// is expected to contain it.
-static const char *kRugoCreatedByMarker = "rugo";
+// How rugo's created_by starts: the opteryx_core wheel writes "opteryx-rugo
+// version X.Y.Z (build N)", the standalone rugo wheel "rugo version X.Y.Z".
+// Anchored, so a tool that merely mentions rugo is not taken for it. Files are
+// permanent: add a form here, never remove one. build_common.py's
+// write_rugo_build_identity refuses to build a wheel that stamps anything else.
+static constexpr std::string_view kRugoCreatedByPrefixes[] = {
+    "opteryx-rugo version ", "rugo version "};
 
 // Row-group sorting_columns is a claim the WRITER makes about its own bytes;
 // unlike min/max stats (checkable via TestBloomFilter-style spot checks
@@ -1187,7 +1186,9 @@ static const char *kRugoCreatedByMarker = "rugo";
 // when `created_by` identifies rugo as the writer — a foreign tool's claim is
 // parsed (ParseRowGroup already ran) and then discarded here, never surfaced.
 static bool IsTrustedRugoWriter(const std::string &created_by) {
-  return created_by.find(kRugoCreatedByMarker) != std::string::npos;
+  for (std::string_view prefix : kRugoCreatedByPrefixes)
+    if (created_by.starts_with(prefix)) return true;
+  return false;
 }
 
 static FileStats ParseFileMeta(TInput &in, const MetadataParseOptions &opts) {

@@ -19,7 +19,7 @@ partial (search, not fullmatch) semantics, so we compare against
 
 Deliberate scope limits (assert they refuse cleanly, never crash / never wrong):
   - non-literal pattern (`col RLIKE col`)          -> NotSupportedError
-  - lookaround / backreferences / case-fold `(?i)` -> NotSupportedError
+  - lookaround / backreferences -> NotSupportedError
 """
 
 import os

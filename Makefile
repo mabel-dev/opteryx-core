@@ -354,7 +354,8 @@ st: ## Run skene regression suite (native C++ suite + Python binding/scan/dispat
 NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-test err-latch-test \
 	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
-	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test string-intern-table-test
+	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test string-intern-table-test \
+	compression-thread-exit-test
 
 nt: ## Run every native C++ test binary (runs them all; fails if any failed)
 	@status=0; failed=''; \
@@ -524,6 +525,43 @@ string-intern-table-test: ## Build and run the parquet string intern table looku
 	    -o string_intern_table_test
 	@$(NATIVE_TEST_DIR)/string_intern_table_test
 	$(call print_green,"✓ String intern table test passed")
+
+compression-thread-exit-test: ## Build and run the test that decompression contexts are freed with their thread
+	$(call print_blue,"Building and running decompression context thread-exit test...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@cd $(NATIVE_TEST_DIR) && \
+	  clang -O2 -r -nostdlib -I$(CURDIR)/third_party/libdeflate \
+	    $(CURDIR)/third_party/lz4/lz4.c \
+	    $(CURDIR)/third_party/libdeflate/lib/deflate_decompress.c \
+	    $(CURDIR)/third_party/libdeflate/lib/gzip_decompress.c \
+	    $(CURDIR)/third_party/libdeflate/lib/crc32.c \
+	    $(CURDIR)/third_party/libdeflate/lib/utils.c \
+	    $(CURDIR)/third_party/libdeflate/lib/arm/cpu_features.c \
+	    $(CURDIR)/third_party/libdeflate/lib/x86/cpu_features.c \
+	    -o compression_thread_exit_codecs.o && \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -DZSTD_DISABLE_ASM=1 \
+	    -I$(CURDIR) -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/rugo/src/parquet \
+	    -I$(CURDIR)/third_party/zstd -I$(CURDIR)/third_party/zstd/common \
+	    -I$(CURDIR)/third_party/snappy -I$(CURDIR)/third_party/lz4 \
+	    -I$(CURDIR)/third_party/libdeflate \
+	    $(CURDIR)/rugo/src/parquet/compression_thread_exit_test.cpp \
+	    $(CURDIR)/draken/core/mem_account.cpp \
+	    $(CURDIR)/draken/core/slab_pool.cpp \
+	    $(CURDIR)/third_party/snappy/snappy.cc \
+	    $(CURDIR)/third_party/snappy/snappy-sinksource.cc \
+	    $(CURDIR)/third_party/snappy/snappy-stubs-internal.cc \
+	    $(CURDIR)/third_party/zstd/common/entropy_common.cpp \
+	    $(CURDIR)/third_party/zstd/common/fse_decompress.cpp \
+	    $(CURDIR)/third_party/zstd/common/zstd_common.cpp \
+	    $(CURDIR)/third_party/zstd/common/zstd_xxhash.cpp \
+	    $(CURDIR)/third_party/zstd/common/error_private.cpp \
+	    $(CURDIR)/third_party/zstd/decompress/zstd_decompress.cpp \
+	    $(CURDIR)/third_party/zstd/decompress/zstd_decompress_block.cpp \
+	    $(CURDIR)/third_party/zstd/decompress/huf_decompress.cpp \
+	    $(CURDIR)/third_party/zstd/decompress/zstd_ddict.cpp \
+	    compression_thread_exit_codecs.o -o compression_thread_exit_test
+	@$(NATIVE_TEST_DIR)/compression_thread_exit_test
+	$(call print_green,"✓ Decompression context thread-exit test passed")
 
 chunk-cache-test: ## Build and run the chunk cache policy tests (S3-FIFO admission, cost-weighted CLOCK)
 	$(call print_blue,"Building and running chunk cache policy tests...")

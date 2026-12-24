@@ -13,6 +13,7 @@
 //               bit3 reversed: the table is of the pattern backwards, walked from the
 //               subject's last byte to its first (`x$`: most rows die in a byte or
 //               two). It has no accelerated state, and accepts early.
+//               bit4 the literal is lower case and occurs in either case
 //   u16 num_states
 //   u8  lit_len (0 = no prefilter)
 //   u8  pad
@@ -61,6 +62,7 @@ struct DfaProgram {
     bool has_end;
     bool start_accel;
     bool reversed;
+    bool lit_folded;
     bool interleave;          // match_all walks rows through match_rows<kLanes>
 };
 
@@ -98,6 +100,7 @@ inline int decode(const uint8_t* blob, size_t blob_len, DfaProgram* p) {
     p->has_end = (flags & 0x02) != 0;
     p->start_accel = (flags & 0x04) != 0;
     p->reversed = (flags & 0x08) != 0;
+    p->lit_folded = (flags & 0x10) != 0;
     // Interleave only programs that walk most of every row byte by byte: an
     // accelerated state hands its bytes to find_escape, and an anchored start
     // dies within a few bytes — both break the lockstep so often that the
@@ -155,7 +158,9 @@ inline int begin(const DfaProgram* p, const uint8_t* s, const uint8_t* end, cons
     const uint32_t slen = static_cast<uint32_t>(end - s);
     if (p->lit_len != 0 &&
         (p->lit_len > slen ||
-         literal_program::search_literal(s, end - p->lit_len + 1, p->lit, p->lit_len) == nullptr))
+         (p->lit_folded ? literal_program::search_folded(s, end - p->lit_len + 1, p->lit, p->lit_len)
+                        : literal_program::search_literal(s, end - p->lit_len + 1, p->lit, p->lit_len)) ==
+             nullptr))
         return 0;
     const uint8_t* c = s;
     if (p->start_accel) {

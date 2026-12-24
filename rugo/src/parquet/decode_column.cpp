@@ -272,8 +272,7 @@ inline bool MaterializeDictPrefixToDense(
   // The pre-loop reserve targeted the dict containers for this column; the
   // dense DELTA paths rely on "resize never reallocates", so restore that
   // invariant for the dense vector taking over.
-  if (total_needed > 0)
-    dense_values.reserve(static_cast<size_t>(total_needed));
+  dense_values.reserve(static_cast<size_t>(total_needed));
   if (!dict_codes_array.empty()) {
     // Walk the def levels for the rows decoded so far. The CURRENT page's
     // def levels are already appended to all_def_levels, but its codes are
@@ -405,10 +404,11 @@ std::string BitPackedLevelsTooShort(int32_t values, size_t bytes, const char* le
 // Step over a PLAIN byte_array value's 4-byte length to its payload. False when
 // the length or the payload does not fit the page.
 inline bool NextPlainStringLength(const uint8_t*& p, const uint8_t* end, int32_t& length) {
-  if (end - p < 4) return false;
+  if (p + 4 > end) [[unlikely]] return false;
   length = ReadLE32(p);
   p += 4;
-  return length >= 0 && length <= end - p;
+  // Unsigned: a negative length is larger than any page (page sizes are int32).
+  return static_cast<uint32_t>(length) <= static_cast<size_t>(end - p);
 }
 constexpr const char* kPlainStringOverrun = "PLAIN string runs past the end of its page";
 
@@ -1494,7 +1494,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // otherwise the data-page loop treats num_values == 0 as "unbounded",
     // walks past the (absent) data page, and mis-parses the footer as a page
     // (throwing "unsupported page type -1"). result.type is already set above.
-    // Guard on == 0 (not <= 0): ColumnStats::num_values defaults to -1 for the
+    // A negative count is not empty: ColumnStats::num_values defaults to -1 for the
     // unparsed/unknown case, which must stay on the normal decode path.
     if (target_col->num_values == 0) {
       result.num_rows = 0;
@@ -1526,7 +1526,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       }
     }
 
-    int32_t total_needed    = target_col->num_values;  // 0 means "accumulate all"
+    // The count is what proves the page walk complete. A chunk that states none
+    // (a required footer field), or more than the walk can count, is refused: its
+    // rows could be cut short unnoticed.
+    if (target_col->num_values < 0 || target_col->num_values > INT32_MAX) {
+      result.error_message = "column chunk metadata has no usable value count (" +
+                             std::to_string(target_col->num_values) + ")";
+      return;
+    }
+    const int32_t total_needed = static_cast<int32_t>(target_col->num_values);
 
     // Accumulate repetition and definition levels across all pages.
     // rep_levels: only populated when max_repetition_level > 0 (list columns).
@@ -1535,7 +1543,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     draken::AppendBuffer<int32_t> all_rep_levels;
     draken::AppendBuffer<int32_t> all_def_levels;
     if (target_col->max_repetition_level > 0) {
-      all_rep_levels.reserve(total_needed > 0 ? total_needed : 100000);
+      all_rep_levels.reserve((size_t)total_needed);
     }
 
     // ── All-present definition-level fast path ────────────────────────────
@@ -1574,14 +1582,14 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     int32_t deferred_all_present_rows = 0;
     auto flush_deferred_def_levels = [&]() {
       if (deferred_all_present_rows <= 0) return;
-      if (total_needed > 0) all_def_levels.reserve((size_t)total_needed);
+      all_def_levels.reserve((size_t)total_needed);
       all_def_levels.resize_fill(all_def_levels.size() + (size_t)deferred_all_present_rows,
                                  target_col->max_definition_level);
       deferred_all_present_rows = 0;
     };
 
     if (target_col->max_definition_level > 0 && !def_defer_eligible) {
-      all_def_levels.reserve(total_needed > 0 ? total_needed : 100000);
+      all_def_levels.reserve((size_t)total_needed);
     }
 
     int32_t total_collected = 0;
@@ -1787,7 +1795,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // count. A LIST column declines it under a mask — its mask is per logical
     // row while num_values counts slots, so the two cannot be reconciled here.
     const bool skip_eligible =
-        skip_pred != nullptr && skip_pred->kind >= 0 && target_col->num_values > 0 &&
+        skip_pred != nullptr && skip_pred->kind >= 0 &&
         (row_mask == nullptr || target_col->max_repetition_level == 0);
     bool dict_covers_all_rows = true;
     if (skip_eligible && jump != nullptr) {
@@ -1875,7 +1883,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           // Every row of the chunk is dropped; the caller stops on
           // dict_all_filtered, but the mask stays truthful.
           search->row_mask.assign(
-              target_col->num_values > 0 ? (size_t)target_col->num_values : 0, 0);
+              (size_t)total_needed, 0);
           search->applied = true;
         }
         if (row_mask != nullptr) {
@@ -2044,7 +2052,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       if (search_mask_started) return;
       search_mask_started = true;
       search->row_mask.assign(
-          target_col->num_values > 0 ? (size_t)target_col->num_values : 0, 0);
+          (size_t)total_needed, 0);
       for (const auto& r : _search_whole_ranges) {
         const size_t end = (size_t)r.first + (size_t)r.second;
         if (search->row_mask.size() < end) search->row_mask.resize(end, 0);
@@ -2359,8 +2367,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // (dictionary pages are not counted — the OffsetIndex never lists them).
     size_t jump_page = 0;
     // ── Sequential page loop ──────────────────────────────────────────────
-    while (cursor < chunk_limit &&
-           (total_needed <= 0 || total_collected < total_needed)) {
+    while (cursor < chunk_limit && total_collected < total_needed) {
 
       // ── PageIndex page jump ──────────────────────────────────────────
       // A page the plan marks pruned has no surviving row: advance past it by
@@ -4024,7 +4031,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             static const size_t kRederiveMaxCardinality = 1u << 20;  // == DICT_MAX_CARDINALITY
             const size_t dict_cap = std::min<size_t>(
                 kRederiveMaxCardinality,
-                target_col->num_values > 0 ? (size_t)target_col->num_values / 2 : 0);
+                (size_t)total_needed / 2);
             bool interning = rederive && dict_cap > 0;
             if (interning && unified_dict_map.empty()) {
               SeedDictionaryMapFromArena(
@@ -4056,7 +4063,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               result.string_lens.reserve(result.string_lens.size() + (size_t)present_count);
               for (int32_t i = 0; i < present_count; i++) {
                 int32_t length;
-                if (!NextPlainStringLength(data_ptr, data_end, length))
+                if (!NextPlainStringLength(data_ptr, data_end, length)) [[unlikely]]
                   return FailDecode(result, kPlainStringOverrun);
                 result.string_offsets.push_back(
                     static_cast<uint32_t>(base + (size_t)(data_ptr - page_start)));
@@ -4082,7 +4089,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               size_t a = a0;
               for (int32_t k = 0; k < present_count; ++k) {
                 int32_t length;
-                if (!NextPlainStringLength(data_ptr, data_end, length))
+                if (!NextPlainStringLength(data_ptr, data_end, length)) [[unlikely]]
                   return FailDecode(result, kPlainStringOverrun);
                 const size_t keep = (size_t)length <= kStringStubInline ? (size_t)length
                                                                         : kStringStubPrefix;
@@ -4098,7 +4105,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
             } else
             for (int32_t i = 0; i < present_count; i++) {
               int32_t length;
-              if (!NextPlainStringLength(data_ptr, data_end, length))
+              if (!NextPlainStringLength(data_ptr, data_end, length)) [[unlikely]]
                 return FailDecode(result, kPlainStringOverrun);
               if (page_vsel != nullptr && !page_vsel[i]) {
                 data_ptr += length;
@@ -4246,7 +4253,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     }
     if (search_mask_only) {
       // No column was built; the walk's completeness is the success check.
-      result.success = total_needed > 0 ? total_collected == total_needed : total_collected > 0;
+      result.success = total_collected == total_needed;
       if (result.success) pages.commit(file_size);
       else if (result.error_message.empty())
         result.error_message = "page walk (mask only) collected " + std::to_string(total_collected) +
@@ -4422,24 +4429,19 @@ void DecodeColumnFromChunk(DecodedColumn &result,
 
     result.def_levels = std::move(all_def_levels);
 
-    // Success: all expected values collected (or at least some, if total unknown).
-    if (total_needed > 0) {
-      result.success = (total_rows_all_pages == total_needed);
-      if (result.success) pages.commit(file_size);
-      if (!result.success && result.error_message.empty()) {
-        // A short page walk is a corrupt chunk or a decoder bug, never an
-        // "absent column": say how short, so it cannot be misread as the latter.
-        // A walk that stopped on a specific failure (a decompression error, a
-        // malformed page) already carries that reason; it is not overwritten.
-        result.error_message =
-            "page walk collected " + std::to_string(total_rows_all_pages) +
-            " of " + std::to_string(total_needed) + " values" +
-            (jump != nullptr ? " (under a page jump plan)" : "");
-      }
-    } else {
-      result.success = (total_collected > 0);
-      if (result.success) pages.commit(file_size);
-      else FailDecode(result, "column chunk holds no decodable data page");
+    // Success: every value the footer states was collected.
+    result.success = (total_rows_all_pages == total_needed);
+    if (result.success) {
+      pages.commit(file_size);
+    } else if (result.error_message.empty()) {
+      // A short page walk is a corrupt chunk or a decoder bug, never an
+      // "absent column": say how short, so it cannot be misread as the latter.
+      // A walk that stopped on a specific failure (a decompression error, a
+      // malformed page) already carries that reason; it is not overwritten.
+      result.error_message =
+          "page walk collected " + std::to_string(total_rows_all_pages) +
+          " of " + std::to_string(total_needed) + " values" +
+          (jump != nullptr ? " (under a page jump plan)" : "");
     }
 
     if (result.type == "byte_array" && result.payloads_stubbed) result.stats.ba_stub_chunks = 1;

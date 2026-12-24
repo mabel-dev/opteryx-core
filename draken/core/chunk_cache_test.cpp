@@ -1,10 +1,24 @@
 // Policy tests for the chunk cache (chunk_cache.cpp): S3-FIFO admission, the
 // remembered probation evictions, cost-weighted CLOCK, and COMPRESSED -> IMAGE swaps. Built and run by
 // `make chunk-cache-test` against chunk_cache.cpp + mem_account.cpp only.
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <utility>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+
+// Stands in for the system call mem_account.cpp samples, so the tests decide
+// when the machine is under memory pressure.
+static uint64_t g_compressions = 0;
+extern "C" kern_return_t host_statistics64(host_t, host_flavor_t, host_info64_t info, mach_msg_type_number_t*) {
+    reinterpret_cast<vm_statistics64_data_t*>(info)->compressions = g_compressions;
+    return KERN_SUCCESS;
+}
+#endif
 
 #include "chunk_cache.h"
 #include "mem_account.h"
@@ -228,6 +242,27 @@ static void scan_fill_cap_is_capacity_not_headroom() {
     CHECK(draken_cc_claim(&other, kChunk) == 1, "another scan's total blocked this one");
 }
 
+#if defined(__APPLE__)
+// Pressure while the cache is off clamps the limit to 40% of nothing. Turning the
+// cache back on must not inherit that zero: it would refuse every insert.
+static void reconfiguring_drops_the_old_pressure_clamp() {
+    const auto next_sample = [] { std::this_thread::sleep_for(std::chrono::milliseconds(60)); };
+    reset(10);
+    next_sample();
+    draken_mem_cache_limit();   // the sample the next one is measured against
+    reset(0);
+    next_sample();
+    g_compressions += 1'000'000;
+    draken_mem_reset_peak();
+    CHECK(draken_mem_cache_limit() == 0, "a cache that is off has a limit");
+    CHECK(draken_mem_pressure_samples() == 1, "the test applied no pressure");
+    reset(10);
+    CHECK(draken_mem_cache_limit() == 10 * kChunk, "limit %lld after turning the cache back on, want %lld",
+          (long long)draken_mem_cache_limit(), (long long)(10 * kChunk));
+    CHECK(insert(path_for("reconfigured", 0), kCheapNs) == 1, "the cache refused an insert it has room for");
+}
+#endif
+
 int main() {
     scan_fill_cap_is_capacity_not_headroom();
     empty_cache_fills_completely();
@@ -236,6 +271,9 @@ int main() {
     flush_forgets_everything();
     compressed_entry_swaps_to_its_image();
     mem_charge_gives_way_and_balances();
+#if defined(__APPLE__)
+    reconfiguring_drops_the_old_pressure_clamp();
+#endif
     draken_cc_flush();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d chunk cache policy check(s) failed\n", g_failures);

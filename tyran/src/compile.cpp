@@ -363,10 +363,13 @@ void choose_tier(Regexp* re, Program& program) {
 
 // The bytes `re` matches when it can only match one string; false otherwise.
 // Zero-width assertions match the empty string, so they join their neighbours.
-bool exact_string(Regexp* re, std::string& out) {
+// A case-insensitive literal counts only with `folded`, and sets it.
+bool exact_string(Regexp* re, std::string& out, bool* folded) {
     if ((re->parse_flags() & Regexp::FoldCase) != 0 &&
-        (re->op() == re2::kRegexpLiteral || re->op() == re2::kRegexpLiteralString))
-        return false;
+        (re->op() == re2::kRegexpLiteral || re->op() == re2::kRegexpLiteralString)) {
+        if (folded == nullptr) return false;
+        *folded = true;
+    }
     switch (re->op()) {
     case re2::kRegexpLiteral:
         if (re->rune() > 0xFF) return false;
@@ -387,10 +390,10 @@ bool exact_string(Regexp* re, std::string& out) {
     case re2::kRegexpNoWordBoundary:
         return true;
     case re2::kRegexpCapture:
-        return exact_string(re->sub()[0], out);
+        return exact_string(re->sub()[0], out, folded);
     case re2::kRegexpConcat:
         for (int i = 0; i < re->nsub(); ++i)
-            if (!exact_string(re->sub()[i], out)) return false;
+            if (!exact_string(re->sub()[i], out, folded)) return false;
         return true;
     default:
         return false;
@@ -400,25 +403,25 @@ bool exact_string(Regexp* re, std::string& out) {
 // The longest byte string every match of `re` contains (empty when none is known).
 // shortcut: an alternation contributes nothing, even when its branches share a
 // literal; extend if alternations of literals turn out to be common.
-std::string required_literal(Regexp* re) {
+std::string required_literal(Regexp* re, bool* folded) {
     std::string whole;
-    if (exact_string(re, whole)) return whole;
+    if (exact_string(re, whole, folded)) return whole;
     switch (re->op()) {
     case re2::kRegexpCapture:
     case re2::kRegexpPlus:
-        return required_literal(re->sub()[0]);
+        return required_literal(re->sub()[0], folded);
     case re2::kRegexpConcat: {
         std::string best;
         std::string run;
         for (int i = 0; i < re->nsub(); ++i) {
             std::string piece;
-            if (exact_string(re->sub()[i], piece)) {
+            if (exact_string(re->sub()[i], piece, folded)) {
                 run += piece;
                 if (run.size() > best.size()) best = run;
                 continue;
             }
             run.clear();
-            std::string inner = required_literal(re->sub()[i]);
+            std::string inner = required_literal(re->sub()[i], folded);
             if (inner.size() > best.size()) best = std::move(inner);
         }
         return best;
@@ -449,9 +452,8 @@ int class_bytes(Regexp* re, int& missing) {
     return count;
 }
 
-// A plain (case-sensitive, byte-range) literal's bytes; false otherwise.
-bool plain_literal(Regexp* re, std::string& out) {
-    if ((re->parse_flags() & Regexp::FoldCase) != 0) return false;
+// A byte-range literal's bytes (lower case where it folds); false otherwise.
+bool literal_bytes(Regexp* re, std::string& out) {
     if (re->op() == re2::kRegexpLiteral) {
         if (re->rune() > 0xFF) return false;
         out.push_back(static_cast<char>(re->rune()));
@@ -463,6 +465,11 @@ bool plain_literal(Regexp* re, std::string& out) {
         out.push_back(static_cast<char>(re->runes()[i]));
     }
     return true;
+}
+
+// The same, for a case-sensitive one only.
+bool plain_literal(Regexp* re, std::string& out) {
+    return (re->parse_flags() & Regexp::FoldCase) == 0 && literal_bytes(re, out);
 }
 
 void flatten(Regexp* re, std::vector<Regexp*>& out) {
@@ -684,6 +691,7 @@ struct Nfa {
     };
     std::vector<State> states;
     bool reversed = false; // build the pattern backwards
+    bool fold = false;     // take case-insensitive literals
 
     uint32_t add() {
         states.emplace_back();
@@ -742,11 +750,14 @@ bool build_fragment(Nfa& nfa, Regexp* re, Nfa::Fragment& out) {
     }
     case re2::kRegexpLiteral:
     case re2::kRegexpLiteralString: {
-        if (!plain_literal(re, bytes) || bytes.empty()) return false;
+        const bool fold = (re->parse_flags() & Regexp::FoldCase) != 0;
+        if (fold && !nfa.fold) return false;
+        if (!literal_bytes(re, bytes) || bytes.empty()) return false;
         bool first = true;
         for (char c : bytes) {
             ByteSet one{};
             one.add(static_cast<uint8_t>(c));
+            if (fold && c >= 'a' && c <= 'z') one.add(static_cast<uint8_t>(c - 'a' + 'A'));
             Nfa::Fragment f = nfa.bytes(one);
             out = first ? f : nfa.concat(out, f);
             first = false;
@@ -895,6 +906,7 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     Anchored a;
     if (!split_anchors(re, a)) return false;
     Nfa nfa;
+    nfa.fold = true;
     if (reversed) {
         if (a.begin || !a.end || a.body.empty()) return false;
         nfa.reversed = true;
@@ -945,14 +957,20 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     // fewer than half the bytes): an anchored start rejects on its first byte.
     int start_dead = 0;
     for (int b = 0; b < 256; ++b) start_dead += next[0][b] < 0;
-    std::string literal = required_literal(re);
+    // With any case-insensitive part the whole literal is looked for in either case:
+    // that rejects fewer rows than it might, never a match.
+    bool folded = false;
+    std::string literal = required_literal(re, &folded);
+    if (folded)
+        for (char& c : literal)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     if (literal.size() < 2 || start_dead >= 128) literal.clear();
     if (literal.size() > 255) literal.resize(255);
 
     out.clear();
     out.push_back(3);
     out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] ? 4 : 0) |
-                                    (reversed ? 8 : 0)));
+                                    (reversed ? 8 : 0) | (folded ? 16 : 0)));
     out.push_back(static_cast<char>(count & 0xFF));
     out.push_back(static_cast<char>(count >> 8));
     out.push_back(static_cast<char>(literal.size()));
@@ -1106,7 +1124,7 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
     choose_tier(simplified, program);
     if (program.tier == Tier::kGeneral) build_steps(simplified, program);
     if (program.tier == Tier::kGeneral) {
-        program.literals = required_literal(simplified);
+        program.literals = required_literal(simplified, nullptr);
         program.prefilter_len = static_cast<uint32_t>(program.literals.size());
         std::string unused;
         bool long_walk = false;

@@ -27,20 +27,19 @@ Where tyran is slower than RE2 today, worst first (time per row, 2026-12-24):
 | two fuzz inputs, and the DFA-thrashing case | | | 1.2 | 2k |
 | `^ftp://([^/]+)` extract, no row matches | 5.0 ns | 4.2 ns | 1.2 | |
 
-Case-insensitive patterns are level with RE2 (0.9-1.0), and 4x slower than the same pattern
-without `(?i)`: 2a.
-
 ## 2. Candidates
 
-Grouped by operation. Next is **2a**: the commonest shape still far from its potential.
+Grouped by operation. Next is **2f** with **2g**: the smallest change, and it reaches most patterns.
 
 ### Whole-row matching (`RLIKE`)
 
-- [ ] **2a. Case-insensitive patterns never reach the table tier.** `build_fragment`
-  (`compile.cpp`) refuses folded literals, so `(?i)google\.(com|ru)` runs on the general tier
-  with no prefilter: 33.6 ns/row, against 8.1 for the same pattern without `(?i)`. An
-  ASCII letter is only a two-byte class to the table builder. The prefilter is part of that
-  gap, so expect to close some of it, not all.
+- [x] **2a. Case-insensitive patterns never reached the table tier.** Done 2026-12-24, for
+  `RLIKE`. The table takes `(?i)` letters as two-byte classes, and `search_folded` looks for the
+  required literal in either case (NEON and SSE2). Per row: `(?i)google\.(com|ru)` 33 -> 8.1 ns,
+  level with the same pattern without `(?i)` (RE2 36); 64 KiB rows 21.3 -> 2.1 us (RE2 14.8);
+  `(?i)\.(html|php)$` 30 -> 2.4 (RE2 18).
+  **Not covered:** `COUNT`, `EXTRACT` and `REPLACE` still have no literal search under `(?i)`, and
+  pattern sets still refuse it.
 - [x] **2b. End-anchored patterns were read from the front.** Done 2026-12-23. `RLIKE` walks a
   table of the pattern backwards from the last byte; `COUNT`, `EXTRACT` and `REPLACE` go straight
   to finding where the match begins. Before and after, per row: `\.(html|php)$` 69 -> 4.2 ns

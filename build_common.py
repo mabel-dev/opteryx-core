@@ -1509,14 +1509,13 @@ def write_rugo_build_identity(created_by, distribution):
         )
 
     # The sorting_columns trust gate in rugo/src/parquet/metadata.cpp accepts a
-    # file only when its created_by contains "rugo". A stamp without that token
+    # file only when its created_by starts as one of these. Any other stamp
     # would make rugo silently distrust its OWN files' sortedness claims — a
     # lost optimisation with no error anywhere. Catch it at build time.
-    if "rugo" not in created_by:
+    if not created_by.startswith(("opteryx-rugo version ", "rugo version ")):
         raise ValueError(
-            f"parquet created_by {created_by!r} does not contain 'rugo'. "
-            "IsTrustedRugoWriter (rugo/src/parquet/metadata.cpp) gates row-group "
-            "sorting_columns on that substring, so this build would refuse to "
+            f"parquet created_by {created_by!r} is not a form IsTrustedRugoWriter "
+            "(rugo/src/parquet/metadata.cpp) accepts, so this build would refuse to "
             "trust the sortedness of files it wrote itself."
         )
 
