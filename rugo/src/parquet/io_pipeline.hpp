@@ -169,9 +169,8 @@ static inline DirectKind direct_kind_for(const DecodedColumn& d) {
     const std::string& t = d.type;
     // Stage 4b: dict-encoded byte_array → direct DICT VARCHAR (before the generic
     // dict→pool exclusion below, which still sends NUMERIC dicts to the pool).
-    // Requires the flat dict arena + a per-row code source, and not RLE.
+    // Requires the flat dict arena + a per-row code source.
     if ((t == "string" || t == "byte_array") && !d.string_dict_lens.empty() &&
-        d.rle_str_lens.empty() &&
         (!d.dict_indices.empty() || !d.dict_codes_array.empty()))
         return DK_VARCHAR_DICT;
     // Numeric dict → §11 compressed (Dict-shaped) direct. Requires the dictionary
@@ -222,7 +221,7 @@ static inline DirectKind direct_kind_for(const DecodedColumn& d) {
         return d.is_uuid ? DK_UUID_DICT : d.is_interval ? DK_INTERVAL_DICT : DK_DECIMAL128_DICT;
     // Codes with no dictionary: an all-null string column, which is plain with no values.
     if ((t == "string" || t == "byte_array") && d.dict_indices.empty() && d.string_dict_lens.empty() &&
-        d.rle_str_lens.empty() && d.string_lens.empty() && !d.valid_bits.empty())
+        d.string_lens.empty() && !d.valid_bits.empty())
         return DK_VARCHAR;
     if (!d.dict_indices.empty() || !d.dict_codes_array.empty()) return DK_POOL;
     // RLE skip-dense NUMERIC → §11 Dict-shaped direct, rebuilt from the run table
@@ -252,16 +251,13 @@ static inline DirectKind direct_kind_for(const DecodedColumn& d) {
         }
         return DK_INT64_DICT;
     }
-    // RLE skip-dense float / string → §11 Dict-shaped direct, same treatment and
+    // RLE skip-dense float → §11 Dict-shaped direct, same treatment and
     // same reason as the numeric branch above.
     if (!d.rle_run_lengths.empty() && d.valid_bits.empty()) {
         if (t == "float64" && !d.rle_float64_values.empty()) return DK_FLOAT64_DICT;
         if (t == "float32" && !d.rle_float64_values.empty()) return DK_FLOAT32_DICT;
-        if ((t == "string" || t == "byte_array") && !d.rle_str_lens.empty())
-            return DK_VARCHAR_DICT;
     }
-    if (!d.rle_int64_values.empty() || !d.rle_float64_values.empty() ||
-        !d.rle_str_lens.empty()) return DK_POOL;         // RLE skip-dense, unhandled shape
+    if (!d.rle_int64_values.empty() || !d.rle_float64_values.empty()) return DK_POOL;         // RLE skip-dense, unhandled shape
     const uint32_t n = static_cast<uint32_t>(d.num_rows);
     const bool nullable = !d.valid_bits.empty();
     if (!d.int128_values.empty() && _fixed_eligible(d.int128_values.size(), n, nullable))
@@ -459,9 +455,6 @@ static inline bool build_direct_rle_dict(const DecodedColumn& d, int elem_bytes,
 static inline bool build_direct_rle_float_dict(const DecodedColumn& d, bool is_f32,
                                                void* (*alloc)(size_t), void (*freefn)(void*),
                                                ColumnOut& out);
-static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
-                                                void* (*alloc)(size_t), void (*freefn)(void*),
-                                                ColumnOut& out, bool length_only);
 
 // Build the DICT-VARCHAR direct buffers for a dict-encoded byte_array column: a
 // compact value array of `dict_size` unique slots over a verbatim copy of
@@ -481,9 +474,6 @@ static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
 static inline bool build_direct_string_dict(const DecodedColumn& d,
                                             void* (*alloc)(size_t), void (*freefn)(void*),
                                             ColumnOut& out, bool length_only = false) {
-    // RLE skip-dense carries one string per RUN, not a dict + code source.
-    if (!d.rle_run_lengths.empty())
-        return build_direct_rle_string_dict(d, alloc, freefn, out, length_only);
     const uint32_t n = static_cast<uint32_t>(d.num_rows);
     const uint32_t dict_size = static_cast<uint32_t>(d.string_dict_lens.size());
     const bool nullable = !d.valid_bits.empty();
@@ -754,115 +744,6 @@ static inline bool build_direct_rle_float_dict(const DecodedColumn& d, bool is_f
 
     out.data = dict;
     out.data_length = dsz;
-    out.codes = codes;
-    out.validity = nullptr;
-    out.length = n;
-    out.dict_sorted = false;
-    return true;
-}
-
-// String counterpart. The run table carries one string per RUN
-// (rle_str_arena/offsets/lens), so the same value repeats across runs and the
-// unique set has to be rebuilt — byte-compared, not just hash-compared, so a hash
-// collision cannot merge two different strings into one dictionary entry. The
-// emitted arena holds only the unique values, and slot offsets are relative to it
-// (build_direct_string_dict copies the parquet dict arena verbatim; here the arena
-// is constructed, so offsets are assigned as values are appended).
-static inline bool build_direct_rle_string_dict(const DecodedColumn& d,
-                                                void* (*alloc)(size_t), void (*freefn)(void*),
-                                                ColumnOut& out, bool length_only = false) {
-    const uint32_t n = static_cast<uint32_t>(d.num_rows);
-    if (!d.valid_bits.empty()) return false;
-    const size_t runs = d.rle_run_lengths.size();
-    if (runs != d.rle_str_lens.size() || runs != d.rle_str_offsets.size()) return false;
-
-    uint32_t* codes = static_cast<uint32_t*>(alloc((n ? n : 1u) * sizeof(uint32_t)));
-    if (!codes) return false;
-
-    // Dedupe the run strings: uniq_idx[k] is the run that first produced value k.
-    size_t cap = 16;
-    while (cap < runs * 2) cap <<= 1;
-    std::vector<uint32_t> table(cap, 0xFFFFFFFFu);
-    const size_t mask = cap - 1;
-    std::vector<uint32_t> uniq_run;   // run index of each unique value
-    std::vector<uint32_t> run_code(runs, 0u);
-    uniq_run.reserve(runs < 64 ? runs : 64);
-    size_t uniq_bytes = 0;
-    for (size_t r = 0; r < runs; ++r) {
-        const int32_t len = d.rle_str_lens[r];
-        const uint32_t off = d.rle_str_offsets[r];
-        if (len < 0 || off + static_cast<size_t>(len) > d.rle_str_arena.size()) {
-            freefn(codes);
-            return false;
-        }
-        const uint8_t* p = d.rle_str_arena.data() + off;
-        uint64_t h = 1469598103934665603ull;               // FNV-1a, dedupe only
-        for (int32_t j = 0; j < len; ++j) { h ^= p[j]; h *= 1099511628211ull; }
-        size_t slot = static_cast<size_t>(h >> 32) & mask;
-        for (;;) {
-            const uint32_t e = table[slot];
-            if (e == 0xFFFFFFFFu) {
-                run_code[r] = static_cast<uint32_t>(uniq_run.size());
-                table[slot] = run_code[r];
-                uniq_run.push_back(static_cast<uint32_t>(r));
-                uniq_bytes += static_cast<size_t>(len);
-                break;
-            }
-            const uint32_t er = uniq_run[e];
-            if (d.rle_str_lens[er] == len &&
-                std::memcmp(d.rle_str_arena.data() + d.rle_str_offsets[er], p,
-                            static_cast<size_t>(len)) == 0) {
-                run_code[r] = e;
-                break;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    // Expand run codes to per-row codes, validating run coverage.
-    size_t pos = 0;
-    for (size_t r = 0; r < runs; ++r) {
-        const int32_t cnt = d.rle_run_lengths[r];
-        if (cnt < 0 || pos + static_cast<size_t>(cnt) > static_cast<size_t>(n)) {
-            freefn(codes);
-            return false;
-        }
-        const uint32_t c = run_code[r];
-        for (int32_t j = 0; j < cnt; ++j) codes[pos + static_cast<size_t>(j)] = c;
-        pos += static_cast<size_t>(cnt);
-    }
-    if (pos != static_cast<size_t>(n)) { freefn(codes); return false; }
-
-    const uint32_t dsz = static_cast<uint32_t>(uniq_run.size());
-    DrakenStringSlot* slots = static_cast<DrakenStringSlot*>(
-        alloc((dsz ? dsz : 1u) * sizeof(DrakenStringSlot)));
-    if (!slots) { freefn(codes); return false; }
-    uint8_t* arena = static_cast<uint8_t*>(alloc(uniq_bytes ? uniq_bytes : 1u));
-    if (!arena) { freefn(slots); freefn(codes); return false; }
-
-    // Same elision contract as the other two string builders: when the planner
-    // proved every read length-answerable, long-form payloads are not copied and
-    // the slot carries STR_ELIDED_PAYLOAD_OFFSET. Short values are inline in the
-    // slot, so their bytes are taken either way.
-    uint32_t a_off = 0;
-    for (uint32_t k = 0; k < dsz; ++k) {
-        const uint32_t r = uniq_run[k];
-        const uint32_t slen = static_cast<uint32_t>(d.rle_str_lens[r]);
-        const uint8_t* sp = d.rle_str_arena.data() + d.rle_str_offsets[r];
-        if (slen > STR_INLINE_MAX && length_only) {
-            draken_build_string_slot(&slots[k], sp, slen, STR_ELIDED_PAYLOAD_OFFSET);
-            continue;                      // no arena write, no cursor advance
-        }
-        std::memcpy(arena + a_off, sp, slen);
-        draken_build_string_slot(&slots[k], arena + a_off, slen, a_off);
-        a_off += slen;
-    }
-
-    out.data = slots;
-    out.data_length = dsz;
-    out.arena = arena;
-    out.arena_len = a_off;             // bytes actually written (0 when eliding)
-    out.payloads_elided = length_only;
     out.codes = codes;
     out.validity = nullptr;
     out.length = n;

@@ -392,14 +392,14 @@ void scatter_float(const DecodedColumn& col, int32_t num_rows,
 // use. A column that is a downstream key gets its seed elsewhere.
 // ---------------------------------------------------------------------------
 
-// Per-row source index, resolved once for all four shapes so the two build
+// Per-row source index, resolved once for all three shapes so the two build
 // passes below are shape-blind. kStrNull marks a null row.
 constexpr uint32_t kStrNull = 0xFFFFFFFFu;
 
 // Resolve row -> index into (offs, lens) for the column's shape, and hand
 // back the arena those offsets address.
 void str_resolve(const DecodedColumn& col, int32_t num_rows,
-                 bool has_dict, bool is_rle, uint32_t* idx,
+                 bool has_dict, uint32_t* idx,
                  const uint8_t** base_out,
                  const uint32_t** offs_out, const int32_t** lens_out,
                  size_t* count_out) {
@@ -422,24 +422,6 @@ void str_resolve(const DecodedColumn& col, int32_t num_rows,
                 ? read_code(col.dict_codes_array, (size_t)i, cw)
                 : (vi < col.dict_indices.size() ? col.dict_indices[vi++] : kStrNull);
         }
-        return;
-    }
-    if (is_rle) {
-        // Skip-dense RLE: run r's bytes live at rle_str_offsets[r] for
-        // rle_str_lens[r]. No per-row validity on this shape.
-        *base_out = col.rle_str_arena.data();
-        *offs_out = col.rle_str_offsets.data();
-        *lens_out = col.rle_str_lens.data();
-        *count_out = col.rle_str_lens.size();
-        size_t off = 0;
-        for (size_t r = 0; r < col.rle_run_lengths.size(); ++r) {
-            const size_t cnt = col.rle_run_lengths[r];
-            if (off + cnt > (size_t)num_rows)
-                throw std::invalid_argument("RLE run lengths exceed the column's row count");
-            for (size_t j = 0; j < cnt; ++j) idx[off + j] = (uint32_t)r;
-            off += cnt;
-        }
-        for (size_t i = off; i < (size_t)num_rows; ++i) idx[i] = kStrNull;
         return;
     }
     *base_out = col.string_arena.data();
@@ -609,7 +591,6 @@ MaterializedColumn materialize_string(const DecodedColumn& col, int32_t num_rows
     const uint32_t length = (uint32_t)(num_rows > 0 ? num_rows : 0);
     const bool has_codes = !col.dict_codes_array.empty() || !col.dict_indices.empty();
     const bool has_dict  = has_codes && !col.string_dict_lens.empty();
-    const bool is_rle    = !has_dict && !col.rle_run_lengths.empty();
 
     std::unique_ptr<uint32_t, LibcFree> idx_owner(
         (uint32_t*)std::malloc((length > 0u ? length : 1u) * sizeof(uint32_t)));
@@ -619,7 +600,7 @@ MaterializedColumn materialize_string(const DecodedColumn& col, int32_t num_rows
     const uint32_t* offs = nullptr;
     const int32_t*  lens = nullptr;
     size_t count = 0;
-    str_resolve(col, num_rows, has_dict, is_rle, idx, &base, &offs, &lens, &count);
+    str_resolve(col, num_rows, has_dict, idx, &base, &offs, &lens, &count);
 
     // Pass 1 — size the arena and find the nulls.
     size_t total_extern = 0;

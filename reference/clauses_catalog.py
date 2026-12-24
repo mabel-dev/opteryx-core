@@ -103,7 +103,10 @@ CLAUSE_DEFINITIONS = {
             "changing who may read anything in it. An unlisted workspace is still queryable "
             "by name, still in information_schema, and still named in provenance; it is for "
             "a library namespace whose contents would otherwise sit in every account's "
-            "catalog forever. Values are ON/OFF (TRUE/FALSE accepted). "
+            "catalog forever. `writes` defaults to OFF and applies only to a workspace "
+            "connected to an Iceberg catalog: while it is off every statement that would "
+            "change that catalog is refused at plan time, before its query runs. "
+            "Values are ON/OFF (TRUE/FALSE accepted). "
             "SET SECURE is the narrow exemption from egress_protection: it sanctions ONE "
             "fully-qualified task or materialized view to copy the source workspace's data "
             "into the named destination workspaces, leaving the lock on for everything else; "
@@ -112,7 +115,8 @@ CLAUSE_DEFINITIONS = {
         ),
         "notes": (
             "Names a workspace, never a relation within one; a qualified name is rejected. "
-            "An unrecognised property name is rejected at plan time. Requires a connector "
+            "An unrecognised property name is rejected at plan time, and so is `writes` on a "
+            "workspace that is not connected to an Iceberg catalog. Requires a connector "
             "with a catalog to store the property in. SECURE: the object must be fully "
             "qualified, destinations are workspace names, the source cannot be its own "
             "destination, and the sanction applies only to the object named - a hand-typed "

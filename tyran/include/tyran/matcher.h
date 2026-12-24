@@ -219,6 +219,10 @@ private:
     bool find_fast_;
     int first_single_ = -1; // the only such byte, or -1
     uint8_t first_[256] = {};
+    // Text every match has lead_at_ bytes in: next_start looks for it (empty: none known).
+    std::string lead_;
+    size_t lead_at_ = 0;
+    bool prefilter_ = false; // prefilter_rejects has something to look for
 
     // The lazy DFAs (see Dfa), each with its own budget (kMaxDfaStates).
     Dfa any_;

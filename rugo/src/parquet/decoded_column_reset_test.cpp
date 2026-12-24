@@ -58,8 +58,7 @@ static void check(bool ok, const char* what) {
     X(float64_values)      X(rep_levels)           X(def_levels)               \
     X(list_def_thresholds) X(string_dict_arena)    X(string_dict_offsets)      \
     X(string_dict_lens)    X(dict_codes_array)     X(rle_int64_values)         \
-    X(rle_float64_values)  X(rle_run_lengths)      X(rle_str_arena)            \
-    X(rle_str_offsets)     X(rle_str_lens)         X(fp16_values)
+    X(rle_float64_values)  X(rle_run_lengths)      X(fp16_values)
 
 #define DECODED_COLUMN_STRINGS(X)                                              \
     X(type)                X(logical_type)         X(error_message)
@@ -130,8 +129,7 @@ static void test_containers_cleared() {
 
 // ── Test 2: every scalar is back to its default ─────────────────────────────
 // The base slice-assign resets these wholesale, so this guards the slice-assign
-// not being dropped or narrowed — and pins rle_last_code's -1 default, which is
-// the one value where "reset" and "zeroed" are NOT the same thing.
+// not being dropped or narrowed.
 static void test_scalars_defaulted() {
     std::printf("reset() restores every scalar to its default\n");
     DecodedColumn d;
@@ -148,7 +146,6 @@ static void test_scalars_defaulted() {
     d.code_width = 4;              d.dict_ordered = true;
     d.dict_all_filtered = true;    d.payloads_stubbed = true;
     d.ext_written = 99;            d.rle_total_length = 4096;
-    d.rle_last_code = 77;
     d.stats.ps_pages = 5;         d.stats.decompress_ns = 6;
     int64_t i64 = 0; double f64 = 0; int32_t i32 = 0; float f32 = 0;
     d.ext_int64 = &i64; d.ext_float64 = &f64; d.ext_int32 = &i32; d.ext_float32 = &f32;
@@ -180,8 +177,6 @@ static void test_scalars_defaulted() {
     check(d.ext_float32 == nullptr, "ext_float32 nulled");
     check(d.ext_written == fresh.ext_written, "ext_written defaulted");
     check(d.rle_total_length == fresh.rle_total_length, "rle_total_length defaulted");
-    // Spelled out rather than compared to `fresh`: -1, not 0, is the whole point.
-    check(d.rle_last_code == -1, "rle_last_code back to -1 (NOT 0)");
 }
 
 // ── Test 3: the reuse contract — capacity survives reset() ──────────────────
@@ -221,7 +216,6 @@ static void test_no_leak_across_reuse() {
     d.string_dict_arena = {'a', 'l', 'p', 'h', 'a'};
     d.string_dict_offsets = {0};
     d.string_dict_lens = {5};
-    d.rle_last_code = 0;
     d.success = true;
 
     d.reset();
@@ -239,7 +233,6 @@ static void test_no_leak_across_reuse() {
           "column A's dictionary did not reach column B");
     check(d.dict_indices.empty(), "column A's dict codes did not reach column B");
     check(d.logical_type.empty(), "column A's logical_type did not reach column B");
-    check(d.rle_last_code == -1, "rle_last_code did not carry column A's 0 into column B");
     check(d.int64_values.size() == 2 && d.int64_values[0] == 10,
           "column B's own data is intact");
 }

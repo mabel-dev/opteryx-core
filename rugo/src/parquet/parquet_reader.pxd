@@ -225,14 +225,11 @@ cdef extern from "decode.hpp":
         bint dict_ordered
         # Packed dictionary codes (for nullable dict columns)
         AppendBuffer[uint8_t] dict_codes_array  # Full-width packed code array (code_width bytes/row)
-        # RLE skip-dense outputs (non-nullable dict columns only)
+        # RLE skip-dense outputs (non-nullable numeric dict columns only)
         AppendBuffer[int64_t]  rle_int64_values
         AppendBuffer[double]   rle_float64_values
         AppendBuffer[int32_t]  rle_run_lengths
         size_t           rle_total_length
-        AppendBuffer[uint8_t]  rle_str_arena
-        AppendBuffer[uint32_t] rle_str_offsets
-        AppendBuffer[int32_t]  rle_str_lens
 
     cdef cppclass DecodedTable:
         vector[vector[DecodedColumn]] row_groups  # [row_group][column]

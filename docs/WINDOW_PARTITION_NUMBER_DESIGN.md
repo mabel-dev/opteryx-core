@@ -1,6 +1,8 @@
-# Window partitions: sort on a partition number, not the partition strings
+# Window partitions: sort on a partition number when partitions repeat
 
-Status: **PROPOSED 2026-12-22**, nothing built. One ruling needed (§5).
+Status: **PROPOSED 2026-12-22, revised 2026-12-24**, nothing built. The revision chooses the method from
+the estimated number of partitions and keeps today's output order, so the ruling the first version asked
+for is no longer needed.
 
 ## 1. Problem
 
@@ -34,25 +36,49 @@ The engine's own timer for the window step (`EXPLAIN ANALYZE`, same rows, only t
 
 ## 2. Proposal
 
-When any PARTITION BY column is a string, replace **all** the partition columns with one integer, the
-**partition number**. Everything after the sort stays as it is.
+When any PARTITION BY column is a string, estimate how many partitions there are, then pick one of two
+ways to sort. **Both give exactly today's output, in today's order**, so a bad estimate can only cost time.
 
-1. **`sink()`**, on the workers: compute each row's `KeyId128` with the existing `compute_key_ids`, and
-   keep the ids beside the buffered morsel.
-2. **`finalize()`**: give each distinct id a number, 0..P-1.
-   - One thread's worth of rows: one hash map, numbered in first-seen order.
-   - More: split rows into the 64 `gb_part` buckets, number each bucket in parallel, then add each
-     bucket's offset. This is the bucketing GROUP BY and `WindowTopKSink` already use.
-3. Sort on `[partition number, order keys...]` with `n_part = 1`.
+1. **`sink()`**, on the workers: compute each row's `KeyId128` with the existing `compute_key_ids`, keep
+   the ids beside the buffered morsel, and feed them to a `KmvSketch1024`. GROUP BY already feeds its
+   sketch this way. `combine()` merges the workers' sketches.
+2. **`finalize()`**: compare the estimated partitions with the row count.
+   - **Partitions repeat (many rows each): number them.**
+     1. Give each distinct id a provisional number. One thread's worth of rows uses one hash map; more
+        rows are split into the 64 `gb_part` buckets, each numbered in parallel.
+     2. Sort one row per distinct partition on the real partition keys, with the existing sort, and
+        renumber the partitions in that order.
+     3. Sort all rows on `[partition number, order keys...]` with `n_part = 1`.
+   - **Close to one row per partition: today's sort**, on the partition strings. The ids are dropped.
 
-The edge pass, rank arithmetic, LAG/LEAD, `top_k` and output code are untouched. The radix sort skips
-bits that never vary, so 5,440 partitions cost 13 bits instead of four string columns.
+The rank arithmetic, LAG/LEAD, `top_k` and output code are untouched. The radix sort skips bits that never
+vary, so 5,440 partitions cost 13 bits instead of four string columns.
 
-Windows partitioned only by non-string columns keep today's path, which is already cheap (1.5 ms above).
+Windows partitioned only by non-string columns keep today's path, which is already cheap (1.5 ms above),
+and compute no ids or sketch.
+
+### The switch point
+
+**Not measured yet.** Numbering wins clearly when distinct partitions are 8% of rows and loses clearly at
+100% with 8 threads (§4), so the switch lies between. The threshold is one constant, set from a harness
+sweep (§5) on the cautious side: when unsure, use today's sort.
+
+The estimate is exact below 1,024 distinct partitions and typically within about 3% above that, which is
+small beside the gap between the two cases.
+
+### Why estimate while running, not in the planner
+
+The planner often has no distinct counts: Parquet files written by rugo carry none. For several
+partition columns it would also have to guess how they relate, and Q47's four are strongly related. The
+sketch sees the actual rows.
 
 ### Why this and not the alternatives
 
-- **Hash-partition the rows, then sort each partition separately** (my first suggestion). It needs new
+- **Number partitions as they are first seen** (the first version of this design). Faster still (0.18
+  instead of 0.24 on Q47's rows), but output is no longer ordered by partition key.
+- **Use the estimate to decide whether to keep the order.** Output order would then change as data grows,
+  which is hidden behaviour.
+- **Hash-partition the rows, then sort each partition separately** (suggested earlier). It needs new
   scheduling, a separate answer for one giant partition, and changes to every step after the sort. The
   partition number gets the main saving while keeping the existing parallel sort, which already copes
   with one giant partition.
@@ -70,22 +96,32 @@ Windows partitioned only by non-string columns keep today's path, which is alrea
 - **-0.0 and NaN.** The sort treats `-0.0` as `0.0`; ids hash the stored bits. They agree because values
   are canonicalised when read (`draken/ops/float_ops.h`). Checked with a Parquet file holding both
   zeros: window, fused top-k, GROUP BY and DISTINCT all gave one partition. NaN was not checked.
+- **Same answer either way.** Partitions are numbered in the order today's sort would put them. In the
+  harness the resulting row order was identical to today's in every case.
 - **Failure.** If an id cannot be computed the query fails with the existing error. No fallback.
 
-## 4. Measured ceiling
+## 4. Measurements so far
 
 Standalone harness: the real `draken/morsels/sort.hpp` and `key_id128.h`, Q47's real rows, today's method
-and the new one alternating in the same process. Ranks matched row for row in every case. Times are ms and
-cover ids, numbering, sort and edges.
+and the new one alternating in the same process. Times cover ids, numbering, sort and edges, but **not the
+sketch**. Ratios are against today; below 1 is faster.
 
-| Rows | Partitions | Threads | Today | New | Ratio |
-|---|---|---|---|---|---|
-| 65k, Q47's 4 strings | 5,440 | 1 | 12.8 | 2.3 | **0.18** |
-| 65k, brand | 694 | 1 | 5.0 | 1.6 | 0.33 |
-| 65k, category | 11 | 1 | 4.1 | 1.2 | 0.29 |
-| 65k, 1 string, every row unique | 65,283 | 1 | 2.7 | 1.2 | 0.43 |
-| 1M, 4 strings | 86,245 | 8 | 86.5 | 15.6 | **0.18** |
-| 1M, 1 string, every row unique | 1,044,528 | 8 | 18.6 | 15.1 | **0.81** |
+| Rows | Partitions | Threads | Today (ms) | Numbering, order kept |
+|---|---|---|---|---|
+| 65k, Q47's 4 strings | 5,440 | 1 | 12.8 | **0.24** |
+| 65k, brand | 694 | 1 | 5.0 | 0.34 |
+| 65k, category | 11 | 1 | 4.1 | 0.29 |
+| 65k, 1 string, every row unique | 65,283 | 1 | 2.7 | 0.95 |
+| 65k, 4 strings, every row unique | 65,283 | 1 | 11.1 | 0.99 |
+| 1M, 4 strings | 86,245 | 1 | 316 | 0.17 |
+| 1M, 4 strings | 86,245 | 8 | 86.5 | **0.36** |
+| 1M, 1 string, every row unique | 1,044,528 | 1 | 62.7 | 0.96 |
+| 1M, 1 string, every row unique | 1,044,528 | 8 | 18.6 | **2.52** |
+
+The last row is why the choice is needed: there the design uses today's sort instead.
+
+**Cost when today's sort is chosen:** the ids and sketch are wasted. On the last row the ids took 0.82 ms
+of 18.6 (4%); with the sketch I estimate about **1.05**, not measured. That is over the 3% limit in §5.
 
 **Expected on Q47:** about 10 ms off roughly 57 ms, taking it from about 2.1x to about 1.8x DuckDB. That is
 an estimate from the harness, not a measured query. Q57 has the same shape. Q67 is the other candidate
@@ -93,42 +129,32 @@ an estimate from the harness, not a measured query. Q57 has the same shape. Q67 
 under 0.4 ms, so they will not move.
 
 **Limits of these numbers.** Mac only, and the machine was busy with other work (load 14-20), so trust the
-ratios more than the milliseconds. The last row is the thinnest win and the one to watch.
+ratios more than the milliseconds.
 
-**Memory:** adds 16 bytes per row for the id and 9 for the number. It removes 13 bytes per row per string
-partition column from the key lanes, and 8 per partition column from the packed sort key. One string column
-therefore costs slightly more and two or more cost less.
+**Memory:** 16 bytes per row for the ids, plus about 8 KB of sketch per worker. Numbering adds 9 bytes per
+row, and removes 13 per row per string partition column from the key lanes and 8 per partition column from
+the packed sort key. Today's sort saves nothing back, but the ids are freed before it starts.
 
-## 5. Ruling needed
+## 5. Build and test plan
 
-**R1. May a window's output stop being ordered by its partition keys?**
-
-Today rows leave the window sorted by partition key. That is a side effect: SQL promises no order without
-an ORDER BY. Numbering partitions as they are seen loses it.
-
-- **(a) Let it go. Recommended.** Rows of a partition stay together, in window order, but the partitions
-  arrive in no fixed order and it can differ between runs. `WindowTopKSink` already works this way (the
-  comment in `compiler.py` says nothing downstream relies on it), and I found no optimizer rule that uses
-  a window's output order. The visible effect: a query with a window, no ORDER BY and a LIMIT can return
-  different rows.
-- **(b) Keep it**, by sorting the distinct partitions on their real keys and numbering them in that order.
-  Output is then identical to today's (checked in the harness). Q47's shape still wins (0.24), but the
-  all-unique 1M case becomes **2.5x slower than today**.
-
-## 6. Build and test plan
-
-1. Baseline first: Q47, Q57, Q67, the four `PARTITION BY` shapes in §1, and 1M unique string keys.
-2. `native_sort.hpp`: ids in `sink()`, numbering and the shorter key list in `finalize()`. The sink can
-   tell from its input column types that a key is a string, so no planner change is expected.
-3. New test comparing every ranking and navigation function with an independent calculation, over: NULL
+1. **Harness first, before any engine change.** Add the sketch, then sweep the distinct share from 8% to
+   100% at 1 and 8 threads, with one and four string columns. This sets the switch point and measures the
+   wasted cost. If that cost is over 3%, reduce it or stop here.
+2. Baseline: Q47, Q57, Q67, the three `PARTITION BY` shapes in §1, and 1M unique string keys.
+3. `native_sort.hpp`: ids and sketch in `sink()`, merge in `combine()`, the choice and numbering in
+   `finalize()`. The sink can tell from its input column types that a key is a string, so no planner
+   change is expected.
+4. Report the estimated partitions and the method chosen in `EXPLAIN ANALYZE`, so the choice is visible.
+5. New test comparing every ranking and navigation function with an independent calculation, over: NULL
    keys, mixed string and integer keys, strings either side of the 12/15/16/63-byte id tiers, NaN and both
-   zeros, one giant partition, all-unique partitions, and more than 131,072 rows so numbering runs in
-   parallel.
-4. Interleaved A/B on the Mac, then `make q`, `make slt`, `make ci`. x86 and production ARM are owed after.
+   zeros, one giant partition, all-unique partitions, shares either side of the switch point, and more
+   than 131,072 rows so numbering runs in parallel. It also checks that output order is unchanged on both
+   sides of the switch.
+6. Interleaved A/B on the Mac, then `make q`, `make slt`, `make ci`. x86 and production ARM are owed after.
 
 **Delete it if** Q47 and Q57 do not both improve, or if any baseline shape is more than 3% slower.
 
-## 7. Not included
+## 6. Not included
 
 - `FramedWindowSink` (`SUM(...) OVER (... ORDER BY ...)`) sorts and compares the same way and could reuse
   the numbering. Worth doing only once this has proved itself.

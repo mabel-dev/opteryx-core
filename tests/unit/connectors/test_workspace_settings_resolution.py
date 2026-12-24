@@ -191,6 +191,35 @@ def test_settings_connector_is_cached_and_rotates_on_version(clean_registry):
     assert workspace_settings_connector("ws", telemetry=None) is not first
 
 
+def test_alter_workspace_writes_goes_to_the_settings_catalog(clean_registry):
+    """The statement end to end: stored in the Opteryx catalog, and the Iceberg
+    metastore that serves the workspace's data is never opened."""
+    import opteryx
+    from opteryx.connectors import OpteryxConnector
+
+    stored = []
+
+    class SettingsCatalog:
+        def __init__(self, workspace=None, **kwargs):
+            pass
+
+        def get_workspace_properties(self):
+            return {"catalog": {"kind": "iceberg"}}
+
+        def set_workspace_properties(self, properties, author=None):
+            stored.append((properties, author))
+
+    set_workspace_resolver(_data_resolver_that_needs_a_credential)
+    set_workspace_settings_resolver(
+        lambda workspace: Resolution(OpteryxConnector, {"catalog": SettingsCatalog})
+    )
+    session = opteryx.session(user="alice", access_policies=[{"pattern": "*", "role": "owner"}])
+
+    list(session.execute_to_morsels("ALTER WORKSPACE lake SET writes TO ON"))
+
+    assert stored == [({"writes": True}, "alice")]
+
+
 # ---------------------------------------------------------------------------
 # Ordinary contract
 # ---------------------------------------------------------------------------

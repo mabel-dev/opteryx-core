@@ -950,7 +950,7 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     for (size_t d = 0; d < count; ++d) {
         for (int b = 0; b < 256; ++b)
             if (next[d][b] != static_cast<int32_t>(d)) escapes[d].push_back(static_cast<uint8_t>(b));
-        accelerated[d] = !reversed && escapes[d].size() <= 3;
+        accelerated[d] = escapes[d].size() <= 3;
     }
 
     // The prefilter pays only when the start state is not anchored (dead on
@@ -969,7 +969,7 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
 
     out.clear();
     out.push_back(3);
-    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] ? 4 : 0) |
+    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] && !reversed ? 4 : 0) |
                                     (reversed ? 8 : 0) | (folded ? 16 : 0)));
     out.push_back(static_cast<char>(count & 0xFF));
     out.push_back(static_cast<char>(count >> 8));
@@ -1002,14 +1002,33 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     return true;
 }
 
+// Whether an `x$` pattern ends in `.*` / `.+`, with or without newlines. `fixed_front`:
+// all before it is plain text (`\?.*$`), so the first place that text occurs is the match.
+// Not with a captured tail: the forward search finds that group on its way.
+bool open_tail(Regexp* re, bool& fixed_front) {
+    fixed_front = false;
+    Anchored a;
+    if (!split_anchors(re, a) || a.body.empty()) return false;
+    Regexp* tail = a.body.back();
+    while (tail->op() == re2::kRegexpCapture) tail = tail->sub()[0];
+    if (tail->op() != re2::kRegexpStar && tail->op() != re2::kRegexpPlus) return false;
+    int missing;
+    const int count = class_bytes(tail->sub()[0], missing);
+    if (count != 256 && !(count == 255 && missing == '\n')) return false;
+    fixed_front = tail == a.body.back();
+    std::string unused;
+    for (size_t i = 0; i + 1 < a.body.size(); ++i) fixed_front &= literal_bytes(a.body[i], unused);
+    return true;
+}
+
 // The table RLIKE walks. `x$` is settled by the subject's last bytes, so it is walked
-// from the end - unless its tail takes almost anything (`.*$`): that walk is the whole
-// subject, without the forward one's prefilter and skips.
+// from the end - unless its tail takes anything (`.*$`): the end then says nothing.
 bool build_table(Regexp* re, std::string& out) {
     std::string back;
     bool back_long = false, unused = false;
     const bool has_back = build_table(re, true, back, back_long);
-    if (has_back && !back_long) {
+    bool fixed_front;
+    if (has_back && !open_tail(re, fixed_front)) {
         out = std::move(back);
         return true;
     }
@@ -1127,8 +1146,9 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
         program.literals = required_literal(simplified, nullptr);
         program.prefilter_len = static_cast<uint32_t>(program.literals.size());
         std::string unused;
-        bool long_walk = false;
-        program.from_end = build_table(simplified, true, unused, long_walk) && !long_walk;
+        bool fixed_front;
+        program.from_end = build_table(simplified, true, unused, program.long_tail) &&
+                           (!open_tail(simplified, fixed_front) || fixed_front);
     }
 
     // RLIKE prefers the literal program, then the table, as the walkers it

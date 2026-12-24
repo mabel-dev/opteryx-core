@@ -2048,6 +2048,25 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog = self._get_catalog(workspace_name)
         catalog.set_workspace_properties({property_name: value}, author=author)
 
+    def require_writes(self, name: str) -> None:
+        """Ask the metastore holding `name`, as `supports_forking` does: this one class
+        fronts the Opteryx catalog and a connected Iceberg catalog alike. A metastore
+        with no `require_writes` has no read-only state."""
+        workspace, _ = self._parse_identifier(name)
+        require = getattr(self._get_catalog(workspace), "require_writes", None)
+        if require is not None:
+            require()
+
+    def check_writes_setting(self, workspace_name: str) -> None:
+        """Read from the `catalog` block on the workspace's own `$properties`, beside
+        which `writes` is stored. A metastore that has no workspace properties - an
+        Iceberg catalog registered in code, not connected - has nowhere to store it."""
+        catalog = self._get_catalog(workspace_name)
+        read = getattr(catalog, "get_workspace_properties", None)
+        binding = (read() if read is not None else {}).get("catalog") or {}
+        if binding.get("kind") != "iceberg":
+            super().check_writes_setting(workspace_name)
+
     def drop_workspace(self, workspace_name: str, author: Optional[str] = None) -> None:
         """Permanently drop every dataset and view in the workspace, then the
         workspace itself. Refuses (raises) if deletion_protection is on -

@@ -42,15 +42,18 @@ PATTERNS = [
     # the shapes SQL users write
     r"^https?://(?:www\.)?([^/]+)/.*$", r"[?&]id=([^&]*)", r"^\s+|\s+$", "^0+",
     r"(\d{4})-(\d{2})-(\d{2})", r"\?.*$", "[^a-zA-Z0-9]",
+    # text every match has at a fixed place, at its start or further in
+    "ab(.)", "[ab]bc", "[^a]ab(c?)", r"\bab+", "a(bc)", "(?m)^ab", "abc|abd", "[ab][ab]bc(.*)",
     # tried at offset 0 only: one walk (find_onepass_first), greedy, lazy and with
     # assertions deciding where the match stops
     "^([^/]+)", "^(a+)(b?)", "^(a)?(b)?(c)?", "^a+?", "^(a|b)*c", r"^([a-z]+)\b", "^(ab)*", "^a*$", "^[^X]*XB",
     # and by the ordered DFA, then a search of the match: not one-pass
     "^(.*)b", "^(.*?)b", "^(a|ab)(c|bcd)", "^(?:[a-c]+)?([a-c]+)", "^(a*)(a*)",
     # settled from the end of the subject (Program::from_end, the reversed table)
+    # ... with a tail that can run back over the whole subject
+    "/([^/]*)$", "[0-9]+b[^ ]*$", "ab.*$", "a(.*)$", "(?s)b(.*)$", "[ab]+c.*$", ".*$", "[^\\n]*$",
     "[ab]+$", "a|b$", "(a|b)$", "(a|ab)(c|bcd)$", "(a+)(b?)$", "a.{2}$", "a*b$", "(?:a|)b?$", "(b|a)*c$",
     "[ab]+?$", "(a)|(b)$", "a.*[bc]$", "(?s)a.$", "x?$",
-    # and these are not: the tail takes almost anything
     "[^a]*$", "a[^b]*$", "(a.*)$", "b(?s).*.$",
 ]
 # fmt: on
@@ -60,6 +63,8 @@ HAND_SUBJECTS = [
     "ab ab", "  padded  ", "<a><b>", "aab", "abab", "abcabc", "xyz", "0042", "2026-12-08",
     "http://www.example.com/path?id=7&x=1", "https://example.com/", "a b\tc\nd", "a_b c-d",
     "line one\nline two\n", "aaab", "bbbc", "c",
+    # longer than the 16 bytes the vector searches take at a time
+    "xxxxxxxxxxxxxxxxxxxxabc", "abcxxxxxxxxxxxxxxxabcxxxxxxxxxxxxxxxxxxxABCxxabd", "ab" * 20 + "c", "b" * 17 + "ab\n" * 9,
 ]
 
 

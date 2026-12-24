@@ -487,13 +487,9 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     // BC_C_NATIVE_CHILD cast path, never through the one-vector cast table.
     {"draken_cast_array_to_varchar", (kernel_fn_t)&draken_cast_array_to_varchar},
     {"draken_cast_to_bool", (kernel_fn_t)&draken_cast_to_bool},
-    {"draken_cast_to_date", (kernel_fn_t)&draken_cast_to_date},
 
     // Parameterized casts
-    {"draken_cast_to_decimal", (kernel_fn_t)&draken_cast_to_decimal},
     {"draken_cast_to_array", (kernel_fn_t)&draken_cast_to_array},
-    {"draken_cast_to_vector", (kernel_fn_t)&draken_cast_to_vector},
-    {"draken_cast_to_varchar_with_length", (kernel_fn_t)&draken_cast_to_varchar_with_length},
 
     // Identity/passthrough cast
     {"draken_cast_identity", (kernel_fn_t)&draken_cast_identity},

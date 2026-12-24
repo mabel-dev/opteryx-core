@@ -2904,7 +2904,7 @@ struct UCDBuf {
 template <class Id> inline uint64_t ucd_lo(const Id& h) {
     if constexpr (sizeof(Id) == 8) return h; else return h.lo;
 }
-struct UCDScratch { UCDWords rows, table; };
+struct UCDScratch { UCDWords rows, table, win; };
 inline size_t ucd_leaf_slots(size_t ids) {
     size_t cap = 64;
     while (cap < ids * 2) cap *= 2;
@@ -2915,14 +2915,15 @@ inline size_t ucd_leaf_slots(size_t ids) {
 // bucket at half load. Returns the bucket count, 0 when there are no ids.
 template <class Id>
 size_t ucd_split(const std::vector<std::pair<const Id*, size_t>>& spans, UCDScratch& sc,
-                 std::array<size_t, 257>& off, size_t leaf = kUCDLeafIds) {
+                 std::array<size_t, 257>& off, size_t leaf = kUCDLeafIds, int want_bits = -1) {
     constexpr size_t W = sizeof(Id) / 8;
     constexpr int kShift = kGBPartShift + kGBPartBits;
     size_t n = 0;
     for (auto& s : spans) n += s.second;
     if (n == 0) return 0;
     int bits = 0;
-    while (bits < 8 && (n >> bits) > leaf) ++bits;
+    if (want_bits >= 0) bits = want_bits;
+    else while (bits < 8 && (n >> bits) > leaf) ++bits;
     const size_t B = size_t(1) << bits, bm = B - 1;
     off.fill(0);
     for (auto& s : spans)
@@ -5478,6 +5479,77 @@ inline std::unique_ptr<GBGather> gbw_gather(const DrakenVector& v, const uint32_
     g->v.flags = 0;
     return g;
 }
+// With SUM/AVG over 8/16/32-bit integers an entry also carries, per distinct operand
+// column, the sum over its rows: 32 bits hold a 16-bit operand's sum over 65,536 rows.
+// Entries never cover a NULL operand (such a morsel goes to the tables), so only windows
+// count NULLs. Reading operands back by reference at finalize was 17% slower (2026-10-23).
+constexpr size_t kGBSumSlots = 4;
+constexpr uint32_t kGBSumRunRows = 65536;
+template <class V, int S> struct GBSumRef { uint64_t lo, hi; uint32_t n, ref; V v[S]; };
+// Lives in 8-aligned word buffers, so a 128-bit sum must not raise its alignment.
+#pragma pack(push, 8)
+template <class N, class A, int S> struct GBSumSlot { uint64_t lo, hi; N n, ref; A v[S]; N nulls[S]; };
+#pragma pack(pop)
+static_assert(alignof(GBSumSlot<uint64_t, __int128, 1>) == 8);
+struct GBSumPlan {
+    int slots = 0;                                  // 0: COUNT(*) only (GBRef entries)
+    bool narrow = true;                             // 32-bit sums
+    std::array<int, kGBSumSlots> col{-1, -1, -1, -1};   // operand column; -1 pads
+    std::vector<int8_t> of;                         // spec -> slot; -1: COUNT(*)
+};
+template <class F> inline decltype(auto) gb_sum_as(const GBSumPlan& q, F&& f) {
+    if (q.narrow) return q.slots == 2 ? f.template operator()<int32_t, 2>() : f.template operator()<int32_t, 4>();
+    switch (q.slots) {
+        case 1: return f.template operator()<int64_t, 1>();
+        case 2: return f.template operator()<int64_t, 2>();
+        case 3: return f.template operator()<int64_t, 3>();
+        default: return f.template operator()<int64_t, 4>();
+    }
+}
+// gb_sum_counts for entries with sums, plus the windows' rows (already in slot form).
+template <class T, class E, class Emit>
+void gb_sum_refs(const std::vector<std::pair<const E*, size_t>>& spans, const std::vector<T>& win,
+                 UCDScratch& sc, Emit&& emit) {
+    constexpr int S = sizeof(T::v) / sizeof(T::v[0]);
+    size_t n = win.size();
+    for (auto& s : spans) n += s.second;
+    if (n == 0) return;
+    int bits = 0;
+    while (bits < 8 && (n >> bits) > kGBWideLeafIds) ++bits;
+    std::array<size_t, 257> off{}, woff{};
+    ucd_split(spans, sc, off, kGBWideLeafIds, bits);
+    UCDScratch ws;
+    ws.rows.swap(sc.win);
+    if (!win.empty())
+        ucd_split(std::vector<std::pair<const T*, size_t>>{{win.data(), win.size()}}, ws, woff, kGBWideLeafIds, bits);
+    const E* rows = reinterpret_cast<const E*>(sc.rows.data());
+    const T* wrows = reinterpret_cast<const T*>(ws.rows.data());
+    for (size_t b = 0; b < (size_t(1) << bits); ++b) {
+        const size_t m = off[b + 1] - off[b], wm = woff[b + 1] - woff[b];
+        if (m + wm == 0) continue;
+        const size_t cap = ucd_leaf_slots(m + wm);
+        const size_t words = cap * (sizeof(T) / 8);
+        if (sc.table.size() < words) { sc.table = UCDWords(); sc.table.resize(words); }
+        T* t = reinterpret_cast<T*>(sc.table.data());
+        std::memset(static_cast<void*>(t), 0, cap * sizeof(T));
+        auto slot = [&](const auto& e) -> T& {
+            size_t k = e.lo & (cap - 1);
+            while (t[k].n != 0 && !(t[k].lo == e.lo && t[k].hi == e.hi)) k = (k + 1) & (cap - 1);
+            T& q = t[k];
+            if (q.n == 0) { q.lo = e.lo; q.hi = e.hi; q.ref = e.ref; }
+            q.n += e.n;
+            for (int j = 0; j < S; ++j) q.v[j] += e.v[j];
+            return q;
+        };
+        for (const E *e = rows + off[b], *z = e + m; e != z; ++e) slot(*e);
+        for (const T *e = wrows + woff[b], *z = e + wm; e != z; ++e) {
+            T& q = slot(*e);
+            for (int j = 0; j < S; ++j) q.nulls[j] += e->nulls[j];
+        }
+        emit(static_cast<const T*>(t), cap);
+    }
+    sc.win.swap(ws.rows);
+}
 struct GBWide {                                     // one worker
     std::array<UCDBuf, kGBParts> buf;               // GBRef entries
     std::vector<GBKept> kept;
@@ -5495,18 +5567,25 @@ struct GBWide {                                     // one worker
     std::vector<uint32_t> cnt, rep;                 // per code of a compressed key: rows, first row
     std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>> dict;
     std::vector<uint32_t> moved;                    // gbw_gather
+    GBSumPlan sums;
+    size_t entry_words = sizeof(GBRef) / 8;
+    std::array<std::vector<int64_t>, kGBSumSlots> val;   // per entry (or per code): its sums
     size_t bytes() const { size_t n = 0; for (const UCDBuf& b : buf) n += b.cap_words; return n * 8 + kept_bytes; }
-    size_t held() const { size_t n = 0; for (const UCDBuf& b : buf) n += b.words; return n / 3; }
+    size_t held() const { size_t n = 0; for (const UCDBuf& b : buf) n += b.words; return n / entry_words; }
     // Whether the entries, once next_check are held, are mostly repeats.
     bool repeats() {
         const size_t h = held();
         if (h < next_check) return false;
-        GBRefSpans sp;
-        const double u = ucd_sampled_distinct(buf, [&](const UCDBuf& b) {
-            sp.clear(); ucd_add_spans<GBRef>(b, sp);
+        auto distinct = [&]<class E>(const UCDBuf& b) {
+            std::vector<std::pair<const E*, size_t>> sp;
+            ucd_add_spans<E>(b, sp);
             size_t c = 0;
-            gb_sum_counts(sp, scratch, [&c](const GBRef*, size_t, size_t g) { c += g; }, kGBWideLeafIds);
+            gb_sum_counts(sp, scratch, [&c](const E*, size_t, size_t g) { c += g; }, kGBWideLeafIds);
             return c;
+        };
+        const double u = ucd_sampled_distinct(buf, [&](const UCDBuf& b) {
+            if (sums.slots == 0) return distinct.template operator()<GBRef>(b);
+            return gb_sum_as(sums, [&]<class V, int S>() { return distinct.template operator()<GBSumRef<V, S>>(b); });
         });
         if (u >= kGBWideMinNew * static_cast<double>(h)) { next_check = h * 2; return false; }
         return true;
@@ -5632,6 +5711,8 @@ struct GroupByGlobalT : GlobalSinkState {
     // Queued worker partition DATA (deque: queuing never moves what is already queued).
     std::array<std::deque<GBPartData>, kGBParts> pending;
     std::array<std::vector<UCDBuf>, kGBParts> wpacked;  // workers' GBRef buffers (GBWide)
+    GBSumPlan wsums;                                    // ...and their entries' form
+    size_t wentry_words = sizeof(GBRef) / 8;
     std::vector<GBKept> kept;             // the rows they refer to; sorted by base at finalize
     std::vector<uint32_t> kept_at;        // ref >> 16 -> first `kept` that may hold it
     std::atomic<uint64_t> next_ref{0};    // next unused row reference
@@ -6605,10 +6686,42 @@ struct GroupBySink : GroupBySinkBase {
     }
 
     // ---- Packed COUNT(*), 128-bit keys (see GBWide) ----
-    bool wide_eligible(const GroupByLocal& l) const {
+    bool wide_eligible(GroupByLocal& l) const {
         if (seed.groups != 0 || !l.has_rows || key_idx.empty()) return false;
-        for (GBKind k : l.kinds) if (k != GBKind::Rows) return false;
+        GBSumPlan q;
+        q.of.assign(l.kinds.size(), -1);
+        for (size_t s = 0; s < l.kinds.size(); ++s) {
+            if (l.kinds[s] == GBKind::Rows) continue;
+            if ((l.kinds[s] != GBKind::SumI && l.kinds[s] != GBKind::AvgI) || specs[s].distinct_operand)
+                return false;
+            const DrakenType t = l.meta[s].type;
+            const bool narrow = t == DRAKEN_INT8 || t == DRAKEN_INT16 || t == DRAKEN_UINT8;
+            if (!narrow && t != DRAKEN_INT32 && t != DRAKEN_UINT16) return false;
+            int j = 0;
+            while (j < q.slots && q.col[j] != specs[s].col_idx) ++j;
+            if (j == q.slots) {
+                if (q.slots == static_cast<int>(kGBSumSlots)) return false;
+                q.col[q.slots++] = specs[s].col_idx;
+            }
+            q.of[s] = static_cast<int8_t>(j);
+            q.narrow = q.narrow && narrow;
+        }
+        if (q.slots != 0) {
+            if (q.narrow) q.slots += q.slots & 1;    // whole words
+            l.wp.entry_words = 3 + static_cast<size_t>(q.narrow ? q.slots / 2 : q.slots);
+        }
+        l.wp.sums = std::move(q);
         return true;
+    }
+    // Per entry, the sums of the operand columns: over a run of rows, or per dictionary code.
+    template <class F> static void sum_reader(const DrakenVector& v, F&& f) {
+        switch (v.type) {
+            case DRAKEN_INT8: f(static_cast<const int8_t*>(v.data)); return;
+            case DRAKEN_UINT8: f(static_cast<const uint8_t*>(v.data)); return;
+            case DRAKEN_INT16: f(static_cast<const int16_t*>(v.data)); return;
+            case DRAKEN_UINT16: f(static_cast<const uint16_t*>(v.data)); return;
+            default: f(static_cast<const int32_t*>(v.data)); return;
+        }
     }
     // Ids of the rows in wp.head, equal to compute_key_ids' for those rows.
     bool wide_ids(GroupByLocal& l, const MorselPtr& in, uint32_t rows, ErrCtx& err) {
@@ -6685,11 +6798,20 @@ struct GroupBySink : GroupBySinkBase {
     bool wide_sink(GroupByGlobal& g, GroupByLocal& l, const MorselPtr& in, uint32_t rows, ErrCtx& err) {
         GBWide& w = l.wp;
         if (l.rows_total > kGBWideMaxRows) { w.on = false; w.settled = true; return false; }
+        const int S = w.sums.slots;
+        for (int j = 0; j < S; ++j) {
+            if (w.sums.col[j] < 0) continue;
+            const uint8_t* ok = in->columns[static_cast<size_t>(w.sums.col[j])].view.validity;
+            if (ok == nullptr) continue;
+            for (uint32_t i = 0; i < rows; ++i)
+                if (!((ok[i >> 3] >> (i & 7)) & 1u)) { w.on = false; w.settled = true; return false; }
+        }
         GROUPBY_TEL_START(_h0);
         uint32_t m = 0;
         const DrakenVector& k0 = in->columns[key_idx[0]].view;
         if (key_idx.size() == 1 && draken_is_string_family(k0.type) && draken_is_compressed(&k0)
-                && !static_cast<const DrakenStringArena*>(k0.data)->payloads_elided) {
+                && !static_cast<const DrakenStringArena*>(k0.data)->payloads_elided
+                && (S == 0 || rows <= kGBSumRunRows)) {
             // One compressed string key: one entry per code in use.
             static const draken::ops::KeyId128Ctx ctx;
             const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(k0.data);
@@ -6701,6 +6823,18 @@ struct GroupBySink : GroupBySinkBase {
                 const uint32_t c = null ? D : k0.selection[i];
                 if (w.cnt[c]++ == 0) w.rep[c] = i;
             }
+            for (int j = 0; j < S; ++j) {
+                w.val[j].assign(size_t(D) + 1, 0);
+                if (w.sums.col[j] < 0) continue;
+                const DrakenVector& v = in->columns[static_cast<size_t>(w.sums.col[j])].view;
+                sum_reader(v, [&](const auto* d) {
+                    int64_t* a = w.val[j].data();
+                    for (uint32_t i = 0; i < rows; ++i) {
+                        const bool null = k0.validity != nullptr && !((k0.validity[i >> 3] >> (i & 7)) & 1u);
+                        a[null ? D : k0.selection[i]] += d[v.selection[i]];
+                    }
+                });
+            }
             w.head.resize(size_t(D) + 1);
             w.num.resize(size_t(D) + 1);
             if (w.ids.size() < size_t(D) + 1) w.ids.resize(size_t(D) + 1);
@@ -6708,18 +6842,36 @@ struct GroupBySink : GroupBySinkBase {
                 if (w.cnt[c] == 0) continue;
                 w.head[m] = w.rep[c];
                 w.num[m] = w.cnt[c];
+                for (int j = 0; j < S; ++j) w.val[j][m] = w.val[j][c];
                 w.ids[m++] = c == D ? ctx.null_id : ctx.string_id(&sa->slots[c], sa->arena);
             }
         } else {
             w.diff.assign(rows, 0);
             w.diff[0] = 1;
             for (size_t c : key_idx) gbw_mark(in->columns[c].view, rows, w.diff.data());
+            if (S != 0) for (uint32_t i = kGBSumRunRows; i < rows; i += kGBSumRunRows) w.diff[i] = 1;
             w.head.resize(rows);
             for (uint32_t i = 0; i < rows; ++i) { w.head[m] = i; m += w.diff[i]; }
             w.head.resize(m);
             if (!wide_ids(l, in, rows, err)) return true;
             w.num.resize(m);
             for (uint32_t j = 0; j < m; ++j) w.num[j] = (j + 1 < m ? w.head[j + 1] : rows) - w.head[j];
+            for (int j = 0; j < S; ++j) {
+                if (w.val[j].size() < m) w.val[j].resize(std::max<size_t>(m, rows));
+                int64_t* a = w.val[j].data();
+                if (w.sums.col[j] < 0) { std::fill_n(a, m, 0); continue; }
+                const DrakenVector& v = in->columns[static_cast<size_t>(w.sums.col[j])].view;
+                const uint32_t *sel = v.selection, *head = w.head.data(), *num = w.num.data();
+                // By value: a counter captured by reference is reloaded in every row loop above.
+                sum_reader(v, [a, sel, head, num, m, rows](const auto* d) {
+                    if (m == rows) { for (uint32_t i = 0; i < m; ++i) a[i] = d[sel[i]]; return; }
+                    for (uint32_t e = 0; e < m; ++e) {
+                        int64_t x = 0;
+                        for (uint32_t i = head[e], z = i + num[e]; i < z; ++i) x += d[sel[i]];
+                        a[e] = x;
+                    }
+                });
+            }
         }
         GROUPBY_TEL_ACCUM(gb_stats.hash_ns, _h0);
         GROUPBY_TEL_START(_p0);
@@ -6740,11 +6892,28 @@ struct GroupBySink : GroupBySinkBase {
         if (base + refs > kGBWideMaxRows) { w.on = false; w.settled = true; return false; }
         const KeyId128* id = w.ids.data();
         std::array<uint32_t, kGBParts> n{};
-        std::array<GBRef*, kGBParts> to;
         for (uint32_t j = 0; j < m; ++j) ++n[gb_part(id[j])];
-        for (size_t p = 0; p < kGBParts; ++p) to[p] = n[p] != 0 ? w.buf[p].template run<GBRef>(n[p]) : nullptr;
-        for (uint32_t j = 0; j < m; ++j)
-            *to[gb_part(id[j])]++ = GBRef{id[j].lo, id[j].hi, w.num[j], static_cast<uint32_t>(base + (gather ? j : w.head[j]))};
+        // Entries are written field by field in place: built aside and copied, they stall on
+        // store forwarding (Q32 +20%).
+        const uint32_t *head = w.head.data(), *num = w.num.data();
+        if (S == 0) {
+            std::array<GBRef*, kGBParts> to;
+            for (size_t p = 0; p < kGBParts; ++p) to[p] = n[p] != 0 ? w.buf[p].template run<GBRef>(n[p]) : nullptr;
+            for (uint32_t j = 0; j < m; ++j)
+                *to[gb_part(id[j])]++ = GBRef{id[j].lo, id[j].hi, w.num[j], static_cast<uint32_t>(base + (gather ? j : w.head[j]))};
+        } else gb_sum_as(w.sums, [&w, &n, id, head, num, base, gather, m]<class V, int N>() {
+            using E = GBSumRef<V, N>;
+            std::array<E*, kGBParts> to;
+            std::array<const int64_t*, N> a;
+            for (int q = 0; q < N; ++q) a[q] = w.val[q].data();
+            for (size_t p = 0; p < kGBParts; ++p) to[p] = n[p] != 0 ? w.buf[p].template run<E>(n[p]) : nullptr;
+            for (uint32_t j = 0; j < m; ++j) {
+                E* e = to[gb_part(id[j])]++;
+                e->lo = id[j].lo; e->hi = id[j].hi; e->n = num[j];
+                e->ref = static_cast<uint32_t>(base + (gather ? j : head[j]));
+                for (int q = 0; q < N; ++q) e->v[q] = static_cast<V>(a[q][j]);
+            }
+        });
         GBKept k{base, refs, {}, {}};
         for (size_t c : store_col_idx) {
             if (gather) {
@@ -6785,6 +6954,28 @@ struct GroupBySink : GroupBySinkBase {
         publish_meta(g, l);
         if (!g.spilling.load(std::memory_order_relaxed)) start_spilling(g, l, err);
     }
+    // Summed entries' sums into SUM/AVG lanes, from group `first` on.
+    template <class T>
+    static void sums_to_lanes(const GBSumPlan& q, const std::vector<GBKind>& kinds, GBPartData& P,
+                              size_t first, const std::vector<T>& rows, ErrCtx& err) {
+        for (size_t s = 0; s < kinds.size(); ++s) {
+            const int j = q.of[s];
+            if (j < 0) continue;
+            GBLanes& L = P.lanes[s];
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const __int128 x = rows[i].v[j];
+                L.valid[first + i] = static_cast<int64_t>(rows[i].n - rows[i].nulls[j]);
+                if (kinds[s] == GBKind::AvgI) { L.i128[first + i] = x; continue; }
+                if (x > INT64_MAX || x < INT64_MIN) {
+                    err.code = 1;
+                    err.msg = "SUM overflow: exact integer sum exceeds INT64 "
+                              "— fail loud, never a wrapped answer";
+                    return;
+                }
+                L.i64[first + i] = static_cast<int64_t>(x);
+            }
+        }
+    }
     // Mostly repeats: the worker's entries become an ordinary window, its kept keys are
     // released, and it stays on tables.
     void wide_convert(GroupByGlobal& g, GroupByLocal& l, ErrCtx& err) {
@@ -6805,16 +6996,35 @@ struct GroupBySink : GroupBySinkBase {
             UCDBuf& b = l.wp.buf[p];
             if (b.words == 0) continue;
             GBPartition& P = l.parts[p];
+            const size_t first = P.size();
+            auto add = [&](const auto& e) {
+                P.hashes.push_back(K{e.lo, e.hi});
+                P.grows.push_back(e.n);
+                const GBKept& q = find(e.ref);
+                for (size_t j = 0; j < P.keycols.size(); ++j)
+                    P.keycols[j].append_row(q.key(j), static_cast<uint32_t>(e.ref - q.base), err, "");
+            };
+            if (l.wp.sums.slots != 0) {
+                gb_sum_as(l.wp.sums, [&]<class V, int S>() {
+                    using T = GBSumSlot<uint32_t, int64_t, S>;
+                    std::vector<std::pair<const GBSumRef<V, S>*, size_t>> ss;
+                    ucd_add_spans<GBSumRef<V, S>>(b, ss);
+                    std::vector<T> got;
+                    gb_sum_refs<T>(ss, {}, l.wp.scratch, [&](const T* t, size_t cap) {
+                        for (size_t k = 0; k < cap; ++k) if (t[k].n != 0) { add(t[k]); got.push_back(t[k]); }
+                    });
+                    P.ensure_lanes(specs.size());
+                    if (P.cd.size() != specs.size()) init_cd(l, p, specs.size());
+                    for (size_t s = 0; s < specs.size(); ++s) gb_lanes_resize(P.lanes[s], l.kinds[s], P.size());
+                    sums_to_lanes(l.wp.sums, l.kinds, P, first, got, err);
+                });
+                if (err.code != 0) return;
+                b = UCDBuf();
+                continue;
+            }
             sp.clear(); ucd_add_spans<GBRef>(b, sp);
             gb_sum_counts(sp, l.wp.scratch, [&](const GBRef* t, size_t cap, size_t) {
-                for (size_t k = 0; k < cap; ++k) {
-                    if (t[k].n == 0) continue;
-                    P.hashes.push_back(K{t[k].lo, t[k].hi});
-                    P.grows.push_back(t[k].n);
-                    const GBKept& q = find(t[k].ref);
-                    for (size_t j = 0; j < P.keycols.size(); ++j)
-                        P.keycols[j].append_row(q.key(j), static_cast<uint32_t>(t[k].ref - q.base), err, "");
-                }
+                for (size_t k = 0; k < cap; ++k) if (t[k].n != 0) add(t[k]);
             }, kGBWideLeafIds);
             if (err.code != 0) return;
             b = UCDBuf();
@@ -6843,17 +7053,30 @@ struct GroupBySink : GroupBySinkBase {
     void wide_emit(GroupByGlobal& g, size_t p, UCDScratch& sc, std::vector<MorselPtr>& out_morsels, ErrCtx& err) {
         size_t wn = 0;
         for (const GBPartData& P : g.pending[p]) wn += P.size();
-        if (g.rows_in > 0xFFFFFFFFull || g.next_ref.load() + wn > 0xFFFFFFFFull)
+        const bool big = g.rows_in > 0xFFFFFFFFull || g.next_ref.load() + wn > 0xFFFFFFFFull;
+        if (g.wsums.slots != 0) {
+            gb_sum_as(g.wsums, [&]<class V, int S>() {
+                if (big) wide_emit_as<GBSumSlot<uint64_t, __int128, S>, GBSumRef<V, S>>(g, p, sc, out_morsels, err);
+                else wide_emit_as<GBSumSlot<uint32_t, int64_t, S>, GBSumRef<V, S>>(g, p, sc, out_morsels, err);
+            });
+            return;
+        }
+        if (big)
             wide_emit_as<GBRef64>(g, p, sc, out_morsels, err);
         else
             wide_emit_as<GBRef>(g, p, sc, out_morsels, err);
     }
-    template <class E>
+    // E: a summed group. Buf: what the workers buffered.
+    template <class E, class Buf = GBRef>
     void wide_emit_as(GroupByGlobal& g, size_t p, UCDScratch& sc, std::vector<MorselPtr>& out_morsels, ErrCtx& err) {
         using N = decltype(E::n);
+        constexpr bool kSums = !std::is_same_v<Buf, GBRef>;
         std::vector<std::pair<const E*, size_t>> sp;
+        std::vector<std::pair<const Buf*, size_t>> sums_sp;
         std::vector<E> win;
-        if constexpr (sizeof(E) == sizeof(GBRef)) {
+        if constexpr (kSums) {
+            for (const UCDBuf& b : g.wpacked[p]) ucd_add_spans<Buf>(b, sums_sp);
+        } else if constexpr (sizeof(E) == sizeof(GBRef)) {
             for (const UCDBuf& b : g.wpacked[p]) ucd_add_spans<GBRef>(b, sp);
         } else {
             GBRefSpans narrow;
@@ -6872,11 +7095,72 @@ struct GroupBySink : GroupBySinkBase {
             for (size_t e = 0; e < P.size(); ++e) {
                 const K h = P.hashes[e];
                 win.push_back(E{h.lo, h.hi, static_cast<N>(P.grows[e]), static_cast<N>(next++)});
+                if constexpr (kSums) {
+                    E& x = win.back();
+                    for (size_t s = specs.size(); s-- > 0;) {
+                        const int j = g.wsums.of[s];
+                        if (j < 0) continue;
+                        const GBLanes& L = P.lanes[s];
+                        x.v[j] = static_cast<std::remove_reference_t<decltype(x.v[j])>>(
+                            g.kinds[s] == GBKind::AvgI ? L.i128[e] : static_cast<__int128>(L.i64[e]));
+                        x.nulls[j] = static_cast<N>(P.grows[e] - L.valid[e]);
+                    }
+                }
             }
         }
-        if (!win.empty()) sp.emplace_back(win.data(), win.size());
         GBKeep<E> keep = counts_kept<E>();
-        gb_sum_counts(sp, sc, [&](const E* t, size_t slots, size_t) { keep.add(t, slots); }, kGBWideLeafIds);
+        if constexpr (kSums) {
+            // Cut to the groups that can still lead the ORDER BY, whichever aggregate it is.
+            auto run = [&](auto&& rank, int j) {
+                using R = std::remove_cvref_t<decltype(rank(win[0]))>;
+                const size_t k = topk_k;
+                const bool cut = k > 0 && !topk_keys.empty(), ties = topk_ties || topk_keys.size() > 1;
+                std::vector<E>& rows = keep.rows;
+                std::vector<E> nulls;                // a NULL's place is topk_select's to decide
+                size_t trim_at = k * 2 + 4096;
+                bool barred = false;
+                R bar{};
+                auto trim = [&] {
+                    if (!cut || rows.size() <= k) return;
+                    std::nth_element(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(k - 1), rows.end(),
+                                     [&](const E& a, const E& b) { return rank(a) > rank(b); });
+                    bar = rank(rows[k - 1]);
+                    barred = true;
+                    if (ties) std::erase_if(rows, [&](const E& e) { return rank(e) < bar; });
+                    else rows.resize(k);
+                    trim_at = std::max(trim_at, rows.size() * 2);
+                };
+                gb_sum_refs<E>(sums_sp, win, sc, [&](const E* t, size_t slots) {
+                    const bool have = barred, tie = ties;
+                    const R at_least = bar;
+                    const int col = j;
+                    for (size_t i = 0; i < slots; ++i) {
+                        if (t[i].n == 0) continue;
+                        if (col >= 0 && t[i].nulls[col] == t[i].n) { nulls.push_back(t[i]); continue; }
+                        if (have) { const R r = rank(t[i]); if (tie ? r < at_least : r <= at_least) continue; }
+                        rows.push_back(t[i]);
+                    }
+                    if (cut && rows.size() >= trim_at) trim();
+                });
+                trim();
+                rows.insert(rows.end(), nulls.begin(), nulls.end());
+                keep.cut = false;                    // done here
+            };
+            const size_t lead = topk_k > 0 && !topk_keys.empty() ? topk_keys[0].col_idx : 0;
+            const int j = g.wsums.of[lead];
+            const int64_t sign = topk_k > 0 && !topk_keys.empty() && topk_keys[0].ascending ? -1 : 1;
+            using V = std::conditional_t<sizeof(N) == 4, int64_t, __int128>;
+            if (j < 0) run([sign](const E& e) { return sign * static_cast<int64_t>(e.n); }, -1);
+            else if (g.kinds[lead] == GBKind::AvgI)  // exactly the double emitted
+                run([sign, j](const E& e) {
+                    return static_cast<double>(sign) * (static_cast<double>(static_cast<__int128>(e.v[j]))
+                                                        / static_cast<double>(e.n - e.nulls[j]));
+                }, j);
+            else run([sign, j](const E& e) { return static_cast<V>(sign * static_cast<V>(e.v[j])); }, j);
+        } else {
+            if (!win.empty()) sp.emplace_back(win.data(), win.size());
+            gb_sum_counts(sp, sc, [&](const E* t, size_t slots, size_t) { keep.add(t, slots); }, kGBWideLeafIds);
+        }
         keep.trim();                                 // before any key value is read
         g.wpacked[p].clear();
         GBPartition merged;
@@ -6904,6 +7188,8 @@ struct GroupBySink : GroupBySinkBase {
                 if (err.code != 0) return;
             }
         grow_lanes(g, merged);
+        if constexpr (kSums) sums_to_lanes(g.wsums, g.kinds, merged, 0, keep.rows, err);
+        if (err.code != 0) return;
         finish_and_emit(g, merged, nullptr, out_morsels, err);
     }
 
@@ -7905,6 +8191,7 @@ struct GroupBySink : GroupBySinkBase {
         std::lock_guard<std::mutex> lk(g.mtx);
         g.kmv.merge(l.kmv);
         g.any_raw = g.any_raw || l.raw || l.pack.used || l.wp.used;
+        if (l.wp.used) { g.wsums = l.wp.sums; g.wentry_words = l.wp.entry_words; }
         for (size_t p = 0; p < kGBParts; ++p)
             if (l.wp.buf[p].words != 0) g.wpacked[p].push_back(std::move(l.wp.buf[p]));
         g.rows_in += l.rows_total;
@@ -9710,7 +9997,7 @@ struct GroupBySink : GroupBySinkBase {
             size_t part_entries = 0;
             for (const GBPartData& pt : g.pending[p]) part_entries += pt.size();
             part_entries += static_cast<size_t>(g.spill_rows[p]);
-            for (const UCDBuf& b : g.wpacked[p]) part_entries += b.words / 3;
+            for (const UCDBuf& b : g.wpacked[p]) part_entries += b.words / g.wentry_words;
             for (const UCDBuf& b : g.packed[p]) part_entries += b.words / (sizeof(GBCount) / 8);
             biggest_part = std::max(biggest_part, part_entries);
             total_entries += part_entries;

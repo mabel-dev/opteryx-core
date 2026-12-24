@@ -651,11 +651,7 @@ struct Assembler {
 
     void str_value(Leaf& l, const uint8_t*& p, uint32_t& len) {
         const DecodedColumn& d = *l.d;
-        if (!d.rle_str_lens.empty() && !d.rle_run_lengths.empty()) {
-            const size_t r = rle_next(d.rle_run_lengths, l.run, l.run_left);
-            p = d.rle_str_arena.data() + d.rle_str_offsets[r];
-            len = static_cast<uint32_t>(d.rle_str_lens[r]);
-        } else if (!d.dict_codes_array.empty()) {
+        if (!d.dict_codes_array.empty()) {
             const int32_t c = packed_code(d.dict_codes_array.data(), l.pos, d.code_width);
             p = d.string_dict_arena.data() + d.string_dict_offsets[c];
             len = static_cast<uint32_t>(d.string_dict_lens[c]);
@@ -1078,7 +1074,6 @@ void assemble_text(const std::vector<std::shared_ptr<const Plan>>& plans, const 
     };
     widen(d.string_lens);
     widen(d.string_dict_lens);
-    widen(d.rle_str_lens);
     draken::ops::ReadPool pool(longest);
 
     struct Out {
@@ -1226,7 +1221,7 @@ void assemble_one(const Plan& plan, const std::vector<const DecodedColumn*>& lea
 bool pass_through(const Plan& plan, const std::vector<const DecodedColumn*>& leaves,
                   const uint8_t* row_mask, DecodedColumn& out, bool value_empty) {
     const DecodedColumn& d = *leaves[static_cast<size_t>(plan.pass_leaf)];
-    if (!d.rep_levels.empty() || !d.rle_str_lens.empty()) return false;
+    if (!d.rep_levels.empty()) return false;
     if (plan.pass_value_leaf >= 0 && !value_empty) {
         const DecodedColumn& v = *leaves[static_cast<size_t>(plan.pass_value_leaf)];
         if (v.def_levels.empty()) {

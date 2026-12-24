@@ -279,3 +279,133 @@ def test_create_schema_is_an_alias_for_create_collection(catalog_workspace):
     list(session.execute_to_morsels("CREATE SCHEMA cat.coll"))
 
     assert catalog_workspace.calls == [("create_collection", "coll", False, "alice")]
+
+
+# ---------------------------------------------------------------------------
+# ALTER WORKSPACE ... SET writes, and the read-only workspace it describes
+# ---------------------------------------------------------------------------
+
+
+class _BoundCatalog(_FakeCatalog):
+    """The Opteryx catalog entry of a workspace connected to another catalog."""
+
+    kind = "iceberg"
+
+    def get_workspace_properties(self):
+        return {"catalog": {"kind": self.kind}} if self.kind else {}
+
+
+class _ReadOnlyCatalog(_FakeCatalog):
+    """A connected catalog nobody has allowed writes to."""
+
+    def require_writes(self):
+        from opteryx.exceptions import ReadOnlyConnectorError
+
+        raise ReadOnlyConnectorError("read-only: ALTER WORKSPACE ro SET writes TO ON")
+
+
+@pytest.fixture
+def bound_workspace(monkeypatch):
+    def _bind(kind):
+        _FakeCatalog.calls = []
+        monkeypatch.setattr(_BoundCatalog, "kind", kind)
+        register_workspace("lake", OpteryxConnector, catalog=_BoundCatalog)
+
+    return _bind
+
+
+@pytest.mark.parametrize(
+    "value, stored", [("ON", True), ("OFF", False), ("TRUE", True), ("FALSE", False)]
+)
+def test_alter_workspace_writes_is_stored_on_the_workspace(bound_workspace, value, stored):
+    bound_workspace("iceberg")
+    session = opteryx.session(user="alice", access_policies=_OWNER_POLICY)
+    list(session.execute_to_morsels(f"ALTER WORKSPACE lake SET writes TO {value}"))
+
+    assert _FakeCatalog.calls == [("set_workspace_properties", {"writes": stored}, "alice")]
+
+
+@pytest.fixture
+def not_an_owner(monkeypatch):
+    """A capability that refuses everything, as this one is not an owner; records what
+    it was asked. The engine alone permits everybody."""
+    from opteryx.managers import permissions
+
+    asked = []
+
+    class Refuses(permissions.PermitAll):
+        def can_perform_action(self, execution_context, table, action):
+            return False
+
+        def can_perform_workspace_action(self, execution_context, workspace, action):
+            asked.append((workspace, action))
+            return False
+
+    monkeypatch.setattr(permissions, "_capability", Refuses)
+    return asked
+
+
+@pytest.mark.parametrize("kind", ["iceberg", None])
+def test_only_an_owner_may_set_writes(bound_workspace, not_an_owner, kind):
+    """The owner check comes first, so nobody else learns what the workspace is
+    connected to."""
+    bound_workspace(kind)
+    session = opteryx.session(user="bob")
+    with pytest.raises(PermissionError, match="permission to alter workspace lake"):
+        list(session.execute_to_morsels("ALTER WORKSPACE lake SET writes TO ON"))
+    assert not_an_owner == [("lake", "ALTER")]
+    assert _FakeCatalog.calls == []
+
+
+@pytest.mark.parametrize("kind", [None, "postgres"])
+def test_writes_is_refused_where_there_is_no_iceberg_catalog(bound_workspace, kind):
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    bound_workspace(kind)
+    session = opteryx.session(user="alice", access_policies=_OWNER_POLICY)
+    with pytest.raises(UnsupportedSyntaxError, match="connected to an Iceberg catalog"):
+        list(session.execute_to_morsels("ALTER WORKSPACE lake SET writes TO ON"))
+    assert _FakeCatalog.calls == []
+
+
+def test_writes_is_refused_by_a_catalog_with_no_workspace_properties(catalog_workspace):
+    """A catalog registered in code has nowhere to keep the setting."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    session = opteryx.session(user="alice", access_policies=_OWNER_POLICY)
+    with pytest.raises(UnsupportedSyntaxError, match="connected to an Iceberg catalog"):
+        list(session.execute_to_morsels("ALTER WORKSPACE cat SET writes TO ON"))
+    assert catalog_workspace.calls == []
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE TABLE ro.coll.fresh (id BIGINT)",
+        "CREATE TABLE ro.coll.fresh AS SELECT id FROM $planets",
+        "CREATE COLLECTION ro.other",
+        "DROP TABLE ro.coll.tbl",
+        "DROP COLLECTION ro.coll",
+        "ALTER TABLE ro.coll.tbl CLUSTER BY (name)",
+        "ALTER TABLE ro.coll.tbl RENAME TO ro.coll.fresh",
+        "EXPLAIN CREATE TABLE ro.coll.fresh AS SELECT id FROM $planets",
+    ],
+)
+def test_a_read_only_workspace_refuses_writes_while_planning(statement):
+    """EXPLAIN plans and never executes, so its refusal shows where the check is."""
+    from opteryx.exceptions import ReadOnlyConnectorError
+
+    _FakeCatalog.calls = []
+    _FakeCatalog.missing_datasets = {"coll.fresh"}
+    register_workspace("ro", OpteryxConnector, catalog=_ReadOnlyCatalog)
+    session = opteryx.session(user="alice", access_policies=_OWNER_POLICY)
+    with pytest.raises(ReadOnlyConnectorError, match="ALTER WORKSPACE ro SET writes TO ON"):
+        list(session.execute_to_morsels(statement))
+    assert _FakeCatalog.calls == []
+
+
+def test_permission_is_checked_before_the_read_only_state(not_an_owner):
+    register_workspace("ro", OpteryxConnector, catalog=_ReadOnlyCatalog)
+    session = opteryx.session(user="bob")
+    with pytest.raises(Exception, match="permission"):
+        list(session.execute_to_morsels("DROP TABLE ro.coll.tbl"))

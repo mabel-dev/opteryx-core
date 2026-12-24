@@ -159,36 +159,6 @@ VecResult draken_cast_to_bool(void* ctx, const DrakenVector* vector) {
 }
 
 /**
- * Cast any numeric/string/temporal type to DATE32.
- * Dispatches based on input type.
- */
-VecResult draken_cast_to_date(void* ctx, const DrakenVector* vector) {
-    DRAKEN_KERNEL_TRY({
-        if (!vector) return draken_error_sentinel("Input vector is null");
-
-        DrakenType input_type = vector->type;
-        switch (input_type) {
-            case DRAKEN_DATE32:
-                // Already DATE32
-                return draken_cast_identity(ctx, vector);
-            case DRAKEN_TIMESTAMP64:
-                // TODO: Implement draken_cast_timestamp_to_date32
-                return draken_error_sentinel("Timestamp to DATE32 not yet wired");
-            case DRAKEN_VARCHAR:
-            case DRAKEN_NVARCHAR:
-                // TODO: Implement string to DATE32 parsing
-                return draken_error_sentinel("String to DATE32 not yet implemented");
-            case DRAKEN_INT64:
-                // TODO: Implement int to DATE32 (Unix days)
-                return draken_error_sentinel("Int to DATE32 not yet implemented");
-            default:
-                return draken_error_sentinel_fmt(
-                    "Cannot cast type %d to DATE32", input_type);
-        }
-    });
-}
-
-/**
  * No-op cast: source type == target type.
  * Returns the input vector unchanged (no copy).
  */
@@ -211,34 +181,8 @@ VecResult draken_cast_identity(void* ctx, const DrakenVector* vector) {
     });
 }
 
-/**
- * Cast to DECIMAL(precision, scale).
- * ctx → cast_decimal_ctx with precision and scale.
- * (Deferred: Likely requires row-loop implementation in 9f)
- */
-VecResult draken_cast_to_decimal(void* ctx, const DrakenVector* vector) {
-    return draken_error_sentinel("DECIMAL cast not yet implemented");
-}
-
 /* draken_cast_to_array is IMPLEMENTED IN function_array_json.cpp — it needs that
  * TU's yyjson + StringRows staging + finalize_child helpers, the same reason
  * draken_split lives there. Declared in cast_kernels.h alongside the rest. */
-
-/**
- * Cast to VECTOR (FP16 embedding).
- * (Deferred: Requires FP16 quantization)
- */
-VecResult draken_cast_to_vector(void* ctx, const DrakenVector* vector) {
-    return draken_error_sentinel("VECTOR cast not yet implemented");
-}
-
-/**
- * Cast to VARCHAR(length).
- * ctx → cast_varchar_ctx with max_length.
- * (Deferred: Requires length validation)
- */
-VecResult draken_cast_to_varchar_with_length(void* ctx, const DrakenVector* vector) {
-    return draken_error_sentinel("VARCHAR(length) cast not yet implemented");
-}
 
 }  // extern "C"

@@ -116,6 +116,60 @@ NO_BINDER_REQUIRED = frozenset(
     }
 )
 
+# The statements that change a workspace's stored data, by the step attribute that
+# names what each one writes. A connector may be `Writable` for a workspace that is
+# not: the same class fronts the Opteryx catalog and a connected Iceberg catalog its
+# owner has left read-only. `visit_node` asks once the step is bound - after the
+# permission checks, and before any of the statement's query has run.
+#
+# Tasks, triggers and materialized view settings are not here: they are records kept
+# about data, not writes to it, and the statement a task runs is checked when it runs.
+WRITE_TARGETS = {
+    "Analyze": "table_name",
+    "Comment": "object_name",
+    "CreateRelation": "relation_name",
+    "CloneRelation": "relation_name",
+    "CloneCollection": "collection_name",
+    "ResyncRelation": "relation_name",
+    "DetachRelation": "relation_name",
+    "TruncateRelation": "relation_name",
+    "AlterRelation": "relation_name",
+    "RenameRelation": "relation_name",
+    "RollbackRelation": "relation_name",
+    "CreateTag": "relation_name",
+    "DropTag": "relation_name",
+    "AddColumn": "relation_name",
+    "DropColumn": "relation_name",
+    "RenameColumn": "relation_name",
+    "AlterColumnType": "relation_name",
+    "AddRelationship": "relation_name",
+    "DropRelationship": "relation_name",
+    "SetProperty": "relation_name",
+    "UnsetProperty": "relation_name",
+    "CreateEmbeddingIndex": "relation_name",
+    "DropEmbeddingIndex": "relation_name",
+    "CompactionCommit": "relation_name",
+    "Insert": "relation_name",
+    "Merge": "relation_name",
+    "CreateCollection": "collection_name",
+}
+# DROP names several things, each with its own connector.
+WRITES_BY_CONNECTOR = frozenset({"DropRelation", "DropCollection"})
+
+
+def _require_writes(node: PlanStep, node_type: str) -> None:
+    from opteryx.connectors.capabilities import Writable
+
+    if node_type in WRITES_BY_CONNECTOR:
+        targets = node.connectors.items()
+    elif node_type in WRITE_TARGETS:
+        targets = ((getattr(node, WRITE_TARGETS[node_type]), node.connector),)
+    else:
+        return
+    for name, connector in targets:
+        if isinstance(connector, Writable):
+            connector.require_writes(name)
+
 
 @lru_cache(maxsize=128)
 def node_type_to_method_name(node_type: str) -> str:
@@ -166,7 +220,9 @@ class BinderVisitor:
                     "silent pass-through by omission."
                 )
             return node, context
-        return visit_method(node, context)
+        node, context = visit_method(node, context)
+        _require_writes(node, node_type)
+        return node, context
 
     def visit_aggregate_and_group(
         self, node: PlanStep, context: BindingContext

@@ -1942,7 +1942,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     const bool rle_path =
         !sel_mode &&
         target_col->max_definition_level == 0 &&
-        (byte_array_dict_mode || int32_dict_mode || int64_dict_mode ||
+        // byte_array is excluded: its codes always stay codes (dict_indices).
+        (int32_dict_mode || int64_dict_mode ||
          float32_dict_mode || float64_dict_mode) &&
         !(prefer_dict && (int32_dict_mode || int64_dict_mode ||
                           float32_dict_mode || float64_dict_mode));
@@ -1962,12 +1963,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           result.rle_int64_values.reserve(est_runs);
         else if (float64_dict_mode || float32_dict_mode)
           result.rle_float64_values.reserve(est_runs);
-        else if (byte_array_dict_mode) {
-          result.rle_str_offsets.reserve(est_runs);
-          result.rle_str_lens.reserve(est_runs);
-          // Rough bytes estimate: assume 8 bytes average string length.
-          result.rle_str_arena.reserve(est_runs * 8);
-        }
         result.rle_run_lengths.reserve(est_runs);
       } else if (dict_size > 0 && !rle_path &&
                  (int32_dict_mode || int64_dict_mode ||
@@ -3139,26 +3134,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 result.rle_run_lengths.push_back(cnt);
               }
             }
-          } else if (byte_array_dict_mode) {
-            const int32_t dict_sz = (int32_t)result.string_dict_lens.size();
-            const uint8_t* str_arena = result.string_dict_arena.data();
-            for (size_t r = 0; r < run_codes.size(); ++r) {
-              const int32_t code = run_codes[r];
-              if (code < 0 || code >= dict_sz) return FailDecode(result, "dictionary code out of range");
-              const int32_t cnt  = run_counts[r];
-              // Page-boundary merge via code comparison (avoids O(len) memcmp).
-              if (!result.rle_str_lens.empty() && result.rle_last_code == code) {
-                result.rle_run_lengths.back() += cnt;
-              } else {
-                const uint32_t off = result.string_dict_offsets[code];
-                const int32_t  len = result.string_dict_lens[code];
-                result.rle_str_offsets.push_back((uint32_t)result.rle_str_arena.size());
-                result.rle_str_lens.push_back(len);
-                result.rle_str_arena.append(str_arena + off, (size_t)len);
-                result.rle_run_lengths.push_back(cnt);
-                result.rle_last_code = code;
-              }
-            }
           }
           result.rle_total_length += (size_t)present_count;
 
@@ -3559,29 +3534,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           // takes the dense path once dict state is cleared. The nullable
           // (dict_codes_array) path is intentionally untouched: abandoning a packed
           // code array would require a def-level-aware gather back to dense.
-          if (byte_array_dict_mode && !result.rle_str_lens.empty()) {
-            result.string_offsets.reserve(result.string_offsets.size() +
-                                          result.rle_total_length);
-            result.string_lens.reserve(result.string_lens.size() +
-                                       result.rle_total_length);
-            const size_t n_runs = result.rle_run_lengths.size();
-            for (size_t r = 0; r < n_runs; ++r) {
-              const uint32_t off = result.rle_str_offsets[r];
-              const int32_t  len = result.rle_str_lens[r];
-              const int32_t  cnt = result.rle_run_lengths[r];
-              const char* sp = reinterpret_cast<const char*>(
-                  result.rle_str_arena.data() + off);
-              for (int32_t j = 0; j < cnt; ++j)
-                append_value(sp, static_cast<size_t>(len));
-            }
-            result.rle_str_arena.clear();
-            result.rle_str_offsets.clear();
-            result.rle_str_lens.clear();
-            result.string_dict_arena.clear();
-            result.string_dict_offsets.clear();
-            result.string_dict_lens.clear();
-            byte_array_dict_mode = false;
-          } else if ((int32_dict_mode || int64_dict_mode) &&
+          if ((int32_dict_mode || int64_dict_mode) &&
                      !result.rle_int64_values.empty()) {
             const size_t n_runs = result.rle_run_lengths.size();
             if (int32_dict_mode) {
@@ -3634,7 +3587,6 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           }
           result.rle_run_lengths.clear();
           result.rle_total_length = 0;
-          result.rle_last_code = -1;
         }
         // ──────────────────────────────────────────────────────────────────
 
@@ -4001,8 +3953,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           // A length-only column never re-derives: interning hashes and compares every
           // value's full bytes to build a dictionary nothing will read, and the stub
           // path below keeps no bytes to intern. It takes the same dictionary-to-dense
-          // transition as a rugo-written file.
+          // transition as a rugo-written file. So does a required column read whole:
+          // re-deriving there slowed TPC-H Q13 by 8% (o_comment, near-unique).
           const bool rederive = byte_array_dict_mode &&
+                                (target_col->max_definition_level > 0 || sel_mode) &&
                                 !target_col->writer_is_rugo &&
                                 page_encoding != 7 &&
                                 !stub_strings;

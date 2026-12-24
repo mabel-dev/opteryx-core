@@ -318,23 +318,9 @@ VecResult draken_cast_to_varchar(void* ctx, const DrakenVector* vector);
  */
 VecResult draken_cast_to_bool(void* ctx, const DrakenVector* vector);
 
-/**
- * Cast any numeric/string/temporal type to DATE32.
- * Dispatches based on input type.
- * Returns DATE32 vector or error.
- */
-VecResult draken_cast_to_date(void* ctx, const DrakenVector* vector);
-
 /* ============================================================================
  * Parameterized Casts — require context struct
  * ========================================================================== */
-
-/**
- * Cast to DECIMAL(precision, scale).
- * ctx → cast_decimal_ctx with precision and scale.
- * Returns DECIMAL vector or error. (Likely row-loop in initial phase.)
- */
-VecResult draken_cast_to_decimal(void* ctx, const DrakenVector* vector);
 
 /**
  * Cast to ARRAY(element_type).
@@ -342,19 +328,6 @@ VecResult draken_cast_to_decimal(void* ctx, const DrakenVector* vector);
  * Returns ARRAY vector or error.
  */
 VecResult draken_cast_to_array(void* ctx, const DrakenVector* vector);
-
-/**
- * Cast to VECTOR (FP16 embedding).
- * Returns VECTOR vector or error.
- */
-VecResult draken_cast_to_vector(void* ctx, const DrakenVector* vector);
-
-/**
- * Cast to VARCHAR(length).
- * ctx → cast_varchar_ctx with max_length.
- * Returns VARCHAR (StringVector) with length enforcement, or error.
- */
-VecResult draken_cast_to_varchar_with_length(void* ctx, const DrakenVector* vector);
 
 /* ============================================================================
  * Passthrough / Identity Cast

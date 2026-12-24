@@ -693,8 +693,8 @@ void test_draken_cast_bool_to_string() { uint8_t d[] = {0}; DrakenVector* v = cr
 // Phase 9c: float64→string is now REAL (Ryu) — assert VARCHAR result, free block.
 void test_draken_cast_float64_to_string() { double d[] = {1.5}; DrakenVector* v = create_float64_vector(d, 1); VecResult r = draken_cast_float64_to_string(nullptr, v); assert(!is_error(r) && r.type == DRAKEN_VARCHAR && r.length == 1); free_vector(v); draken_free(r.data); }
 
-// test_draken_cast_to_array / _to_vector / _to_varchar_with_length: defined with the
-// direct-coverage tests below (they need those helpers).
+// test_draken_cast_to_array: defined with the direct-coverage tests below (it needs
+// those helpers).
 void test_draken_string_concat() { DrakenVector* l = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); DrakenVector* r = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(l, 0, sizeof(DrakenVector)); memset(r, 0, sizeof(DrakenVector)); VecResult res = draken_string_concat(nullptr, l, r); free(l); free(r); }
 void test_draken_temporal_interval_op() { int64_t d[] = {0}; DrakenVector* l = create_int64_vector(d, 1); DrakenVector* r = create_int64_vector(d, 1); VecResult res = draken_temporal_interval_op(nullptr, l, r); free_vector(l); free_vector(r); }
 void test_draken_date_minus_date() { DrakenVector* l = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); DrakenVector* r = static_cast<DrakenVector*>(malloc(sizeof(DrakenVector))); memset(l, 0, sizeof(DrakenVector)); memset(r, 0, sizeof(DrakenVector)); l->type = r->type = DRAKEN_DATE32; VecResult res = draken_date_minus_date(nullptr, l, r); free(l); free(r); }
@@ -814,6 +814,9 @@ void test_registry_honesty() {
         "draken_string_concat",
         "draken_temporal_interval_op", "draken_date_minus_date",
         "draken_interval_interval_op",
+        // Removed 2026-12-24: bodies that only returned "not yet implemented".
+        "draken_cast_to_decimal", "draken_cast_to_vector",
+        "draken_cast_to_varchar_with_length", "draken_cast_to_date",
     };
     for (const char* name : removed_stubs) {
         fn = nullptr; ctx = nullptr;
@@ -1891,17 +1894,6 @@ void test_draken_cast_to_array() {
     expect_error(draken_cast_to_array(nullptr, v));   // the element type is mandatory
     free_string_vec(v);
 }
-// Registered, but the bodies are "not yet implemented": all they can do is refuse.
-// Assert the refusal is loud and says so; nothing here claims a working cast.
-static void expect_unimplemented(cast_fn fn, const char* why) {
-    DrakenVector* v = dense<int64_t>({1}, DRAKEN_INT64);
-    VecResult r = fn(nullptr, v);
-    CHECK(is_error(r));
-    CHECK(draken_has_error());
-    CHECK(std::string(draken_get_error_message()) == why);
-    draken_error_message_clear();
-    free_vector(v);
-}
 // --- the ten tests that used to call their kernel and assert nothing -------------------
 
 // Optional '-' then digits, nothing else; the int64 bounds are exact.
@@ -2034,25 +2026,6 @@ void test_draken_cast_to_varchar() {
     DrakenVector* u = dense<uint64_t>({1u}, DRAKEN_UINT64);   // a type the dispatcher has no arm for
     expect_error(draken_cast_to_varchar(nullptr, u));
     free_vector(u);
-}
-
-// The to-DATE dispatcher hands a DATE32 back and has no other arm built.
-void test_draken_cast_to_date() {
-    DrakenVector* d = dense<int32_t>({1, 2}, DRAKEN_DATE32);
-    VecResult same = draken_cast_to_date(nullptr, d);
-    CHECK(!is_error(same)); CHECK(same.data == d->data);    // borrowed
-    free_vector(d);
-    expect_unimplemented(draken_cast_to_date, "Int to DATE32 not yet implemented");
-    DrakenVector* t = dense<int64_t>({1}, DRAKEN_TIMESTAMP64);
-    expect_error(draken_cast_to_date(nullptr, t));
-    free_vector(t);
-}
-
-void test_draken_cast_to_decimal() { expect_unimplemented(draken_cast_to_decimal, "DECIMAL cast not yet implemented"); }
-
-void test_draken_cast_to_vector() { expect_unimplemented(draken_cast_to_vector, "VECTOR cast not yet implemented"); }
-void test_draken_cast_to_varchar_with_length() {
-    expect_unimplemented(draken_cast_to_varchar_with_length, "VARCHAR(length) cast not yet implemented");
 }
 
 // --- contract edges kept apart so one divergence does not fail a kernel's main test ---
@@ -3942,9 +3915,9 @@ int main() {
         {"draken_cast_string_to_bool", test_draken_cast_string_to_bool}, {"draken_cast_date32_to_int64", test_draken_cast_date32_to_int64},
         {"draken_cast_date32_to_timestamp", test_draken_cast_date32_to_timestamp}, {"draken_cast_timestamp_to_int64", test_draken_cast_timestamp_to_int64},
         {"draken_cast_timestamp_to_string", test_draken_cast_timestamp_to_string}, {"draken_cast_timestamp_to_date32", test_draken_cast_timestamp_to_date32},
-        {"draken_cast_to_varchar", test_draken_cast_to_varchar}, {"draken_cast_to_date", test_draken_cast_to_date},
-        {"draken_cast_to_decimal", test_draken_cast_to_decimal}, {"draken_cast_to_array", test_draken_cast_to_array},
-        {"draken_cast_to_vector", test_draken_cast_to_vector}, {"draken_cast_to_varchar_with_length", test_draken_cast_to_varchar_with_length},
+        {"draken_cast_to_varchar", test_draken_cast_to_varchar},
+        {"draken_cast_to_array", test_draken_cast_to_array},
+        
         {"draken_string_concat", test_draken_string_concat}, {"draken_temporal_interval_op", test_draken_temporal_interval_op},
         {"draken_date_minus_date", test_draken_date_minus_date}, {"draken_interval_interval_op", test_draken_interval_interval_op},
         {"draken_map_access_string", test_draken_map_access_string}, {"draken_array_map_access", test_draken_array_map_access},

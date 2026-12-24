@@ -194,17 +194,61 @@ Matcher::Matcher(const Program& program)
         }
     if (members != 1) first_single_ = -1;
     can_skip_ = !nullable && members < 256;
+    prefilter_ = program.prefilter_len != 0;
+    // Anchored, a match is tried at 0 only: looking ahead for its text is wasted.
+    if (!can_skip_ || program.anchored_start) return;
+
+    // The longest run of fixed bytes among those every match begins with, one
+    // instruction each up to the first choice (`[?&]text=`: "text=", one byte in).
+    std::string run;
+    size_t at = 0; // bytes into the match
+    uint32_t pc = 0;
+    for (size_t steps = 0; steps < count; ++steps) {
+        const Inst& inst = program.insts[pc];
+        const Op op = static_cast<Op>(inst.op);
+        if (op == Op::kByte) {
+            run.push_back(static_cast<char>(inst.arg));
+            ++at;
+            if (run.size() > lead_.size()) {
+                lead_ = run;
+                lead_at_ = at - run.size();
+            }
+        } else if (op == Op::kClass) {
+            run.clear();
+            ++at;
+        } else if (op != Op::kJump && op != Op::kSave && op != Op::kAssert) {
+            break;
+        }
+        pc = inst.x;
+    }
+    if (lead_.size() < 2) lead_.clear();
+    // next_start looks for the prefilter's text already.
+    if (lead_.find(program.literals.data(), 0, program.prefilter_len) != std::string::npos ||
+        (lead_.empty() && program.prefilter_len == 1 &&
+         first_single_ == static_cast<uint8_t>(program.literals[0])))
+        prefilter_ = false;
+}
+
+// Where `text` (not empty) first occurs in subject[pos, length); `length` when it does not.
+static size_t find_text(const uint8_t* subject, size_t length, size_t pos, const char* text, size_t size) {
+    if (pos > length || length - pos < size) return length;
+    const uint8_t* hit = literal_program::search_literal(subject + pos, subject + (length - size) + 1,
+                                                         reinterpret_cast<const uint8_t*>(text),
+                                                         static_cast<uint32_t>(size));
+    return hit == nullptr ? length : static_cast<size_t>(hit - subject);
 }
 
 bool Matcher::prefilter_rejects(const uint8_t* subject, size_t length, size_t start) const {
-    if (program_.prefilter_len == 0) return false;
-    const std::string_view text(reinterpret_cast<const char*>(subject), length);
-    return text.find(std::string_view(program_.literals.data(), program_.prefilter_len), start) ==
-           std::string_view::npos;
+    if (!prefilter_) return false;
+    return find_text(subject, length, start, program_.literals.data(), program_.prefilter_len) == length;
 }
 
 size_t Matcher::next_start(const uint8_t* subject, size_t length, size_t pos) const {
     if (pos >= length) return length;
+    if (!lead_.empty()) {
+        const size_t hit = find_text(subject, length, pos + lead_at_, lead_.data(), lead_.size());
+        return hit == length ? length : hit - lead_at_;
+    }
     if (first_single_ >= 0) {
         const void* hit = std::memchr(subject + pos, first_single_, length - pos);
         return hit == nullptr ? length : static_cast<const uint8_t*>(hit) - subject;
@@ -644,9 +688,8 @@ bool Matcher::find_fast(const uint8_t* subject, size_t length, size_t start, siz
     size_t begin;
     size_t end;
     if (program_.tier == Tier::kLiteral) {
-        const std::string_view text(reinterpret_cast<const char*>(subject), length);
-        begin = text.find(std::string_view(program_.literals.data(), program_.tier_arg), start);
-        if (begin == std::string_view::npos) return false;
+        begin = find_text(subject, length, start, program_.literals.data(), program_.tier_arg);
+        if (begin == length) return false;
         end = begin + program_.tier_arg;
     } else {
         begin = start;
@@ -772,7 +815,15 @@ bool Matcher::find_at_start(const uint8_t* subject, size_t length, size_t start,
 // The match's end is the subject's: only its beginning is left to find.
 bool Matcher::find_at_end(const uint8_t* subject, size_t length, size_t start, size_t* caps,
                           uint32_t slot_count) {
-    const size_t begin = dfa_match_begin(subject, length, start, length);
+    size_t floor = start;
+    if (program_.long_tail) { // most of the subject may be read: rule out what can be first
+        if (prefilter_rejects(subject, length, start)) return false;
+        if (can_skip_) {
+            floor = next_start(subject, length, start);
+            if (floor >= length) return false;
+        }
+    }
+    const size_t begin = dfa_match_begin(subject, length, floor, length);
     if (begin == kNoPosition) return false;
     if (slot_count > 2) {
         if (onepass_ == OnePass::kUnbuilt) onepass_ = build_onepass() ? OnePass::kYes : OnePass::kNo;

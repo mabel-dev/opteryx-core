@@ -12,7 +12,7 @@
 //   u8  flags   bit0 anchored_start, bit1 anchored_end, bit2 start state accelerated,
 //               bit3 reversed: the table is of the pattern backwards, walked from the
 //               subject's last byte to its first (`x$`: most rows die in a byte or
-//               two). It has no accelerated state, and accepts early.
+//               two). It accepts early, and its accelerated states jump backwards.
 //               bit4 the literal is lower case and occurs in either case
 //   u16 num_states
 //   u8  lit_len (0 = no prefilter)
@@ -150,6 +150,40 @@ inline const uint8_t* find_escape(const uint8_t* s, const uint8_t* end,
     return nullptr;
 }
 
+// The last byte in [s, end) equal to one of the n (0..3) escape bytes: a pointer just
+// past it, or s when there is none.
+inline const uint8_t* find_escape_back(const uint8_t* s, const uint8_t* end,
+                                       const uint8_t* e, uint32_t n) {
+    if (n == 0) return s;
+    const uint8_t e0 = e[0], e1 = n > 1 ? e[1] : e0, e2 = n > 2 ? e[2] : e0;
+#if defined(TYRAN_TABLE_NEON)
+    const uint8x16_t v0 = vdupq_n_u8(e0), v1 = vdupq_n_u8(e1), v2 = vdupq_n_u8(e2);
+    while (end - s >= 16) {
+        const uint8x16_t x = vld1q_u8(end - 16);
+        const uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(x, v0), vceqq_u8(x, v1)), vceqq_u8(x, v2));
+        const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(
+            vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+        if (bits != 0) return end - (__builtin_clzll(bits) >> 2);
+        end -= 16;
+    }
+#elif defined(TYRAN_TABLE_SSE2)
+    const __m128i v0 = _mm_set1_epi8(static_cast<char>(e0));
+    const __m128i v1 = _mm_set1_epi8(static_cast<char>(e1));
+    const __m128i v2 = _mm_set1_epi8(static_cast<char>(e2));
+    while (end - s >= 16) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(end - 16));
+        const __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(x, v0), _mm_cmpeq_epi8(x, v1)),
+                                       _mm_cmpeq_epi8(x, v2));
+        const int bits = _mm_movemask_epi8(m);
+        if (bits != 0) return end - (__builtin_clz(static_cast<unsigned>(bits)) - 16);
+        end -= 16;
+    }
+#endif
+    for (; end > s; --end)
+        if (end[-1] == e0 || end[-1] == e1 || end[-1] == e2) return end;
+    return s;
+}
+
 // Row prologue: the start-state accept, the required-literal prefilter and the
 // start-state skip. Returns the verdict (0/1) when one is already known, else -1
 // with *cp = where the walk resumes (always < end, in state 0).
@@ -202,9 +236,14 @@ inline int walk(const DfaProgram* p, const uint8_t* c, const uint8_t* end, uint3
 inline int walk_back(const DfaProgram* p, const uint8_t* s, const uint8_t* end) {
     const uint16_t* const table = p->table;
     uint32_t state = 0;
+    if (p->accel[0] != 0) end = find_escape_back(s, end, p->accel + 1, p->accel[0]);
     while (end > s) {
         state = table[(state << 8) + *--end];
-        if (state >= kSpecial) return state != kDead;
+        if (state < kSpecial) continue;
+        if (state & kAccept) return state != kDead; // kDead has the bit too: one branch
+        state &= kStateMask;
+        const uint8_t* a = p->accel + (static_cast<size_t>(state) << 2);
+        end = find_escape_back(s, end, a + 1, a[0]);
     }
     return 0;
 }

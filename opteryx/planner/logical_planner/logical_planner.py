@@ -5620,6 +5620,11 @@ WORKSPACE_PROPERTIES = {
     # information_schema, and is still named in provenance. Who may read it is
     # decided by grants and nowhere else.
     "listed": _parse_boolean_workspace_property,
+    # Whether Opteryx may write to the Iceberg catalog this workspace is connected
+    # to. OFF unless an owner turns it on: the lake is the customer's. The binder
+    # refuses it for a workspace with no Iceberg catalog, where it would be stored
+    # and mean nothing (`Writable.check_writes_setting`).
+    "writes": _parse_boolean_workspace_property,
 }
 
 

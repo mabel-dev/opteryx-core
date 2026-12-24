@@ -163,7 +163,6 @@ struct DecodedColumnMeta {
   float*   ext_float32 = nullptr;
   int32_t  ext_written = 0;   // elements written to the active ext_* buffer
   size_t   rle_total_length = 0;   // sum of rle_run_lengths (= num logical rows)
-  int32_t  rle_last_code = -1;     // ⚠ DEFAULT -1 (page-boundary merge sentinel), NOT 0
   // Phase 2 dictionary-membership skip: set when a pushed equality/IN needle set
   // was supplied for this int dict column and NONE of the needles appears in the
   // dictionary. The data pages are NOT decoded; the dictionary survives and
@@ -262,7 +261,7 @@ struct DecodedColumn : DecodedColumnMeta {
                                               // One code per row (nulls filled with 0); empty = not used
 
   // ── RLE skip-dense outputs ─────────────────────────────────────────────────
-  // Populated instead of dict_indices for non-nullable dict columns when
+  // Populated instead of dict_indices for non-nullable numeric dict columns when
   // max_definition_level == 0.  C++ resolves dict codes to actual values (one
   // lookup per run rather than per row), eliminating the O(N) dict_indices
   // allocation and the subsequent Cython O(N) scan.
@@ -270,15 +269,11 @@ struct DecodedColumn : DecodedColumnMeta {
   // int32 dict → int64 column and float32 dict → float64 column are both
   // widened in C++ to avoid extra Cython type-switching complexity.
   //
-  // Exactly one of {rle_int64_values, rle_float64_values, rle_str_lens} is
-  // non-empty for a given column; rle_run_lengths is shared across all types.
+  // Exactly one of {rle_int64_values, rle_float64_values} is non-empty for a
+  // given column; rle_run_lengths is shared.
   draken::AppendBuffer<int64_t> rle_int64_values;    // int32 and int64 dict columns
   draken::AppendBuffer<double> rle_float64_values;  // float32 and float64 dict columns
   draken::AppendBuffer<int32_t> rle_run_lengths;     // shared repeat counts [num_runs]
-  // String RLE (byte_array dict columns):
-  draken::AppendBuffer<uint8_t> rle_str_arena;       // packed bytes for all run string values
-  draken::AppendBuffer<uint32_t> rle_str_offsets;     // byte offset per run in arena [num_runs]
-  draken::AppendBuffer<int32_t> rle_str_lens;        // byte length per run value [num_runs]
 
   // Append one dense byte_array value to the string arena triple.
   void append_string(const void* p, size_t len) {
@@ -305,9 +300,8 @@ struct DecodedColumn : DecodedColumnMeta {
 
   // Reset to the default-constructed state WITHOUT releasing vector capacity, so
   // the buffers are reused by the next decode. clear() retains capacity for the
-  // trivially-destructible containers. The base slice-assign resets all 18 scalars
-  // completely (incl. rle_last_code == -1). Keep this in sync with the member
-  // list above — test_decoded_column_reset_is_complete (in
+  // trivially-destructible containers. The base slice-assign resets every scalar.
+  // Keep this in sync with the member list above — test_decoded_column_reset_is_complete (in
   // decoded_column_reset_test.cpp) is the runtime guard, and the static_assert
   // directly below this struct is the compile-time member-addition tripwire.
   void reset() {
@@ -321,8 +315,7 @@ struct DecodedColumn : DecodedColumnMeta {
     list_def_thresholds.clear();
     string_dict_arena.clear();   string_dict_offsets.clear();  string_dict_lens.clear();
     dict_codes_array.clear();    rle_int64_values.clear();     rle_float64_values.clear();
-    rle_run_lengths.clear();     rle_str_arena.clear();        rle_str_offsets.clear();
-    rle_str_lens.clear();
+    rle_run_lengths.clear();
     type.clear();                error_message.clear();       logical_type.clear();
     static_cast<DecodedColumnMeta&>(*this) = DecodedColumnMeta{};  // resets all meta scalars
   }
@@ -351,7 +344,7 @@ struct DecodedColumn : DecodedColumnMeta {
 // kDecodedColumnVectorMembers counts every owning element container (the test's
 // X-list); all but list_def_thresholds (a std::vector copied from ColumnStats)
 // are draken::AppendBuffers.
-constexpr int kDecodedColumnVectorMembers = 30;
+constexpr int kDecodedColumnVectorMembers = 27;
 constexpr int kDecodedColumnStdVectorMembers = 1;  // list_def_thresholds
 constexpr int kDecodedColumnStringMembers = 3;  // type, logical_type, error_message
 
@@ -367,8 +360,7 @@ static_assert(sizeof(void*) != 8 || sizeof(DecodedColumn) ==
 
 // Companion tripwire for the scalar base. Scalars are reset for free by the
 // slice-assign in reset(), so this is not a correctness guard — it exists so a
-// new scalar's DEFAULT gets covered by the test (rle_last_code == -1 is the
-// reason that matters). LP64 layout, both targets.
+// new scalar's DEFAULT gets covered by the test. LP64 layout, both targets.
 // wasm32 (4-byte pointers) is exempt: the tripwire is pinned on the LP64 targets.
 static_assert(sizeof(void*) != 8 || sizeof(DecodedColumnMeta) == 104 + sizeof(rugo_tel::DecodeStats),
               "DecodedColumnMeta gained or lost a scalar: assert its default in "

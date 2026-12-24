@@ -955,6 +955,22 @@ class Writable:
         """
         raise NotImplementedError
 
+    def require_writes(self, name: str) -> None:
+        """Raise `ReadOnlyConnectorError` if the workspace holding `name` is read-only.
+
+        `Writable` says the connector CAN write; this says whether it may, here. Asked
+        while the statement is planned, so a refused write never runs its query."""
+
+    def check_writes_setting(self, workspace_name: str) -> None:
+        """Raise unless the `writes` property applies to `workspace_name` - it does only
+        for a workspace connected to an Iceberg catalog."""
+        from opteryx.exceptions import UnsupportedSyntaxError
+
+        raise UnsupportedSyntaxError(
+            f"**writes** can only be set on a workspace connected to an Iceberg catalog, and "
+            f"`{workspace_name}` is not. Who may write to it is decided by its grants."
+        )
+
     def materialized_view_definition(self, relation_name: str) -> str:
         """The SELECT a materialized view is defined by, as executable text.
 
