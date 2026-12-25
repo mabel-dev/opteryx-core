@@ -73,5 +73,5 @@ class OpteryxImportLoader(importlib.abc.SourceLoader):
 
 
 # Register the custom MetaPathFinder
-print(f"{datetime.datetime.now()} [LOADER] Loading Opteryx in DEBUG mode.")
+print(f"{datetime.datetime.now()} [LOADER] Loading Opteryx in DEBUG mode.", file=sys.stderr)
 sys.meta_path.insert(0, OpteryxImportFinder())

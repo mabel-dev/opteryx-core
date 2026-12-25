@@ -27,6 +27,7 @@ import datetime
 import logging
 import os
 import platform
+import sys
 import warnings
 from pathlib import Path
 
@@ -67,7 +68,7 @@ if _env_path.exists():
 
         dotenv.load_dotenv(dotenv_path=_env_path)
         if OPTERYX_DEBUG:
-            print(f"{datetime.datetime.now()} [LOADER] Loading `.env` file.")
+            print(f"{datetime.datetime.now()} [LOADER] Loading `.env` file.", file=sys.stderr)
     except ImportError:  # pragma: no cover
         # dotenv is optional; if it's not installed, just continue.
         pass
