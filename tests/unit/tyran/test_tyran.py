@@ -341,6 +341,36 @@ def test_empty_iteration_ends_the_loop():
             assert regex.extract(subject, 1) == group, pattern
 
 
+# fmt: off
+@pytest.mark.parametrize("pattern,subject,groups,re2_agrees", [
+    # a group keeps its value through iterations that skip it
+    ("((a)|b)+", "ab", ["b", "a"], True),
+    ("(?:(a)|(b)|)+", "ab", ["a", "b"], True),
+    # Perl reports what an abandoned attempt captured: here `-`, matched after the loop
+    ("(?:(.)|)*-", "a-", ["a"], True),
+    ("(?:(.)|a*)+-", "a-", ["a"], True),
+    ("(((.|a)|a*)){2,}b", "xba", ["", "", "x"], True),
+    # the group around the empty last iteration is empty, as in Perl; the one
+    # inside it keeps its value, as in RE2
+    ("((.)|)*-", "a-", ["", "a"], False),
+    ("((a)|b*)*-", "ab-", ["", "a"], False),
+    ("((?:(a*).|a*))*-", "ab-ba", ["", "a"], False),
+    ("(((.a*|a))|b??)*-", "bx-", ["", "x", "x"], False),
+])
+# fmt: on
+def test_groups_of_a_loop_whose_body_can_match_empty(pattern, subject, groups, re2_agrees):
+    regex = tyran.Regex(tyran.compile(pattern.encode()))
+    numbers = range(1, regex.group_count + 1)
+    assert [regex.extract(subject.encode(), n).decode() for n in numbers] == groups
+    template = "|".join(rf"\{n}" for n in numbers)
+    replaced = tyran.Regex(tyran.compile(pattern.encode(), template.encode())).replace(subject.encode())
+    assert replaced.decode().startswith("|".join(groups))
+    if re2_agrees:
+        assert replaced.decode() == pyarrow.compute.replace_substring_regex(
+            pyarrow.array([subject]), pattern=pattern, replacement=template
+        )[0].as_py()
+
+
 def test_general_tier_dfa_flushes_when_full():
     # `[ab]*a[ab]{12}c` needs ~8192 DFA states, twice the budget: the DFAs drop
     # their states and go on, and every answer still matches a backtracker's.

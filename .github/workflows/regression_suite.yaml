@@ -29,7 +29,8 @@ jobs:
   # Same shape as release.yaml `compile` -> `test-python`, so CI and the release
   # floor exercise the tree the same way.
   #
-  #   compile ──→ regression_matrix  (pytest tests/ + opteryx-iceberg)
+  #   compile ──→ regression_matrix  (pytest tests/)
+  #           ├─→ opteryx_iceberg    (the opteryx-iceberg suite + Lakekeeper)
   #           ├─→ release_floor      (make q, rt, dt, st in parallel)
   #           └─→ sqllogictest       (make slt)
   #
@@ -75,6 +76,9 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends ccache
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+          # setup-python's interpreter records CXX=/usr/bin/g++, and setuptools uses it as
+          # is: without this every C++ compile goes around the PATH wrappers.
+          echo "CXX=g++" >> "$GITHUB_ENV"
           echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=2G" >> "$GITHUB_ENV"
 
@@ -111,14 +115,16 @@ jobs:
           make compile
 
       # A cache that is silently bypassed would look like a saving and be none:
-      # fail if no compilation went through ccache. Hit rate is in the log.
+      # fail if fewer calls went through ccache than the build has objects. Hit rate
+      # is in the log.
       - name: Verify compiles went through ccache
         run: |
           ccache --show-stats
           calls=$(ccache --print-stats | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"||$1=="cache_miss"{s+=$2} END{print s+0}')
-          echo "ccache cacheable calls: ${calls}"
-          if [ "${calls}" -eq 0 ]; then
-            echo "ERROR: no compilation went through ccache (compiler not resolved via /usr/lib/ccache)" >&2
+          objects=$(find build/temp.* -name '*.o' | wc -l)
+          echo "ccache cacheable calls: ${calls}, objects built: ${objects}"
+          if [ "${calls}" -lt "${objects}" ]; then
+            echo "ERROR: compiles bypassed ccache (compiler not resolved via /usr/lib/ccache)" >&2
             exit 1
           fi
 
@@ -262,8 +268,10 @@ jobs:
       # 100k cases) and a failure there is reproduced by pinning the printed seed
       # in tests/fuzzing/seeds/. The deterministic native-parser corpus replay
       # (fuzz_native_replay.yaml) stays on every push - it is a regression test.
+      # One worker per runner vCPU. loadfile: a file's tests share module fixtures and
+      # state, so they stay on one worker, in order.
       - name: Run Regression Tests
-        run: python -m pytest --color=yes --ignore=tests/fuzzing
+        run: python -m pytest --color=yes --ignore=tests/fuzzing -n 4 --dist loadfile
         env:
           AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;QueueEndpoint=http://127.0.0.1:10001/devstoreaccount1;"
           MINIO_END_POINT: "s3.eu-west-2.amazonaws.com"
@@ -277,16 +285,81 @@ jobs:
           DATA_CATALOG_STORAGE: '${{ secrets.DATA_CATALOG_STORAGE }}'
           VALKEY_CONNECTION: '${{ secrets.VALKEY_CONNECTION }}'
 
-      # opteryx-iceberg (its own repo, because it depends on pyiceberg) is how a
-      # workspace reads external Iceberg tables through this engine. Its whole
-      # suite - SqlCatalog tests and the Lakekeeper REST-catalog-over-S3 tests -
-      # runs here against THIS build, so a core change that breaks Iceberg reads
-      # is red on the core PR rather than after a release. Its main branch is
-      # used, not the PyPI wheel, and it is put on PYTHONPATH behind the
-      # in-tree core, so nothing installed can shadow the engine under test.
-      # The Lakekeeper stack is opteryx-iceberg's own script (host network,
-      # Postgres + Silo S3); its environment is loaded per step, never into
-      # GITHUB_ENV, so no AWS_* setting reaches the core tests above.
+  # opteryx-iceberg (its own repo, because it depends on pyiceberg) is how a
+  # workspace reads external Iceberg tables through this engine. Its whole
+  # suite - SqlCatalog tests and the Lakekeeper REST-catalog-over-S3 tests -
+  # runs here against THIS build, so a core change that breaks Iceberg reads
+  # is red on the core PR rather than after a release. Its main branch is
+  # used, not the PyPI wheel, and it is put on PYTHONPATH behind the
+  # in-tree core, so nothing installed can shadow the engine under test.
+  # The Lakekeeper stack is opteryx-iceberg's own script (host network,
+  # Postgres + Silo S3); its environment is loaded per step, never into
+  # GITHUB_ENV. Its own job, so a red Iceberg read shows minutes after compile rather
+  # than behind the whole core suite.
+  opteryx_iceberg:
+    needs: compile
+    name: opteryx-iceberg (SqlCatalog + Lakekeeper)
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.14 x64
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          allow-prereleases: true
+          architecture: x64
+
+      # Runtime libssl/libcrypto only: the extensions link them dynamically and
+      # this job never compiles. Asserted, not installed (see `compile`).
+      - name: Verify system packages
+        run: |
+          dpkg -s libssl-dev pkg-config > /dev/null
+          pkg-config --exists openssl
+
+      - name: Install Requirements
+        run: |
+          python -m pip install --upgrade pip uv
+          python -m uv pip install --upgrade numpy
+          python -m uv pip install --upgrade -r $GITHUB_WORKSPACE/tests/requirements.txt
+          python -m uv pip install --upgrade -r $GITHUB_WORKSPACE/pyproject.toml
+          # hadro is the S3 server test_remote_avro_orc_hadro.py reads from.
+          # --no-deps: it depends on the published rugo wheel, which would
+          # shadow the in-tree rugo restored from the compiled-tree artifact. Its
+          # server dependencies (fastapi, uvicorn) come from tests/requirements.txt.
+          python -m uv pip install --upgrade --no-deps hadro
+
+      # Restores the .so files over the fresh checkout at their original paths.
+      # Nothing in this job recompiles.
+      - name: Restore compiled tree
+        uses: actions/download-artifact@v7
+        with:
+          name: compiled-tree
+
+      # The artifact keeps the compile job's mtimes, older than this job's checkout,
+      # so opteryx.planner's stale-build guard would refuse every .py. Same commit, so touch.
+      - name: Mark the restored build newer than the checkout
+        run: find . -name '*.so' -exec touch {} +
+
+      - name: Verify the compiled tree imports
+        run: python -c "import draken, rugo, skene, opteryx; print(opteryx.__version__)"
+
+      # The catalog-backed tests skip themselves when opteryx_catalog is absent
+      # (dev machines legitimately have none). That skip must never be how CI
+      # passes: assert the install landed, so a broken requirement is red here
+      # rather than ~300 quietly-skipped tests later.
+      - name: Verify opteryx_catalog is installed
+        run: |
+          python -c "import opteryx_catalog, importlib.metadata as m; print('opteryx-catalog', m.version('opteryx-catalog'))"
+
+      # Same reasoning for the S3 end-to-end tests: skipping is for dev machines
+      # without hadro, never how CI passes.
+      - name: Verify hadro is installed
+        run: |
+          python -c "import hadro, fastapi, uvicorn, importlib.metadata as m; print('hadro', m.version('hadro'))"
+
       - name: Checkout opteryx-iceberg
         uses: actions/checkout@v5
         with:

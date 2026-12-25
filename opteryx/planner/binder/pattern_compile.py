@@ -174,8 +174,7 @@ def compile_regexp_call(function, resolved, *, telemetry, plan_context) -> None:
 
         template = None
         if name == "REGEXP_REPLACE":
-            # `\\1` is read as `\1`
-            template = re.sub(rb"\\\\([0-9])", rb"\\\1", _utf8_bytes(values[1]))
+            template = _utf8_bytes(values[1])
         try:
             program = tyran.compile(_utf8_bytes(values[0]), template)
         except ValueError as err:

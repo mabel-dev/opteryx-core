@@ -132,11 +132,18 @@ build.
   - Match bounds agree with Perl on all of them. Old tyran differed on 483.
   - Nothing that agreed before now differs.
   - 54 differ from Perl in capture groups only, and old tyran differed on
-    those too. They are a separate gap: Perl unsets an inner group in a later
-    iteration that skips it, where RE2 and tyran keep the last value. In 44 of
-    them tyran gives RE2's groups. The other 10 mix the two: the outer group
-    follows Perl's empty last iteration, and the inner group keeps its value as
-    RE2 does.
+    those too. In 44 of them tyran gives RE2's groups. The other 10 mix the
+    two: the outer group follows Perl's empty last iteration, and the inner
+    group keeps its value as RE2 does.
+  - *Corrected 2026-12-25.* This note used to say Perl unsets an inner group in
+    a later iteration that skips it. It does not: `((a)|b)+` on `ab` leaves
+    group 2 as `a`. Perl keeps what an abandoned attempt captured:
+    `(?:(.)|)*-` on `a-` gives group 1 as `-`, the byte matched after the loop.
+    A new 20,000-pattern check gave 94 differences. In 74 a literal follows the
+    loop, and in 58 of those a Perl group covers that literal, which no
+    iteration can have captured. The 54 were not kept, so
+    `test_groups_of_a_loop_whose_body_can_match_empty` holds a small set of
+    both kinds.
 - **Unit tests:** `test_empty_iteration_ends_the_loop` covers the table, and
   `(a*)*` and `(a*)+` (group 1 is now Perl's empty last iteration) leave the
   RE2 template comparison. 529 tyran tests pass.

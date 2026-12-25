@@ -5966,7 +5966,7 @@
                     {
                         "label": "replacement",
                         "type": "varchar",
-                        "documentation": "The text each match is replaced with. `\\0` is the whole match and `\\1` to `\\9` are capture groups; any other backslash sequence is refused. Must be a constant expression.",
+                        "documentation": "The text each match is replaced with. `\\0` is the whole match and `\\1` to `\\9` are capture groups, `\\\\` is a backslash; any other backslash sequence is refused. Must be a constant expression.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": true,

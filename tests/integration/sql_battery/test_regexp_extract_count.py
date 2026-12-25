@@ -188,6 +188,18 @@ def test_nvarchar_stays_nvarchar(expression, expected):
     assert _text(expression) == expected
 
 
+@pytest.mark.parametrize(
+    "replacement,expected",
+    [
+        (r"\1", "M"), (r"\\1", r"\1"), (r"\\\1", r"\M"), (r"\\\\1", r"\\1"),
+        (r"\\", "\\"), (r"\\x", r"\x"),
+    ],
+)
+@pytest.mark.parametrize("prefix", ["", "r"])
+def test_two_backslashes_in_a_replacement_are_one(prefix, replacement, expected):
+    assert _text(f"REGEXP_REPLACE(n, '^(M).*$', {prefix}'{replacement}')", "Mercury") == expected
+
+
 def test_varbinary_stays_varbinary():
     assert _text("REGEXP_REPLACE(n, '^.', '')", "é", "VARBINARY") == b"\xa9"
     assert _text("REGEXP_EXTRACT(n, '^.')", "é", "VARBINARY") == b"\xc3"

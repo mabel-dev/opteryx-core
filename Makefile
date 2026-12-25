@@ -372,7 +372,7 @@ OFFLINE_ENV := GOOGLE_APPLICATION_CREDENTIALS= CLOUDSDK_CONFIG=/nonexistent-gclo
 ct: ## Run the connector unit tests offline (live-service settings blanked)
 	@$(OFFLINE_ENV) $(PYTEST) tests/unit/connectors -q
 
-# `make ci` = CI's regression_matrix job (regression_suite.yaml) run offline: `pytest
+# `make ci` = CI's regression_matrix and opteryx_iceberg jobs (regression_suite.yaml) run offline: `pytest
 # tests/` minus tests/fuzzing and the `live`-marked tests (GCS, PostgreSQL), then tests/rugo
 # (pyproject's norecursedirs keeps `pytest tests` out of every `rugo` directory, so it runs as
 # its own step), then the opteryx-iceberg suite (sibling checkout; its Lakekeeper tests skip
@@ -389,7 +389,7 @@ ICEBERG_DIR := $(CURDIR)/../opteryx-iceberg
 
 ci: ## CI's regression_matrix set offline: pytest tests/ (no fuzzing, no `live`) + tests/rugo + opteryx-iceberg (required for sign-off)
 	@test -d $(ICEBERG_DIR) || { echo "make ci: $(ICEBERG_DIR) missing - clone mabel-dev/opteryx-iceberg beside this repo"; exit 1; }
-	@$(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR)/dev $(PYTEST) -p pytest_offline_guard -m "not live" --ignore=tests/fuzzing -q
+	@$(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR)/dev $(PYTEST) -p pytest_offline_guard -m "not live" --ignore=tests/fuzzing -q -n 4 --dist loadfile
 	@$(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR)/dev $(PYTEST) -p pytest_offline_guard -m "not live" tests/rugo -q
 	@cd $(ICEBERG_DIR) && $(CI_OFFLINE_ENV) PYTHONPATH=$(CURDIR):$(ICEBERG_DIR):$(CURDIR)/dev OPTERYX_CORE_ROOT=$(CURDIR) \
 		$(PYTEST) -p pytest_offline_guard -p no:cacheprovider tests/ -q

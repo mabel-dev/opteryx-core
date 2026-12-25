@@ -383,7 +383,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
         constant_only=True,
         documentation=(
             "The text each match is replaced with. `\\0` is the whole match and "
-            "`\\1` to `\\9` are capture groups; any other backslash sequence is refused."
+            "`\\1` to `\\9` are capture groups, `\\\\` is a backslash; any other backslash sequence is refused."
         ),
     )
     _compiled_program = ParameterSpec(

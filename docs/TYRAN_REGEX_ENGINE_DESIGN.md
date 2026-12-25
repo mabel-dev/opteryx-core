@@ -177,9 +177,9 @@ Not proposed: `REGEXP_LIKE` (it is `RLIKE`), a `'g'` flag, `REGEXP_EXTRACT_ALL`
    **Built.** The optimizer tries the extractor first, then compiles with tyran
    and rewrites to `_TYRAN_REPLACE(s, program)`. The kernel is
    `draken/ops/kernels/function_regexp.cpp`. It runs once
-   per live physical value and keeps the input's shape. The optimizer still
-   reads `\\1` in the replacement as `\1` (as it did for the extractor), so a
-   literal backslash directly before a digit cannot be written.
+   per live physical value and keeps the input's shape. Until
+   2026-12-25 `\\1` in the replacement was read as `\1`; it is now a backslash
+   followed by `1`, as §5 says.
    **Moved (2026-12-22):** `REGEXP_*` calls are now compiled in the binder, as
    `RLIKE` is (`binder/pattern_compile.py`), so they also run in `ORDER BY`,
    `JOIN ... ON` and `PARTITION BY`, and with the optimizer off. A typed NULL
