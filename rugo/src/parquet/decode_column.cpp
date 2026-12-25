@@ -1824,7 +1824,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           hscan += hsize + (size_t)ph.compressed_page_size;
           continue;
         }
-        if (ph.page_type != 0) break;  // not a data page → end of data pages
+        if (ph.page_type != 0 && ph.page_type != 3) break;  // not a data page (V1/V2) → end of data pages
         if (ph.encoding != 8 && ph.encoding != 2) {  // PLAIN/DELTA fallback
           dict_covers_all_rows = false;
           break;

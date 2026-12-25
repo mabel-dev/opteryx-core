@@ -17,6 +17,7 @@ import re
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import NotSupportedError
 from opteryx.expression import NodeType
+from opteryx.expression import format_expression
 from opteryx.types import logical_type as _lt
 
 
@@ -96,7 +97,7 @@ def compile_rlike_pattern(predicate, *, plan_context) -> None:
     # Already compiled: the pattern operand IS the blob. Compiling it again would
     # read the blob's bytes as a regex. A node is bound more than once when a
     # plan is re-bound (views, CTE bodies).
-    if predicate.right.rlike_compiled:
+    if predicate.right.compiled_from is not None:
         return
 
     pattern_value = predicate.right.value
@@ -131,7 +132,7 @@ def compile_rlike_pattern(predicate, *, plan_context) -> None:
         suggested_type=_lt.VARBINARY,
         plan_context=plan_context,
     )
-    blob.rlike_compiled = True
+    blob.compiled_from = format_expression(predicate.right)
     predicate.right = blob
 
 
@@ -203,15 +204,17 @@ def compile_regexp_call(function, resolved, *, telemetry, plan_context) -> None:
         else:
             telemetry.optimization_regex_replace_to_tyran_general += 1
 
-    parameters = [
-        subject,
-        build_literal_node(
-            program,
-            identity_of=fresh_literal(operands[0], plan_context=plan_context),
-            suggested_type=_lt.VARBINARY,
-            plan_context=plan_context,
-        ),
-    ]
+    blob = build_literal_node(
+        program,
+        identity_of=fresh_literal(operands[0], plan_context=plan_context),
+        suggested_type=_lt.VARBINARY,
+        plan_context=plan_context,
+    )
+    if program is not None:
+        # The group stays a parameter of its own.
+        sources = operands[:1] if name == "REGEXP_EXTRACT" else operands
+        blob.compiled_from = ",".join(format_expression(operand) for operand in sources)
+    parameters = [subject, blob]
     if name == "REGEXP_EXTRACT":
         parameters.append(
             build_literal_node(group, suggested_type=_lt.INT64, plan_context=plan_context)

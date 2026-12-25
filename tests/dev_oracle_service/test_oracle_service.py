@@ -277,7 +277,8 @@ def test_parquet_multiple_data_pages_are_walked(oracle):
     n = 5000
     table = pa.table({"a": pa.array(range(n), pa.int64())})
     doc = client.inspect_bytes(
-        pq_bytes(table, use_dictionary=False, data_page_size=1024, compression="none"), "parquet", oracle
+        pq_bytes(table, use_dictionary=False, data_page_size=1024, compression="none",
+                 data_page_version="1.0"), "parquet", oracle
     )
     chunk = doc["row_groups"][0]["columns"][0]
     pages = chunk["pages"]

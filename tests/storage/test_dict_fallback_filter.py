@@ -55,11 +55,13 @@ def _query(dataset: str, value: str):
     return rows, scan["parquet_rows_before_filter"]
 
 
-def test_dict_fallback_equality_not_dropped():
+@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
+def test_dict_fallback_equality_not_dropped(page_version):
     """A value living in a PLAIN fallback page must still match (was under-counted)."""
-    folder = "dictfallback_mixed_tmp"
+    folder = f"dictfallback_mixed_v{page_version[0]}_tmp"
     try:
-        _write(folder, use_dictionary=True, dictionary_pagesize_limit=4096, data_page_size=4096)
+        _write(folder, use_dictionary=True, dictionary_pagesize_limit=4096, data_page_size=4096,
+               data_page_version=page_version)
         rows, _ = _query(folder, "Trump")
         assert rows == 4, rows
     finally:
@@ -92,6 +94,7 @@ def test_pure_dict_membership_skip_still_prunes():
 
 
 if __name__ == "__main__":
-    test_dict_fallback_equality_not_dropped()
+    test_dict_fallback_equality_not_dropped("1.0")
+    test_dict_fallback_equality_not_dropped("2.0")
     test_pure_dict_membership_skip_still_prunes()
     print("✅ okay")

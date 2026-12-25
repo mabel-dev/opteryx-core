@@ -110,6 +110,7 @@ def _file_with_corrupt_string_page():
         use_dictionary=False,
         compression="none",
         column_encoding={"s": "DELTA_BYTE_ARRAY"},
+        data_page_version="1.0",  # the walk below reads V1 page headers
     )
     good = sink.getvalue()
     raw = bytearray(good)
@@ -197,7 +198,8 @@ def _sweep_files():
 def _corrupt(values, pattern, at, value, **kw):
     """A one-column file with the byte `at` past the only match of `pattern` replaced."""
     sink = io.BytesIO()
-    pq.write_table(pa.table({"x": values}), sink, compression="none", **kw)
+    # V1 pages: the patterns are V1 page-header bytes, and pyarrow 27 writes V2 by default.
+    pq.write_table(pa.table({"x": values}), sink, compression="none", data_page_version="1.0", **kw)
     raw = bytearray(sink.getvalue())
     assert raw.count(pattern) == 1
     raw[raw.index(pattern) + at] = value

@@ -42,7 +42,7 @@ cdef extern from "planner/expr_arena.hpp" namespace "opteryx::planner":
         FLAG_NEGATED
         FLAG_OUTER_REFERENCE
         FLAG_WILDCARD_ORDER_POSITION
-        FLAG_RLIKE_COMPILED
+        FLAG_COMPILED_PATTERN
         FLAG_LOWER_INCLUSIVE
         FLAG_UPPER_INCLUSIVE
         FLAG_HAS_ALIAS
@@ -183,7 +183,7 @@ cdef class Literal(Expression):
     cdef object _value
     cdef object _type
     cdef bint _is_wildcard_order_position
-    cdef bint _rlike_compiled
+    cdef str _compiled_from
 
     cpdef tuple children(self)
     cpdef map_children(self, object fn)

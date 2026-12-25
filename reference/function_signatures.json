@@ -5739,10 +5739,10 @@
                     "INITCAP",
                     "TRIM"
                 ],
-                "return_type": "VARCHAR",
+                "return_type": "same as `string`",
                 "returns": {
-                    "type": "VARCHAR",
-                    "documentation": "Returns the computed result as `VARCHAR`."
+                    "type": "same as `string`",
+                    "documentation": "Returns a value with the same type as `string`."
                 },
                 "arity": {
                     "minimum": 2,
@@ -5800,10 +5800,10 @@
                     "INITCAP",
                     "TRIM"
                 ],
-                "return_type": "VARCHAR",
+                "return_type": "same as `string`",
                 "returns": {
-                    "type": "VARCHAR",
-                    "documentation": "Returns the computed result as `VARCHAR`."
+                    "type": "same as `string`",
+                    "documentation": "Returns a value with the same type as `string`."
                 },
                 "arity": {
                     "minimum": 3,
@@ -5916,10 +5916,10 @@
                     "INITCAP",
                     "TRIM"
                 ],
-                "return_type": "VARCHAR",
+                "return_type": "same as `string`",
                 "returns": {
-                    "type": "VARCHAR",
-                    "documentation": "Returns the computed result as `VARCHAR`."
+                    "type": "same as `string`",
+                    "documentation": "Returns a value with the same type as `string`."
                 },
                 "arity": {
                     "minimum": 3,

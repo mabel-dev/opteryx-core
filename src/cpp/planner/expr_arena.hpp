@@ -77,7 +77,7 @@ enum ExprFlag : uint16_t {
     FLAG_NEGATED = 1u << 2,
     FLAG_OUTER_REFERENCE = 1u << 3,
     FLAG_WILDCARD_ORDER_POSITION = 1u << 4,
-    FLAG_RLIKE_COMPILED = 1u << 5,
+    FLAG_COMPILED_PATTERN = 1u << 5,
     FLAG_LOWER_INCLUSIVE = 1u << 6,   // BETWEEN
     FLAG_UPPER_INCLUSIVE = 1u << 7,   // BETWEEN
     FLAG_HAS_ALIAS = 1u << 8,

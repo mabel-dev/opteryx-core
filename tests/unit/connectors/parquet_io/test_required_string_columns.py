@@ -56,10 +56,12 @@ def _rows(sql):
     ]
 
 
+@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
 @pytest.mark.parametrize("name", COLUMNS)
-def test_required_strings(table, name):
+def test_required_strings(table, name, page_version):
     values = COLUMNS[name]
-    relation, path = table(values, row_group_size=1100, **(SPILLS if "spills" in name else {}))
+    relation, path = table(values, row_group_size=1100, data_page_version=page_version,
+                           **(SPILLS if "spills" in name else {}))
     if "spills" in name:
         encodings = pq.ParquetFile(path).metadata.row_group(0).column(1).encodings
         assert "PLAIN" in encodings and "RLE_DICTIONARY" in encodings
@@ -77,10 +79,12 @@ def test_required_strings(table, name):
     assert _rows(f"SELECT SUM(LENGTH(v)) FROM {relation}") == [(sum(map(len, values)),)]
 
 
+@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
 @pytest.mark.parametrize("name", COLUMNS)
-def test_required_strings_standalone_reader(table, name):
+def test_required_strings_standalone_reader(table, name, page_version):
     values = COLUMNS[name]
-    _, path = table(values, row_group_size=1100, **(SPILLS if "spills" in name else {}))
+    _, path = table(values, row_group_size=1100, data_page_version=page_version,
+                           **(SPILLS if "spills" in name else {}))
     got = []
     for morsel in rugo_native.read_parquet(path.read_bytes(), ["id", "v"]):
         got += morsel.column("v").to_pylist()

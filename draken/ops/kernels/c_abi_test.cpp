@@ -3751,6 +3751,22 @@ void test_draken__tyran_replace() {
     expect_strs(call(fn, nullptr, {url, p.s(regex("^https?://(?:www\\.)?([^/]+)/.*$", 5, "\\1"))}), DRAKEN_VARCHAR,
                 {"opteryx-engine.app", "not a url at all", "opteryx-engine.app", "not a url at all", "not a url at all"}, 2);
     expect_error(call(fn, nullptr, {s, p.s(regex("an", 4))}));   // compiled without a template
+    // the input's type is kept. An NVARCHAR answer may not hold part of a character, unless
+    // no valid row reads it; VARBINARY may.
+    DrakenVector* first = p.s(regex("^.", 2, ""));                      // runs the replacement
+    DrakenVector* slice = p.s(regex("^([^\\xA9]+)\\xA9.*$", 2, "\\1"));  // borrows a group
+    DrakenVector* whole = p.s(strs({"ab", "c"}, DRAKEN_NVARCHAR));
+    expect_strs(call(fn, nullptr, {whole, first}), DRAKEN_NVARCHAR, {"b", ""});
+    expect_strs(call(fn, nullptr, {whole, slice}), DRAKEN_NVARCHAR, {"ab", "c"});
+    DrakenVector* split = p.s(strs({"ab", "\xC3\xA9"}, DRAKEN_NVARCHAR));
+    DrakenVector* unread = p.s(with_nulls(strs({"ab", "\xC3\xA9"}, DRAKEN_NVARCHAR), {1, 0}));
+    DrakenVector* bytes = p.s(strs({"ab", "\xC3\xA9"}, DRAKEN_VARBINARY));
+    expect_error(call(fn, nullptr, {split, first}));
+    expect_error(call(fn, nullptr, {split, slice}));
+    expect_strs(call(fn, nullptr, {unread, first}), DRAKEN_NVARCHAR, {"b", nullptr});
+    expect_strs(call(fn, nullptr, {unread, slice}), DRAKEN_NVARCHAR, {"ab", nullptr});
+    expect_strs(call(fn, nullptr, {bytes, first}), DRAKEN_VARBINARY, {"b", "\xA9"});
+    expect_strs(call(fn, nullptr, {bytes, slice}), DRAKEN_VARBINARY, {"ab", "\xC3"});
 }
 void test_draken__tyran_extract() {
     func_fn fn = reg("draken__tyran_extract");
@@ -3770,6 +3786,11 @@ void test_draken__tyran_extract() {
     DrakenVector* g1 = p.f(konst<int64_t>(1, 5, DRAKEN_INT64));
     expect_strs(call(fn, nullptr, {d, p.s(regex("a(b)?", 5)), g1}), DRAKEN_VARCHAR,
                 {"b", nullptr, "b", nullptr, nullptr}, 2);
+    // the input's type is kept; an NVARCHAR answer may not hold part of a character
+    DrakenVector* u = p.s(strs({"\xC3\xA9-x"}, DRAKEN_NVARCHAR));
+    DrakenVector* zero = p.f(konst<int64_t>(0, 1, DRAKEN_INT64));
+    expect_strs(call(fn, nullptr, {u, p.s(regex("[^-]+", 1)), zero}), DRAKEN_NVARCHAR, {"\xC3\xA9"});
+    expect_error(call(fn, nullptr, {u, p.s(regex("^.", 1)), zero}));
 }
 void test_draken__tyran_count() {
     func_fn fn = reg("draken__tyran_count");

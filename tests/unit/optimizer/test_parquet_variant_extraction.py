@@ -234,8 +234,9 @@ def test_columns_keep_their_places_when_paths_share_a_read(data):
 
 def test_every_column_read_out_of_a_variant_shares_one_read_of_it(tmp_path):
     # An unshredded file: every path needs the same two chunks, and so does the whole value.
+    # One row group: across two, the peak depends on whether their reads overlap.
     path = str(tmp_path / "unshredded.parquet")
-    _write(path, "unshredded")
+    _write(path, "unshredded", rows=1000)
     held = lambda select: _run(f"SELECT {select} FROM READ_PARQUET('{path}')", pushed=True)[2].telemetry[
         "io_held_peak_bytes"
     ]
@@ -515,11 +516,12 @@ def test_the_table_holds_both_forms(table, tmp_path):
 
 def test_every_path_over_a_field_shares_one_read_of_it(table):
     # However many paths read one field - one chunk of JSON text, or a VARIANT field's leaves -
-    # they hold what one path does. Each comparison scans one file: across both, the peak
-    # depends on whether the two files' reads overlap, not on what is read.
+    # they hold what one path does. Each comparison scans one row group (the JSON text file's
+    # first holds 2048 rows; the other file has one): across two, the peak depends on whether
+    # their reads overlap, not on what is read.
     def held(select, where):
         return _run(f"SELECT {select} FROM {table} WHERE {where}", pushed=True)[2].telemetry["io_held_peak_bytes"]
 
-    for where in (f"id < {ROWS}", f"id >= {ROWS}"):
+    for where in (f"id < {ROWS}", f"id >= {ROWS} AND id < {ROWS + 2000}"):
         assert held("data ->> 'kind', data -> 'kind'", where) == held("data ->> 'kind'", where)
         assert held("data -> 'commit', data -> 'commit' ->> 'rev'", where) == held("data -> 'commit'", where)

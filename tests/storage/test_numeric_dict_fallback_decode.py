@@ -116,14 +116,15 @@ def test_mixed_dict_plain_chunk_masked_decode(null_stride):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def test_filter_on_plain_page_value_still_matches():
+@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
+def test_filter_on_plain_page_value_still_matches(page_version):
     """Equality filter targeting a value that only exists in a PLAIN spill
     page (the dict-skip predicate must not prune it)."""
-    folder = "numdictfb_filter_tmp"
+    folder = f"numdictfb_filter_v{page_version[0]}_tmp"
     vals = _mixed_values()
     needle = vals[-1]  # deep in the PLAIN tail, not in the dictionary
     try:
-        _write(folder, {"v": pa.array(vals, pa.int64())}, **_SPILL_KW)
+        _write(folder, {"v": pa.array(vals, pa.int64())}, data_page_version=page_version, **_SPILL_KW)
         got = _column(folder, f"SELECT v FROM {folder} WHERE v = {needle}")
         assert got == [needle]
     finally:

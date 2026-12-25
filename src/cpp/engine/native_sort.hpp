@@ -298,9 +298,95 @@ struct SortSink : Sink, EmitSubset {
 
 // ---- TopNSink (ORDER BY + LIMIT fused — HeapSortNode) -------------------------------
 
+// One ORDER BY key of a worker's current n-th best row. A later row that does not sort
+// before that row has n better (or equal and earlier) rows already held, so it is dropped
+// before it is buffered.
+struct TopNCut {
+    bool null = false;
+    DrakenType type{};
+    uint32_t prefix = 0;            // string keys: str_prefix4 of `bytes`
+    std::string bytes;
+    uint64_t num = 0;
+    __int128 wide = 0;
+
+    static __int128 wide_key(const DrakenVector& v, uint32_t r) {
+        const uint8_t* p = static_cast<const uint8_t*>(v.data) + static_cast<size_t>(v.selection[r]) * 16u;
+        if (v.type == DRAKEN_UUID) return draken::ops::uuid_order_key(p);
+        __int128 x;
+        std::memcpy(&x, p, 16u);
+        return x;
+    }
+    void take(const DrakenVector& v, uint32_t r) {
+        type = v.type;
+        null = !sort_row_valid(v, r);
+        if (null) return;
+        if (sort_type_is_string(type)) {
+            const DrakenStringArena* sa = string_arena_of(v);
+            const DrakenStringSlot* slot = &sa->slots[v.selection[r]];
+            prefix = str_prefix4(slot);
+            bytes.assign(reinterpret_cast<const char*>(str_data(slot, sa->arena)), str_length(slot));
+        } else if (type == DRAKEN_DECIMAL128 || type == DRAKEN_UUID) {
+            wide = wide_key(v, r);
+        } else {
+            num = sort_num_key(v, r);
+        }
+    }
+    // Judge `n` rows of `v` (all rows when `in` is nullptr) on this key: better[r] = 1 for
+    // a row that sorts before the cut; rows equal to it go to `tied`. Returns their number.
+    uint32_t judge(const DrakenVector& v, const SortKeySpec& k, const uint32_t* in, uint32_t n,
+                   uint8_t* better, uint32_t* tied) const {
+        auto run = [&k, in, n, better, tied, cut_null = null, valid = v.validity](auto&& cmp) {
+            const bool asc = k.ascending, nulls_first = k.nulls_first;
+            uint32_t t = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t r = in != nullptr ? in[i] : i;
+                const bool ok = valid == nullptr || ((valid[r >> 3] >> (r & 7)) & 1u);
+                bool win, tie;
+                if (!ok || cut_null) {
+                    tie = !ok && cut_null;
+                    win = !tie && (!ok) == nulls_first;
+                } else {
+                    const int c = cmp(r);
+                    tie = c == 0;
+                    win = !tie && (c < 0) == asc;
+                }
+                better[r] = win;
+                tied[t] = r;              // t <= i: `tied` may be `in`
+                t += tie;
+            }
+            return t;
+        };
+        if (sort_type_is_string(type)) {
+            const DrakenStringArena* sa = string_arena_of(v);
+            return run([slots = sa->slots, arena = sa->arena, sel = v.selection, head = prefix,
+                        p = bytes.data(), len = static_cast<uint32_t>(bytes.size())](uint32_t r) {
+                const DrakenStringSlot* slot = &slots[sel[r]];
+                const uint32_t h = str_prefix4(slot);
+                if (h != head) return h < head ? -1 : 1;
+                const uint32_t n = str_length(slot), common = n < len ? n : len;
+                const int c = common ? std::memcmp(str_data(slot, arena), p, common) : 0;
+                return c != 0 ? c : (n < len ? -1 : (n > len ? 1 : 0));
+            });
+        }
+        if (type == DRAKEN_DECIMAL128 || type == DRAKEN_UUID)
+            return run([&v, w = wide](uint32_t r) {
+                const __int128 x = wide_key(v, r);
+                return x < w ? -1 : (x > w ? 1 : 0);
+            });
+        return run([&v, w = num](uint32_t r) {
+            const uint64_t x = sort_num_key(v, r);
+            return x < w ? -1 : (x > w ? 1 : 0);
+        });
+    }
+};
+
 struct TopNLocal : LocalSinkState {
     std::vector<MorselPtr> morsels;
     size_t rows = 0;
+    std::vector<TopNCut> cut;       // one per ORDER BY key; empty until n rows are held
+    bool rejecting = true;          // the last batch lost rows to the cut
+    std::vector<uint8_t> better;    // reject()'s scratch
+    std::vector<uint32_t> kept;
     // Top-N runtime boundary producer (only used when the sink is armed).
     TopNBoundaryTracker tracker;
 };
@@ -314,6 +400,7 @@ struct TopNSink : Sink, EmitSubset {
     size_t n_limit;
     MorselBuffer* out;
     size_t compact_threshold;
+    size_t reject_threshold;
     // Top-N runtime boundary (docs/TOPN_RUNTIME_BOUNDARY_DESIGN.md). When armed, every
     // worker tracks the n best non-null values of the LEADING key over the rows it
     // receives and publishes the n-th into `boundary`, which the scan feeding this
@@ -327,7 +414,8 @@ struct TopNSink : Sink, EmitSubset {
     TopNSink(std::vector<SortKeySpec> s, size_t n, MorselBuffer* b,
              bool prune = false, std::vector<uint32_t> emit = {})
         : spec(std::move(s)), n_limit(n), out(b),
-          compact_threshold(std::max<size_t>(4 * n, 65536)) {
+          compact_threshold(std::max<size_t>(4 * n, 65536)),
+          reject_threshold(std::max<size_t>(4 * n, 4096)) {
         emit_prune = prune;
         emit_cols = std::move(emit);
     }
@@ -354,18 +442,69 @@ struct TopNSink : Sink, EmitSubset {
         l.morsels = tmp.take_resident();
         l.rows = 0;
         for (const MorselPtr& m : l.morsels) l.rows += m->num_rows();
+        if (n_limit != 0 && l.rows == n_limit) {
+            const MorselPtr& last = l.morsels.back();
+            l.cut.resize(spec.size());
+            for (size_t k = 0; k < spec.size(); ++k)
+                l.cut[k].take(last->columns[spec[k].col_idx].view, last->num_rows() - 1);
+        }
     }
 
-    SinkResult sink(const MorselPtr& in, GlobalSinkState&, LocalSinkState& ls,
+    // The rows among the first `rows` of `in` that sort before the cut, into l.kept.
+    uint32_t survivors(const CxxMorsel& in, TopNLocal& l, uint32_t rows) const {
+        uint32_t tied = rows;
+        for (size_t k = 0; k < spec.size() && tied != 0; ++k)
+            tied = l.cut[k].judge(in.columns[spec[k].col_idx].view, spec[k],
+                                  k == 0 ? nullptr : l.kept.data(), tied, l.better.data(),
+                                  l.kept.data());
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            l.kept[n] = r;
+            n += l.better[r];
+        }
+        return n;
+    }
+
+    // `in` without the rows the cut rules out: nullptr when none is left. Anything the
+    // cut cannot judge passes through whole, for the sort to accept or refuse.
+    MorselPtr reject(const MorselPtr& in, TopNLocal& l, ErrCtx& err) const {
+        if (l.cut.empty()) return in;
+        l.rejecting = false;
+        const uint32_t rows = in->num_rows();
+        for (size_t k = 0; k < spec.size(); ++k) {
+            if (spec[k].col_idx >= in->columns.size()) return in;
+            const DrakenVector& v = in->columns[spec[k].col_idx].view;
+            if (v.type != l.cut[k].type || v.length != rows) return in;
+        }
+        l.better.resize(rows);
+        l.kept.resize(rows);
+        // A batch whose first rows mostly survive is not worth judging in full.
+        const uint32_t sample = std::min<uint32_t>(rows, 512);
+        if (survivors(*in, l, sample) > sample / 2) return in;
+        const uint32_t n = survivors(*in, l, rows);
+        if (n > rows / 2) return in;                 // copying most of it buys nothing
+        l.rejecting = true;
+        if (n == 0) return nullptr;
+        l.kept.resize(n);
+        std::vector<uint32_t> order(n), from(n, 0);
+        for (uint32_t i = 0; i < n; ++i) order[i] = i;
+        return gather_rows({in}, order, 0, n, from, l.kept, in->names, err);
+    }
+
+    SinkResult sink(const MorselPtr& batch, GlobalSinkState&, LocalSinkState& ls,
                     ErrCtx& err) override {
         auto& l = static_cast<TopNLocal&>(ls);
+        MorselPtr in = batch;
         if (in->num_rows() == 0) return SinkResult::CONTINUE;
         if (boundary != nullptr)
             l.tracker.observe(in.get(), boundary_col, static_cast<uint32_t>(n_limit),
                               *boundary);
+        in = reject(in, l, err);
+        if (in == nullptr || err.code != 0) return SinkResult::CONTINUE;
         l.morsels.push_back(in);
         l.rows += in->num_rows();
-        if (l.rows > compact_threshold) compact(l, err);
+        // Sort early while it buys rejections: to get a cut, then to tighten it.
+        if (l.rows > (l.rejecting ? reject_threshold : compact_threshold)) compact(l, err);
         return SinkResult::CONTINUE;
     }
     void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx& err) override {

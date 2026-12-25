@@ -100,8 +100,8 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   batch, then into the result. Write once, into the result.
 - [CORE-6](https://opteryx.atlassian.net/browse/CORE-6) **2m. Unchanged long values are copied.** They can be borrowed when no changed value in
   the batch is over 12 bytes. A mix needs a design change: a result has one arena.
-- [CORE-6](https://opteryx.atlassian.net/browse/CORE-6) **2n. The slicing path computes values no row reads.** `replace_by_slicing` doesn't call
-  `kernel_live_slots`; the other paths do. It costs most after a selective filter.
+- **2n. The slicing path computed values no row reads.** Done 2026-12-24 with CORE-2: the
+  character check must not fail on them, so `replace_by_slicing` now calls `kernel_live_slots`.
 
 ### Memory
 

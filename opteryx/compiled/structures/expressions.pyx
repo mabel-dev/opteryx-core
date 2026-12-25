@@ -959,12 +959,13 @@ cdef class LogicalColumn(Expression):
 cdef class Literal(Expression):
     """LITERAL expression.
 
-    `rlike_compiled` marks a VARBINARY pattern literal that IS a compiled RLIKE
-    program (predicate_rewriter), so it is never compiled a second time.
+    `compiled_from` is the SQL a compiled regex program (a VARBINARY literal) was
+    built from: the literal is written as that SQL, and never compiled a second
+    time. None for every other literal.
     """
 
 
-    def __init__(self, value=None, type=None, is_wildcard_order_position=False, rlike_compiled=False, *, alias=None, query_column=None, schema_column=None, relations=None, do_not_create_column=False, origin=None, ExprArena arena not None):
+    def __init__(self, value=None, type=None, is_wildcard_order_position=False, compiled_from=None, *, alias=None, query_column=None, schema_column=None, relations=None, do_not_create_column=False, origin=None, ExprArena arena not None):
         self.node_type = _node_types().LITERAL
         self._bind_arena(arena, origin)
         self._set_common(alias, query_column, schema_column, relations)
@@ -972,7 +973,7 @@ cdef class Literal(Expression):
         self.value = value
         self.type = type
         self.is_wildcard_order_position = is_wildcard_order_position
-        self.rlike_compiled = rlike_compiled
+        self.compiled_from = compiled_from
         self._building = False
         self._sync()
 
@@ -1029,18 +1030,17 @@ cdef class Literal(Expression):
             _flag(row, FLAG_WILDCARD_ORDER_POSITION, self._is_wildcard_order_position)
 
     @property
-    def rlike_compiled(self):
-        return self._rlike_compiled
+    def compiled_from(self):
+        return self._compiled_from
 
-    @rlike_compiled.setter
-    def rlike_compiled(self, value):
+    @compiled_from.setter
+    def compiled_from(self, str value):
         cdef ExprRow* row
         self._check_writable()
-        _require_bool("Literal.rlike_compiled", value)
-        self._rlike_compiled = value
+        self._compiled_from = value
         if not self._building:
             row = &self._arena._table.row(self.expr_id)
-            _flag(row, FLAG_RLIKE_COMPILED, self._rlike_compiled)
+            _flag(row, FLAG_COMPILED_PATTERN, self._compiled_from is not None)
 
     cpdef tuple children(self):
         return ()
@@ -1056,8 +1056,8 @@ cdef class Literal(Expression):
         _literal_to_native(self._value, self._type, row.literal)
         if self._is_wildcard_order_position:
             row.flags |= FLAG_WILDCARD_ORDER_POSITION
-        if self._rlike_compiled:
-            row.flags |= FLAG_RLIKE_COMPILED
+        if self._compiled_from is not None:
+            row.flags |= FLAG_COMPILED_PATTERN
 
     cdef Expression _shallow_copy(self):
         cdef Literal new = Literal.__new__(Literal)
@@ -1066,7 +1066,7 @@ cdef class Literal(Expression):
         new._value = self._value
         new._type = self._type
         new._is_wildcard_order_position = self._is_wildcard_order_position
-        new._rlike_compiled = self._rlike_compiled
+        new._compiled_from = self._compiled_from
         return new
 
     cpdef Expression copy(self, dict memo=None):
@@ -1084,7 +1084,7 @@ cdef class Literal(Expression):
         new._value = _copy_value(self._value, memo)
         new._type = _copy_value(self._type, memo)
         new._is_wildcard_order_position = self._is_wildcard_order_position
-        new._rlike_compiled = self._rlike_compiled
+        new._compiled_from = self._compiled_from
         new._sync()
         return new
 

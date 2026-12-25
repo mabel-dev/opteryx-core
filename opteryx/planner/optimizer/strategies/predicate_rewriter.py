@@ -507,7 +507,8 @@ def rewrite_like_to_tyran(predicate, *, plan_context):
         suggested_type=_lt.VARBINARY,
         plan_context=plan_context,
     )
-    program.rlike_compiled = True
+    # like_to_regex writes a quote as \x27
+    program.compiled_from = f"'{regex.decode('ascii')}'"
     return predicate.with_fields(value=op, right=program)
 
 

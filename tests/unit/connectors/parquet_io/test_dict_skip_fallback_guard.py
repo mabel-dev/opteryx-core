@@ -62,7 +62,7 @@ def _unique_ws():
     return f"ws_dictfallback_{_WS_COUNTER[0]}"
 
 
-def _write(values, dtype):
+def _write(values, dtype, page_version):
     """One row group whose dictionary SPILLS, with the needle after the spill.
 
     `row_group_size` is deliberately larger than the data: the whole column must
@@ -82,6 +82,7 @@ def _write(values, dtype):
         dictionary_pagesize_limit=DICT_PAGE_LIMIT,
         row_group_size=len(values) * 2,
         compression="none",
+        data_page_version=page_version,
     )
 
     # The fixture must actually reproduce the condition it exists to test.
@@ -105,23 +106,23 @@ def _count(tmp, ws, where):
         os.chdir(cwd)
 
 
-@pytest.fixture(scope="module")
-def string_spill():
+@pytest.fixture(scope="module", params=["1.0", "2.0"])
+def string_spill(request):
     """Wide, all-distinct padding strings overflow the dictionary; the needle is
     appended afterwards, so it can only be in a PLAIN page."""
     values = [f"unique-padding-value-{i:012d}" for i in range(PAD_ROWS)]
     values += [STR_NEEDLE] * NEEDLE_ROWS
-    return _write(values, pa.string())
+    return _write(values, pa.string(), request.param)
 
 
-@pytest.fixture(scope="module")
-def int_spill():
+@pytest.fixture(scope="module", params=["1.0", "2.0"])
+def int_spill(request):
     """The same shape at int64. Ints reach the probe through a different branch
     (`int64_dict_mode`, comparing int64 needles) than strings do, so the guard
     has to hold on both and one passing does not imply the other."""
     values = [1_000_000 + i for i in range(PAD_ROWS)]
     values += [INT_NEEDLE] * NEEDLE_ROWS
-    return _write(values, pa.int64())
+    return _write(values, pa.int64(), request.param)
 
 
 # --- the guard ---------------------------------------------------------------

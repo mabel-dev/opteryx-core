@@ -8,7 +8,8 @@
 // tyran program (a constant VARBINARY) and lowers each function to its
 // _TYRAN_* form; a NULL program answers NULL for every row. Each answer is a pure function of a value's bytes, so it runs
 // once per live PHYSICAL value and the result keeps the input's shape
-// (kernel_preserve_shape), as draken_replace does. No RE2: tyran's runtime half
+// (kernel_preserve_shape) and, when it is a string, the input's type, as draken_replace
+// does. No RE2: tyran's runtime half
 // is plain C++.
 #include <cstdint>
 #include <cstring>
@@ -24,7 +25,44 @@
 
 #include "ops/kernels/tyran_thread_cache.h"
 
+#include "utf8.h"            // utf8nvalid (vendored) — NVARCHAR answers must be text
+
 namespace {
+
+// tyran matches bytes (`.` is one byte), so an answer cut from an NVARCHAR value can
+// hold part of a character: it is refused, not returned.
+//
+// A slice of the value, which is text: only its two ends can be inside a character.
+bool slice_cuts_character(const DrakenVector* v, const uint8_t* value, uint32_t value_len,
+                          size_t begin, size_t end) {
+    if (v->type != DRAKEN_NVARCHAR || begin == end) return false;
+    const auto inside = [&](size_t at) { return at < value_len && (value[at] & 0xC0u) == 0x80u; };
+    return inside(begin) || inside(end);
+}
+
+// A value put together from pieces: ASCII is text, the rest is validated.
+bool not_text(const DrakenVector* v, const uint8_t* bytes, size_t len) {
+    if (v->type != DRAKEN_NVARCHAR) return false;
+    uint8_t high = 0;
+    for (size_t i = 0; i < len; ++i) high |= bytes[i];
+    if (high < 0x80u) return false;
+    const uint8_t* const end = bytes + len;
+    while (bytes < end) { // utf8nvalid stops at a NUL
+        const size_t left = static_cast<size_t>(end - bytes);
+        if (utf8nvalid(reinterpret_cast<const utf8_int8_t*>(bytes), left) != nullptr) return true;
+        const void* nul = std::memchr(bytes, 0, left);
+        if (nul == nullptr) return false;
+        bytes = static_cast<const uint8_t*>(nul) + 1;
+    }
+    return false;
+}
+
+VecResult cut_character_error() {
+    return draken_error_sentinel(
+        "REGEXP_REPLACE/REGEXP_EXTRACT patterns match bytes, and on this NVARCHAR value the "
+        "result would hold part of a multi-byte character (`.` matches one byte). Change the "
+        "pattern, or cast the value to VARBINARY to work on its bytes");
+}
 
 // A step-tier program's match is the whole value, so when the template is one
 // group the answer is a byte range of the value (or the value, unmatched):
@@ -32,6 +70,8 @@ namespace {
 VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uint32_t group) {
     const auto* sa = static_cast<const DrakenStringArena*>(v->data);
     const uint32_t k = v->data_length;
+    std::vector<uint8_t> live_buf;
+    const uint8_t* live = kernel_live_slots(v, live_buf);
     DrakenStringSlot* slots;
     uint8_t* arena_unused;
     uint8_t* validity_unused;
@@ -41,12 +81,20 @@ VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uin
     size_t caps[2 * (tyran::kMaxSteps + 1)];
     const uint32_t slot_count = 2 * (group + 1);
     for (uint32_t j = 0u; j < k; ++j) {
+        if (live != nullptr && !live[j]) {
+            str_init_null(&slots[j]);   // no valid row reads it
+            continue;
+        }
         const DrakenStringSlot* slot = &sa->slots[j];
         const uint8_t* src = str_data(slot, sa->arena);
         const uint8_t* bytes = src;
         uint32_t len = str_length(slot);
         if (matcher.find(src, len, 0, caps, slot_count)) {
             bytes = src + caps[2 * group];
+            if (slice_cuts_character(v, src, len, caps[2 * group], caps[2 * group + 1])) {
+                draken_free(block);
+                return cut_character_error();
+            }
             len = static_cast<uint32_t>(caps[2 * group + 1] - caps[2 * group]);
         }
         if (len <= STR_INLINE_MAX)
@@ -54,7 +102,7 @@ VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uin
         else
             str_init_extern(&slots[j], bytes, len, kernel_lender_offset(v, bytes));
     }
-    VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, DRAKEN_VARCHAR);
+    VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, v->type);
     kernel_borrow_input_arena(r, v, 0);
     try {
         kernel_preserve_shape(r, v);
@@ -122,7 +170,7 @@ extern "C" {
 VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
     if (nargs != 2) return draken_error_sentinel("draken__tyran_replace: expected 2 arguments");
     const DrakenVector* v = args[0];
-    if (program_is_null(args[1])) return all_null(v, DRAKEN_VARCHAR);
+    if (program_is_null(args[1])) return all_null(v, v->type);
     uint8_t* block = nullptr;
     draken_tyran::Compiled* compiled = nullptr;
     try {
@@ -157,6 +205,8 @@ VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, 
                 changed[j] = 1u;
                 ends[j] = replaced.size();
                 out_len = replaced.size() - before;
+                if (not_text(v, reinterpret_cast<const uint8_t*>(replaced.data()) + before, out_len))
+                    return cut_character_error();
             }
             if (out_len > 0xFFFFFFFFull)
                 return draken_error_sentinel("draken__tyran_replace: a result exceeds 4 GiB");
@@ -201,7 +251,7 @@ VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, 
         }
 
         VecResult r = vecresult_from_string_block(block, k, arena_len, /*has_validity=*/0,
-                                                  DRAKEN_VARCHAR);
+                                                  v->type);
         // carries the input's selection and per-row nulls
         try {
             kernel_preserve_shape(r, v);
@@ -225,7 +275,7 @@ VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, 
     const DrakenVector* gv = args[2];
     if (gv->type != DRAKEN_INT64 || gv->length == 0 || !draken_is_constant(gv))
         return draken_error_sentinel("draken__tyran_extract: group must be a constant INT64");
-    if (program_is_null(args[1])) return all_null(v, DRAKEN_VARCHAR);
+    if (program_is_null(args[1])) return all_null(v, v->type);
     uint8_t* block = nullptr;
     draken_tyran::Compiled* compiled = nullptr;
     try {
@@ -265,12 +315,16 @@ VecResult draken__tyran_extract(void* /*ctx*/, const DrakenVector* const* args, 
             }
             const uint8_t* bytes = src + caps[2 * g];
             const uint32_t len = static_cast<uint32_t>(caps[2 * g + 1] - caps[2 * g]);
+            if (slice_cuts_character(v, src, str_length(slot), caps[2 * g], caps[2 * g + 1])) {
+                draken_free(block);
+                return cut_character_error();
+            }
             if (len <= STR_INLINE_MAX)
                 str_init_inline(&slots[j], bytes, len);
             else
                 str_init_extern(&slots[j], bytes, len, kernel_lender_offset(v, bytes));
         }
-        VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, DRAKEN_VARCHAR);
+        VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, v->type);
         block = nullptr; // r owns it now
         kernel_borrow_input_arena(r, v, 0);
         try {

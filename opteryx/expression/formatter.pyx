@@ -155,6 +155,10 @@ cdef str _format_literal(root):
     it, and the planner dedups projections by it), so two distinct literals that
     render alike become one column carrying one value.
     """
+    # A compiled regex program is written as the SQL it was compiled from.
+    if root.compiled_from is not None:
+        return root.compiled_from
+
     literal_type = root.type
     value = root.value
 
@@ -312,7 +316,9 @@ def _format_expression_inner(root, qualify, cache):
             params = ",".join(
                 [format_expression(e, qualify_b, cache) for e in root.parameters]
             )
-            return f"{root.value.upper()}({params})"
+            # REGEXP_REPLACE is lowered to _TYRAN_REPLACE (binder/pattern_compile.py)
+            name = root.value.upper().replace("_TYRAN_", "REGEXP_", 1)
+            return f"{name}({params})"
         if node_type == NodeType.AGGREGATOR:
             distinct = "DISTINCT " if root.duplicate_treatment else ""
             order = ""

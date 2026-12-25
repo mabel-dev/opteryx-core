@@ -71,6 +71,10 @@ same byte sequence the other engine sees.
 This is not a bug in the regex engine; it is the byte-vs-codepoint model surfacing
 through pattern matching.
 
+`REGEXP_REPLACE` and `REGEXP_EXTRACT` return their input's string type. `.` matches one
+byte even on `NVARCHAR`, so a pattern can cut a character in half (`REGEXP_REPLACE(n, '^.', '')`);
+on `NVARCHAR` that query fails, because the result would not be text.
+
 ---
 
 ## Arithmetic

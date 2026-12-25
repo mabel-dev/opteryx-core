@@ -22,7 +22,8 @@ from opteryx.expression.functions import (
 # LogicalCategory imported via __init__.pyx (textually included); canonical ColumnTypes also in scope.
 
 
-# The string transforms (case, REVERSE, SUBSTRING/LEFT/RIGHT, REPLACE, TRIM, PAD)
+# The string transforms (case, REVERSE, SUBSTRING/LEFT/RIGHT, REPLACE, REGEXP_REPLACE,
+# REGEXP_EXTRACT, TRIM, PAD)
 # keep their input's string type — their kernels preserve the tag, so an NVARCHAR
 # in is an NVARCHAR out and a VARBINARY in is a VARBINARY out. Declaring a fixed
 # VARCHAR made the bound type disagree with the vector: `REVERSE(nv) || nv` was
@@ -602,7 +603,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                         _pattern,
                         _replacement,
                     ),
-                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    return_spec=_SAME_STRING_TYPE,
                     kernel=KernelSpec(
                         engine="draken",
                         id="default",
@@ -627,7 +628,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                         _string,
                         _compiled_program,
                     ),
-                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    return_spec=_SAME_STRING_TYPE,
                     kernel=KernelSpec(
                         engine="draken",
                         id="default",
@@ -653,13 +654,13 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                 FunctionOverload(
                     id="REGEXP_EXTRACT_2",
                     parameters=(_string, _pattern),
-                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    return_spec=_SAME_STRING_TYPE,
                     kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
                 ),
                 FunctionOverload(
                     id="REGEXP_EXTRACT_3",
                     parameters=(_string, _pattern, _group),
-                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    return_spec=_SAME_STRING_TYPE,
                     kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
                 ),
             ),
@@ -677,7 +678,7 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                 FunctionOverload(
                     id="_TYRAN_EXTRACT_3",
                     parameters=(_string, _compiled_program, _group),
-                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    return_spec=_SAME_STRING_TYPE,
                     kernel=KernelSpec(engine="draken", id="default", cost_us_per_million=26767.88),
                 ),
             ),
