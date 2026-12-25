@@ -285,6 +285,31 @@ _GROUP_SQL = (
 )
 
 
+def test_having_survivors_do_not_pin_their_whole_batch():
+    """HAVING filters inside the GROUP BY sink so rejected groups are never buffered.
+    Its filter borrows the source batch, so 1 survivor per ~10k groups kept every
+    group's string alive, and ~700MB was spilled for 200 rows (ClickBench Q29)."""
+    with tempfile.TemporaryDirectory() as root:
+        out = _run_in_subprocess(
+            """
+            session = opteryx.session()
+            sql = ("SELECT s % 2000000 AS g, MIN('" + "x" * 350 + "' || CAST(s AS VARCHAR)) AS m, COUNT(*) AS c "
+                   "FROM generate_series(1, 2000200) AS s GROUP BY s % 2000000 HAVING COUNT(*) > 1")
+            rows = {}
+            for m in session.execute_to_morsels(sql):
+                for i in range(m.num_rows):
+                    rows[m[i][0]] = (m[i][1], m[i][2])
+            expected = {g: ("x" * 350 + min(str(g), str(g + 2000000)), 2) for g in range(1, 201)}
+            print("same", rows == expected, len(rows))
+            print("units", spill_of(session)["units_written"])
+            """,
+            root,
+        )
+        got = dict(line.split(" ", 1) for line in out.strip().splitlines())
+        assert got["same"] == "True 200", out
+        assert got["units"] == "0", out
+
+
 def test_spilled_group_by_matches_the_in_memory_group_by():
     """Past GROUPBY_SPILL_BYTES a GROUP BY writes its queued windows to spill and
     merges them back one hash partition at a time (ruled 2026-11-12). A 1MB budget

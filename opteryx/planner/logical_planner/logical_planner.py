@@ -8063,17 +8063,17 @@ def _compaction_is_filtered(relation: str) -> PermissionsError:
     )
 
 
-def _materialization_is_filtered(target: str, source: str) -> PermissionsError:
-    """The error a row-filtered materialized-view build or refresh is refused with.
+def _replacement_is_filtered(target: str) -> PermissionsError:
+    """The error a row-filtered caller replacing a row-filtered relation gets.
 
     See `apply_visibility_filters` for why this refuses instead of exempting.
     """
     return PermissionsError(
-        f"Materialized view {md_code(target)} cannot be built or refreshed by this "
-        f"caller: row-level visibility filters apply to {md_code(source)} for them, "
-        "and the view is itself row-filtered for its readers. Materialized under the "
-        "filter it would hold only the caller's rows, and every other reader would "
-        "find theirs missing. Refresh it as an identity the filters do not apply to."
+        f"{md_code(target)} cannot be built, refreshed or replaced by this caller: "
+        "row-level visibility filters apply to it for them, and the statement writes "
+        "its whole contents. Written under the filter it would hold only the caller's "
+        "rows, and every other reader would find theirs missing. Run it as an identity "
+        "the filters do not apply to."
     )
 
 
@@ -8115,6 +8115,11 @@ def apply_visibility_filters(
     exists, and one that cannot carry the filter's column fails to bind rather than
     serving rows it should not.
 
+    ⛔ EVERY SCAN IN THE FOREST, not just the plan graph. A subquery in an expression
+    (scalar, `IN`, `EXISTS`) holds its plan as that expression's value, so a walk of
+    `logical_plan` alone never meets its scans: until 2026-12-25 they were served
+    unfiltered, and `SELECT (SELECT ... FROM x)` read every other caller's rows.
+
     Matching is case-sensitive (`fnmatchcase`, not `fnmatch`, whose case folding is
     platform-dependent) because relation names are.
 
@@ -8145,22 +8150,24 @@ def apply_visibility_filters(
     here, once, rather than at the binder's two call sites, so a third caller
     cannot miss it.
 
-    ⛔ A FILTERED MATERIALIZATION OF A ROW-FILTERED VIEW IS REFUSED, for the
-    same reason. `CREATE MATERIALIZED VIEW` and `REFRESH MATERIALIZED VIEW`
-    write what they read into a relation OTHER callers then read - through
-    their own filter, if the view sits in a filtered namespace. Materialized
-    under the refresher's filter, the view holds only the refresher's rows and
-    every other reader silently finds nothing. Observed on
+    ⛔ A FILTERED CALLER MAY NOT REPLACE A ROW-FILTERED RELATION, for the same
+    reason. `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW` and `CREATE OR
+    REPLACE TABLE ... AS` write the whole contents of a relation OTHER callers then
+    read through their own filter. Written under the caller's filter it holds only
+    the caller's rows and every other reader silently finds nothing. Observed on
     `platform.billing.charges_daily_*`: after their refresh triggers moved to an
     identity billed to the house account (Sep 2026), every refresh rebuilt them
     with `billing_account = 'opteryx'` only, and every tenant's charges read as
     zero for two months without an error anywhere.
 
-    Scoped to views whose TARGET is itself covered by a filter key. A view in
-    an unfiltered namespace (a user's own rollup of their billing rows) has no
-    other readers to short-change, so its filtered build is just a filtered
-    read and proceeds as one.
+    Decided on the TARGET alone, not on which sources are filtered: this function
+    sees one plan at a time, and a source inside a shared CTE body is in another, so
+    a test on the scans misses it. A relation in an unfiltered namespace (a user's
+    own rollup of their billing rows) has no other readers to short-change, so
+    writing it is just a filtered read and proceeds as one.
     """
+    from opteryx.planner.relation_resolver import iter_plan_forest
+
     pattern_keys = [
         key
         for key in visibility_filters
@@ -8172,51 +8179,43 @@ def apply_visibility_filters(
         for _, node in logical_plan.nodes(True)
     )
 
-    # The row-filtered materialized view this plan builds or refreshes, if any.
-    materialized_target = next(
-        (
-            node.relation_name
-            for _, node in logical_plan.nodes(True)
-            if node.node_type == LogicalPlanStepType.Insert
-            and (getattr(node, "is_refresh", None) or getattr(node, "is_materialized_view", None))
+    for _, node in logical_plan.nodes(True):
+        if (
+            node.node_type == LogicalPlanStepType.Insert
+            and (node.is_refresh or node.is_materialized_view or node.or_replace)
             and _filter_key_matches(node.relation_name, visibility_filters, pattern_keys)
-        ),
-        None,
-    )
+        ):
+            raise _replacement_is_filtered(node.relation_name)
 
-    for nid, node in list(logical_plan.nodes(True)):
-        if node.node_type == LogicalPlanStepType.Scan:
-            # `None` is "no filter for this relation" and is not a match, which is
-            # what keeps an unlisted relation unfiltered. `[]` IS a match - it is
-            # the deny-all - so this cannot be a truthiness test.
-            filter_dnf = visibility_filters.get(node.relation)
-            if filter_dnf is not None:
-                if is_compaction:
-                    raise _compaction_is_filtered(node.relation)
-                if materialized_target is not None:
-                    raise _materialization_is_filtered(materialized_target, node.relation)
-                _insert_visibility_filter(logical_plan, nid, node, filter_dnf, telemetry, plan_context=plan_context)
+    # Collected first: inserting a filter changes the plans being walked.
+    for member in list(iter_plan_forest(logical_plan)):
+        for nid, node in list(member.nodes(True)):
+            if node.node_type == LogicalPlanStepType.Scan:
+                # `None` is "no filter for this relation" and is not a match, which is
+                # what keeps an unlisted relation unfiltered. `[]` IS a match - it is
+                # the deny-all - so this cannot be a truthiness test.
+                filter_dnf = visibility_filters.get(node.relation)
+                if filter_dnf is not None:
+                    if is_compaction:
+                        raise _compaction_is_filtered(node.relation)
+                    _insert_visibility_filter(member, nid, node, filter_dnf, telemetry, plan_context=plan_context)
 
-            # A scan with no relation name (a subquery, a function scan) has nothing
-            # for a pattern to match against; the exact lookup above already covers
-            # anything keyed on it.
-            if node.relation is None:
-                continue
+                # A scan with no relation name (a subquery, a function scan) has nothing
+                # for a pattern to match against; the exact lookup above already covers
+                # anything keyed on it.
+                if node.relation is None:
+                    continue
 
-            for key in pattern_keys:
-                if key != node.relation and fnmatch.fnmatchcase(node.relation, key):
-                    pattern_dnf = visibility_filters[key]
-                    if pattern_dnf is not None:
-                        if is_compaction:
-                            raise _compaction_is_filtered(node.relation)
-                        if materialized_target is not None:
-                            raise _materialization_is_filtered(
-                                materialized_target, node.relation
+                for key in pattern_keys:
+                    if key != node.relation and fnmatch.fnmatchcase(node.relation, key):
+                        pattern_dnf = visibility_filters[key]
+                        if pattern_dnf is not None:
+                            if is_compaction:
+                                raise _compaction_is_filtered(node.relation)
+                            _insert_visibility_filter(
+                                member, nid, node, pattern_dnf, telemetry,
+                                plan_context=plan_context,
                             )
-                        _insert_visibility_filter(
-                            logical_plan, nid, node, pattern_dnf, telemetry,
-                            plan_context=plan_context,
-                        )
     return logical_plan
 
 

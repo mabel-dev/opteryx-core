@@ -4,6 +4,7 @@ Test the permissions model is correctly allowing and blocking queries being exec
 """
 
 import os
+import re
 import sys
 import decimal
 import pytest
@@ -214,6 +215,54 @@ def test_a_key_with_no_metacharacters_is_never_treated_as_a_pattern():
     assert execute_with_visibility_filters(
         "SELECT * FROM $planets", {"$planet": [("id", "Eq", 4)]}
     ) == (9, 20)
+
+
+# A subquery in an expression keeps its plan outside the plan graph. Each statement must
+# answer as if the filtered relation held only the visible rows.
+SUBQUERY_STATEMENTS = [
+    "SELECT (SELECT MAX(id) FROM $planets) AS v",
+    "SELECT (SELECT COUNT(*) FROM $planets) AS v",
+    "SELECT (SELECT SUM(id) FROM $planets) AS v",
+    "SELECT (SELECT name FROM $planets WHERE id = 7) AS v",
+    "SELECT (SELECT MAX(id) FROM $planets) + 1 AS v",
+    "SELECT CASE WHEN (SELECT COUNT(*) FROM $planets) > 5 THEN 'y' ELSE 'n' END AS v",
+    "SELECT s.id FROM testdata.satellites AS s WHERE s.planetId IN (SELECT id FROM $planets)",
+    "SELECT s.id FROM testdata.satellites AS s WHERE s.planetId NOT IN (SELECT id FROM $planets)",
+    "SELECT s.id FROM testdata.satellites AS s WHERE EXISTS (SELECT 1 FROM $planets AS p WHERE p.id = s.planetId)",
+    "SELECT s.id FROM testdata.satellites AS s WHERE NOT EXISTS (SELECT 1 FROM $planets AS p WHERE p.id = s.planetId)",
+    "SELECT s.id FROM testdata.satellites AS s WHERE s.planetId = (SELECT MAX(id) FROM $planets)",
+    "SELECT s.id FROM testdata.satellites AS s WHERE s.id > (SELECT MAX(p.id) FROM $planets AS p WHERE p.id = s.planetId)",
+    "SELECT s.planetId, COUNT(*) AS n FROM testdata.satellites AS s GROUP BY s.planetId HAVING COUNT(*) > (SELECT MIN(id) FROM $planets)",
+    "SELECT s.id FROM testdata.satellites AS s WHERE s.planetId IN (SELECT id FROM $planets WHERE id >= (SELECT MIN(id) FROM $planets))",
+    "SELECT d.id FROM (SELECT s.id FROM testdata.satellites AS s WHERE s.planetId IN (SELECT id FROM $planets)) AS d",
+    "WITH c AS (SELECT s.id FROM testdata.satellites AS s WHERE s.planetId IN (SELECT id FROM $planets)) SELECT a.id FROM c AS a INNER JOIN c AS b ON a.id = b.id",
+    "WITH c AS (SELECT id FROM $planets) SELECT (SELECT MAX(id) FROM c) AS hi, (SELECT MIN(id) FROM c) AS lo",
+    "SELECT id FROM $planets WHERE id = (SELECT MAX(id) FROM $planets)",
+]
+
+
+@pytest.mark.parametrize(
+    "visible, predicate",
+    [
+        ({"$planets": [("id", "InList", [4, 5])]}, "id IN (4, 5)"),
+        ({"$pla*": [("id", "InList", [4, 5])]}, "id IN (4, 5)"),  # a namespace pattern
+        ({"$planets": []}, "id < 0"),  # deny-all
+    ],
+)
+@pytest.mark.parametrize("sql", SUBQUERY_STATEMENTS)
+def test_expression_subqueries_are_filtered(sql, visible, predicate):
+    def rows(statement, filters=None):
+        out = []
+        for morsel in opteryx.session().execute_to_morsels(statement, visibility_filters=filters):
+            columns = [morsel.column(name).to_pylist() for name in morsel.column_names]
+            out.extend(zip(*columns))
+        return sorted(out, key=repr)
+
+    visible_rows = f"(SELECT * FROM $planets WHERE {predicate})"
+    expected = re.sub(
+        r"\$planets( AS p)?", lambda m: visible_rows + (m[1] or " AS visible"), sql
+    )
+    assert rows(sql, visible) == rows(expected)
 
 
 if __name__ == "__main__":  # pragma: no cover

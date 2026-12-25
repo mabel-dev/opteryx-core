@@ -87,6 +87,7 @@
 #include "logical_type.h"        // LogicalType definition (owner only forward-declares it)
 #include "xxhash.h"              // XXH3_64bits — long-slot hash32 (same as draken's builders)
 #include "morsels/cxx_hash.h"    // cxx_hash_c — draken owns the key hash (DISTINCT/GROUP BY)
+#include "morsels/cxx_morsel_c.h"  // cxx_slice_c — HAVING copies its survivors out
 #include "carchar_set.hpp"       // opteryx::carchar::CarcharSet — hash-identity dedup set
 #include "carchar_index.hpp"     // opteryx::carchar::CarcharIndex — hash → group-id
 #include "native_cidr_emit.hpp"  // CIDR_AGG: Roaring32 address sets + minimal-cover emit
@@ -6410,8 +6411,14 @@ struct GroupBySink : GroupBySinkBase {
         size_t kept = 0;
         for (MorselPtr& m : ms) {
             MorselPtr out_m;
-            if (having->execute(m, *st, out_m, err) == OpResult::EMIT) ms[kept++] = std::move(out_m);
+            const bool emitted = having->execute(m, *st, out_m, err) == OpResult::EMIT;
             if (err.code != 0) return false;
+            if (!emitted) continue;
+            // The filter borrows m's payload, so few survivors would keep (and charge the
+            // output buffer for) every rejected group: copy them out. Half or more stay lazy.
+            const uint32_t n = static_cast<uint32_t>(out_m->num_rows());
+            if (n < m->num_rows() / 2) out_m = MorselPtr(cxx_slice_c(out_m.get(), 0, n), cxx_morsel_delete);
+            ms[kept++] = std::move(out_m);
         }
         ms.resize(kept);
         return true;
