@@ -96,10 +96,16 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
 
 ### `REGEXP_REPLACE` output (`function_regexp.cpp`)
 
-- [CORE-6](https://opteryx.atlassian.net/browse/CORE-6) **2l. Changed values are written twice**: into a string that grows from empty on every
-  batch, then into the result. Write once, into the result.
-- [CORE-6](https://opteryx.atlassian.net/browse/CORE-6) **2m. Unchanged long values are copied.** They can be borrowed when no changed value in
-  the batch is over 12 bytes. A mix needs a design change: a result has one arena.
+- **2l. Changed values were written twice.** Done 2026-12-25 (CORE-6) for results of 12 bytes or
+  less, which now go straight into the result. Long ones are still built in a scratch buffer, then
+  copied across in one block. The scratch is kept on the thread between batches (up to 16 MiB)
+  instead of growing from empty on each.
+- **2m. Unchanged long values were copied.** Done 2026-12-25 (CORE-6). When nothing long changed,
+  the result borrows the input's bytes. Kernel, old -> new per row: no match 18.3 -> 12.3 ns, few
+  changes 18.7 -> 15.9, `^https?://(www\.)?` strip 33.5 -> 26.3; on 64 KiB rows no match
+  2.4 -> 1.3 us, a literal 4.8 -> 3.4. SQL over ClickBench URLs: 4-27% less time, answers the same.
+  **Mixed batches still copy**, and that is not worth a second arena: copying every value cost
+  about 6 ns a row, so that is the most it could save.
 - **2n. The slicing path computed values no row reads.** Done 2026-12-24 with CORE-2: the
   character check must not fail on them, so `replace_by_slicing` now calls `kernel_live_slots`.
 

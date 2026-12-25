@@ -3746,6 +3746,19 @@ void test_draken__tyran_replace() {
                 {"bna-a longer templatena-a longer templatea", nullptr, "no match in this long value", ""});
     expect_strs(call(fn, nullptr, {s, p.s(regex("[aeiou]+", 4, ""))}), DRAKEN_VARCHAR,
                 {"bnn", nullptr, "n mtch n ths lng vl", ""});
+    // nothing long changed: the result borrows the input's arena; else it owns one
+    DrakenVector* unmatched = p.s(regex("zz", 4, ""));
+    DrakenVector* shorten = p.s(regex("^no match in this long.*", 4, "short"));
+    DrakenVector* longer = p.s(regex("^banana$", 4, "\\0 is now a long value"));
+    for (const auto& [program, borrows] : {std::pair{unmatched, true}, {shorten, false}, {longer, false}}) {
+        VecResult r = call(fn, nullptr, {s, program});
+        assert((r.arena_lender == 0) == borrows);
+        assert((r.arena != nullptr) == (program == longer));
+        free_res(r);
+    }
+    expect_strs(call(fn, nullptr, {s, shorten}), DRAKEN_VARCHAR, {"banana", nullptr, "short", ""});
+    expect_strs(call(fn, nullptr, {s, longer}), DRAKEN_VARCHAR,
+                {"banana is now a long value", nullptr, "no match in this long value", ""});
     // the whole value matches and the answer is one group: a slice of the input
     DrakenVector* url = p.s(str_dict("https://www.opteryx-engine.app/docs", "not a url at all", DRAKEN_VARCHAR));
     expect_strs(call(fn, nullptr, {url, p.s(regex("^https?://(?:www\\.)?([^/]+)/.*$", 5, "\\1"))}), DRAKEN_VARCHAR,

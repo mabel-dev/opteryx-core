@@ -1,4 +1,4 @@
-make clickbench-rugo                       2708ms    (24-DEC) [0.27x]
+make clickbench-rugo                       2582ms    (25-DEC) [0.25x]
 make clickbench-vortex                     6831ms    (24-DEC)
 make clickbench-skene                      4893ms    (14-DEC) [0.48x]
 make clickbench-canon                      4199ms    (24-DEC) [0.41x]

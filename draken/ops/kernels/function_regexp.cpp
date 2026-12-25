@@ -113,6 +113,9 @@ VecResult replace_by_slicing(const DrakenVector* v, tyran::Matcher& matcher, uin
     return r;
 }
 
+// The most scratch REGEXP_REPLACE keeps on a thread between batches.
+constexpr size_t kScratchKept = size_t{16} << 20;
+
 // The compiled program operand, as this thread keeps it decoded across calls
 // (tyran_thread_cache.h). nullptr when it is missing or malformed (plan/kernel
 // drift: the binder produced it), or compiled for matching only.
@@ -188,75 +191,92 @@ VecResult draken__tyran_replace(void* /*ctx*/, const DrakenVector* const* args, 
         std::vector<uint8_t> live_buf;
         const uint8_t* live = kernel_live_slots(v, live_buf);
 
-        // Pass 1: run the replacement. `replaced` holds the bytes of every value
-        // that changed, end to end; ends[j] is where value j's bytes stop.
-        // changed[j] == 0 means value j is its own answer.
-        std::string replaced;
-        std::vector<size_t> ends(k > 0u ? k : 1u, 0u);
-        std::vector<uint8_t> changed(k > 0u ? k : 1u, 0u);
-        size_t arena_len = 0;
-        for (uint32_t j = 0u; j < k; ++j) {
-            ends[j] = replaced.size();
-            if (live != nullptr && !live[j]) continue;
-            const DrakenStringSlot* slot = &sa->slots[j];
-            const size_t before = replaced.size();
-            size_t out_len = str_length(slot);
-            if (matcher.replace_all(str_data(slot, sa->arena), out_len, replaced)) {
-                changed[j] = 1u;
-                ends[j] = replaced.size();
-                out_len = replaced.size() - before;
-                if (not_text(v, reinterpret_cast<const uint8_t*>(replaced.data()) + before, out_len))
-                    return cut_character_error();
-            }
-            if (out_len > 0xFFFFFFFFull)
-                return draken_error_sentinel("draken__tyran_replace: a result exceeds 4 GiB");
-            if (out_len > STR_INLINE_MAX) arena_len += out_len;
-        }
-        if (arena_len > 0xFFFFFFFFull)
-            return draken_error_sentinel("draken__tyran_replace: results exceed 4 GiB in one batch");
-
         DrakenStringSlot* slots;
-        uint8_t* arena;
+        uint8_t* arena_unused;
         uint8_t* validity_unused;
-        block = vecresult_string_block_alloc(k, arena_len, /*want_validity=*/0,
-                                             &slots, &arena, &validity_unused);
+        block = vecresult_string_block_alloc(k, 0, /*want_validity=*/0,
+                                             &slots, &arena_unused, &validity_unused);
         if (block == nullptr)
             return draken_error_sentinel("draken__tyran_replace: allocation failed");
 
-        // Pass 2: build each physical output, inline or into the sized arena.
-        size_t arena_pos = 0;
-        size_t begin = 0;
+        // `replaced` holds the long changed values, end to end. A long value with no
+        // match keeps its place in the input's arena, and is listed in `kept`.
+        static thread_local std::string replaced;   // reused, so a batch does not regrow it
+        replaced.clear();
+        std::vector<uint32_t> kept;
+        size_t kept_len = 0;
         for (uint32_t j = 0u; j < k; ++j) {
             if (live != nullptr && !live[j]) {
                 str_init_null(&slots[j]);   // no valid row reads it
                 continue;
             }
-            const uint8_t* bytes;
-            uint32_t len;
-            if (changed[j]) {
-                bytes = reinterpret_cast<const uint8_t*>(replaced.data()) + begin;
-                len = static_cast<uint32_t>(ends[j] - begin);
-                begin = ends[j];
-            } else {
-                bytes = str_data(&sa->slots[j], sa->arena);
-                len = str_length(&sa->slots[j]);
+            const uint8_t* bytes = str_data(&sa->slots[j], sa->arena);
+            size_t len = str_length(&sa->slots[j]);
+            const size_t before = replaced.size();
+            if (!matcher.replace_all(bytes, len, replaced)) {
+                if (len <= STR_INLINE_MAX) {
+                    str_init_inline(&slots[j], bytes, static_cast<uint32_t>(len));
+                } else {
+                    str_init_extern(&slots[j], bytes, static_cast<uint32_t>(len),
+                                    kernel_lender_offset(v, bytes));
+                    kept.push_back(j);
+                    kept_len += len;
+                }
+                continue;
+            }
+            bytes = reinterpret_cast<const uint8_t*>(replaced.data()) + before;
+            len = replaced.size() - before;
+            if (not_text(v, bytes, len)) {
+                draken_free(block);
+                return cut_character_error();
             }
             if (len <= STR_INLINE_MAX) {
-                str_init_inline(&slots[j], bytes, len);
+                str_init_inline(&slots[j], bytes, static_cast<uint32_t>(len));
+                replaced.resize(before);
+            } else if (replaced.size() > 0xFFFFFFFFull) {
+                draken_free(block);
+                return draken_error_sentinel("draken__tyran_replace: results exceed 4 GiB in one batch");
             } else {
-                std::memcpy(arena + arena_pos, bytes, len);
-                str_init_extern(&slots[j], bytes, len, static_cast<uint32_t>(arena_pos));
-                arena_pos += len;
+                str_init_extern(&slots[j], bytes, static_cast<uint32_t>(len),
+                                static_cast<uint32_t>(before));
             }
         }
 
-        VecResult r = vecresult_from_string_block(block, k, arena_len, /*has_validity=*/0,
-                                                  v->type);
+        // A result has one arena: the input's when nothing long changed, else its own,
+        // which the kept values are copied into.
+        uint8_t* arena = nullptr;
+        const size_t arena_len = replaced.empty() ? 0 : replaced.size() + kept_len;
+        if (arena_len > 0xFFFFFFFFull) {
+            draken_free(block);
+            return draken_error_sentinel("draken__tyran_replace: results exceed 4 GiB in one batch");
+        }
+        if (arena_len != 0) {
+            arena = static_cast<uint8_t*>(draken_malloc(arena_len));
+            if (arena == nullptr) throw std::bad_alloc();
+            std::memcpy(arena, replaced.data(), replaced.size());
+            size_t at = replaced.size();
+            for (const uint32_t j : kept) {
+                const uint32_t len = str_length(&slots[j]);
+                std::memcpy(arena + at, sa->arena + slots[j].ext.arena_offset, len);
+                slots[j].ext.arena_offset = static_cast<uint32_t>(at);
+                at += len;
+            }
+        }
+        if (replaced.capacity() > kScratchKept) std::string().swap(replaced);
+        VecResult r = vecresult_from_string_block(block, k, 0, /*has_validity=*/0, v->type);
+        if (arena != nullptr) {
+            auto* out = static_cast<DrakenStringArena*>(r.data);
+            out->arena = r.arena = arena;
+            out->arena_used = out->arena_cap = arena_len;
+        } else if (!kept.empty()) {
+            kernel_borrow_input_arena(r, v, 0);
+        }
         // carries the input's selection and per-row nulls
         try {
             kernel_preserve_shape(r, v);
         } catch (...) {
             if (r.validity != nullptr) draken_free(r.validity);
+            if (arena != nullptr) draken_free(arena);
             throw;
         }
         return r;

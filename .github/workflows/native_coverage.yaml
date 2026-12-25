@@ -129,7 +129,8 @@ jobs:
       # this job, and since authenticate.opteryx ef82f35 an exchange matching
       # bindings on two clients with none named is refused with a bare 401: the
       # action reports exit 5, "not signed in". Every nightly upload failed that
-      # way from 2026-12-19 until client-id was set (needs opteryx-upload 0.7.1).
+      # way from 2026-12-19 (client-id needs opteryx-upload 0.7.1). The client must
+      # hold a binding matching this repository: opteryx_ci does, as in the scans.
       # The columns are declared so nothing is catalogued from inference.
       - name: Upload coverage rows to Opteryx
         if: always() && hashFiles('.native-coverage/coverage_components.parquet') != ''
@@ -139,7 +140,7 @@ jobs:
           to: opteryx.coverage.native
           mode: append
           auth: oidc
-          client-id: opteryx_github_actions_test
+          client-id: opteryx_ci
           version: "0.7.1"
           declare: |
             run_id:VARCHAR
@@ -174,7 +175,7 @@ jobs:
           files: .native-coverage/coverage_files.parquet
           to: opteryx.coverage.native_files
           auth: oidc
-          client-id: opteryx_github_actions_test
+          client-id: opteryx_ci
           version: "0.7.1"
           declare: |
             run_id:VARCHAR

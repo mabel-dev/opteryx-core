@@ -29,7 +29,7 @@ jobs:
   # Same shape as release.yaml `compile` -> `test-python`, so CI and the release
   # floor exercise the tree the same way.
   #
-  #   compile ──→ regression_matrix  (pytest tests/)
+  #   compile ──→ regression_matrix  (pytest tests/, in three legs)
   #           ├─→ opteryx_iceberg    (the opteryx-iceberg suite + Lakekeeper)
   #           ├─→ release_floor      (make q, rt, dt, st in parallel)
   #           └─→ sqllogictest       (make slt)
@@ -176,8 +176,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Three runners, not more workers on one: the engine is itself multithreaded, so
+  # four workers on one 4-vCPU runner mostly compete. Split by measured time; `rest`
+  # is by exclusion, so a new test folder always runs. A path added to one leg must
+  # be ignored in `rest`.
   regression_matrix:
     needs: compile
+    name: regression_matrix (${{ matrix.tests.name }})
     strategy:
       max-parallel: 4
       fail-fast: false
@@ -186,6 +191,13 @@ jobs:
         # ABI .so files.
         python-version: ["3.14"]
         os: [ubuntu-latest]
+        tests:
+          - name: sql
+            args: tests/sql
+          - name: connectors
+            args: tests/unit/connectors
+          - name: rest
+            args: --ignore=tests/sql --ignore=tests/unit/connectors
     runs-on: ${{ matrix.os }}
     steps:
 
@@ -271,7 +283,7 @@ jobs:
       # One worker per runner vCPU. loadfile: a file's tests share module fixtures and
       # state, so they stay on one worker, in order.
       - name: Run Regression Tests
-        run: python -m pytest --color=yes --ignore=tests/fuzzing -n 4 --dist loadfile
+        run: python -m pytest --color=yes --ignore=tests/fuzzing -n 4 --dist loadfile ${{ matrix.tests.args }}
         env:
           AZURE_STORAGE_CONNECTION_STRING: "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;QueueEndpoint=http://127.0.0.1:10001/devstoreaccount1;"
           MINIO_END_POINT: "s3.eu-west-2.amazonaws.com"

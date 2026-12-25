@@ -83,7 +83,8 @@ QUERIES = [
     "SELECT word FROM '{d}'",
     "SELECT COUNT(*) FROM '{d}' WHERE small < 10",
     "SELECT id, word FROM '{d}' WHERE small = 42",
-    "SELECT SUM(price), MIN(id), MAX(id) FROM '{d}' WHERE price > 990 AND flag = TRUE",
+    # rounded: a float sum's last digit depends on the order the workers' partials merge
+    "SELECT ROUND(SUM(price), 2), MIN(id), MAX(id) FROM '{d}' WHERE price > 990 AND flag = TRUE",
     "SELECT word, COUNT(*) FROM '{d}' WHERE word <> 'beta' GROUP BY word",
     "SELECT id FROM '{d}' WHERE maybe IS NULL AND id < 1000",
     "SELECT id FROM '{d}' WHERE maybe > 490 OR u < 5",
