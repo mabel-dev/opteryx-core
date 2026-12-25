@@ -65,6 +65,16 @@ NOT READ, and deliberately:
   * a scalar subquery answered from the manifest while planning
     (ScalarSubqueryFoldStrategy) - its scan is gone from the plan, so it reads
     zero, and it is BILLED and listed in the relations like `$one_row`.
+  * the row address columns a scan computes - `$row_id`, and the `$file` and
+    `$ordinal` UPDATE, DELETE, MERGE and OPTIMIZE address rows by
+    (constants/row_identity.py). They are positions the scan counts out, not
+    data in any file, so sorting or filtering on one adds nothing: only the
+    stored columns read beside it count.
+  * a Scan with no files left: every file pruned away, or a relation holding
+    none. The optimizer's statistics never state zero rows (they assume a
+    million instead, so a join above is not estimated away); that is an
+    estimate, not a reading, and must not be metered. It is still a dataset the
+    query names, so it is BILLED the minimum.
   * a column with no size signal at all (variable-width, no ANALYZE, no
     manifest size). It contributes nothing rather than a fabricated width; the
     scan's other columns still count.
@@ -135,6 +145,8 @@ scan) bills the minimum even over a free dataset.
 from typing import Iterable
 from typing import Optional
 
+from opteryx.constants.row_identity import ROW_ID
+from opteryx.constants.row_identity import ROW_IDENTITY_COLUMNS
 from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner import LogicalPlanStepType
 
@@ -162,6 +174,11 @@ _ONE_ROW = "$one_row"
 # AST's top-level key), plus every type starting "Show".
 _UNBILLED_STATEMENTS = frozenset({"Explain", "ExplainTable", "Set", "Use"})
 
+# Columns a scan computes rather than reads. They are in a Scan's schema only when
+# the binder recorded `row_identity_files` on it; without that, a column of one of
+# these names is a stored one, and is read.
+_ROW_ADDRESS_COLUMNS = ROW_IDENTITY_COLUMNS + (ROW_ID,)
+
 _METERED_NODE_TYPES = frozenset({LogicalPlanStepType.Scan, LogicalPlanStepType.FunctionDataset})
 
 
@@ -187,10 +204,16 @@ def _scan_bytes(node, plan_context) -> int:
     query's memo, shared with the statistics refresh) summed over the columns
     with a known size. A column with no signal contributes nothing — see the
     module docstring; it is not an excuse to abandon the whole scan, and it is
-    not a licence to invent a width."""
+    not a licence to invent a width. Row address columns are computed by the
+    scan, not read, and are left out."""
     if node.node_type != LogicalPlanStepType.Scan or node.relation == _ONE_ROW:
         return 0
-    return plan_context.statistics.scan_read_bytes(node)
+    # No files is nothing to read. Asked of the file list, not the record count: a
+    # manifest may carry 0 for a count nobody took (READ_* over a file).
+    if node.manifest is not None and node.manifest.get_file_count() == 0:
+        return 0
+    computed = () if node.row_identity_files is None else _ROW_ADDRESS_COLUMNS
+    return plan_context.statistics.scan_read_bytes(node, computed)
 
 
 def normalise_workspaces(workspaces: Optional[Iterable[str]]) -> frozenset:

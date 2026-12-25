@@ -23,6 +23,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import opteryx  # noqa: E402
 from opteryx.connectors import OpteryxConnector  # noqa: E402
+from opteryx.planner.data_processed import MINIMUM_BILLED_BYTES  # noqa: E402
 
 from tests.integration.test_merge_into_local import _LocalDiskIO  # noqa: E402
 from tests.integration.test_merge_into_local import _build_dataset  # noqa: E402
@@ -169,3 +170,45 @@ def test_merge_addresses_the_right_rows(big_env):
     ]
     expected += [(c, updates[c], 1) for c in updates if c % 4 == 0] + [(ROWS + 1, 5, 1)]
     assert _target() == sorted(expected)
+
+
+def test_row_addresses_are_not_metered_as_data_read(big_env):
+    # $file and $ordinal are computed by the scan: a write meters the stored columns it
+    # reads, which is what a SELECT of those columns meters.
+    def read_bytes(sql):
+        return _run(sql)._telemetry.read_bytes
+
+    # The assigned column is not read: the UPDATE replaces every value it matches.
+    selected = read_bytes(f"SELECT cve, details FROM {TARGET}")
+    assert selected > 0
+    assert read_bytes(f"UPDATE {TARGET} SET revision = 2 WHERE details % 3 = 1") == selected
+    selected = read_bytes(f"SELECT details FROM {TARGET}")
+    assert selected > 0
+    assert read_bytes(f"DELETE FROM {TARGET} WHERE details % 5 = 0") == selected
+    assert read_bytes(f"DELETE FROM {TARGET}") == 0
+
+
+def test_a_scan_with_every_file_pruned_reads_nothing(big_env):
+    # `details` is never negative, so the manifest's bounds prune every file. The
+    # optimizer then assumes a million rows, which must not reach the bill.
+    for sql in (
+        f"SELECT details FROM {TARGET} WHERE details = -1",
+        f"SELECT cve, details, revision FROM {TARGET} WHERE details = -1",
+        f"UPDATE {TARGET} SET revision = 2 WHERE details = -1",
+        f"DELETE FROM {TARGET} WHERE details = -1",
+    ):
+        telemetry = _run(sql)._telemetry
+        assert telemetry.read_bytes == 0, sql
+        assert telemetry.billing_bytes == MINIMUM_BILLED_BYTES, sql
+    # Only the pruned scan of a statement reads nothing.
+    union = f"SELECT details FROM {TARGET} UNION ALL SELECT details FROM {TARGET} WHERE details = -1"
+    whole = _run(f"SELECT details FROM {TARGET}")._telemetry.read_bytes
+    assert whole > 0
+    assert _run(union)._telemetry.read_bytes == whole
+
+
+def test_an_emptied_relation_reads_nothing(big_env):
+    _run(f"DELETE FROM {TARGET}")
+    telemetry = _run(f"SELECT cve, details, revision FROM {TARGET}")._telemetry
+    assert telemetry.read_bytes == 0
+    assert telemetry.billing_bytes == MINIMUM_BILLED_BYTES

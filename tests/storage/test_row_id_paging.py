@@ -187,6 +187,52 @@ def test_asof_ties_go_to_the_last_stored_row_with_or_without_the_flag(job_result
             (job_result[last][0], last)]
 
 
+def _metered(sql):
+    session = opteryx.session(row_id=True)
+    _rows(session, sql)
+    telemetry = session._telemetry
+    return telemetry.read_bytes, telemetry.billing_bytes
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["", "WHERE id <> 9", "WHERE id % 7 = 0", "WHERE label <> 'x'"],
+    ids=["unfiltered", "pushed", "residual", "string"],
+)
+@pytest.mark.parametrize("columns", ["id", "id, label"])
+def test_sorting_on_row_id_meters_what_the_same_scan_meters(job_result, monkeypatch, columns, where):
+    # $row_id is computed by the scan, so it is not data read from storage. The minimum
+    # is lifted out of the way: this result is small enough for it to hide the billed
+    # figure.
+    monkeypatch.setattr("opteryx.planner.data_processed.MINIMUM_BILLED_BYTES", 1)
+    plain = _metered(f"SELECT {columns} FROM {RELATION} {where}")
+    assert plain[0] >= len(job_result), "the scan metered nothing"
+    assert plain[0] == plain[1]
+    assert _metered(f"SELECT {columns} FROM {RELATION} {where} ORDER BY $row_id") == plain
+    assert _metered(f"SELECT $row_id, {columns} FROM {RELATION} {where}") == plain
+
+
+def test_a_filtered_page_on_row_id_meters_what_the_unordered_page_meters(job_result):
+    # odata's `$filter=... &$top=100`: a filter that keeps the whole file list.
+    page = f"SELECT id, label FROM {RELATION} WHERE id % 7 <> 9 {{order}} LIMIT 100"
+    assert _metered(page.format(order="ORDER BY $row_id")) == _metered(page.format(order=""))
+
+
+def test_an_unfiltered_page_on_row_id_meters_only_the_stored_columns_of_its_files(job_result):
+    # Paging narrows the manifest to the page's files, so this reads less than the whole
+    # relation - and nothing for $row_id itself.
+    with_row_id = _metered(f"SELECT $row_id, id FROM {RELATION} ORDER BY $row_id LIMIT 100")
+    without = _metered(f"SELECT id FROM {RELATION} ORDER BY $row_id LIMIT 100")
+    assert with_row_id == without
+    assert 0 < without[0] < _metered(f"SELECT id FROM {RELATION}")[0]
+
+
+def test_reading_only_row_id_reads_nothing(job_result):
+    assert _metered(f"SELECT $row_id FROM {RELATION}")[0] == 0
+    # A filter on it reads nothing more either.
+    assert _metered(f"SELECT id FROM {RELATION} WHERE $row_id >= 10") == _metered(f"SELECT id FROM {RELATION}")
+
+
 def test_row_id_flag_must_be_a_bool():
     with pytest.raises(ProgrammingError):
         opteryx.session(row_id=1)

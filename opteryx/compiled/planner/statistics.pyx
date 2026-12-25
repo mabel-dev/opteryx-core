@@ -232,12 +232,25 @@ cdef extern from *:
         store.set_cte(key, stats);
         return true;
     }
-    // A scan step's read bytes: its memoized base statistics' byte total.
+    // A scan step's read bytes: its memoized base statistics' byte total, less
+    // the columns named in `not_read` (ones the scan computes). They keep their
+    // size in the statistics themselves: a computed column still takes memory
+    // in every operator above the scan.
     static inline bool scan_read_bytes(const opteryx::planner::SelectivityInputs& in,
                                        opteryx::planner::StatsStore& store, const opteryx::planner::StepRow& row,
-                                       int64_t* hi, uint64_t* lo) {
+                                       const std::vector<std::string>& not_read, int64_t* hi, uint64_t* lo) {
         auto base = opteryx::planner::scan_base_statistics(in, store, row);
-        return relation_total_bytes(*base, hi, lo);
+        if (not_read.empty()) return relation_total_bytes(*base, hi, lo);
+        opteryx::planner::RelationStats read = *base;
+        for (auto slot : row.schema_slots) {
+            const auto& name = in.columns->row(slot).name;
+            if (std::find(not_read.begin(), not_read.end(), name) == not_read.end()) continue;
+            const auto root = in.columns->root(slot);
+            read.columns.erase(std::remove_if(read.columns.begin(), read.columns.end(),
+                                              [root](const auto& e) { return e.first == root; }),
+                               read.columns.end());
+        }
+        return relation_total_bytes(read, hi, lo);
     }
     static inline double manifest_selectivity(const opteryx::planner::SelectivityInputs& in,
                                               const opteryx::planner::NativeManifest& m,
@@ -252,7 +265,7 @@ cdef extern from *:
     cbool relation_total_bytes(const RelationStats& r, int64_t* hi, uint64_t* lo)
     cbool store_set_cte(StatsStore& store, const string& key, uint32_t nid) except +
     cbool c_scan_read_bytes "scan_read_bytes"(const SelectivityInputs& inputs, StatsStore& store, const StepRow& row,
-                                             int64_t* hi, uint64_t* lo) except +
+                                             const vector[string]& not_read, int64_t* hi, uint64_t* lo) except +
     double c_manifest_selectivity "manifest_selectivity"(const SelectivityInputs& inputs, const StepManifest& m,
                                                          const vector[uint32_t]& schema_slots, int64_t predicate) except +
 
@@ -618,14 +631,18 @@ cdef class StatisticsStore:
         if not store_set_cte(self._store, cte_key.encode("utf-8"), nid):
             raise InvalidInternalStateError(f"Node {nid} has no statistics to record for CTE {cte_key!r}.")
 
-    def scan_read_bytes(self, PlanStep scan not None):
+    def scan_read_bytes(self, PlanStep scan not None, tuple not_read=()):
         """The dense logical bytes a scan step reads: its base statistics (before
-        any predicate) summed over the columns with a known size; 0 when none."""
+        any predicate) summed over the columns with a known size; 0 when none.
+        Schema columns named in `not_read` are left out of the sum."""
+        cdef vector[string] c_not_read
+        for name in not_read:
+            c_not_read.push_back(name.encode("utf-8"))
         cdef SelectivityInputs inputs
         self._inputs(inputs)
         cdef int64_t hi = 0
         cdef uint64_t lo = 0
-        if not c_scan_read_bytes(inputs, self._store, scan._row[0], &hi, &lo):
+        if not c_scan_read_bytes(inputs, self._store, scan._row[0], c_not_read, &hi, &lo):
             return 0
         return _int128(hi, lo)
 
