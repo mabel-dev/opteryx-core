@@ -401,6 +401,12 @@ bool exact_string(Regexp* re, std::string& out, bool* folded) {
     }
 }
 
+std::string lower_case(std::string text) {
+    for (char& c : text)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return text;
+}
+
 // The most bytes `re` can match, or -1 when there is no limit.
 int max_width(Regexp* re) {
     switch (re->op()) {
@@ -1127,9 +1133,7 @@ bool build_table(Regexp* re, bool reversed, bool looks, std::string& out, bool& 
     bool folded = false;
     int lead;
     std::string literal = required_literal(re, &folded, lead);
-    if (folded)
-        for (char& c : literal)
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (folded) literal = lower_case(std::move(literal));
     if (literal.size() < 2 || start_dead >= 128) literal.clear();
     if (literal.size() > 255) literal.resize(255);
     // When a match can begin only so far before its literal, a state with no match under way
@@ -1318,6 +1322,11 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
     if (program.tier == Tier::kGeneral) {
         int unused_lead;
         program.literals = required_literal(simplified, nullptr, unused_lead);
+        if (program.literals.empty()) {
+            std::string either = required_literal(simplified, &program.prefilter_folded, unused_lead);
+            if (either.size() >= 2) program.literals = lower_case(std::move(either));
+            else program.prefilter_folded = false;
+        }
         program.prefilter_len = static_cast<uint32_t>(program.literals.size());
         std::string unused;
         bool fixed_front;

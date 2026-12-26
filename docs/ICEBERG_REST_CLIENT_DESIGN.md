@@ -24,7 +24,8 @@ Process start to end of imports, medians, ms (core 26.12.4074, `opteryx-iceberg`
   import cost is not in these figures.
 - "Evicted" clears file contents, not directory metadata. Not measured on EC2.
 - The `gcs` row is a separate change in `opteryx-catalog` (import `google.auth` on use). It is not
-  part of this design.
+  part of this design. Built 2026-12-26 as CORE-22, uncommitted: first row 458 → 387 ms cached,
+  670 → 572 ms evicted.
 - Removing `requests` as well saves nothing: `opteryx_catalog` already imports it. We keep it.
 
 Table loads get cheaper too. Parsing table metadata (105 columns, Mac): 1,000 snapshots 2.7 ms in

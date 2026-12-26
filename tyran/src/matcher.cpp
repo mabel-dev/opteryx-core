@@ -29,15 +29,22 @@ constexpr uint8_t kClassOther = 0;
 constexpr uint8_t kClassWord = 1;
 constexpr uint8_t kClassNewline = 2;
 constexpr uint8_t kClassEdge = 3;
-// Bounds each lazy DFA's memory (1 KiB of transitions per state). A DFA that
+// Bounds each lazy DFA's memory (up to 1 KiB of transitions per state). A DFA that
 // fills it drops every state and goes on from the one it was building, as RE2
 // resets its cache; at worst one state is built per byte.
 constexpr size_t kMaxDfaStates = 4096;
+// A DFA past this many states starts over, at the next find, with rows by byte class: they
+// cost a lookup per byte (about 15%), but 1 KiB rows no longer fit the cache.
+constexpr size_t kMaxWideStates = 512;
 // find_backtrack's bitmap, in bits (RE2's BitState uses the same bound): 32 KiB.
 constexpr size_t kBitStateBits = 256 * 1024;
 // A one-pass program with more nodes keeps BitState: bounds the table at
 // nodes x byte classes x 4 bytes (256 KiB at worst).
 constexpr size_t kMaxOnePassNodes = 256;
+// find_leading: past this many bytes in walks that fail, the DFAs take over, which read
+// each byte once however many walks would overlap.
+constexpr size_t kMaxFailedWalk = 256;
+constexpr uint32_t kRunsOn = 1u << 29; // with kPlainMove: the byte stays in a node that at most 3 bytes leave
 constexpr uint32_t kPlainMove = 1u << 30; // onepass_table_: the rest is the next node, not an action
 
 // A compiled program always reports from <= begin <= end <= length and saves a
@@ -92,6 +99,25 @@ inline bool holds_between(uint8_t kind, uint8_t before, uint8_t after) {
     return false;
 }
 
+// The lower-case letter whose two cases are all `set` has, or -1.
+int either_case(const ByteSet& set) {
+    for (int c = 'a'; c <= 'z'; ++c) {
+        ByteSet both{};
+        both.add(static_cast<uint8_t>(c));
+        both.add(static_cast<uint8_t>(c - 'a' + 'A'));
+        if (std::memcmp(both.words, set.words, sizeof(both.words)) == 0) return c;
+    }
+    return -1;
+}
+
+// From a one-pass node at most 3 bytes leave (`leaves`: how many, then which), the first
+// position at or after `pos` that has one; `end` when there is none.
+inline size_t leave_node(const int32_t* leaves, const uint8_t* subject, size_t end, size_t pos) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(leaves);
+    const uint8_t* hit = table::find_escape(subject + pos, subject + end, bytes + 1, bytes[0]);
+    return hit == nullptr ? end : static_cast<size_t>(hit - subject);
+}
+
 inline bool consumes(const Program& program, const Inst& inst, uint8_t byte) {
     return static_cast<Op>(inst.op) == Op::kByte ? byte == inst.arg : program.classes[inst.y].has(byte);
 }
@@ -99,7 +125,7 @@ inline bool consumes(const Program& program, const Inst& inst, uint8_t byte) {
 } // namespace
 
 Matcher::Matcher(const Program& program)
-    : program_(program), 
+    : program_(program),
       find_fast_(program.tier != Tier::kGeneral || program.from_end || program.anchored_start) {
     const size_t count = program.insts.size();
     for (ThreadList& list : lists_) {
@@ -132,7 +158,7 @@ Matcher::Matcher(const Program& program)
         throw std::logic_error("tyran: literal program did not decode");
     if (program.tier == Tier::kClassRun)
         for (int b = 0; b < 256; ++b)
-            in_class_[b] = program.classes[0].has(static_cast<uint8_t>(b));
+            if (program.classes[0].has(static_cast<uint8_t>(b))) members_.add(static_cast<uint8_t>(b));
     if (program.tier != Tier::kGeneral) return;
 
     dfa_marks_.assign(count, 0);
@@ -149,6 +175,29 @@ Matcher::Matcher(const Program& program)
     if (context)
         for (int b = 0; b < 256; ++b)
             class_[b] = b == '\n' ? kClassNewline : is_word(static_cast<uint8_t>(b)) ? kClassWord : kClassOther;
+
+    // Split the byte classes by each instruction's set and by what the assertions see.
+    const auto split = [this](const auto& key_of) {
+        int16_t part[1024];
+        std::fill(std::begin(part), std::end(part), int16_t{-1});
+        uint32_t next = 0;
+        for (int b = 0; b < 256; ++b) {
+            int16_t& to = part[byte_class_[b] * 4 + key_of(b)];
+            if (to < 0) to = static_cast<int16_t>(next++);
+            byte_class_[b] = static_cast<uint8_t>(to);
+        }
+        byte_classes_ = next;
+    };
+    split([this](int b) { return class_[b]; });
+    for (const ByteSet& set : program.classes)
+        if (byte_classes_ < 256) split([&set](int b) { return int{set.has(static_cast<uint8_t>(b))}; });
+    bool alone[256] = {};
+    for (const Inst& inst : program.insts)
+        if (static_cast<Op>(inst.op) == Op::kByte && !alone[inst.arg]) {
+            alone[inst.arg] = true;
+            split([&inst](int b) { return int{b == inst.arg}; });
+        }
+    while ((1u << byte_shift_) < byte_classes_) ++byte_shift_;
 
     // The bytes a match can begin with: every assertion taken as holding, so the
     // set can only be too large, never too small.
@@ -176,11 +225,11 @@ Matcher::Matcher(const Program& program)
             nullable = true;
             break;
         case Op::kByte:
-            first_[inst.arg] = 1;
+            first_.add(inst.arg);
             break;
         case Op::kClass:
             for (int b = 0; b < 256; ++b)
-                if (program.classes[inst.y].has(static_cast<uint8_t>(b))) first_[b] = 1;
+                if (program.classes[inst.y].has(static_cast<uint8_t>(b))) first_.add(static_cast<uint8_t>(b));
             break;
         case Op::kFail:
             break;
@@ -188,7 +237,7 @@ Matcher::Matcher(const Program& program)
     }
     int members = 0;
     for (int b = 0; b < 256; ++b)
-        if (first_[b]) {
+        if (first_.in[b]) {
             ++members;
             first_single_ = b;
         }
@@ -201,20 +250,25 @@ Matcher::Matcher(const Program& program)
     // The longest run of fixed bytes among those every match begins with, one
     // instruction each up to the first choice (`[?&]text=`: "text=", one byte in).
     std::string run;
+    bool folded = false; // the run has a letter in either case
     size_t at = 0; // bytes into the match
     uint32_t pc = 0;
     for (size_t steps = 0; steps < count; ++steps) {
         const Inst& inst = program.insts[pc];
         const Op op = static_cast<Op>(inst.op);
-        if (op == Op::kByte) {
-            run.push_back(static_cast<char>(inst.arg));
+        const int letter = op == Op::kClass ? either_case(program.classes[inst.y]) : -1;
+        if (op == Op::kByte || letter >= 0) {
+            run.push_back(static_cast<char>(letter >= 0 ? letter : inst.arg));
+            folded |= letter >= 0;
             ++at;
             if (run.size() > lead_.size()) {
                 lead_ = run;
                 lead_at_ = at - run.size();
+                lead_folded_ = folded;
             }
         } else if (op == Op::kClass) {
             run.clear();
+            folded = false;
             ++at;
         } else if (op != Op::kJump && op != Op::kSave && op != Op::kAssert) {
             break;
@@ -222,39 +276,50 @@ Matcher::Matcher(const Program& program)
         pc = inst.x;
     }
     if (lead_.size() < 2) lead_.clear();
+    if (lead_folded_)
+        for (char& c : lead_)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     // next_start looks for the prefilter's text already.
-    if (lead_.find(program.literals.data(), 0, program.prefilter_len) != std::string::npos ||
+    if ((lead_folded_ == program.prefilter_folded &&
+         lead_.find(program.literals.data(), 0, program.prefilter_len) != std::string::npos) ||
         (lead_.empty() && program.prefilter_len == 1 &&
          first_single_ == static_cast<uint8_t>(program.literals[0])))
         prefilter_ = false;
+    // When every match also needs other text, the front alone is a weak sign of one.
+    leads_ = !program.from_end && !prefilter_ && (!lead_.empty() || first_single_ >= 0);
+    find_fast_ = find_fast_ || leads_;
 }
 
 // Where `text` (not empty) first occurs in subject[pos, length); `length` when it does not.
-static size_t find_text(const uint8_t* subject, size_t length, size_t pos, const char* text, size_t size) {
+// `folded`: in either case, the text being lower case.
+static size_t find_text(const uint8_t* subject, size_t length, size_t pos, const char* text, size_t size,
+                        bool folded) {
     if (pos > length || length - pos < size) return length;
-    const uint8_t* hit = literal_program::search_literal(subject + pos, subject + (length - size) + 1,
-                                                         reinterpret_cast<const uint8_t*>(text),
-                                                         static_cast<uint32_t>(size));
+    const uint8_t* const from = subject + pos;
+    const uint8_t* const limit = subject + (length - size) + 1;
+    const auto* literal = reinterpret_cast<const uint8_t*>(text);
+    const uint8_t* hit = folded ? literal_program::search_folded(from, limit, literal, static_cast<uint32_t>(size))
+                                : literal_program::search_literal(from, limit, literal, static_cast<uint32_t>(size));
     return hit == nullptr ? length : static_cast<size_t>(hit - subject);
 }
 
 bool Matcher::prefilter_rejects(const uint8_t* subject, size_t length, size_t start) const {
     if (!prefilter_) return false;
-    return find_text(subject, length, start, program_.literals.data(), program_.prefilter_len) == length;
+    return find_text(subject, length, start, program_.literals.data(), program_.prefilter_len,
+                     program_.prefilter_folded) == length;
 }
 
 size_t Matcher::next_start(const uint8_t* subject, size_t length, size_t pos) const {
     if (pos >= length) return length;
     if (!lead_.empty()) {
-        const size_t hit = find_text(subject, length, pos + lead_at_, lead_.data(), lead_.size());
+        const size_t hit = find_text(subject, length, pos + lead_at_, lead_.data(), lead_.size(), lead_folded_);
         return hit == length ? length : hit - lead_at_;
     }
     if (first_single_ >= 0) {
         const void* hit = std::memchr(subject + pos, first_single_, length - pos);
         return hit == nullptr ? length : static_cast<const uint8_t*>(hit) - subject;
     }
-    while (pos < length && !first_[subject[pos]]) ++pos;
-    return pos;
+    return first_.find<true, 16>(subject, length, pos);
 }
 
 uint8_t Matcher::class_before(const uint8_t* subject, size_t pos) const {
@@ -296,10 +361,14 @@ int32_t Matcher::dfa_state(Dfa& dfa, std::vector<uint32_t>& kernel, uint8_t cls)
     if (dfa.states.size() >= kMaxDfaStates) return -1;
 
     const int32_t id = static_cast<int32_t>(dfa.states.size());
+    if (dfa.states.size() == kMaxWideStates) {
+        dfa.outgrown = true;
+        find_fast_ = true; // find's own path has no test for it
+    }
     dfa.states.push_back({static_cast<uint32_t>(dfa.kernels.size()), static_cast<uint32_t>(kernel.size()), cls});
     dfa.kernels.insert(dfa.kernels.end(), kernel.begin(), kernel.end());
     for (int i = 0; i < 4; ++i) dfa.closures.push_back({kUnknown, 0, false});
-    dfa.next.resize(dfa.next.size() + 256, kUnbuilt);
+    dfa.next.resize(dfa.next.size() + (dfa.compact ? size_t{1} << byte_shift_ : 256), kUnbuilt);
     dfa.index.emplace(dfa_key_, id);
     return id;
 }
@@ -312,6 +381,12 @@ void Matcher::dfa_flush(Dfa& dfa) {
     dfa.next.clear();
     dfa.index.clear();
     std::fill(std::begin(dfa.start), std::end(dfa.start), -1);
+}
+
+void Matcher::make_compact(Dfa& dfa) {
+    if (dfa.compact) return;
+    dfa_flush(dfa);
+    dfa.compact = true;
 }
 
 void Matcher::build_reverse() {
@@ -499,11 +574,21 @@ uint32_t Matcher::dfa_build(Dfa& dfa, int32_t state, uint8_t byte) {
     if (dfa.kind != Dfa::Kind::kReverse && can_skip_ && !program_.anchored_start &&
         dfa_kernel_.size() == 1 && dfa_kernel_[0] == (dfa.kind == Dfa::Kind::kAny ? 0u : restart_pc_))
         value |= kIdle;
-    if (!flushed) dfa.next[size_t(state) * 256 + byte] = value;
+    if (!flushed) dfa.next[dfa.compact ? (size_t(state) << byte_shift_) + byte_class_[byte] : size_t(state) * 256 + byte] = value;
     return value;
 }
 
+bool Matcher::compact_may_match(const uint8_t* subject, size_t length, size_t start) {
+    make_compact(any_);
+    return may_match<true>(subject, length, start);
+}
+
 bool Matcher::dfa_may_match(const uint8_t* subject, size_t length, size_t start) {
+    return any_.outgrown ? compact_may_match(subject, length, start) : may_match<false>(subject, length, start);
+}
+
+template <bool Compact>
+bool Matcher::may_match(const uint8_t* subject, size_t length, size_t start) {
     size_t pos = start;
     if (can_skip_ && !program_.anchored_start) {
         pos = next_start(subject, length, pos);
@@ -511,8 +596,9 @@ bool Matcher::dfa_may_match(const uint8_t* subject, size_t length, size_t start)
     }
     int32_t state = dfa_start(any_, class_before(subject, pos));
     const uint32_t* next = any_.next.data();
+    const uint32_t shift = byte_shift_;
     for (; pos < length; ++pos) {
-        uint32_t to = next[size_t(state) * 256 + subject[pos]];
+        uint32_t to = next[Compact ? (size_t(state) << shift) + byte_class_[subject[pos]] : size_t(state) * 256 + subject[pos]];
         if (to & kFlags) {
             if (to == kUnbuilt) {
                 to = dfa_build(any_, state, subject[pos]);
@@ -539,7 +625,17 @@ bool Matcher::dfa_may_match(const uint8_t* subject, size_t length, size_t start)
     return dfa_closure(any_, state, kClassEdge).hit;
 }
 
+size_t Matcher::compact_match_end(const uint8_t* subject, size_t length, size_t start, size_t& floor) {
+    make_compact(ordered_);
+    return match_end<true>(subject, length, start, floor);
+}
+
 size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t start, size_t& floor) {
+    return ordered_.outgrown ? compact_match_end(subject, length, start, floor) : match_end<false>(subject, length, start, floor);
+}
+
+template <bool Compact>
+size_t Matcher::match_end(const uint8_t* subject, size_t length, size_t start, size_t& floor) {
     size_t pos = start;
     if (can_skip_) {
         pos = next_start(subject, length, pos);
@@ -549,8 +645,9 @@ size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t star
     int32_t state = dfa_start(ordered_, class_before(subject, pos));
     size_t last = kNoPosition;
     const uint32_t* next = ordered_.next.data();
+    const uint32_t shift = byte_shift_;
     for (; pos < length; ++pos) {
-        uint32_t to = next[size_t(state) * 256 + subject[pos]];
+        uint32_t to = next[Compact ? (size_t(state) << shift) + byte_class_[subject[pos]] : size_t(state) * 256 + subject[pos]];
         if (to & kFlags) {
             if (to == kUnbuilt) {
                 to = dfa_build(ordered_, state, subject[pos]);
@@ -579,12 +676,24 @@ size_t Matcher::dfa_match_end(const uint8_t* subject, size_t length, size_t star
     return last;
 }
 
+size_t Matcher::compact_match_begin(const uint8_t* subject, size_t length, size_t start, size_t end) {
+    make_compact(reverse_);
+    return match_begin<true>(subject, length, start, end);
+}
+
 size_t Matcher::dfa_match_begin(const uint8_t* subject, size_t length, size_t start, size_t end) {
+    return reverse_.outgrown ? compact_match_begin(subject, length, start, end) : match_begin<false>(subject, length, start, end);
+}
+
+template <bool Compact>
+size_t Matcher::match_begin(const uint8_t* subject, size_t length, size_t start, size_t end) {
     int32_t state = dfa_start(reverse_, class_at(subject, length, end));
     size_t best = kNoPosition;
     const uint32_t* next = reverse_.next.data();
+    const uint32_t shift = byte_shift_;
     for (size_t pos = end; pos > start; --pos) {
-        uint32_t to = next[size_t(state) * 256 + subject[pos - 1]];
+        uint32_t to = next[Compact ? (size_t(state) << shift) + byte_class_[subject[pos - 1]]
+                                   : size_t(state) * 256 + subject[pos - 1]];
         if (to & kFlags) {
             if (to == kUnbuilt) {
                 to = dfa_build(reverse_, state, subject[pos - 1]);
@@ -679,25 +788,26 @@ bool Matcher::find_steps(const uint8_t* subject, size_t length, size_t start, si
 
 bool Matcher::find_fast(const uint8_t* subject, size_t length, size_t start, size_t* caps,
                         uint32_t slot_count) {
+    if (leads_) return find_leading(subject, length, start, caps, slot_count);
     if (match_only(program_.tier))
         throw std::logic_error("tyran: this program was compiled for matching only");
     if (program_.tier == Tier::kGeneral)
-        return program_.from_end ? find_at_end(subject, length, start, caps, slot_count)
-                                 : find_at_start(subject, length, start, caps, slot_count);
+        return program_.from_end         ? find_at_end(subject, length, start, caps, slot_count)
+               : program_.anchored_start ? find_at_start(subject, length, start, caps, slot_count)
+                                         : find_general<true>(subject, length, start, caps, slot_count);
     if (program_.tier == Tier::kSteps) return find_steps(subject, length, start, caps, slot_count);
     size_t begin;
     size_t end;
     if (program_.tier == Tier::kLiteral) {
-        begin = find_text(subject, length, start, program_.literals.data(), program_.tier_arg);
+        begin = find_text(subject, length, start, program_.literals.data(), program_.tier_arg, false);
         if (begin == length) return false;
         end = begin + program_.tier_arg;
     } else {
-        begin = start;
-        while (begin < length && !in_class_[subject[begin]]) ++begin;
-        if (begin >= length) return false;
+        if (start >= length) return false;
+        begin = members_.find<true>(subject, length, start);
+        if (begin == length) return false;
         end = begin + 1;
-        if (program_.tier_arg == 1)
-            while (end < length && in_class_[subject[end]]) ++end;
+        if (program_.tier_arg == 1) end = members_.find<false>(subject, length, end);
     }
     if (slot_count != 0) { // these tiers have no groups: slots are the whole match
         caps[0] = begin;
@@ -772,12 +882,42 @@ void Matcher::add(ThreadList& list, uint32_t pc, const uint8_t* subject, size_t 
 bool Matcher::find(const uint8_t* subject, size_t length, size_t start, size_t* caps,
                    uint32_t slot_count) {
     if (find_fast_) return find_fast(subject, length, start, caps, slot_count);
+    return find_general<false>(subject, length, start, caps, slot_count);
+}
+
+// One walk from each place the text occurs gives the match and its groups.
+bool Matcher::find_leading(const uint8_t* subject, size_t length, size_t start, size_t* caps,
+                           uint32_t slot_count) {
+    size_t begin = next_start(subject, length, start);
+    if (begin >= length) return false;
+    if (onepass_ == OnePass::kUnbuilt) onepass_ = build_onepass() ? OnePass::kYes : OnePass::kNo;
+    if (onepass_ == OnePass::kNo) {
+        leads_ = false;
+        find_fast_ = ordered_.outgrown || reverse_.outgrown;
+        return find_general<true>(subject, length, start, caps, slot_count);
+    }
+    size_t failed = 0; // bytes read by walks that found nothing
+    while (failed <= kMaxFailedWalk) {
+        size_t reached;
+        if (find_onepass_first(subject, length, begin, caps, slot_count, reached)) return true;
+        failed += reached - begin;
+        begin = next_start(subject, length, begin + 1);
+        if (begin >= length) return false;
+    }
+    return find_general<true>(subject, length, begin, caps, slot_count);
+}
+
+template <bool MayBeOutgrown>
+bool Matcher::find_general(const uint8_t* subject, size_t length, size_t start, size_t* caps,
+                           uint32_t slot_count) {
     if (prefilter_rejects(subject, length, start)) return false;
     size_t floor = start;
-    const size_t end = dfa_match_end(subject, length, start, floor);
+    const size_t end = MayBeOutgrown ? dfa_match_end(subject, length, start, floor)
+                                     : match_end<false>(subject, length, start, floor);
     if (end == kNoPosition) return false;
     if (slot_count > 2) return find_groups(subject, length, floor, end, caps, slot_count);
-    const size_t begin = dfa_match_begin(subject, length, floor, end);
+    const size_t begin = MayBeOutgrown ? dfa_match_begin(subject, length, floor, end)
+                                       : match_begin<false>(subject, length, floor, end);
     // A compiled program always agrees on the bounds; a decoded blob's paths are
     // not checked (see check_span), and its DFAs and step 3 could disagree.
     if (begin == kNoPosition || begin > end)
@@ -794,11 +934,12 @@ bool Matcher::find_at_start(const uint8_t* subject, size_t length, size_t start,
                             uint32_t slot_count) {
     if (start != 0) return false;
     if (onepass_ == OnePass::kUnbuilt) onepass_ = build_onepass() ? OnePass::kYes : OnePass::kNo;
-    if (can_skip_ && (length == 0 || !first_[subject[0]])) return false;
+    if (can_skip_ && (length == 0 || !first_.in[subject[0]])) return false;
     // The prefilter reads the whole subject; most one-pass walks fail in a few bytes.
     if ((onepass_ != OnePass::kYes || onepass_runs_on_) && prefilter_rejects(subject, length, 0))
         return false;
-    if (onepass_ == OnePass::kYes) return find_onepass_first(subject, length, caps, slot_count);
+    size_t reached;
+    if (onepass_ == OnePass::kYes) return find_onepass_first(subject, length, 0, caps, slot_count, reached);
     size_t floor = 0;
     const size_t end = dfa_match_end(subject, length, 0, floor);
     if (end == kNoPosition) return false;
@@ -880,24 +1021,10 @@ bool Matcher::build_onepass() {
     const Inst* insts = program_.insts.data();
     const uint32_t count = static_cast<uint32_t>(program_.insts.size());
 
-    // Byte classes: split every class by each consuming instruction's set.
-    uint32_t classes = 1;
-    for (uint32_t pc = 0; pc < count; ++pc) {
-        const Op op = static_cast<Op>(insts[pc].op);
-        if (op != Op::kByte && op != Op::kClass) continue;
-        int16_t split[512];
-        std::fill(std::begin(split), std::end(split), int16_t{-1});
-        uint32_t next = 0;
-        for (int b = 0; b < 256; ++b) {
-            const int key = onepass_class_[b] * 2 + consumes(program_, insts[pc], static_cast<uint8_t>(b));
-            if (split[key] < 0) split[key] = static_cast<int16_t>(next++);
-            onepass_class_[b] = static_cast<uint8_t>(split[key]);
-        }
-        classes = next;
-    }
+    const uint32_t classes = byte_classes_;
+    const uint32_t stride = classes + 2; // of a finished row
     uint8_t representative[256];
-    for (int b = 255; b >= 0; --b) representative[onepass_class_[b]] = static_cast<uint8_t>(b);
-    onepass_classes_ = classes;
+    for (int b = 255; b >= 0; --b) representative[byte_class_[b]] = static_cast<uint8_t>(b);
 
     struct Pending {
         uint32_t pc;
@@ -994,7 +1121,7 @@ bool Matcher::build_onepass() {
         if (onepass_match_[node] >= 0) continue;
         int stay = 0;
         for (int b = 0; b < 256; ++b) {
-            const int32_t taken = onepass_table_[node * classes + onepass_class_[b]];
+            const int32_t taken = onepass_table_[node * classes + byte_class_[b]];
             stay += taken >= 0 && onepass_actions_[taken].next == node;
         }
         onepass_runs_on_ |= stay >= 128;
@@ -1010,18 +1137,32 @@ bool Matcher::build_onepass() {
         act.outranks_match = here < 0 || (!act.below_match && act.asserts == 0 && there >= 0 &&
                                           onepass_actions_[there].asserts == 0);
         if (act.outranks_match && act.asserts == 0 && act.save_count == 0)
-            onepass_table_[i] = static_cast<int32_t>(kPlainMove | (act.next * (classes + 1)));
+            onepass_table_[i] = static_cast<int32_t>(kPlainMove | (act.next * stride));
     }
-    // The walks know a node by its row's offset: its cells, then its match action.
+    // The walks know a node by its row's offset: its cells, its match action, the bytes that leave it.
     std::vector<int32_t> rows;
-    rows.reserve(roots.size() * (classes + 1));
+    rows.reserve(roots.size() * stride);
     for (size_t node = 0; node < roots.size(); ++node) {
         const auto row = onepass_table_.begin() + static_cast<ptrdiff_t>(node * classes);
         rows.insert(rows.end(), row, row + classes);
         rows.push_back(onepass_match_[node]);
+        rows.push_back(0);
     }
     onepass_table_ = std::move(rows);
-    for (OnePassAction& act : onepass_actions_) act.next *= classes + 1;
+    for (OnePassAction& act : onepass_actions_) act.next *= stride;
+    for (size_t node = 0; node < roots.size(); ++node) {
+        int32_t* row = onepass_table_.data() + node * stride;
+        const int32_t stay = static_cast<int32_t>(kPlainMove | (node * stride));
+        uint8_t leaves[4] = {}; // how many bytes leave the node, then which
+        int count = 0;
+        for (int b = 0; b < 256; ++b)
+            if (row[byte_class_[b]] != stay && ++count <= 3) leaves[count] = static_cast<uint8_t>(b);
+        if (count > 3) continue;
+        leaves[0] = static_cast<uint8_t>(count);
+        std::memcpy(&row[classes + 1], leaves, sizeof(leaves));
+        for (uint32_t c = 0; c < classes; ++c)
+            if (row[c] == stay) row[c] |= static_cast<int32_t>(kRunsOn);
+    }
     return true;
 }
 
@@ -1041,20 +1182,21 @@ void Matcher::onepass_save(const OnePassAction& act, size_t pos, size_t* caps,
     }
 }
 
-// The leftmost-first match beginning at 0, its end not known: there is one path, so
+// The leftmost-first match beginning at `begin`, its end not known: there is one path, so
 // it is the last match on it, or the first that outranks going on.
-bool Matcher::find_onepass_first(const uint8_t* subject, size_t length, size_t* caps,
-                                 uint32_t slot_count) {
+bool Matcher::find_onepass_first(const uint8_t* subject, size_t length, size_t begin, size_t* caps,
+                                 uint32_t slot_count, size_t& reached) {
     const int32_t* table = onepass_table_.data();
-    const uint32_t classes = onepass_classes_;
+    const uint32_t classes = byte_classes_;
     trial_.assign(slot_count, kNoPosition);
     bool found = false;
     uint32_t node = 0;
-    for (size_t pos = 0;; ++pos) {
+    for (size_t pos = begin;; ++pos) {
         const int32_t taken =
-            pos < length ? table[node + onepass_class_[subject[pos]]] : -1;
+            pos < length ? table[node + byte_class_[subject[pos]]] : -1;
         if (taken >= static_cast<int32_t>(kPlainMove)) {
-            node = static_cast<uint32_t>(taken) & ~kPlainMove;
+            node = static_cast<uint32_t>(taken) & ~(kPlainMove | kRunsOn);
+            if (taken & kRunsOn) pos = leave_node(table + node + classes + 1, subject, length, pos + 1) - 1;
             continue;
         }
         const OnePassAction* act = taken < 0 ? nullptr : &onepass_actions_[taken];
@@ -1066,7 +1208,10 @@ bool Matcher::find_onepass_first(const uint8_t* subject, size_t length, size_t* 
             found = true;
             if (act != nullptr && act->below_match) return true;
         }
-        if (act == nullptr || !onepass_holds(*act, subject, length, pos)) return found;
+        if (act == nullptr || !onepass_holds(*act, subject, length, pos)) {
+            reached = pos;
+            return found;
+        }
         onepass_save(*act, pos, trial_.data(), slot_count);
         node = act->next;
     }
@@ -1076,14 +1221,14 @@ bool Matcher::find_onepass(const uint8_t* subject, size_t length, size_t begin, 
                            size_t* caps, uint32_t slot_count) const {
     const int32_t* table = onepass_table_.data();
     const OnePassAction* actions = onepass_actions_.data();
-    const uint32_t classes = onepass_classes_;
+    const uint32_t classes = byte_classes_;
     for (uint32_t i = 0; i < slot_count; ++i) caps[i] = kNoPosition;
     uint32_t node = 0;
     for (size_t pos = begin;; ++pos) {
-        const int32_t taken = table[node + (pos < limit ? onepass_class_[subject[pos]] : classes)];
+        const int32_t taken = table[node + (pos < limit ? byte_class_[subject[pos]] : classes)];
         if (taken < 0) return false;
         if (taken >= static_cast<int32_t>(kPlainMove)) {
-            node = static_cast<uint32_t>(taken) & ~kPlainMove;
+            node = static_cast<uint32_t>(taken) & ~(kPlainMove | kRunsOn);
             continue;
         }
         const OnePassAction& act = actions[taken];
@@ -1301,6 +1446,7 @@ size_t Matcher::sweep(const uint8_t* subject, size_t length, std::string* out,
 }
 
 size_t Matcher::count(const uint8_t* subject, size_t length) {
+    if (program_.tier == Tier::kClassRun) return members_.count(subject, length, program_.tier_arg == 1);
     return sweep(subject, length, nullptr, nullptr);
 }
 

@@ -15,6 +15,7 @@ constexpr uint8_t kFlagAnchoredStart = 1;
 constexpr uint8_t kFlagHasTemplate = 2;
 constexpr uint8_t kFlagFromEnd = 4;
 constexpr uint8_t kFlagLongTail = 8;
+constexpr uint8_t kFlagPrefilterFolded = 16;
 
 struct Header {
     uint32_t magic;
@@ -53,7 +54,8 @@ std::string serialize(const Program& program) {
     header.flags = static_cast<uint8_t>((program.anchored_start ? kFlagAnchoredStart : 0) |
                                         (program.has_template ? kFlagHasTemplate : 0) |
                                         (program.from_end ? kFlagFromEnd : 0) |
-                                        (program.long_tail ? kFlagLongTail : 0));
+                                        (program.long_tail ? kFlagLongTail : 0) |
+                                        (program.prefilter_folded ? kFlagPrefilterFolded : 0));
     header.inst_count = static_cast<uint32_t>(program.insts.size());
     header.class_count = static_cast<uint32_t>(program.classes.size());
     header.group_count = program.group_count;
@@ -132,6 +134,7 @@ bool decode(const uint8_t* blob, size_t size, Program& out, std::string& error) 
     program.anchored_start = (header.flags & kFlagAnchoredStart) != 0;
     program.from_end = (header.flags & kFlagFromEnd) != 0;
     program.long_tail = (header.flags & kFlagLongTail) != 0;
+    program.prefilter_folded = (header.flags & kFlagPrefilterFolded) != 0;
     program.has_template = (header.flags & kFlagHasTemplate) != 0;
     program.group_count = header.group_count;
 

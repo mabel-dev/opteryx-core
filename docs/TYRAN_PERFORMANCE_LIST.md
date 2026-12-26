@@ -25,7 +25,8 @@ Where tyran is slower than RE2 today, worst first (time per row, 2026-12-24):
 | Pattern | tyran | RE2 | Ratio | Item |
 |---|---|---|---|---|
 | `(?s)\?.*$` replace, 64 KiB rows | 104 us | 90 us | 1.15 | 2b |
-| two fuzz inputs, and the DFA-thrashing case | | | 1.2 | 2k |
+| `[a-m][^/]{11}x` count, 64 KiB rows | 143 us | 96 us | 1.5 | 2o |
+| two fuzz inputs | | | 1.2 | 2k |
 | `^ftp://([^/]+)` extract, no row matches | 5.0 ns | 4.2 ns | 1.2 | |
 
 ## 2. Candidates
@@ -40,7 +41,9 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   level with the same pattern without `(?i)` (RE2 36); 64 KiB rows 21.3 -> 2.1 us (RE2 14.8);
   `(?i)\.(html|php)$` 30 -> 2.4 (RE2 18).
   Pattern sets take `(?i)` since 2026-12-26.
-  **Not covered:** `COUNT`, `EXTRACT` and `REPLACE` still have no literal search under `(?i)`.
+  `COUNT`, `EXTRACT` and `REPLACE` since 2026-12-26: `(?i)google\.(com|ru)` count 30 -> 11 ns
+  (RE2 35), 19.8 -> 1.9 us on 64 KiB rows; `(?i)[a-z]+google` count 104 -> 9.6 ns, 98 -> 2.7 us;
+  `(?i)[?&]text=([^&]*)` extract 35 -> 12 ns (RE2 124).
 - **2b. End-anchored patterns were read from the front.** Done 2026-12-23. `RLIKE` walks a
   table of the pattern backwards from the last byte; `COUNT`, `EXTRACT` and `REPLACE` go straight
   to finding where the match begins. Before and after, per row: `\.(html|php)$` 69 -> 4.2 ns
@@ -85,7 +88,7 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   (`kFindLiteral`). `[?&]text=[a-z]` 11.1 -> 9.3 ns, and 10.8 -> 1.7 us on 64 KiB rows (RE2 60);
   `//[0-9]` 48 -> 14 ns (RE2 60); `(?i)auto[0-9]` on 64 KiB rows 30 -> 3.4 us (RE2 16).
   Cost: about 0.1 ns on short end-anchored matches (`[0-9]+$` 2.1 -> 2.2).
-  **Not covered:** `(?i)` text is not looked for here. Cost: `(?m)` match 9.7 -> 10.3 ns.
+  Cost: `(?m)` match 9.7 -> 10.3 ns. The general tier looks for `(?i)` text since 2026-12-26 (2a).
 - **2h. `^` extracts skipped the fast paths.** Done 2026-12-24. They used the backtracker,
   which cleared a bitmap sized to the whole value, or the thread-list NFA on long values. Now a
   one-pass pattern takes a single walk from offset 0 (`find_onepass_first`), and the rest find
@@ -95,14 +98,23 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   count 115 -> 36 (RE2 45), `^https?://(www\.)?` replace 73 -> 24 (RE2 70). The faster one-pass
   table also cut some unanchored extracts by about 30%.
   Cost: `^(.*?)/` extract 66 -> 71 ns, and two unanchored extracts 4-5%.
-- [CORE-11](https://opteryx.atlassian.net/browse/CORE-11) **2i. Literal-led captures make two passes.** `\[\[([^\]]+)\]\]` and
-  `[?&]text=([^&]*)` run a DFA to find the end, then a second walk for the group. "Find the
-  literal, then scan to the stop byte" would need one.
-- [CORE-11](https://opteryx.atlassian.net/browse/CORE-11) **2j. Class scans are one byte at a time**, in `find_fast` (`[0-9]+`) and in `next_start`
-  when a match can begin with more than one byte. Already 5x faster than RE2.
-- [CORE-11](https://opteryx.atlassian.net/browse/CORE-11) **2k. Each match restarts the DFA from scratch.** The likely cause (not profiled) of the
-  two fuzz inputs that are 1.2x slower than RE2; the cost can grow quadratically.
-  Ordinary replaces no longer show it.
+- **2i. Literal-led captures made two passes.** Done 2026-12-26: a one-pass pattern whose matches
+  all begin with the same text (or one byte) takes one walk from each place it occurs
+  (`find_leading`), jumping to the stop byte in runs like `[^\]]+`. After 256 bytes of failed walks
+  the DFAs take over. `\[\[([^\]]+)\]\]` extract 138 -> 53 ns, count 208 -> 91;
+  `` `([^`\n]+)` `` count 942 -> 536; `[?&]text=([^&]*)` extract on 64 KiB rows 833 -> 300 ns;
+  `^https?://([^/]+)` extract 32 -> 24. Not used when a match also needs other text further on:
+  `\]\(([^)\s/]+\.md)\)` got 17% slower with it.
+- **2j. Class scans were one byte at a time.** Done 2026-12-26: `ClassScan` tests 16 bytes at once
+  for any set (NEON, SSSE3). `[a-z]+` count 73 -> 8.8 ns, `[0-9]+` 58 -> 11 (RE2 281), `[A-Z]+` on
+  64 KiB rows 25.8 -> 2.9 us, `[XQ][0-9]+z` on 64 KiB rows 15.0 -> 3.0 us.
+- **2k. Each match restarts the DFA from scratch.** Dropped 2026-12-26. Profiled: the two fuzz
+  inputs spend their time reading forward again from each match, which RE2 does too; our loop is
+  about 20% slower per byte. Shortening it changed nothing (5,851 -> 5,814 us).
+
+  Cost of 2a, 2i and 2j together: a handful of short-row patterns 4-7% slower, under 1 ns a row
+  (`\bauto\b` count 10.9 -> 11.6, `[?&]id=([0-9]+)` extract 11.6 -> 12.3), and `[0-9]+$` count
+  8.6 -> 9.8 ns (14%). `\?.*$` replace read 18.6 -> 18.1 in one run and 17.7 -> 20.5 in another.
 
 ### `REGEXP_REPLACE` output (`function_regexp.cpp`)
 
@@ -121,8 +133,10 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
 
 ### Memory
 
-- [CORE-11](https://opteryx.atlassian.net/browse/CORE-11) **2o. The lazy DFA uses 1 KiB per state**, with no byte classes; the one-pass table has
-  them. Oct 26 showed table size doesn't matter at 4-25 states, so test many-state patterns only.
+- **2o. The lazy DFA used 1 KiB per state.** Done 2026-12-26, for large DFAs only: past 512 states
+  (`kMaxWideStates`) it restarts with rows by byte class. `[a-m][^/]{11}x` on 64 KiB rows
+  207 -> 143 us (RE2 96), the DFA-thrashing case 13.0 -> 8.4 ms. Rows by byte class from the start
+  cost ordinary patterns about 15%, so small DFAs keep the wide rows.
 - [CORE-8](https://opteryx.atlassian.net/browse/CORE-8) **2p. The thread cache holds four programs.** A fifth pattern relearns its DFA on every
   batch. Size it from 1c.
 

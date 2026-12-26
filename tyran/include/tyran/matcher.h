@@ -17,6 +17,9 @@
 //      span fits its bitmap; otherwise a thread-list simulation in priority
 //      order. Skipped when the caller wants no group. A one-pass pattern
 //      anchored at the start needs only that walk, from offset 0.
+//      One whose matches all begin with the same text (`\[\[([^\]]+)\]\]`) needs
+//      only that walk too, from each place the text occurs (find_leading); when
+//      the walks keep failing the DFAs take over, so it stays linear.
 // Linear in the subject length for a given program, no backtracking, and it
 // gives RE2's answer (leftmost match, first alternative wins, greedy unless
 // written lazy). In a loop whose body can match empty it gives Perl's: an
@@ -32,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "tyran/class_scan.h"
 #include "tyran/literal_program.h"
 #include "tyran/program.h"
 #include "tyran/table_walk.h"
@@ -113,12 +117,14 @@ private:
             bool hit; // forward: a match ends here; reverse: a match may begin here
         };
         Kind kind = Kind::kAny;
+        bool outgrown = false; // past kMaxWideStates: the next walk is by byte class
+        bool compact = false;  // its rows are by byte class
         std::vector<State> states;
         std::vector<Closure> closures; // 4 per state, by the near side's class
         std::vector<uint32_t> kernels;
         std::vector<uint32_t> waiting;
         // 256 per state: the target, with kHit / kDead / kIdle; kUnbuilt until
-        // first taken. One load and one test per byte.
+        // first taken. One load and one test per byte. compact: 1 << byte_shift_, by byte class.
         std::vector<uint32_t> next;
         std::unordered_map<std::string, int32_t> index;
         int32_t start[4] = {-1, -1, -1, -1}; // by the far side's class
@@ -159,6 +165,17 @@ private:
     int32_t dfa_start(Dfa& dfa, uint8_t cls);
     // Drops every state: the DFA starts over.
     void dfa_flush(Dfa& dfa);
+    // Starts the DFA over with rows by byte class, unless it has them.
+    void make_compact(Dfa& dfa);
+    template <bool Compact>
+    [[gnu::always_inline]] bool may_match(const uint8_t* subject, size_t length, size_t start);
+    [[gnu::noinline]] bool compact_may_match(const uint8_t* subject, size_t length, size_t start);
+    template <bool Compact>
+    [[gnu::always_inline]] size_t match_end(const uint8_t* subject, size_t length, size_t start, size_t& floor);
+    [[gnu::noinline]] size_t compact_match_end(const uint8_t* subject, size_t length, size_t start, size_t& floor);
+    template <bool Compact>
+    [[gnu::always_inline]] size_t match_begin(const uint8_t* subject, size_t length, size_t start, size_t end);
+    [[gnu::noinline]] size_t compact_match_begin(const uint8_t* subject, size_t length, size_t start, size_t end);
     // `state`'s closure when the near side's class is `near`, taken on first use.
     Dfa::Closure dfa_closure(Dfa& dfa, int32_t state, uint8_t near);
     // Builds and returns `state`'s transition on `byte`. When the DFA is full it is
@@ -185,7 +202,16 @@ private:
     // find for a program anchored at the start, and its one-pass walk.
     bool find_at_start(const uint8_t* subject, size_t length, size_t start, size_t* caps,
                        uint32_t slot_count);
-    bool find_onepass_first(const uint8_t* subject, size_t length, size_t* caps, uint32_t slot_count);
+    // The leftmost-first match beginning at `begin`; `reached`: where the walk stopped.
+    bool find_onepass_first(const uint8_t* subject, size_t length, size_t begin, size_t* caps,
+                            uint32_t slot_count, size_t& reached);
+    // find for a one-pass program whose matches begin with known text.
+    bool find_leading(const uint8_t* subject, size_t length, size_t start, size_t* caps,
+                      uint32_t slot_count);
+    // `MayBeOutgrown`: a DFA may have asked for rows by byte class.
+    template <bool MayBeOutgrown>
+    [[gnu::always_inline]] bool find_general(const uint8_t* subject, size_t length, size_t start, size_t* caps,
+                      uint32_t slot_count);
 
     // The step tier's find: only at offset 0, and every match spans the subject.
     bool find_steps(const uint8_t* subject, size_t length, size_t start, size_t* caps,
@@ -204,7 +230,7 @@ private:
              size_t* caps);
 
     const Program& program_;
-    uint8_t in_class_[256] = {}; // class-run tier: 1 for a member of classes[0]
+    ClassScan members_; // class-run tier: classes[0]
     table::DfaProgram table_{};                  // kTable tier: points into program_.walk
     literal_program::LikeProgram literal_program_{}; // kLiteralProgram tier
     // Step tier: each literal of up to 8 bytes as a little-endian word and the
@@ -217,10 +243,12 @@ private:
     // find goes to find_fast: any tier but the general one, or a pattern anchored
     // at either end. One flag, because a second test in find costs `a*` 7%.
     bool find_fast_;
+    bool leads_ = false; // find tries a one-pass walk from each place next_start gives
     int first_single_ = -1; // the only such byte, or -1
-    uint8_t first_[256] = {};
+    ClassScan first_;
     // Text every match has lead_at_ bytes in: next_start looks for it (empty: none known).
     std::string lead_;
+    bool lead_folded_ = false; // it is lower case and occurs in either case
     size_t lead_at_ = 0;
     bool prefilter_ = false; // prefilter_rejects has something to look for
 
@@ -228,6 +256,9 @@ private:
     Dfa any_;
     Dfa ordered_;
     Dfa reverse_;
+    uint8_t byte_class_[256] = {}; // bytes no instruction or assertion tells apart share a class
+    uint32_t byte_classes_ = 1;
+    uint32_t byte_shift_ = 0; // compact rows are the next power of two
     uint32_t restart_pc_ = 0; // kOrdered's sentinel for "a match may begin here": insts.size()
     uint8_t class_[256] = {}; // the DFAs' byte classes: all kClassOther without \b, \B, (?m)
     // kReverse's graph: the instructions that reach each pc without consuming a
@@ -263,10 +294,8 @@ private:
     void onepass_save(const OnePassAction& act, size_t pos, size_t* caps, uint32_t slot_count) const;
     enum class OnePass : uint8_t { kUnbuilt, kYes, kNo };
     OnePass onepass_ = OnePass::kUnbuilt;
-    uint8_t onepass_class_[256] = {}; // bytes no instruction tells apart share a class
-    uint32_t onepass_classes_ = 0;
     bool onepass_runs_on_ = false; // a node without a match loops on most bytes (`^[^?]*`)
-    std::vector<int32_t> onepass_table_; // row + class -> action, or kPlainMove | row; -1: no match
+    std::vector<int32_t> onepass_table_; // row + class -> action, or kPlainMove (| kRunsOn) | row; -1: no match
     std::vector<int32_t> onepass_match_; // building only: per node, the action that reaches kMatch, or -1
     std::vector<OnePassAction> onepass_actions_;
     std::vector<uint32_t> onepass_saves_; // capture slots, in the order the path saves them

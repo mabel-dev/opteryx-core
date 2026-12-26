@@ -1238,6 +1238,7 @@ def tyran_extensions():
                 "tyran/include/tyran/matcher.h",
                 "tyran/include/tyran/compile.h",
                 "tyran/include/tyran/set_walk.h",
+                "tyran/include/tyran/class_scan.h",
             ],
             language="c++",
             # Hidden: tyran compiles in its own copy of RE2's parser. Exported (Linux's

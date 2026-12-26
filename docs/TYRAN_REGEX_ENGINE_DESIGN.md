@@ -77,7 +77,7 @@ Cheapest first; each step only runs when the one before cannot answer:
    contain (`google\.(com\|ru)` -> `google.`). A row without it is rejected
    with one substring search.
 2. **Lazy DFA.** States are built from the program as the data visits them
-   (at most 4,096, 1 KiB each). It answers "is there a match?" with one table
+   (at most 4,096; 1 KiB each up to 512 states, then rows by byte class). It answers "is there a match?" with one table
    load and one test per byte, and skips stretches no match can begin in. It
    is the whole of `RLIKE`; for replace and extract it rejects rows without a
    match (skipped for `^`-anchored patterns, which fail fast anyway). Not used
@@ -92,6 +92,9 @@ Cheapest first; each step only runs when the one before cannot answer:
    the patterns step 2 takes, unanchored only. **Since 2026-12-11** a DFA that
    fills its state budget (4,096 since 2026-12-16) flushes and goes on, as RE2 does, instead of
    being given up.
+   **Since 2026-12-26** a one-pass pattern whose matches all begin with the same text skips
+   both DFAs: one walk from each place the text occurs gives the match and its groups. If the
+   walks keep failing, the DFAs take over, so the cost stays linear.
 
 Measured on 100M ClickBench rows, Mac, before -> after these three steps,
 answers identical:

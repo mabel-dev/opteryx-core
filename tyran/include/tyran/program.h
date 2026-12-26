@@ -109,6 +109,7 @@ struct Program {
     // The first prefilter_len bytes of `literals` occur in every match. A subject
     // without them cannot match, whatever the tier.
     uint32_t prefilter_len = 0;
+    bool prefilter_folded = false; // that text is lower case and occurs in either case
     bool anchored_start = false; // the pattern can only match at offset 0
     // Every match ends at the end of the subject: find walks back from there.
     bool from_end = false;

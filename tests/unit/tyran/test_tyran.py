@@ -61,6 +61,10 @@ PATTERNS = [
     r"(?m)\b$", "(^a|b$)", r"(?:\ba|b)+c", r"\bab$", r"\b[ab]+$", "(?m)^[ab]*$\n?b", r"\b\B", r"(?i)\bab\b",
     # the literal more than once, with the first place it occurs no match
     "abc[^a]a", "[ab]?abX", "(?i)[^b]abc.*A", r"\babc\b.*1",
+    # one walk from each place the text at the front occurs (find_leading)
+    "ab([^c]*)c", "ab([^c]*)X", "<([^>]*)>", "a([bc]*)(X?)", "[ab]bc(a?)", "(?i)ab([^c]*)c", "(?i)[^b]bc(a*)",
+    # text looked for in either case, away from the front
+    "(?i)[a-c]+bc", "(?i)[^a]*xb", "(?i)(a|b)+ab(c?)",
 ]
 # fmt: on
 
@@ -573,6 +577,40 @@ def test_step_tier_agrees_with_the_general_tier_and_re2(pattern, tier):
             assert fast.count(subject) == general.count(subject), subject
             assert fast.is_match(subject) == general.is_match(subject), subject
             assert fast.extract(subject) == general.extract(subject), subject
+
+
+def _agrees_with_re2(pattern, subjects):
+    array = pyarrow.array(subjects, pyarrow.binary())
+    regex = tyran.Regex(tyran.compile(pattern.encode(), b"<\\0>"))
+    assert [regex.replace(s) for s in subjects] == pyarrow.compute.replace_substring_regex(
+        array, pattern=pattern, replacement=r"<\0>"
+    ).to_pylist()
+    assert [regex.count(s) for s in subjects] == pyarrow.compute.count_substring_regex(
+        array, pattern=pattern
+    ).to_pylist()
+
+
+@pytest.mark.parametrize("pattern", ["[0-9]", "[0-9]+", "[^0-9]+", "[0-9]x", "[A-Z0-9]+", "[\\x80-\\xff]+"])
+def test_class_scans_around_the_vector_width(pattern):
+    # runs and gaps of every length from 0 to 35, on both sides of 16 and 32
+    subjects = [b"x" * gap + b"7" * run + b"x" * tail for gap in range(36) for run in range(36) for tail in (0, 1, 17)]
+    _agrees_with_re2(pattern, subjects + [bytes(range(256)), bytes(range(256)) * 2])
+
+
+@pytest.mark.parametrize("pattern", ["ab([^c]*)c", "(?i)ab([^c]*)c", "<([^>]*)>"])
+def test_failed_walks_hand_over_to_the_dfa(pattern):
+    # Each walk from the front text reads on and fails; past 256 bytes of that
+    # (kMaxFailedWalk) the DFAs take over, with and without a match still to come.
+    subjects = [b"ab" * n + end for n in (1, 60, 127, 128, 129, 300) for end in (b"", b"c", b"C", b"cabxc")]
+    subjects += [b"<" * n + end for n in (1, 255, 256, 257, 600) for end in (b"", b">", b"x><y>")]
+    _agrees_with_re2(pattern, subjects)
+
+
+@pytest.mark.parametrize("pattern", ["[ab]*a[ab]{10}", "([ab]*a[ab]{10})?", "x[ab]*a[ab]{10}", r"\b[ab]*a[ab]{10}\b"])
+def test_a_dfa_that_outgrows_its_rows(pattern):
+    # 2^11 states: past 512 (kMaxWideStates) the rows are kept by byte class
+    rng = random.Random(11)
+    _agrees_with_re2(pattern, [bytes(rng.choice(b"aaabbbx ") for _ in range(400)) for _ in range(300)])
 
 
 def test_past_the_lazy_dfa_budget_the_answer_is_unchanged():

@@ -1,0 +1,527 @@
+# Our own zstd: design and plan
+
+Status: PHASE 0 DONE 2026-12-26 on the M5 and i5 (§9); the stop condition did not trigger.
+No decoder code exists. D1 RULED 2026-12-26; D2-D4 are open and needed before Phase 1.
+
+Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
+
+## 1. Summary
+
+Replace `third_party/zstd` with a small implementation that does only what the
+engine does. The decoder comes first and stands alone. The encoder is a separate,
+later decision.
+
+- **It is still the zstd format (RFC 8878).** Parquet, ORC, Avro and `.zst` files are
+  written and read by other tools. The interface can be simplified; the bitstream can't.
+- **The decoder is tractable** [E: 1,000-1,500 lines]. The format is small. The work
+  is in making it fast and in making it safe on hostile input.
+- **Speed is the risk.** libzstd is the fast implementation, and we know of no faster
+  drop-in CPU decoder. Parity is a realistic target; a large win is not something to
+  promise. Phase 2 therefore ends in a measured keep-or-delete gate.
+- **The encoder is a worse deal.** It holds most of the code, and our file sizes depend
+  on its match finders. Keep the vendored one until the decoder has proved itself.
+
+## 2. What it can be worth
+
+zstd decompression as a share of CPU, i5-8500, 2026-10-05 [M]
+(`docs/ARCH_AWARE_PERFORMANCE_TEST_PLAN.md`), and what a faster decoder would save:
+
+| Suite | zstd share | 10% less decode time | 20% less decode time |
+|---|---|---|---|
+| ClickBench parquet | 18.7% | 1.9% of CPU | 3.7% of CPU |
+| TPC-H SF10 parquet | 37.4% | 3.7% of CPU | 7.5% of CPU |
+
+These are CPU ceilings. Wall time moves less wherever decode is not the bottleneck.
+
+Size, arm64 object text [M]: the decode side is 85 KB, linked into 5 extensions; the
+compress side is 406 KB, linked into 4. That is about 2 MB before linking, 1.6 MB of it
+encoder. Vendored source is about 35k lines, including headers and the README.
+
+## 3. What we use today
+
+### Decode [C]
+
+| Caller | Call | Output size | Needs |
+|---|---|---|---|
+| Parquet pages, `rugo/src/parquet/compression.cpp` | `ZSTD_decompressDCtx`, one context per thread | exact, from the page header | the hot path |
+| Skene sections, `skene/src/encoding.cpp` | `ZSTD_decompress` | exact, from the directory | same |
+| ORC chunks, `rugo/src/orc/orc_reader.cpp` | `ZSTD_decompress` | at most the block size | returns bytes produced |
+| Avro blocks, `rugo/src/avro/avro_container.cpp` | `ZSTD_decompressStream` | may be unknown | growing output |
+| `.zst` JSONL/CSV, `rugo/src/compression/stream_decompress.hpp` | `ZSTD_decompressStream` | unknown | bounded memory, many frames, checksum |
+
+`ZSTD_decompress` allocates and frees a context on every call (`ZSTD_HEAPMODE` is 1),
+so ORC and skene pay that per chunk or section today. The new interface removes it.
+
+### Encode [C]
+
+| Caller | Level |
+|---|---|
+| Parquet writer | 4; strings 7 under `profile="storage"` |
+| Skene `for_storage` | 7 |
+| Avro writer | library default (3) |
+
+Spill uses no codec. Levels 3-4 are mostly the "double fast" match finder and level 7 is
+lazy matching; the exact strategy and parameters also depend on input size.
+
+### What our frames contain [M]
+
+Header census, 2026-12-26: up to the first 400 MB of one file per corpus. "Bytes per
+sequence" is uncompressed bytes divided by sequence count.
+
+| Corpus | Frames | One-block frames | Frames of 4 KB or less | Literals, % of output | Bytes per sequence |
+|---|---|---|---|---|---|
+| ClickBench, rugo 262k | 6,856 | 92% | 50% | 11% | 15.2 |
+| ClickBench, Iceberg | 7,738 | 93% | 50% | 14% | 14.7 |
+| TPC-H SF10 lineitem | 991 | 69% | 29% | 12% | 9.4 |
+| TPC-H SF10 customer | 16 | 25% | 12% | 19% | 11.4 |
+| ClickBench ORC (pyarrow) | 2,003 | 21% | 14% | 13% | 32.6 |
+| ClickBench `.jsonl.zst` | 1 | 0% | - | unknown size | unknown size |
+
+What this says:
+
+1. **Matches produce 81-89% of the output**, in short copies. The profile (§9) confirms the
+   sequence loop is the hot spot, but most of its time goes on decoding sequences, not on
+   copying.
+2. **Every parquet and ORC frame sampled declares its size and has no checksum.** Only
+   the `.zst` file lacked a size and carried a checksum.
+3. **Small and one-block frames are common but hold little of the data.** Weighted by
+   output, whole files, first lineitem file:
+
+   | Corpus | Output in one-block frames | Sequences in one-block frames | Output in frames of 4 KB or less |
+   |---|---|---|---|
+   | ClickBench, rugo 262k | 12% | 14% | 0.4% |
+   | ClickBench, Iceberg | 13% | 17% | 0.3% |
+   | TPC-H SF10 lineitem | 8% | 8% | under 0.1% |
+   | ClickBench ORC (pyarrow) | 1.4% | 2.8% | 0.1% |
+
+   At least 83% of the sequence work is in multi-block frames. That is the case to
+   optimise. Setup cost matters for small frames, but its total is still unmeasured.
+4. **Almost every block mode occurs**: raw and RLE blocks, one- and four-stream
+   Huffman, reused Huffman tables, and predefined, RLE and fresh FSE tables. Only RLE
+   literals and repeated FSE tables were absent. Those are legal, so foreign files can
+   contain them and we implement them.
+
+### Sequence shapes [M]
+
+Counted 2026-12-26 with an instrumented copy of the vendored decoder. Whole files: one
+ClickBench file each for rugo and Iceberg, six lineitem files, one ORC file. Shares are of
+sequences unless stated.
+
+| | ClickBench, rugo | ClickBench, Iceberg | lineitem | ORC |
+|---|---|---|---|---|
+| Sequences counted | 187M | 84M | 144M | 13M |
+| Mean literals / match bytes | 2.1 / 11.8 | 2.1 / 11.9 | 0.9 / 8.0 | 4.0 / 28.5 |
+| No literals | 58% | 61% | 46% | 57% |
+| Literals of 16 or less | 98% | 98% | 99.8% | 95% |
+| Match of 8 or less | 57% | 55% | 70% | 54% |
+| Match of 16 or less | 86% | 85% | 99% | 76% |
+| Match of 32 or less | 95% | 94% | 100% | 85% |
+| Offset below 8 | 1.1% | 0.4% | 0.2% | 6.3% |
+| Offset below 16 | 14.5% | 8.8% | 14.3% | 10.6% |
+| Offset below 16, by match bytes | 6.3% | 3.7% | 12.5% | 5.0% |
+| Match overlaps its own output | 0.9% | 0.3% | 0.0% | 8.3% |
+| Offset above 32 KB | 40% | 42% | 39% | 18% |
+| Offset above 256 KB | 15% | 16% | 8% | 0% |
+| Sequences per compressed block, mean | 4,935 | 4,889 | 11,447 | 3,395 |
+| Output in full 128 KB blocks | 83% | 81% | 88% | 93% |
+
+Table reuse:
+- No block used the repeat mode for FSE tables. Huffman reuse is rare on ClickBench
+  (0.3% of rugo blocks) but is over half of lineitem's Huffman blocks.
+- Every frame starts with no tables, by format. Caching built tables across frames isn't
+  worthwhile: a table description matches one of the previous 256 in under 1% of rugo
+  cases, 4-6% on lineitem and 16-19% on Iceberg.
+
+What the loop should do about it:
+- **Start by copying literals without testing for zero.** That test is close to a coin
+  toss, so it may mispredict often. H13 measures it.
+- **Offsets of 8-15 are common but already cheap.** They are 8-14% of sequences on the hot
+  corpora, and the branch for them predicts well (§9).
+- **Table build is spread over thousands of sequences** in the blocks that matter.
+- **Lineitem is the harder test**: shorter sequences, so fixed cost per sequence dominates.
+
+## 4. Scope
+
+**In (decoder)**
+- All block, literal and sequence modes in RFC 8878; repeat offsets.
+- Concatenated and skippable frames; windowed and single-segment frames.
+- Content checksum verified when present. We already vendor xxHash in
+  `third_party/cyan4973`.
+- Bounded-memory block-by-block decode for `.zst` text.
+
+**Out, each a clear error and never a silent skip**
+- Dictionaries: a non-zero dictionary ID is refused.
+- Pre-1.0 legacy and "magicless" frames.
+- Streaming windows above a fixed limit. Proposed: 128 MB, libzstd's default.
+
+**Not built at all:** C ABI compatibility, custom allocators, tuning parameters,
+multithreading inside a frame, 32-bit or big-endian support.
+
+## 5. Interface
+
+Header plus one `.cpp`, C++20, no Python, no dependency on draken or rugo. Working name
+`mabel/zstd`, namespace `mabel::zstd` (§10, D2).
+
+```cpp
+enum class Status : uint8_t {
+    kOk, kCorrupt, kTruncated, kOutputTooSmall, kChecksum, kDictionary, kWindowTooLarge
+};
+const char* status_text(Status) noexcept;
+
+struct Workspace;               // entropy tables + literal buffer, fixed size
+Workspace& thread_workspace();  // one per thread, freed at thread exit
+
+// Decodes every frame in src. `dst_writable` >= `dst_limit`: the bytes past dst_limit
+// that may be scribbled on.
+Status decompress(const uint8_t* src, size_t src_size,
+                  uint8_t* dst, size_t dst_limit, size_t dst_writable,
+                  size_t* produced, Workspace&) noexcept;
+
+// Upper bound on the output, from frame and block headers alone. No entropy decode.
+Status output_bound(const uint8_t* src, size_t src_size, size_t* bound) noexcept;
+
+// .zst text only: same block decoder, caller-bounded memory.
+class StreamReader;  // Status read(uint8_t* dst, size_t cap, size_t* produced)
+```
+
+Why this shape:
+
+- **One call covers parquet, skene and ORC.** Exact-size callers check
+  `*produced == expected`, as they do now.
+- **Avro stops streaming.** `output_bound` walks 3-byte block headers, so Avro reserves
+  once and uses the same call.
+- **`noexcept` and a status**, so callers keep their existing error wording and nothing
+  throws in the hot path.
+- **`dst_writable` is a safety requirement.** Fast copies overshoot by up to 32 bytes.
+  The parquet scratch buffer can reserve that slack. The chunk-cache fill buffer has none
+  today: page slots are packed together and filled in parallel, so an overshoot would
+  corrupt a neighbour. That buffer is only staging (`commit` copies each body into the
+  final image [C]), so its slots can be spaced 32 bytes apart. Every parquet call then has
+  slack, and the exact-length tail path is left for the other callers.
+- **No separate public entry point for exact-size pages.** The frame header is parsed
+  once per frame, and it is the only place that says whether a checksum or dictionary is
+  present, so it can't be skipped. After it, `decompress` picks an internal block loop
+  compiled for "contiguous output with slack". That loop serves one block or many.
+
+**Output buffers today** [C]:
+
+| Buffer | Slack now | To get 32 bytes |
+|---|---|---|
+| Parquet scratch, one per thread | none guaranteed | reserve 32 more |
+| Parquet page-cache staging, plain `malloc` | none; slots packed, no alignment | space the slots, and enlarge the buffer by 32 per page |
+| ORC stream, `malloc` | later chunks are written in order, so only the last lacks it | add 32 to the total |
+| Skene, encoded sections | none | add 32 to the scratch vector |
+| Skene, plain sections | none; decodes straight into the column buffer | leave on the exact tail path |
+
+Output is contiguous for a whole frame everywhere except `.zst` text, the only caller that
+must stop and resume. Avro resumes today only because it grows its buffer.
+
+## 6. Decoder design
+
+For each compressed block:
+
+1. **Literals.** Raw literals are referenced in place. Huffman literals decode into the
+   workspace buffer (128 KB plus slack), a flat thread-local object with no pointer
+   chasing in the sequence loop. Decoding them into the unused end of the output, as
+   libzstd does when there is room, is measured as an alternative. Four-stream blocks decode interleaved, with one
+   bounds check per batch of symbols.
+2. **Tables.** FSE entries are pre-expanded to {next state, state bits, extra bits,
+   base value} in 8 bytes. Predefined tables are compile-time constants. The Huffman
+   table comes in single- and double-symbol forms, both measured on our literals (H9).
+   Table build and sequence loop share one translation unit.
+3. **Sequences.** This is the main piece of work. While input and output are both far
+   from their ends, a fast loop runs with one combined check. Its shape:
+   - Refill the bit buffer once per sequence, and read all three extra-bit fields and all
+     three state updates from it.
+   - Start the next table loads before finishing the current copy, so the two overlap.
+   - Copy a fixed 16 bytes of literals and 32 of match without testing lengths; branch
+     only when a sequence is longer than that. This covers 92-93% of ClickBench sequences
+     and 99.8% of lineitem's.
+   - A careful loop takes the final sequences, including the last one, which has no state
+     update. Both loops share one definition of sequence semantics, so they can't drift.
+4. **Copies.** Offsets of 16 or more use 16-byte steps. Shorter ones take a separate path:
+   8-byte steps from offset 8, and a pattern-spread copy below that.
+   A copy never uses a step wider than the offset.
+
+**Where we might beat libzstd.** Each is a hypothesis to test on its own, not a claim:
+
+| | Idea | Why it might help |
+|---|---|---|
+| H1 | One contiguous output, no dictionary or split-window branch | fewer checks per sequence |
+| H2 | Guaranteed output slack on the scratch path | tail path almost never runs |
+| ~~H3~~ | ~~Minimal frame setup~~ | **Ruled out:** frame setup is 0.1% of the time on both gate sets |
+| H4 | Compiled for our known CPU floor (AVX2/BMI2, armv8/armv9) | no runtime dispatch, better inlining |
+| H5 | Workspace reuse in ORC and skene | removes a context allocation per call |
+| H6 | Block loop compiled for contiguous output with slack | removes literal-split and end-of-buffer cases; covers multi-block frames, not only one-block ones |
+| H7 | Sequence loop shaped for short literals and short matches, overlapping decode with copy | 9-15 output bytes per sequence on the hot corpora |
+| H8 | Separate careful loop for the last sequences | keeps rare cases out of the fast loop |
+| H9 | Our own rule for single- or double-symbol Huffman | libzstd picks from a generic timing table |
+| ~~H10~~ | **Dropped after profiling (§9).** Test for offset < 8, not < 16 | libzstd's short-offset branch is taken by 9-15% of sequences on the hot corpora; ours by about 1% or less |
+| H11 | Test for match > 32, not > 16 | on ClickBench the long-match branch drops from 14-15% to 5-6%; no real change on lineitem |
+| H12 | Decode a few sequences ahead of the copies | about 40% of offsets reach beyond 32 KB, past a typical x86 L1. libzstd only does this when history exceeds 16 MB |
+| H13 | Branch on zero literals, against always copying 16 bytes | about half of sequences have none. The copy is one load and one store; a branch that is hard to predict may cost more, so always copying is the starting point |
+| H14 | Resolve repeat and real offsets without a branch | the only common data-dependent branch left in libzstd's decode step: 17% of ClickBench and 28% of lineitem sequences reuse the last offset. Extra length bits are rare (under 5%) |
+
+H5 is available today by giving those two callers a reused `ZSTD_DCtx`. **The gate must
+compare against that**, or we would credit the new decoder with an unrelated fix.
+
+libzstd 1.5.7 already does part of this [C]: no-dictionary paths, 32-byte overshoot,
+literals decoded into the output, a last-sequence case with no state update, a choice
+between single- and double-symbol Huffman, and BMI2 assembly for Huffman on x86. So H1,
+H4, H8 and H9 may be worth little, and x86 Huffman is where we are most likely to lose.
+**H7 is the main bet**: libzstd is limited by instruction count, and most of that is in
+decoding sequences (§9, with an expected gain for each idea).
+H11 only touches the copy. Copy changes alone would have to make copying 38% faster on
+ClickBench, or 47% on lineitem, to reach the gate on the M5.
+
+Independent decoders don't show an easy win either. The figures we found are
+self-reported: [mzstd](https://docs.rs/crate/mzstd/0.2.6) claims a median 1.024x libzstd
+1.5.7, and [structured-zstd](https://docs.rs/crate/structured-zstd/0.0.9)'s early releases
+said 1.4-3.5x slower. [rust-zstd](https://github.com/physwkim/rust-zstd) claims 1.05-68x
+faster, with the 68x on all-zero data. None is on our frames.
+
+**Portability.** Plain C++ first, then NEON and AVX2 where they measure faster. RISC-V
+takes the plain path. No software prefetch.
+
+## 7. Safety
+
+This parses untrusted bytes in the server process. libzstd has had years of public
+fuzzing and ours starts at zero, which is the largest long-term cost of the project.
+
+Required checks: every table description is validated for total probability and maximum
+symbol; offsets never reach before the output start or the window; literal and match
+lengths are bounded by both the remaining block and the output; bitstreams must end
+exactly; block size is limited to min(window, 128 KB).
+
+**No check is dropped because the caller knows the size.** A page header comes from the
+same untrusted file as the frame. A check may be moved, never removed:
+
+| Check | When |
+|---|---|
+| Frame header, checksum flag, dictionary ID | once per frame |
+| Block size, literal size, table validity | once per block |
+| Room left in input and output | once per fast-loop iteration, covering the largest fixed copy |
+| Offset within output or window; long literal or match | every sequence |
+
+Tests:
+- **Oracle.** While `third_party/zstd` is in the tree, a native differential test
+  compares against it. Afterwards, tests use pyarrow's codec. Oracles are never linked
+  into the engine.
+- **Every mode.** One hand-built frame per block, literal and table mode, including the
+  two our corpora never produce.
+- **Real files.** Every zstd file in `testdata/`, compared byte for byte.
+- **Truncation and bit flips.** Cut at every byte and flip every bit of a small set of
+  frames, under ASan and UBSan.
+- **Fuzzing.** Add `fuzz_zstd.cpp` to `tests/fuzzing/native`, differential against
+  libzstd: both must accept with the same bytes, or both must reject.
+- **Slack.** Guard bytes after `dst_writable`, checked on every test decode.
+
+## 8. Encoder (Phase 4, not part of this commitment)
+
+Ours to simplify, because any valid frame is acceptable: single-segment frames, content
+size always written, no dictionary, no long-distance matching, no optimal parser.
+
+- **Fast**: double-fast match finder, replacing levels 3 and 4.
+- **Storage**: lazy hash-chain match finder, replacing level 7.
+- Shared: Huffman and FSE table construction, and block-mode choice.
+
+[E] 2,000-2,500 lines. The hard part is ratio: a file 3% larger is paid for on every
+remote read for the life of the file. Proposed gate, against the levels we use now: total
+bytes within 1% on every corpus, compression no slower, and decode of the result no
+slower.
+
+The parquet writer ships in the public `rugo` wheel, so an encoder bug means corrupt
+customer files. During rollout, tests decode every written frame with libzstd.
+
+## 9. Phases
+
+Each phase ends in something we keep or delete. The vendored decoder stays the only one
+the engine uses until Phase 3, and there is no runtime switch between the two.
+
+**Phase 0: baseline. No new decoder code.**
+- **Built 2026-12-26:** `dev/bench_zstd_frames.cpp` lifts real frames out of files
+  unchanged, verifies them by size and hash, and times decoding. The sets are in
+  `scratch/zstd_frames/` (not in git; 2.6 GB):
+
+  | Set | Source, under `scratch/` | Frames | Stored MB | Raw MB |
+  |---|---|---|---|---|
+  | `clickbench_rugo` | `hits_rugo_262k`, first file | 26,454 | 872 | 2,668 |
+  | `clickbench_iceberg` | `hits_iceberg`, one file | 11,363 | 408 | 1,210 |
+  | `tpch_lineitem` | `tpch_10_rugo/lineitem`, 6 files | 5,946 | 470 | 1,352 |
+  | `tpch_other` | customer, orders, part, partsupp, supplier; 6 files each | 1,526 | 291 | 1,055 |
+  | `clickbench_orc` | `hits_orc`, 4 files | 8,500 | 453 | 1,751 |
+  | `clickbench_jsonl` | `hits_json`, 1 file | 1 | 130 | 2,359 |
+
+  `clickbench_rugo` and `tpch_lineitem` carry the 10% gate. The rest must not get slower.
+  The JSONL frame is decoded in one shot here, so it does not test streaming.
+- Keep the real mix of frame sizes, and report one-block and multi-block frames
+  separately. Every later comparison uses this same set.
+- Record per-corpus time, and the split between frame setup, table build, literal decode,
+  sequence decode, sequence copy and checksum, on M5 and an unaffected x86. Sequence
+  decode and copy are inlined together in libzstd, so that split needs instruction-level
+  samples and will be approximate. The other stages are separate functions in libzstd.
+- Write down the expected gain for each of H1-H14 before building any of them, then
+  report expected against actual in Phase 2.
+- *Stop if* those expected gains don't add up to more than the D1 gate.
+
+**Phase 0 results, M5 Pro, 2026-12-26** [M]. libzstd 1.5.7, one thread, reused context,
+mains power, best of 5 passes in each of 3 interleaved rounds. Range across rounds:
+
+| Set | Time, ms | Speed, MB/s | Spread |
+|---|---|---|---|
+| `clickbench_rugo` (gate) | 1,188-1,189 | 2,244-2,247 | 0.1% |
+| `tpch_lineitem` (gate) | 736-740 | 1,828-1,838 | 0.5% |
+| `clickbench_iceberg` | 544-552 | 2,194-2,224 | 1.3% |
+| `tpch_other` | 504-506 | 2,084-2,094 | 0.5% |
+| `clickbench_orc` | 613-618 | 2,833-2,857 | 0.8% |
+| `clickbench_jsonl` | 358-362 | 6,509-6,593 | 1.3% |
+
+So the gate on this machine is **1,070 ms** for ClickBench and **662 ms** for lineitem.
+Frames of 4 KB or less take 1.4% of ClickBench time.
+
+Stage split, from program-counter samples (39,186 and 23,833) mapped to inlined source:
+
+| Stage | ClickBench | lineitem |
+|---|---|---|
+| Sequence decode | 44.8% | 63.2% |
+| Sequence copy | 26.6% | 21.3% |
+| Sequence loop, other | 4.1% | 3.5% |
+| **Sequence loop, total** | **75.5%** | **88.0%** |
+| Huffman literals | 15.2% | 7.5% |
+| FSE table build | 6.5% | 3.7% |
+| Huffman table build | 2.3% | 0.4% |
+| Frame and block setup | 0.1% | 0.1% |
+
+The decode / copy boundary is approximate: the CPU overlaps the two, and a sample can land
+on a later instruction than the one that stalled. The loop total is reliable.
+
+What follows:
+- The loop costs about 4.8 ns per sequence on ClickBench and 4.5 ns on lineitem. If all the
+  gain comes from it, it must get **13% faster on ClickBench and 11% on lineitem**.
+- Huffman and table build together are 24% of ClickBench but 12% of lineitem, so work there
+  can't carry the lineitem gate.
+
+**Phase 0 results, i5-8500, 2026-12-26** [M]. g++ with production flags, one pinned core,
+idle machine, best of 5 passes in 3 interleaved rounds:
+
+| Build of libzstd 1.5.7 | ClickBench, ms | lineitem, ms |
+|---|---|---|
+| Production flags | 3,599-3,604 | 2,307-2,311 |
+| Same, branches padded to avoid the Skylake erratum | 3,092-3,099 | 1,971-1,993 |
+
+The erratum costs this CPU 14%, more than the whole gate. **On the i5, compare padded with
+padded**, or the new decoder could pass or fail on code layout alone. The x86 gate here is
+2,783 ms and 1,774 ms.
+
+Hardware counters for the padded build, whole decoder, per sequence:
+
+| | ClickBench | lineitem |
+|---|---|---|
+| Cycles | 49.5 | 41.3 |
+| Instructions | 161.6 | 145.3 |
+| Instructions per cycle | 3.3 | 3.5 |
+| Branches | 18.0 | 17.3 |
+| Mispredicted branches | 0.28 | 0.12 |
+| Cycles stalled on memory | 3.0 | 1.7 |
+| L1 / L2 load misses | 0.52 / 0.18 | 0.39 / 0.09 |
+
+| Share of | ClickBench cycles | ClickBench mispredicts | lineitem cycles | lineitem mispredicts |
+|---|---|---|---|---|
+| Sequence decode | 52% | 34% | 62% | 46% |
+| Sequence copy | 27% | 52% | 26% | 13% |
+| Loop, other | 5% | 3% | 5% | 36% |
+| Huffman literals | 9% | 1% | 5% | 1% |
+| Table build | 6% | 10% | 3% | 5% |
+
+**Finding: on x86 libzstd is limited by how many instructions it runs**, not mainly by
+mispredicts or memory. It retires over 3 instructions per cycle on a 4-wide CPU. The loop
+runs about 137 instructions per sequence on both sets. The gate needs about 5 cycles saved
+per sequence on ClickBench and 4 on lineitem, which at this rate is roughly 14-16 fewer
+instructions, or 10-12%.
+
+Where the mispredicts are:
+- ClickBench: 46% are the "match longer than 16" test and the long-copy loop behind it.
+- lineitem: 80% are the repeat-or-real offset test.
+- The short-offset test is only 2-4% of mispredicts, so it is already well predicted.
+
+**Expected gains, written before building** [E]. Share of total decode time on x86, taking
+15-20 cycles per mispredict. Ceilings unless stated; they overlap and don't add up:
+
+| | ClickBench | lineitem | Verdict |
+|---|---|---|---|
+| H1, H4, H6, H7: fewer instructions per sequence | 10-15% expected | 10-15% expected | **the main bet**; needs about 115 instructions in the loop, not 137 |
+| H11: match test at 32 | 4-5% | under 1% | build |
+| H14: branch-free offsets | 1-2% | 3-5%, less the added instructions | build |
+| H12: decode ahead of copies | 6% | 4% | only if the gate is close; it adds instructions |
+| H9: Huffman choice | small | small | libzstd's assembly is hard to beat |
+| H10: offset test at 8 | under 1% | under 1% | **dropped**: the branch it removes is already predicted |
+| H2, H8 | under 1% | under 1% | part of the loop design, not separate wins |
+| H13: branch on zero literals | likely a loss | likely a loss | a new near-even branch; test last |
+| H3: frame setup | 0.1% | 0.1% | ruled out |
+
+The instruction target is the assumption that everything rests on. **Phase 1 starts by
+testing it:** write only the sequence loop, count its instructions, and time it on real
+blocks against libzstd's loop. If it can't get near 115, stop before writing the rest.
+
+Not covered yet: an x86 CPU without the erratum, the ARM server CPU, all-core runs, and why
+the M5 spends its time the way it does (no counters were read there).
+
+
+**Phase 1: loop probe, then correct decoder.**
+- First, the sequence-loop probe described above.
+- Plain C++, complete format, full §7 suite. Speed is recorded but not judged.
+- *Done when* it matches the oracle on everything and fuzzing is clean.
+
+**Phase 2: fast decoder, then the gate.**
+- Build the fast loops and SIMD copies together, then ablate each one. Anything that
+  doesn't pay is removed.
+- Interleaved A/B against libzstd 1.5.7 with context reuse, one thread and all cores.
+- *Gate:* §10, D1. If it fails, the decoder is deleted and the result recorded.
+
+**Phase 3: switch over.**
+- Order: parquet, skene, ORC, Avro, `.zst` text. One change each.
+- Remove `third_party/zstd/decompress` and its build entries in `build_common.py`,
+  `setup.py`, `Makefile`, `skene/Makefile` and the fuzz `Makefile`. The vendored
+  encoder's shared `common/` files stay.
+- Port the thread-exit leak test (`compression_thread_exit_test.cpp`) to the new
+  workspace.
+- *Done when* `make q`, `make slt`, `make ci` and `make check-symbols` pass, along with
+  the draken, skene and rugo suites, and ClickBench and TPC-H confirm the Phase 2 result.
+
+**Phase 4: encoder.** Needs its own go-ahead after Phase 3. If it passes §8, the rest of
+`third_party/zstd` is deleted.
+
+**CPU floor** [C]. x86 always has AVX2 and BMI2: we compile for it and refuse older CPUs at
+import. Linux ARM always has NEON; SVE2 exists only in the separate fleet wheel, so it is
+optional. RISC-V is built with the vector extension but takes the plain path here.
+
+**Current libzstd build** [C]. 1.5.7 compiled as C++ at `-O3`. On x86 the BMI2 Huffman
+assembly is on. No recorded profile splits its time by stage; that is Phase 0's job.
+
+**Which machines decide.** M5 for ARM. On x86 the i5 is suspect: its Skylake branch
+alignment problem moved this exact benchmark by 18%, so confirm on an unaffected CPU.
+The Pi 5 is for correctness only.
+
+## 10. Decisions
+
+| | Decision | Ruling or recommendation |
+|---|---|---|
+| **D1** | What must the decoder achieve to replace libzstd? | **RULED 2026-12-26, replacing the earlier 5% overall gate:** at least 10% less decode time on ClickBench parquet **and** on TPC-H lineitem, each on its own, on at least one architecture; **and** no corpus slower beyond noise on either architecture. Baseline is libzstd 1.5.7 with context reuse. Otherwise the decoder is deleted. |
+| **D2** | Name and location? | `third_party/mabel/zstd`, alongside our other components. You may prefer a proper name. |
+| **D3** | Include the encoder now? | No. Decide after Phase 3. |
+| **D4** | Streaming window limit for `.zst` text? | 128 MB, which matches today's behaviour. |
+
+## 11. Cheaper alternatives
+
+These overlap with the goal and don't depend on it:
+
+- **Reuse a context in ORC and skene.** A few lines, and it captures H5 now.
+- **Decompress less.** Page pruning and the page cache avoid whole frames, which no
+  decoder can match.
+- **Write frames that decode faster.** We control the parquet and skene writers. ORC is
+  read-only for us, and parquet, ORC and Avro must all accept other tools' files. Our
+  frames already declare their size and carry no checksum. The remaining lever is match
+  length: on ClickBench, matches of 6 bytes or less are 42% of sequences but 18% of match
+  bytes. The vendored encoder already exposes a minimum match length, so this can be tried
+  without our own encoder or decoder. Fewer sequences should help libzstd too. It trades
+  file size for CPU, so it touches the 2026-08-11 codec ruling and needs its own go-ahead.
