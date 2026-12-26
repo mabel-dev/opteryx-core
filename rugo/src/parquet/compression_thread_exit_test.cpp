@@ -3,27 +3,43 @@
 // Every remote scan builds its own decode pool and joins it when the scan ends, so a
 // context that outlives its thread is lost for good: ~96 KB per decode thread per scan
 // (measured in production 2026-12-24: 10,085 of them, 945 MB, in one 31-hour process).
-// Counted by wrapping the create/free calls compression.cpp makes.
+// libdeflate's are counted by wrapping the create/free calls compression.cpp makes, and our
+// zstd decoder's by watching operator new and delete for a block of its Workspace's size.
 
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <thread>
 
 #include "libdeflate.h"
-#include "zstd.h"
+#include "zstd/mabel_zstd.cpp"  // for the size of Workspace, which the header leaves undefined
 
 static std::atomic<int> zstd_made{0}, zstd_freed{0}, gzip_made{0}, gzip_freed{0};
 
-static ZSTD_DCtx* counted_zstd_create() {
-    ++zstd_made;
-    return ZSTD_createDCtx();
+// The threads run one at a time, so there is never more than one live workspace to remember.
+static std::atomic<void*> workspace{nullptr};
+
+void* operator new(size_t size) {
+    void* p = std::malloc(size);
+    if (p == nullptr) throw std::bad_alloc();
+    if (size == sizeof(mabel::zstd::Workspace)) {
+        ++zstd_made;
+        workspace = p;
+    }
+    return p;
 }
-[[maybe_unused]] static size_t counted_zstd_free(ZSTD_DCtx* d) {
-    ++zstd_freed;
-    return ZSTD_freeDCtx(d);
+void operator delete(void* p) noexcept {
+    if (p != nullptr && p == workspace) {
+        ++zstd_freed;
+        workspace = nullptr;
+    }
+    std::free(p);
 }
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
+
 static libdeflate_decompressor* counted_gzip_create() {
     ++gzip_made;
     return libdeflate_alloc_decompressor();
@@ -33,8 +49,6 @@ static libdeflate_decompressor* counted_gzip_create() {
     libdeflate_free_decompressor(d);
 }
 
-#define ZSTD_createDCtx counted_zstd_create
-#define ZSTD_freeDCtx counted_zstd_free
 #define libdeflate_alloc_decompressor counted_gzip_create
 #define libdeflate_free_decompressor counted_gzip_free
 #include "compression.cpp"

@@ -113,6 +113,7 @@ endif
 BENCH_INCLUDES := $(INCLUDES) \
                   -I$(DRAKEN_ROOT)/rugo/src \
                   -I$(DRAKEN_ROOT)/third_party/zstd \
+                  -I$(DRAKEN_ROOT)/third_party/mabel \
                   -I$(DRAKEN_ROOT)/third_party/bshoshany
 BENCH_FLAGS    := $(CXXSTD) $(OPT) $(BENCH_INCLUDES) -DHAVE_ZSTD
 
@@ -195,7 +196,8 @@ bench: check-draken $(BUILD)/libskene.a $(ZSTD_OBJS)
 # Excludes *_test.cpp: rle_direct_dict_test.cpp is a standalone driver with its
 # own main() (see `make rle-dict-test`), not a library source — wildcarding it
 # in here collides with this file's own main() at link time.
-RUGO_SRCS := $(filter-out %_test.cpp,$(wildcard $(DRAKEN_ROOT)/rugo/src/parquet/*.cpp))
+RUGO_SRCS := $(filter-out %_test.cpp,$(wildcard $(DRAKEN_ROOT)/rugo/src/parquet/*.cpp)) \
+             $(DRAKEN_ROOT)/third_party/mabel/zstd/mabel_zstd.cpp
 
 probe: check-draken $(ZSTD_OBJS)
 	$(CXX) $(BENCH_FLAGS) -DRUGO_PARQUET_CREATED_BY='"skene-probe"' \

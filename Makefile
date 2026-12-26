@@ -539,9 +539,9 @@ compression-thread-exit-test: ## Build and run the test that decompression conte
 	    $(CURDIR)/third_party/libdeflate/lib/arm/cpu_features.c \
 	    $(CURDIR)/third_party/libdeflate/lib/x86/cpu_features.c \
 	    -o compression_thread_exit_codecs.o && \
-	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -DZSTD_DISABLE_ASM=1 \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 \
 	    -I$(CURDIR) -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/rugo/src/parquet \
-	    -I$(CURDIR)/third_party/zstd -I$(CURDIR)/third_party/zstd/common \
+	    -I$(CURDIR)/third_party/mabel \
 	    -I$(CURDIR)/third_party/snappy -I$(CURDIR)/third_party/lz4 \
 	    -I$(CURDIR)/third_party/libdeflate \
 	    $(CURDIR)/rugo/src/parquet/compression_thread_exit_test.cpp \
@@ -550,15 +550,6 @@ compression-thread-exit-test: ## Build and run the test that decompression conte
 	    $(CURDIR)/third_party/snappy/snappy.cc \
 	    $(CURDIR)/third_party/snappy/snappy-sinksource.cc \
 	    $(CURDIR)/third_party/snappy/snappy-stubs-internal.cc \
-	    $(CURDIR)/third_party/zstd/common/entropy_common.cpp \
-	    $(CURDIR)/third_party/zstd/common/fse_decompress.cpp \
-	    $(CURDIR)/third_party/zstd/common/zstd_common.cpp \
-	    $(CURDIR)/third_party/zstd/common/zstd_xxhash.cpp \
-	    $(CURDIR)/third_party/zstd/common/error_private.cpp \
-	    $(CURDIR)/third_party/zstd/decompress/zstd_decompress.cpp \
-	    $(CURDIR)/third_party/zstd/decompress/zstd_decompress_block.cpp \
-	    $(CURDIR)/third_party/zstd/decompress/huf_decompress.cpp \
-	    $(CURDIR)/third_party/zstd/decompress/zstd_ddict.cpp \
 	    compression_thread_exit_codecs.o -o compression_thread_exit_test
 	@$(NATIVE_TEST_DIR)/compression_thread_exit_test
 	$(call print_green,"✓ Decompression context thread-exit test passed")

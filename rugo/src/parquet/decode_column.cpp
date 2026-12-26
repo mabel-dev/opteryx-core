@@ -2202,8 +2202,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
 
               // Decompression scratch buffer: thread_local so it is allocated
               // once per worker thread and reused across every page task that
-              // thread runs — mirrors compression.cpp's get_thread_dctx()
-              // (persistent-per-thread ZSTD_DCtx). DecompressInto's
+              // thread runs — as compression.cpp does with its zstd
+              // workspace. DecompressInto's
               // out_buf.resize() only grows the backing allocation when a
               // page needs more capacity than any this thread has already
               // handled. Confirmed via dev/decomp_buffer_ab (matched A/B

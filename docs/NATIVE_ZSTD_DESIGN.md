@@ -555,6 +555,23 @@ An independent rerun on the M5 agreed within about 1.5 points on every set. Axio
   planted bugs, 50 caught by tests, 3 refused by the compiler, 9 survivors argued harmless; and a
   9.5-minute fuzz of 2,794,053 inputs on the i5, clean. A longer fuzz is still to do.
 
+### Queries, before and after, 2026-12-26 [M]
+
+M5, parquet, 8 interleaved rounds. The two builds differ only in the decoder. "First run" is a new
+process for each round, with files in the page cache; "repeat" follows one untimed pass, so the
+decompressed-chunk cache is warm. Medians. CPU time covers the whole process, start-up included.
+
+| Suite | Run | Elapsed | Rounds faster | CPU |
+|---|---|---|---|---|
+| TPC-H SF10 | first | -1.5% | 8/8 | -1.6% |
+| TPC-H SF10 | repeat | -0.2% | 6/8 | -1.0% |
+| ClickBench | first | -0.3%, noise | 4/8 | -2.3%, 5/8 rounds |
+| ClickBench | repeat | noise | 4/8 | noise |
+
+Scans of long strings gain most on a first run: ClickBench Q20 -11%, Q22 -9%, Q05 -7%, Q28 -5%;
+TPC-H Q08 -7%. The §2 estimate for TPC-H (about 10% of CPU) was too high for the M5: it used the
+i5's October share of CPU. No queries have been timed on the i5 or Axion.
+
 ## 10. Decisions
 
 | | Decision | Ruling |

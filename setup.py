@@ -1706,6 +1706,7 @@ extensions.append(
             "rugo/src/parquet/ipc_serialize.hpp",
             "rugo/src/parquet/decode.hpp",
             "rugo/src/parquet/metadata.hpp",
+            "third_party/mabel/zstd/mabel_zstd.hpp",
             "src/cpp/http_client.hpp",
             "src/cpp/gcs_grpc/directpath_fetch.hpp",
             "src/cpp/gcs_grpc/gcs_grpc_client.hpp",

@@ -117,6 +117,7 @@ PARQUET_SRCS := $(filter-out %_test.cpp %/_parquet_column_wrap.cpp,$(wildcard $(
                 $(ROOT)/draken/core/slab_pool.cpp \
                 $(ROOT)/draken/core/chunk_cache.cpp \
                 $(ROOT)/draken/core/trace_bridge.cpp \
+                $(ROOT)/third_party/mabel/zstd/mabel_zstd.cpp \
                 $(ZSTD_SRCS)
 # C sources: libdeflate for the GZIP codec (compression.cpp), mabel base64 for the
 # STRUCT/MAP JSON-text renderer (nested_json.cpp; its float text is header-only
@@ -220,7 +221,8 @@ TARGETS ?= skene parquet jsonl csv avro tyran tyran_blob zstd
 # because they carry as much of these parsers as the .cpp files do.
 SKENE_DEPS   := $(SKENE_SRCS) $(wildcard $(ROOT)/skene/include/skene/*.h) \
                 $(wildcard $(ROOT)/skene/src/*.h)
-PARQUET_DEPS := $(PARQUET_SRCS) $(PARQUET_CSRCS) $(wildcard $(ROOT)/rugo/src/parquet/*.hpp)
+PARQUET_DEPS := $(PARQUET_SRCS) $(PARQUET_CSRCS) $(wildcard $(ROOT)/rugo/src/parquet/*.hpp) \
+                $(ROOT)/third_party/mabel/zstd/mabel_zstd.hpp
 JSONL_DEPS   := $(JSONL_SRCS) $(wildcard $(ROOT)/rugo/src/jsonl/core/*.hpp)
 CSV_DEPS     := $(CSV_SRCS) $(wildcard $(ROOT)/rugo/src/csv/core/*.hpp)
 MZSTD_DEPS   := $(MZSTD_SRCS) $(MZSTD_DIR)/mabel_zstd.hpp

@@ -633,7 +633,7 @@ def get_lz4_vendor_sources():
 
 
 def get_parquet_vendor_sources():
-    """Return vendored zstd/snappy source files to build into parquet extension.
+    """Return the snappy, zstd and mabel zstd sources to build into a parquet extension.
 
     We only compile the decompression bits (zstd) and minimal snappy sources we
     need for decompression. The vendor code is included inside the project, so
@@ -652,6 +652,8 @@ def get_parquet_vendor_sources():
 
     # Zstd decompression sources
     vendor_sources.extend(get_zstd_vendor_sources())
+    # Our own zstd decoder, which compression.cpp calls for parquet pages.
+    vendor_sources.append("third_party/mabel/zstd/mabel_zstd.cpp")
     return vendor_sources
 
 
@@ -1079,6 +1081,7 @@ def draken_rugo_extensions(parquet_created_by):
                 "rugo/src/puffin/puffin_reader.hpp",
                 "rugo/src/puffin/deletion_vector.hpp",
                 "rugo/src/puffin/_puffin_reader.pxi",
+                "third_party/mabel/zstd/mabel_zstd.hpp",
                 # Generated from the same string as -DRUGO_PARQUET_CREATED_BY;
                 # rewritten only on change (write_rugo_build_identity).
                 "rugo/_build_identity.py",

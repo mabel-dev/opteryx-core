@@ -62,10 +62,10 @@ def _snappy(raw, declared=None):
     return bytes(out)
 
 
-def _written(dictionary):
+def _written(dictionary, compression="none"):
     """(footer, [[page header, body], ...]) of a one-column, one-row-group file."""
     morsel = Morsel.from_vectors(["x"], [vector_from_sequence(VALUES, DrakenType.INT64)])
-    buf = rp.write_parquet(morsel, compression="none", dictionary=dictionary, bloom_filters=False)
+    buf = rp.write_parquet(morsel, compression=compression, dictionary=dictionary, bloom_filters=False)
     length = int.from_bytes(buf[-8:-4], "little")
     footer = deserialize(_T.FileMetaData(), buf[-8 - length : -8], _F)
     meta = footer.row_groups[0].columns[0].meta_data
@@ -137,6 +137,25 @@ def test_snappy_stream_longer_than_the_page_is_refused():
     page[0].compressed_page_size = len(page[1])
     with pytest.raises(RuntimeError, match="Snappy decompressed size mismatch"):
         _read(_assemble(footer, pages, codec=CODEC_SNAPPY))
+
+
+def test_zstd_page_that_is_corrupt_is_refused():
+    footer, pages = _written(False, compression="zstd")
+    assert _read(_assemble(footer, pages)) == VALUES
+    pages[0][1] = pages[0][1][:-1] + b"\x00"  # the bitstream's last byte holds its end mark
+    with pytest.raises(RuntimeError, match="Zstd decompression failed: "):
+        _read(_assemble(footer, pages))
+
+
+@pytest.mark.parametrize(
+    "error, reason",
+    [(1, "Zstd decompressed size mismatch: expected"), (-1, "Zstd decompression failed: ")],
+)
+def test_zstd_page_whose_header_misstates_its_size_is_refused(error, reason):
+    footer, pages = _written(False, compression="zstd")
+    pages[0][0].uncompressed_page_size += error
+    with pytest.raises(RuntimeError, match=reason):
+        _read(_assemble(footer, pages))
 
 
 def test_bit_packed_run_whose_size_wraps_is_refused():

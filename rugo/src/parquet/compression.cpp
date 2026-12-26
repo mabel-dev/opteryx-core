@@ -7,12 +7,12 @@
 
 // Include vendored compression libraries
 #include "snappy.h"   // third_party/snappy (on the include path)
-#include "zstd.h"           // canonical vendored copy: third_party/zstd
 #include "lz4.h"            // LZ4 block codec: LZ4_decompress_safe (third_party/lz4)
 #include "libdeflate.h"      // gzip member inflate + CRC32/ISIZE check (third_party/libdeflate)
 
-namespace rugo {
-namespace compression {
+// Our own zstd decoder is 64-bit only, so the WebAssembly build alone keeps libzstd.
+#if defined(__wasm__)
+#include "zstd.h"           // canonical vendored copy: third_party/zstd
 
 // ---------------------------------------------------------------------------
 // Thread-local ZSTD decompression context: created once per OS thread,
@@ -24,14 +24,55 @@ namespace compression {
 // ---------------------------------------------------------------------------
 namespace {
     struct DCtxFree { void operator()(ZSTD_DCtx* d) const noexcept { ZSTD_freeDCtx(d); } };
-    struct InflaterFree {
-        void operator()(libdeflate_decompressor* d) const noexcept { libdeflate_free_decompressor(d); }
-    };
 
     ZSTD_DCtx* get_thread_dctx() {
         static thread_local std::unique_ptr<ZSTD_DCtx, DCtxFree> dctx(ZSTD_createDCtx());
         return dctx.get();
     }
+
+    void zstd_decode(const uint8_t* data, size_t size, uint8_t* out, size_t out_size) {
+        size_t result = ZSTD_decompressDCtx(get_thread_dctx(), out, out_size, data, size);
+        if (ZSTD_isError(result)) {
+            std::ostringstream oss;
+            oss << "Zstd decompression failed: " << ZSTD_getErrorName(result);
+            throw std::runtime_error(oss.str());
+        }
+        if (result != out_size) {
+            std::ostringstream oss;
+            oss << "Zstd decompressed size mismatch: expected " << out_size << ", got " << result;
+            throw std::runtime_error(oss.str());
+        }
+    }
+}  // anonymous namespace
+#else
+#include "zstd/mabel_zstd.hpp"  // third_party/mabel/zstd
+
+namespace {
+    void zstd_decode(const uint8_t* data, size_t size, uint8_t* out, size_t out_size) {
+        size_t produced = 0;
+        const mabel::zstd::Status status = mabel::zstd::decompress(
+            data, size, out, out_size, &produced, mabel::zstd::thread_workspace());
+        if (status != mabel::zstd::Status::kOk) {
+            std::ostringstream oss;
+            oss << "Zstd decompression failed: " << mabel::zstd::status_text(status);
+            throw std::runtime_error(oss.str());
+        }
+        if (produced != out_size) {
+            std::ostringstream oss;
+            oss << "Zstd decompressed size mismatch: expected " << out_size << ", got " << produced;
+            throw std::runtime_error(oss.str());
+        }
+    }
+}  // anonymous namespace
+#endif
+
+namespace rugo {
+namespace compression {
+
+namespace {
+    struct InflaterFree {
+        void operator()(libdeflate_decompressor* d) const noexcept { libdeflate_free_decompressor(d); }
+    };
 
     // -----------------------------------------------------------------------
     // LZ4_RAW (parquet codec 7): a single raw LZ4 *block* — no frame, no length
@@ -201,21 +242,7 @@ void DecompressIntoRaw(
         }
 
         case CompressionCodec::ZSTD: {
-            size_t result = ZSTD_decompressDCtx(
-                get_thread_dctx(),
-                out, uncompressed_size,
-                compressed_data, compressed_size);
-            if (ZSTD_isError(result)) {
-                std::ostringstream oss;
-                oss << "Zstd decompression failed: " << ZSTD_getErrorName(result);
-                throw std::runtime_error(oss.str());
-            }
-            if (result != uncompressed_size) {
-                std::ostringstream oss;
-                oss << "Zstd decompressed size mismatch: expected "
-                    << uncompressed_size << ", got " << result;
-                throw std::runtime_error(oss.str());
-            }
+            zstd_decode(compressed_data, compressed_size, out, uncompressed_size);
             break;
         }
 

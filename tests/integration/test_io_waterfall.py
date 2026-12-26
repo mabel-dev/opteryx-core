@@ -25,6 +25,7 @@ import pytest
 
 from io_waterfall.span_reader import SpanTraceReader
 
+from opteryx.compiled.structures.memory_pool import flush_chunk_cache
 from opteryx.query_session import Session
 from opteryx.tracing import interpret_trace
 
@@ -84,6 +85,8 @@ class TestIOWaterfallIntegration:
         """Execute a real parquet scan with tracing on and confirm the native
         span waterfall carries IO and operator activity, correlated and
         resolvable back to plan-node identity / file path."""
+        # A chunk already cached by an earlier test in this process is not read, so has no IO span.
+        flush_chunk_cache()
         session = Session()
         for _ in session.execute_to_morsels(
             "SET trace TO true; SELECT * FROM testdata.satellites WHERE planetId > 3;"
