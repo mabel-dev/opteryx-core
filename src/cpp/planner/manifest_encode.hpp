@@ -66,6 +66,7 @@ struct EncodedManifest {
     EncodedStrings delete_file_path;          // "" on a row without deletes (null there)
     uint8_t* delete_file_path_validity = nullptr;
     EncodedScalar deleted_record_count;
+    EncodedScalar delete_content_offset, delete_content_size;   // NULL = the whole delete file
     EncodedScalar row_group_count;   // NULL = unknown
     EncodedScalar record_count, file_size, uncompressed_size, histogram_bins;
     EncodedList column_sizes, null_counts, min_k, histogram_counts, min_values, max_values, field_ids;
@@ -352,19 +353,22 @@ inline EncodedManifest encode_manifest(const NativeManifest& m, const std::vecto
         uncompressed.push_back(file.uncompressed_size);
         bins.push_back(histogram_bins(m, f));
     }
-    // merge-on-read deletes (the catalog's two trailing columns): a null path
-    // IS "no deletes", and the count is 0 there
+    // merge-on-read deletes: a null path IS "no deletes", and the count is 0 there
     std::vector<const std::string*> delete_paths;
-    std::vector<int64_t> deleted;
+    std::vector<int64_t> deleted, delete_offsets, delete_sizes;
     out.delete_file_path_validity = bits(rows);
     for (size_t f = 0; f < rows; ++f) {
         const ManifestFile& file = m.file(f);
         delete_paths.push_back(&file.delete_file_path);
         deleted.push_back(file.deleted_record_count);
+        delete_offsets.push_back(file.delete_content_offset);
+        delete_sizes.push_back(file.delete_content_size);
         if (!file.delete_file_path.empty()) set_bit(out.delete_file_path_validity, f);
     }
     out.delete_file_path = strings(delete_paths);
     out.deleted_record_count = int64s(deleted, false);
+    out.delete_content_offset = int64s(delete_offsets, true);
+    out.delete_content_size = int64s(delete_sizes, true);
     std::vector<int64_t> row_groups;
     for (size_t f = 0; f < rows; ++f) row_groups.push_back(m.file(f).row_group_count);
     out.row_group_count = int64s(row_groups, true);

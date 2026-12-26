@@ -12,12 +12,17 @@ handed to the native scan by address. The scan decides, per row group, at execut
 start, which rows it may decode.
 """
 
-cdef extern from "engine/delete_admission.hpp" namespace "opteryx::engine" nogil:
+from libcpp.unordered_map cimport unordered_map
+
+
+cdef extern from "planner/native_manifest.hpp" namespace "opteryx::planner":
+    cdef cppclass _DeleteManifest "opteryx::planner::NativeManifest":
+        pass
+
+
+cdef extern from "engine/delete_admission.hpp" namespace "opteryx::engine":
     cdef cppclass DeleteAdmission:
-        cppclass File:
-            string path
-            cppvector[uint32_t] deleted
-        cppvector[File] files
+        void take(const _DeleteManifest& manifest, const unordered_map[string, string]& fetch_paths) except +
 
 
 cdef class DeleteAdmissionHandle:
@@ -25,19 +30,15 @@ cdef class DeleteAdmissionHandle:
 
     cdef DeleteAdmission* admission
 
-    def __cinit__(self, list files):
-        """`files`: (fetch path, deleted ordinals ascending) for every delete-bearing
-        file of the scan."""
-        cdef size_t i = 0
-        cdef uint32_t ordinal
-        cdef tuple entry
+    def __cinit__(self, size_t manifest_address, dict fetch_paths):
+        """`manifest_address`: the scan's NativeManifest (`borrowed_address`), read only
+        within this call - the delete vectors taken from it are shared, not borrowed.
+        `fetch_paths`: manifest path -> the path the scan fetches it by, where they differ."""
+        cdef unordered_map[string, string] fetch
+        for path, fetch_path in fetch_paths.items():
+            fetch[(<str?>path).encode("utf-8")] = (<str?>fetch_path).encode("utf-8")
         self.admission = new DeleteAdmission()
-        self.admission.files.resize(len(files))
-        for entry in files:
-            self.admission.files[i].path = (<str>entry[0]).encode("utf-8")
-            for ordinal in entry[1]:
-                self.admission.files[i].deleted.push_back(ordinal)
-            i += 1
+        self.admission.take((<const _DeleteManifest*><void*>manifest_address)[0], fetch)
 
     def __dealloc__(self):
         if self.admission != NULL:

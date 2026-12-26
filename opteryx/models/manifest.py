@@ -119,11 +119,6 @@ class Manifest:
     def deleted_record_counts(self) -> List[int]:
         return self.native.deleted_record_counts()
 
-    def delete_positions(self) -> Dict[str, tuple]:
-        """{path: deleted row ordinals} for every file with merge-on-read deletes;
-        raises for a file whose deletes were never resolved."""
-        return self.native.delete_positions()
-
     def subset(self, positions: List[int]) -> "Manifest":
         """A new Manifest over the files at `positions` (indexes into this one,
         in the order given). See the module docstring on copy-on-write."""

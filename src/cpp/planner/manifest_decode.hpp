@@ -56,6 +56,8 @@ struct ManifestColumnsIn {
     const DrakenVector* deleted_record_count = nullptr;   // optional column
     const DrakenVector* row_group_count = nullptr;        // optional column; NULL = unknown
     const DrakenVector* delete_file_path = nullptr;       // optional column
+    const DrakenVector* delete_content_offset = nullptr;  // optional column
+    const DrakenVector* delete_content_size = nullptr;    // optional column
     ManifestArrayColumn column_uncompressed_sizes;
     ManifestArrayColumn null_counts;
     ManifestArrayColumn min_values;
@@ -299,6 +301,8 @@ inline NativeManifest decode_manifest(const ManifestColumnsIn& in, const Manifes
         read_int(in.deleted_record_count, row, file.deleted_record_count);
         read_int(in.row_group_count, row, file.row_group_count);
         read_string(in.delete_file_path, row, file.delete_file_path);
+        read_int(in.delete_content_offset, row, file.delete_content_offset);
+        read_int(in.delete_content_size, row, file.delete_content_size);
         file.vector_row = row;
         size_t f = manifest.add_file(std::move(file));
 

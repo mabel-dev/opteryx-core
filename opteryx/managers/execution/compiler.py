@@ -5280,6 +5280,17 @@ class _Compiler:
             return self._compile_postgres_scan(scan)
         if kind == "JsonlReadNode":
             return self._compile_jsonl_scan(scan)
+        if (
+            kind in ("AvroReadNode", "OrcReadNode")
+            and scan.manifest is not None
+            and scan.manifest.has_deletes()
+        ):
+            # Only the parquet Source has a row admission: these would return the
+            # deleted rows.
+            raise NotSupportedError(
+                f"Reading {scan.relation} is not supported: it has merge-on-read deletes, "
+                "which are only applied to Parquet data files"
+            )
         if kind == "AvroReadNode":
             return self._compile_avro_scan(scan)
         if kind == "OrcReadNode":
@@ -5484,11 +5495,7 @@ class _Compiler:
         ordinals, keyed by the fetch path its work items use."""
         from opteryx.operators._operators import DeleteAdmissionHandle
 
-        files = [
-            (splan.fetch_paths.get(path, path), tuple(deleted))
-            for path, deleted in manifest.delete_positions().items()
-        ]
-        handle = DeleteAdmissionHandle(files)
+        handle = DeleteAdmissionHandle(manifest.native.borrowed_address(), splan.fetch_paths)
         self.nplan.set_native_scan_admission(p, handle.address(), handle)
 
     def _arm_row_range_admission(self, p, splan, scan, manifest, has_deletes):

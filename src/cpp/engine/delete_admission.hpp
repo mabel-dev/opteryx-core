@@ -11,23 +11,45 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <ankerl/unordered_dense.h>
 
 #include "engine/native_parquet_scan_source.hpp"
+#include "planner/native_manifest.hpp"
 
 namespace opteryx::engine {
 
 struct DeleteAdmission : RowAdmission {
     // One entry per delete-bearing file: its FETCH path (the key work items and the
-    // footer map use) and its deleted ordinals, ascending.
+    // footer map use) and its deleted ordinals, ascending - the manifest's own buffer.
     struct File {
         std::string path;
-        std::vector<uint32_t> deleted;
+        std::shared_ptr<const std::vector<uint32_t>> deleted;
     };
     std::vector<File> files;
+
+    // Take every delete-bearing file of `manifest`. `fetch_paths` maps a manifest path to
+    // the path the scan fetches it by, where the two differ. A file whose deletes were
+    // never resolved throws: scanning it would resurrect deleted rows.
+    void take(const planner::NativeManifest& manifest,
+              const std::unordered_map<std::string, std::string>& fetch_paths) {
+        for (size_t f = 0; f < manifest.file_count(); ++f) {
+            const planner::ManifestFile& file = manifest.file(f);
+            if (file.deleted_record_count == 0) continue;
+            if (file.delete_positions == nullptr) {
+                throw std::invalid_argument(
+                    file.path + " reports " + std::to_string(file.deleted_record_count) +
+                    " deleted rows but no delete vector was resolved at binding; refusing to scan "
+                    "and serve deleted rows.");
+            }
+            auto fetch = fetch_paths.find(file.path);
+            files.push_back({fetch == fetch_paths.end() ? file.path : fetch->second, file.delete_positions});
+        }
+    }
 
     bool prepare(const ParquetFooterMap& footers, std::string* err) override {
         masks_.clear();
@@ -44,7 +66,7 @@ struct DeleteAdmission : RowAdmission {
                 first[g + 1u] = first[g] + static_cast<uint64_t>(groups[g].num_rows);
             std::vector<std::vector<uint8_t>>& masks = masks_[f.path];
             masks.assign(groups.size(), std::vector<uint8_t>{});
-            for (uint32_t ordinal : f.deleted) {
+            for (uint32_t ordinal : *f.deleted) {
                 if (ordinal >= first.back()) {
                     *err = "merge-on-read deletes: a deleted ordinal is outside " + f.path;
                     return false;

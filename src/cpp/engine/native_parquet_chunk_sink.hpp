@@ -122,6 +122,8 @@ inline std::vector<uint8_t> manifest_parquet(const planner::NativeManifest& m) {
     add("element_min_k_hashes", list_owner(e.element_min_k_hashes, n));
     add("delete_file_path", strings_owner(e.delete_file_path, e.delete_file_path_validity, n));
     add("deleted_record_count", scalar_owner(e.deleted_record_count, n));
+    add("delete_content_offset", scalar_owner(e.delete_content_offset, n));
+    add("delete_content_size", scalar_owner(e.delete_content_size, n));
     add("row_group_count", scalar_owner(e.row_group_count, n));
     add("sums_hi", list_owner(e.sums_hi, n));
     add("sums_lo", list_owner(e.sums_lo, n));

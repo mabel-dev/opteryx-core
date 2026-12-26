@@ -1,6 +1,9 @@
 # Iceberg v3 deletion vectors (Puffin) — read support
 
-Status: DESIGN — D0, D1, D1b, D2 ruled 2026-10-23 (support it; our own Puffin reader; a full Puffin file reader with the DV decoder on top; no footer read on the DV path). D3–D8 open. Nothing is built.
+Status: DESIGN — D0, D1, D1b, D2 ruled 2026-10-23 (support it; our own Puffin reader; a full Puffin file reader with the DV decoder on top; no footer read on the DV path). D3–D7 ruled 2026-12-26, each as recommended (§8). D8 open.
+**Built 2026-12-26:** the decoder (§4, §4.1: `rugo/src/puffin/`, `rugo.puffin`), planning (§3) and the handoff (§5).
+Not yet read against files written by Spark, Trino or Flink (D8). Also built: Avro and ORC scans, which have no row
+admission, refuse a relation with deletes.
 Date: 2026-10-23
 Repos: `opteryx-iceberg` (planning), `rugo` (native decoder), `opteryx-core` (handoff — only if D3/D4 say so)
 Spec: Iceberg table spec (`format/spec.md`, "Deletion Vectors", "Scan Planning"), Puffin spec
@@ -281,7 +284,7 @@ There is no offset and no length.
   `deletion_vector.offset/size_in_bytes`. Cost: a manifest schema change in core + opteryx-catalog.
 - (c) Encode offsets into the `delete_file_path` string. **Rejected:** meaning hidden in a proxy value.
 
-**Recommend (b).** (a) has a correctness hole.
+**RULED 2026-12-26: (b).** (a) has a correctness hole.
 
 ### D4 — how positions travel
 
@@ -299,7 +302,8 @@ ordinary).
   sidecar path gets the same win once its decoder emits a buffer. That is a follow-up there, not
   this doc.
 
-**Recommend (b).** The DV path should not ship on top of the boxed-int path.
+**RULED 2026-12-26: (b).** `resolve_deletes` takes a uint32 memoryview (copied once, whole) or, for the catalog's own
+sidecars, any iterable of ints; `DeleteAdmission` shares the manifest's buffer.
 
 ---
 
@@ -366,11 +370,11 @@ Otherwise our reading of the spec is only being checked against itself.
 | **D1** | Decoder home and form: `rugo/src/puffin/`, hand-written, no CRoaring | **RULED 2026-10-23: our own Puffin reader** |
 | **D1b** | Reader scope: DV blob only, or a full Puffin file reader (§4.1) | **RULED 2026-10-23: full Puffin file reader** (magic, footer, compressed footer JSON, blob directory, compressed blobs), DV decoder on top |
 | **D2** | DV path: read blobs by manifest offset/length with blob self-checks, or also read each Puffin footer to cross-check | **RULED 2026-10-23: the fastest option.** Direct read by manifest offset/length, no footer read on the DV path |
-| **D3** | Puffin coordinates across `delete_vectors_for`: side map / manifest columns / string | (b) manifest columns: the side map is wrong across snapshots |
-| **D4** | Position transport: boxed Python ints / native buffer | (b) native buffer |
-| **D5** | v2 position-delete files (no DV) in upgraded tables | Keep refusing; separate doc if ever needed |
-| **D6** | Positions ≥ 2³²: refuse / widen `DeleteAdmission` | Refuse |
-| **D7** | Strictness: raise on >1 DV and on path-match/partition-mismatch | Raise on both; seq rule spec-literal |
+| **D3** | Puffin coordinates across `delete_vectors_for`: side map / manifest columns / string | **RULED 2026-12-26: (b) manifest columns.** The side map is wrong across snapshots |
+| **D4** | Position transport: boxed Python ints / native buffer | **RULED 2026-12-26: (b) native buffer** |
+| **D5** | v2 position-delete files (no DV) in upgraded tables | **RULED 2026-12-26: keep refusing.** Separate doc if ever needed |
+| **D6** | Positions ≥ 2³²: refuse / widen `DeleteAdmission` | **RULED 2026-12-26: refuse** |
+| **D7** | Strictness: raise on >1 DV and on path-match/partition-mismatch | **RULED 2026-12-26: raise on both;** seq rule spec-literal |
 | **D8** | Golden fixtures from Iceberg Java/Spark checked into tests: who generates them, and where they live | Checked-in fixtures, generated once by a `dev/` script that runs Spark locally |
 
 ---

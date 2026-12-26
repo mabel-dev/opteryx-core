@@ -161,8 +161,9 @@ cdef extern from "planner/native_manifest.hpp" namespace "opteryx::planner":
         int64_t histogram_bins
         int64_t deleted_record_count
         string delete_file_path
-        cbool delete_positions_resolved
-        vector[int64_t] delete_positions
+        int64_t delete_content_offset
+        int64_t delete_content_size
+        shared_ptr[const vector[uint32_t]] delete_positions
         int32_t distinct_sketch_family
         cbool has_footer
         uint32_t vector_row
@@ -203,7 +204,7 @@ cdef extern from "planner/native_manifest.hpp" namespace "opteryx::planner":
         void set_vector_row(size_t row, uint32_t vector_row) except +
         void set_distinct_sketch_family(size_t row, int32_t family) except +
         void set_has_footer(size_t row, cbool has_footer) except +
-        void set_delete_positions(size_t row, vector[int64_t] positions) except +
+        void set_delete_positions(size_t row, vector[uint32_t] positions) except +
         ManifestCell& cell(size_t row, size_t column) except +
         int64_t record_count()
         int64_t total_size()
@@ -429,6 +430,8 @@ cdef extern from "planner/manifest_encode.hpp" namespace "opteryx::planner":
         EncodedStrings delete_file_path
         uint8_t* delete_file_path_validity
         EncodedScalar deleted_record_count
+        EncodedScalar delete_content_offset
+        EncodedScalar delete_content_size
         EncodedScalar row_group_count
         EncodedScalar record_count
         EncodedScalar file_size
@@ -551,6 +554,8 @@ cdef extern from "planner/manifest_decode.hpp" namespace "opteryx::planner":
         const DrakenVector* deleted_record_count
         const DrakenVector* row_group_count
         const DrakenVector* delete_file_path
+        const DrakenVector* delete_content_offset
+        const DrakenVector* delete_content_size
         ManifestArrayColumn column_uncompressed_sizes
         ManifestArrayColumn null_counts
         ManifestArrayColumn min_values
@@ -619,6 +624,21 @@ cdef inline void _nested_array(ManifestArrayColumn& out, dict vectors, str name)
     out.outer = outer
     out.child = draken_array_child_unwrap(<PyObject*>vector_object)
     out.grandchild = draken_array_grandchild_unwrap(<PyObject*>vector_object)
+
+
+cdef vector[uint32_t] _ordinals(object positions) except *:
+    """Row ordinals, ascending, as the engine holds them: from a memoryview of uint32
+    (copied whole, no Python int per row) or any iterable of ints."""
+    cdef vector[uint32_t] out
+    cdef const uint32_t[::1] view
+    if type(positions) is memoryview:
+        view = positions
+        if view.shape[0]:
+            out.assign(&view[0], &view[0] + view.shape[0])
+        return out
+    for position in positions:
+        out.push_back(position)
+    return out
 
 
 cdef object _optional(int64_t value):
@@ -764,6 +784,8 @@ cdef class NativeManifest:
                                                        e.delete_file_path.arena_len, e.delete_file_path_validity, n,
                                                        DRAKEN_VARCHAR))
         deleted = _scalar_vector(e.deleted_record_count, n)
+        delete_offsets = _scalar_vector(e.delete_content_offset, n)
+        delete_sizes = _scalar_vector(e.delete_content_size, n)
         row_groups = _scalar_vector(e.row_group_count, n)
         element_min_values = _list_vector(e.element_min_values, n)
         element_max_values = _list_vector(e.element_max_values, n)
@@ -801,6 +823,8 @@ cdef class NativeManifest:
             morsel.append_vector("element_min_k_hashes", element_min_k_hashes)
             morsel.append_vector("delete_file_path", delete_paths)
             morsel.append_vector("deleted_record_count", deleted)
+            morsel.append_vector("delete_content_offset", delete_offsets)
+            morsel.append_vector("delete_content_size", delete_sizes)
             morsel.append_vector("row_group_count", row_groups)
             # the exact integer sums' int64 halves (manifest_encode.hpp)
             morsel.append_vector("sums_hi", sums_hi)
@@ -880,55 +904,38 @@ cdef class NativeManifest:
         return [_optional(self._manifest.cell(row, column).uncompressed_size)
                 for row in range(self._manifest.file_count())]
 
-    def delete_positions(self):
-        """{path: file-local deleted row ordinals} for every file carrying
-        merge-on-read deletes. A file whose deletes were never resolved raises:
-        serving it would resurrect deleted rows."""
-        cdef size_t row
-        cdef const ManifestFile* file
-        out = {}
-        for row in range(self._manifest.file_count()):
-            file = &self._manifest.file(row)
-            if file.deleted_record_count == 0:
-                continue
-            path = file.path.decode("utf-8")
-            if not file.delete_positions_resolved:
-                raise ValueError(
-                    f"{path} reports {file.deleted_record_count} deleted rows but no delete vector "
-                    "was resolved at binding; refusing to scan and serve deleted rows."
-                )
-            out[path] = tuple(file.delete_positions)
-        return out
-
     def unresolved_deletes(self):
-        """[{file_path, delete_file_path, deleted_record_count}] for each file
-        whose merge-on-read deletes are counted but not yet resolved - what a
-        catalog's sidecar reader takes."""
+        """[{file_path, delete_file_path, deleted_record_count, delete_content_offset,
+        delete_content_size}] for each file whose merge-on-read deletes are counted
+        but not yet resolved - what a catalog's `delete_vectors_for` takes. The last
+        two are None when the whole delete file is meant."""
         cdef size_t row
         cdef const ManifestFile* file
         out = []
         for row in range(self._manifest.file_count()):
             file = &self._manifest.file(row)
-            if file.deleted_record_count == 0 or file.delete_positions_resolved:
+            if file.deleted_record_count == 0 or file.delete_positions.get() != NULL:
                 continue
             out.append({
                 "file_path": file.path.decode("utf-8"),
                 "delete_file_path": file.delete_file_path.decode("utf-8"),
                 "deleted_record_count": file.deleted_record_count,
+                "delete_content_offset": _optional(file.delete_content_offset),
+                "delete_content_size": _optional(file.delete_content_size),
             })
         return out
 
     def resolve_deletes(self, dict positions):
-        """Attach resolved delete positions ({file_path: row ordinals}) to every
-        file with unresolved deletes. PRODUCER ONLY: called on a freshly decoded
+        """Attach resolved delete positions ({file_path: row ordinals, ascending}) to
+        every file with unresolved deletes. PRODUCER ONLY: called on a freshly decoded
         manifest before anything else holds it. A file left without a vector
-        raises - scanning it would resurrect deleted rows."""
+        raises - scanning it would resurrect deleted rows. See `_ordinals` for what
+        may hold the ordinals."""
         cdef size_t row
         cdef const ManifestFile* file
-        cdef vector[int64_t] resolved
         for row in range(self._manifest.file_count()):
             file = &self._manifest.file(row)
-            if file.deleted_record_count == 0 or file.delete_positions_resolved:
+            if file.deleted_record_count == 0 or file.delete_positions.get() != NULL:
                 continue
             path = file.path.decode("utf-8")
             vector = positions.get(path)
@@ -937,10 +944,7 @@ cdef class NativeManifest:
                     f"{path} reports {file.deleted_record_count} deleted rows but its delete "
                     "sidecar holds no vector for it; refusing to scan and serve deleted rows."
                 )
-            resolved.clear()
-            for ordinal in vector:
-                resolved.push_back(<int64_t?>ordinal)
-            self._manifest.set_delete_positions(row, resolved)
+            self._manifest.set_delete_positions(row, _ordinals(vector))
 
     def with_paths(self, list paths):
         """A copy of this manifest whose files live at `paths` (one per file,
@@ -1097,6 +1101,8 @@ cdef class NativeManifest:
             "histogram_bins": _optional(f.histogram_bins),
             "deleted_record_count": f.deleted_record_count,
             "delete_file_path": f.delete_file_path.decode("utf-8") or None,
+            "delete_content_offset": _optional(f.delete_content_offset),
+            "delete_content_size": _optional(f.delete_content_size),
             "distinct_sketch_family": f.distinct_sketch_family,
             "has_footer": f.has_footer,
             "vector_row": f.vector_row,
@@ -1190,6 +1196,8 @@ def decode_manifest_parquet(
         columns_in.deleted_record_count = _scalar(vectors, "deleted_record_count", False)
         columns_in.row_group_count = _scalar(vectors, "row_group_count", False)
         columns_in.delete_file_path = _scalar(vectors, "delete_file_path", False)
+        columns_in.delete_content_offset = _scalar(vectors, "delete_content_offset", False)
+        columns_in.delete_content_size = _scalar(vectors, "delete_content_size", False)
         _array(columns_in.column_uncompressed_sizes, vectors, "column_uncompressed_sizes_in_bytes", True)
         _array(columns_in.null_counts, vectors, "null_counts", True)
         _array(columns_in.min_values, vectors, "min_values", True)
@@ -1503,7 +1511,7 @@ cdef class NativeManifestBuilder:
         int64_t histogram_bins=-1,
         int64_t deleted_record_count=0,
         str delete_file_path=None,
-        tuple delete_positions=None,
+        delete_positions=None,
         uint32_t vector_row=0,
     ):
         """A file row; its index. A count of -1 is UNKNOWN (never zero)."""
@@ -1518,12 +1526,11 @@ cdef class NativeManifestBuilder:
         file.deleted_record_count = deleted_record_count
         if delete_file_path is not None:
             file.delete_file_path = delete_file_path.encode("utf-8")
-        if delete_positions is not None:
-            file.delete_positions_resolved = True
-            for position in delete_positions:
-                file.delete_positions.push_back(<int64_t?>position)
         file.vector_row = vector_row
-        return self._manifest.add_file(file)
+        cdef size_t row = self._manifest.add_file(file)
+        if delete_positions is not None:
+            self._manifest.set_delete_positions(row, _ordinals(delete_positions))
+        return row
 
     def set_footer(self, size_t row, FileColumnStats footer not None):
         """The file's parquet footer statistics (manifest_footer.hpp), beside the
@@ -1718,13 +1725,6 @@ cdef class NativeManifestBuilder:
         """The dialect the manifest's bounds are in, for a producer that learns
         it while building (a skene dataset: ordinal when any file bounds anything)."""
         self._manifest.set_bounds_are_ordinal(ordinal)
-
-    def set_delete_positions(self, size_t row, tuple positions):
-        """File `row`'s merge-on-read deletes, resolved: file-local row ordinals."""
-        cdef vector[int64_t] resolved
-        for position in positions:
-            resolved.push_back(<int64_t?>position)
-        self._manifest.set_delete_positions(row, resolved)
 
     def relocate_file(self, size_t row, str path, int64_t file_size):
         """File `row` now lives at `path` and is `file_size` bytes (its file was

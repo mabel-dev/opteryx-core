@@ -98,10 +98,11 @@ class LimitFilesPruningStrategy(OptimizationStrategy):
             # record_count is PHYSICAL rows; a file's merge-on-read deleted rows
             # supply nothing to the limit, so count only its live rows.
             if node.manifest.has_deletes():
-                deletes = node.manifest.delete_positions()
                 record_counts = [
-                    count - len(deletes.get(path, ()))
-                    for count, path in zip(record_counts, node.manifest.get_file_paths())
+                    count - deleted
+                    for count, deleted in zip(
+                        record_counts, node.manifest.deleted_record_counts(), strict=True
+                    )
                 ]
 
             # Sort file POSITIONS by row count descending, so the surviving set

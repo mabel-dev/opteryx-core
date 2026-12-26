@@ -966,6 +966,10 @@ def draken_rugo_extensions(parquet_created_by):
                     # vortex metadata parser (docs/VORTEX_FORMAT_PROPOSAL.md §2).
                     "rugo/src/vortex/envelope.cpp",
                     "rugo/src/vortex/decode.cpp",
+                    # puffin reader and its deletion vector decoder
+                    # (docs/ICEBERG_V3_DELETION_VECTORS_DESIGN.md §4).
+                    "rugo/src/puffin/puffin_reader.cpp",
+                    "rugo/src/puffin/deletion_vector.cpp",
                     # libdeflate (third_party/libdeflate, upstream v1.26): raw DEFLATE
                     # inflate for Avro's `deflate` codec and gzip member inflate (with
                     # CRC32/ISIZE verification) for the parquet GZIP codec — ~2x faster
@@ -1072,6 +1076,9 @@ def draken_rugo_extensions(parquet_created_by):
                 "rugo/src/_alp_encode.hpp",
                 "rugo/src/_fsst.hpp",
                 "rugo/src/vortex/vortex_writer.pxi",
+                "rugo/src/puffin/puffin_reader.hpp",
+                "rugo/src/puffin/deletion_vector.hpp",
+                "rugo/src/puffin/_puffin_reader.pxi",
                 # Generated from the same string as -DRUGO_PARQUET_CREATED_BY;
                 # rewritten only on change (write_rugo_build_identity).
                 "rugo/_build_identity.py",

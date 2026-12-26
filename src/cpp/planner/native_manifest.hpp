@@ -142,8 +142,14 @@ struct ManifestFile {
     int64_t histogram_bins = kUnknown;
     int64_t deleted_record_count = 0;
     std::string delete_file_path;
-    bool delete_positions_resolved = false;
-    std::vector<int64_t> delete_positions;
+    // Where in delete_file_path this file's delete vector is (an Iceberg deletion
+    // vector is one blob of a Puffin file). kUnknown = the whole file is read.
+    int64_t delete_content_offset = kUnknown;
+    int64_t delete_content_size = kUnknown;
+    // The deleted rows, resolved: file-local ordinals, ascending. Null = not
+    // resolved. Shared, never copied: a pruned manifest and the scan's
+    // DeleteAdmission hold this same buffer.
+    std::shared_ptr<const std::vector<uint32_t>> delete_positions;
     int32_t distinct_sketch_family = 0;       // 0 none, 1 skene XXH3, 2 draken Vector.hash
     bool has_footer = false;                  // the cells' `footer` statistics are the file's
     uint32_t vector_row = 0;                  // this file's row in the sketch vectors
@@ -504,11 +510,10 @@ public:
     void set_vector_row(size_t row, uint32_t vector_row) { files_.at(row).vector_row = vector_row; }
     void set_distinct_sketch_family(size_t row, int32_t family) { files_.at(row).distinct_sketch_family = family; }
     void set_has_footer(size_t row, bool has_footer) { files_.at(row).has_footer = has_footer; }
-    // The file's merge-on-read deletes, resolved: file-local row ordinals.
-    void set_delete_positions(size_t row, std::vector<int64_t> positions) {
-        ManifestFile& file = files_.at(row);
-        file.delete_positions = std::move(positions);
-        file.delete_positions_resolved = true;
+    // The file's merge-on-read deletes, resolved: file-local row ordinals, ascending.
+    void set_delete_positions(size_t row, std::vector<uint32_t> positions) {
+        files_.at(row).delete_positions =
+            std::make_shared<const std::vector<uint32_t>>(std::move(positions));
     }
 
     ManifestCell& cell(size_t row, size_t column) {
@@ -545,8 +550,8 @@ public:
         for (const std::string& c : columns_) total += heap_bytes(c);
         total += files_.size() * sizeof(ManifestFile) + cells_.size() * sizeof(ManifestCell);
         for (const ManifestFile& f : files_) {
-            total += heap_bytes(f.path) + heap_bytes(f.format) + heap_bytes(f.delete_file_path) +
-                     f.delete_positions.capacity() * sizeof(int64_t);
+            total += heap_bytes(f.path) + heap_bytes(f.format) + heap_bytes(f.delete_file_path);
+            if (f.delete_positions) total += f.delete_positions->capacity() * sizeof(uint32_t);
         }
         for (const ManifestCell& c : cells_) {
             total += heap_bytes(c.bounds.min_text) + heap_bytes(c.bounds.max_text) +
