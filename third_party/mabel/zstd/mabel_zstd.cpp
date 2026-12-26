@@ -1129,8 +1129,8 @@ Workspace& thread_workspace() {
     return *workspace;
 }
 
-Status decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_limit,
-                  size_t /* room past dst_limit gained nothing */, size_t* produced, Workspace& workspace) noexcept {
+Status decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_size,
+                  size_t* produced, Workspace& workspace) noexcept {
     *produced = 0;
     Input in{src, src_size};
     size_t done = 0;
@@ -1145,7 +1145,7 @@ Status decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_
         const uint8_t* const start = dst + done;
         while (!frame.done) {
             size_t size;
-            status = decode_block(in, frame, workspace, dst + done, start, dst_limit - done, &size);
+            status = decode_block(in, frame, workspace, dst + done, start, dst_size - done, &size);
             if (status != Status::kOk) return status;
             done += size;
         }

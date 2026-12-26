@@ -154,7 +154,8 @@ What the loop should do about it:
 - Streaming windows above a fixed limit. 128 MB, libzstd's default (§10, D4).
 
 **Not built at all:** C ABI compatibility, custom allocators, tuning parameters,
-multithreading inside a frame, 32-bit or big-endian support.
+multithreading inside a frame, 32-bit or big-endian support. The one 32-bit build we ship,
+rugo's WebAssembly module, keeps libzstd (D5).
 
 ## 5. Interface
 
@@ -296,9 +297,9 @@ same untrusted file as the frame. A check may be moved, never removed:
 | Offset within output or window; long literal or match | every sequence |
 
 Tests:
-- **Oracle.** While `third_party/zstd` is in the tree, a native differential test
-  compares against it. Afterwards, tests use pyarrow's codec. Oracles are never linked
-  into the engine.
+- **Oracle.** libzstd 1.5.7, built with the settings above, for the unit tests and the
+  fuzzer. Its source stays in the tree for this (D5) and is never linked into the engine.
+  An upgrade means working out the known differences again.
 - **Every mode.** One hand-built frame per block, literal and table mode, including the
   two our corpora never produce.
 - **Real files.** Every zstd file in `testdata/`, compared byte for byte.
@@ -506,16 +507,16 @@ i5 figures are padded against padded. lineitem varied by 3.7% between rounds the
 
 **Phase 3: switch over.**
 - Order: parquet, skene, ORC, Avro, `.zst` text. One change each.
-- Remove `third_party/zstd/decompress` and its build entries in `build_common.py`,
-  `setup.py`, `Makefile`, `skene/Makefile` and the fuzz `Makefile`. The vendored
-  encoder's shared `common/` files stay.
+- Take `third_party/zstd/decompress` out of every native extension in both wheels
+  (`build_common.py`, `setup.py`). The source stays, for the WebAssembly build, the
+  decoder tests and the fuzzer (D5), with a note in the folder saying so.
 - Port the thread-exit leak test (`compression_thread_exit_test.cpp`) to the new
   workspace.
 - *Done when* `make q`, `make slt`, `make ci` and `make check-symbols` pass, along with
   the draken, skene and rugo suites, and ClickBench and TPC-H confirm the Phase 2 result.
 
-**Phase 4: encoder.** Needs its own go-ahead after Phase 3. If it passes §8, the rest of
-`third_party/zstd` is deleted.
+**Phase 4: encoder.** Needs its own go-ahead after Phase 3. If it passes §8, the vendored
+encoder is deleted. The decoder source stays (D5).
 
 **CPU floor** [C]. x86 always has AVX2 and BMI2: we compile for it and refuse older CPUs at
 import. Linux ARM always has NEON; SVE2 exists only in the separate fleet wheel, so it is
@@ -562,6 +563,7 @@ An independent rerun on the M5 agreed within about 1.5 points on every set. Axio
 | **D2** | Name and location? | **RULED 2026-12-26:** `third_party/mabel/zstd`, alongside our other components. |
 | **D3** | Include the encoder now? | **RULED 2026-12-26:** no. Decide after Phase 3. |
 | **D4** | Streaming window limit for `.zst` text? | **RULED 2026-12-26:** 128 MB, which matches today's behaviour. |
+| **D5** | Where does libzstd's decoder stay? | **RULED 2026-12-26:** in the repo for tests and fuzzing, and linked only into the WebAssembly build, which is 32-bit. Everywhere else uses ours. |
 
 ## 11. Cheaper alternatives
 

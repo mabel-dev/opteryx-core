@@ -11,8 +11,8 @@
 // description running off its section, which libzstd may wrap round, has none either: it is
 // reported.
 //
-// Also checked: output_bound, StreamReader against decompress, dst_writable with and without
-// slack, and the exact output limit. The sanitizers are a second oracle.
+// Also checked: output_bound, StreamReader against decompress, the exact output limit, and that
+// nothing is written past dst_size. The sanitizers are a second oracle.
 
 #define ZSTD_STATIC_LINKING_ONLY
 
@@ -64,12 +64,12 @@ struct Result {
     size_t produced;
 };
 
-Result run(const uint8_t* src, size_t size, uint8_t* dst, size_t limit, size_t writable) {
+Result run(const uint8_t* src, size_t size, uint8_t* dst, size_t limit) {
     Result r{};
     r.produced = SIZE_MAX;
-    r.status = mz::decompress(src, size, dst, limit, writable, &r.produced, mz::thread_workspace());
+    r.status = mz::decompress(src, size, dst, limit, &r.produced, mz::thread_workspace());
     if (r.status != Status::kOk && r.produced != 0) fail("a refusal reported output", r.status);
-    if (r.produced > limit) fail("produced more than dst_limit", r.status);
+    if (r.produced > limit) fail("produced more than dst_size", r.status);
     return r;
 }
 
@@ -148,7 +148,7 @@ bool exempt_oversized(const uint8_t* src, size_t size, Status status) {
     Buffer prefix(at);
     std::memcpy(prefix.data.get(), src, at);
     Buffer out(kCap);
-    return run(prefix.data.get(), at, out.data.get(), kCap, kCap).status == Status::kTruncated;
+    return run(prefix.data.get(), at, out.data.get(), kCap).status == Status::kTruncated;
 }
 
 // The offset of the first frame whose window is over StreamReader's limit, or kNone.
@@ -266,7 +266,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const size_t limit = zstd_ok ? z : bounded == Status::kOk ? std::min(bound, kCap) : kCap;
 
     Buffer out(limit);
-    const Result ours = run(src, size, out.data.get(), limit, limit);
+    const Result ours = run(src, size, out.data.get(), limit);
     if (ours.status == Status::kOk) {
         if (!zstd_ok) fail("ACCEPTED what libzstd refuses");
         if (ours.produced != z) fail("size differs from libzstd");
@@ -279,36 +279,34 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         fail("refused what libzstd accepts", ours.status);
     }
 
-    // With slack, and guard bytes past it.
+    // Again with guard bytes after dst_size, which must not change.
     {
-        const size_t writable = limit + (seed % 3 == 0 ? seed >> 8 & 63 : 32);
-        Buffer guarded(writable + kGuard);
-        std::memset(guarded.data.get() + writable, kPattern, kGuard);
-        const Result slack = run(src, size, guarded.data.get(), limit, writable);
-        for (size_t i = writable; i < guarded.size; ++i) {
-            if (guarded.data[i] != kPattern) fail("wrote past dst_writable", slack.status);
+        Buffer guarded(limit + kGuard);
+        std::memset(guarded.data.get() + limit, kPattern, kGuard);
+        const Result again = run(src, size, guarded.data.get(), limit);
+        for (size_t i = limit; i < guarded.size; ++i) {
+            if (guarded.data[i] != kPattern) fail("wrote past dst_size", again.status);
         }
-        if (slack.status != ours.status || slack.produced != ours.produced) {
-            fail("slack changes the result", ours.status, slack.status);
+        if (again.status != ours.status || again.produced != ours.produced) {
+            fail("a second decode changes the result", ours.status, again.status);
         }
-        if (slack.produced > 0 && std::memcmp(out.data.get(), guarded.data.get(), slack.produced) != 0) {
-            fail("slack changes the bytes");
+        if (again.produced > 0 && std::memcmp(out.data.get(), guarded.data.get(), again.produced) != 0) {
+            fail("a second decode changes the bytes");
         }
     }
 
-    // One byte too little room must be said, not overrun.
+    // One byte too little room must be said, not overrun: into an exact-size buffer for ASan, then
+    // with guard bytes after dst_size.
     if (ours.status == Status::kOk && z > 0) {
-        // Without slack, and with it: dst_writable is room to scribble, never room for output.
-        for (const size_t writable : {z - 1, z - 1 + 32}) {
-            Buffer small(writable + kGuard);
-            std::memset(small.data.get() + writable, kPattern, kGuard);
-            Buffer exact(writable);
-            uint8_t* const dst = writable == z - 1 ? exact.data.get() : small.data.get();
-            const Result r = run(src, size, dst, z - 1, writable);
-            if (r.status != Status::kOutputTooSmall) fail("wrong result with one byte too little", r.status);
-            for (size_t i = writable; i < small.size; ++i) {
-                if (small.data[i] != kPattern) fail("wrote past dst_writable with one byte too little");
-            }
+        Buffer exact(z - 1);
+        const Result tight = run(src, size, exact.data.get(), z - 1);
+        if (tight.status != Status::kOutputTooSmall) fail("wrong result with one byte too little", tight.status);
+        Buffer small(z - 1 + kGuard);
+        std::memset(small.data.get() + z - 1, kPattern, kGuard);
+        const Result r = run(src, size, small.data.get(), z - 1);
+        if (r.status != Status::kOutputTooSmall) fail("wrong result with one byte too little", r.status);
+        for (size_t i = z - 1; i < small.size; ++i) {
+            if (small.data[i] != kPattern) fail("wrote past dst_size with one byte too little");
         }
     }
 

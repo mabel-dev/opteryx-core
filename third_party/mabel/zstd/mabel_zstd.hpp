@@ -15,7 +15,7 @@ enum class Status : uint8_t {
     kOk,
     kCorrupt,
     kTruncated,       // src ends inside a frame
-    kOutputTooSmall,  // the frames hold more than dst_limit bytes
+    kOutputTooSmall,  // the frames hold more than dst_size bytes
     kChecksum,        // the content does not match the frame's checksum
     kDictionary,      // the frame needs a dictionary
     kWindowTooLarge,  // StreamReader only: a window over kMaxStreamWindow
@@ -23,9 +23,6 @@ enum class Status : uint8_t {
 
 // A lower-case phrase to follow "zstd: " in a caller's own error. Never null.
 const char* status_text(Status status) noexcept;
-
-// Decoding speed depends on being allowed to write this far past the end of the output.
-constexpr size_t kOutputSlack = 32;
 
 constexpr size_t kMaxStreamWindow = size_t{128} << 20;
 
@@ -36,14 +33,12 @@ Workspace& thread_workspace();  // this thread's own, freed when the thread exit
 // Decodes every frame in src, one after another, into dst. Skippable frames are skipped and an
 // empty src gives no output.
 //
-// dst_limit is the most the frames may produce. dst_writable, at least dst_limit, is how many
-// bytes of dst may be written: those past the output may be scribbled on. It is fastest with
-// dst_writable >= dst_limit + kOutputSlack, and correct without.
+// dst_size is the most the frames may produce, and nothing is written past it.
 //
 // *produced is the output size on kOk and 0 otherwise. On any other status the contents of dst
 // are unspecified. src and dst must not overlap.
-Status decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_limit,
-                  size_t dst_writable, size_t* produced, Workspace& workspace) noexcept;
+Status decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_size,
+                  size_t* produced, Workspace& workspace) noexcept;
 
 // The most that decompress(src) can produce, read from frame and block headers alone. Exact when
 // every frame declares its size. The caller decides how much of a hostile claim to allocate.

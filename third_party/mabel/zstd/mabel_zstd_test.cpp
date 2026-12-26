@@ -643,7 +643,7 @@ struct Oracle {
 };
 
 Oracle oracle;
-Oracle stream_oracle;  // a StreamReader has no dst_limit, so its oracle gets a large fixed one
+Oracle stream_oracle;  // a StreamReader has no dst_size, so its oracle gets a large fixed one
 constexpr size_t kStreamLimit = 16 << 20;
 
 // ------------------------------------------------------------------------- the decoder
@@ -654,27 +654,28 @@ constexpr uint8_t kGuardByte = 0xA5;
 std::atomic<size_t> decodes{0}, stream_decodes{0};
 
 // Every one-shot decode in the program goes through here: src in an allocation of exactly its
-// size, guard bytes after dst_writable.
-Result decode(const Bytes& src, size_t limit, size_t writable, bool null_dst = false) {
+// size. dst is `room` bytes over dst_size = limit: kGuard guard bytes that must not change, or 0 for
+// an allocation of exactly dst_size, so that ASan sees any write past it.
+Result decode(const Bytes& src, size_t limit, size_t room = kGuard, bool null_dst = false) {
     std::unique_ptr<uint8_t[]> in(new uint8_t[src.size()]);
     if (!src.empty()) std::memcpy(in.get(), src.data(), src.size());
-    std::unique_ptr<uint8_t[]> dst(new uint8_t[writable + kGuard]);
-    std::memset(dst.get(), kGuardByte, writable + kGuard);
+    std::unique_ptr<uint8_t[]> dst(new uint8_t[limit + room]);
+    std::memset(dst.get(), kGuardByte, limit + room);
     size_t produced = ~size_t{0};
     decodes++;
     Result r;
-    r.status = mz::decompress(in.get(), src.size(), null_dst ? nullptr : dst.get(), limit, writable, &produced,
+    r.status = mz::decompress(in.get(), src.size(), null_dst ? nullptr : dst.get(), limit, &produced,
                               mz::thread_workspace());
-    for (size_t i = 0; i < kGuard; ++i) {
-        if (dst[writable + i] != kGuardByte) {
-            fail("decompress wrote past dst_writable (limit %zu writable %zu, byte +%zu)", limit, writable, i);
+    for (size_t i = 0; i < room; ++i) {
+        if (dst[limit + i] != kGuardByte) {
+            fail("decompress wrote past dst_size %zu (byte +%zu)", limit, i);
             break;
         }
     }
     if (r.status != Status::kOk) {
         if (produced != 0) fail("decompress returned %s with *produced = %zu, not 0", name_of(r.status), produced);
     } else if (produced > limit) {
-        fail("decompress produced %zu, over dst_limit %zu", produced, limit);
+        fail("decompress produced %zu, over dst_size %zu", produced, limit);
     } else if (!null_dst) {
         r.out.assign(dst.get(), dst.get() + produced);
     }
@@ -751,28 +752,27 @@ void expect_good(const std::string& name, const Bytes& src, const Bytes& want,
     const std::optional<Bytes> ref = oracle.one_shot(src, n);
     if (!ref || *ref != want) die("libzstd does not decode this input to the expected bytes");
 
-    const size_t layouts[][2] = {{n, n}, {n, n + 1}, {n, n + 7}, {n, n + mz::kOutputSlack - 1},
-                                 {n, n + mz::kOutputSlack}, {n, n + 4096}, {n + 1, n + 1}, {n + 1000, n + 1032}};
+    const size_t layouts[][2] = {{n, 0}, {n, kGuard}, {n + 1, kGuard}, {n + 1000, kGuard}};  // {dst_size, room}
     for (const auto& l : layouts) {
         const Result r = decode(src, l[0], l[1]);
         if (!same(r, want))
-            fail("decompress(limit %zu, writable %zu): %s, %zu bytes, wanted kOk and %zu%s", l[0], l[1],
+            fail("decompress(dst_size %zu, room %zu): %s, %zu bytes, wanted kOk and %zu%s", l[0], l[1],
                  name_of(r.status), r.out.size(), n, r.status == Status::kOk ? " (bytes differ)" : "");
     }
     if (n == 0) {
-        const Result r = decode(src, 0, 0, true);
+        const Result r = decode(src, 0, kGuard, true);
         if (r.status != Status::kOk) fail("decompress(null dst, limit 0): %s", name_of(r.status));
     } else {
         for (const size_t limit : {n - 1, n / 2, size_t{1}, size_t{0}, n > 40 ? n - 33 : 0}) {
             if (limit >= n) continue;
-            for (const size_t writable : {limit, limit + mz::kOutputSlack}) {
-                const Result r = decode(src, limit, writable);
+            for (const size_t room : {size_t{0}, kGuard}) {
+                const Result r = decode(src, limit, room);
                 if (r.status != Status::kOutputTooSmall)
-                    fail("decompress(limit %zu of %zu, writable %zu): %s, wanted kOutputTooSmall", limit, n,
-                         writable, name_of(r.status));
+                    fail("decompress(dst_size %zu of %zu, room %zu): %s, wanted kOutputTooSmall", limit, n,
+                         room, name_of(r.status));
             }
         }
-        const Result r = decode(src, 0, 0, true);
+        const Result r = decode(src, 0, kGuard, true);
         if (r.status != Status::kOutputTooSmall) fail("decompress(null dst, limit 0): %s", name_of(r.status));
     }
     const Bound b = bound_of(src);
@@ -800,8 +800,8 @@ void expect_bad(const std::string& name, const Bytes& src, std::optional<Status>
                 size_t limit = 1 << 20) {
     current_case = name;
     if (oracle.one_shot(src, limit)) die("libzstd accepts an input the test calls invalid");
-    for (const size_t writable : {limit, limit + mz::kOutputSlack}) {
-        const Result r = decode(src, limit, writable);
+    for (const size_t room : {size_t{0}, kGuard}) {
+        const Result r = decode(src, limit, room);
         if (r.status == Status::kOk) fail("decompress accepted it (%zu bytes); input %s", r.out.size(), hex(src).c_str());
         else if (status && r.status != *status)
             fail("decompress: %s, wanted %s; input %s", name_of(r.status), name_of(*status), hex(src).c_str());
@@ -817,8 +817,8 @@ void expect_bad(const std::string& name, const Bytes& src, std::optional<Status>
 // Where ours is stricter than libzstd by design, so libzstd is not consulted.
 void expect_stricter(const std::string& name, const Bytes& src) {
     current_case = name;
-    for (const size_t writable : {size_t{1} << 20, (size_t{1} << 20) + mz::kOutputSlack}) {
-        const Result r = decode(src, 1 << 20, writable);
+    for (const size_t room : {size_t{0}, kGuard}) {
+        const Result r = decode(src, 1 << 20, room);
         if (r.status != Status::kCorrupt)
             fail("decompress: %s (%zu bytes), wanted kCorrupt; input %s", name_of(r.status), r.out.size(), hex(src).c_str());
     }
@@ -1688,10 +1688,10 @@ void libzstd_cases() {
         const Seen seen = inspect(frame);
         found.insert(seen.tags.begin(), seen.tags.end());
         current_case = "libzstd " + name + " level " + std::to_string(o.level) + " size " + std::to_string(data.size());
-        const Result r = decode(frame, data.size(), data.size() + mz::kOutputSlack);
+        const Result r = decode(frame, data.size());
         if (!same(r, data)) fail("decompress: %s, %zu bytes", name_of(r.status), r.out.size());
-        const Result exact = decode(frame, data.size(), data.size());
-        if (!same(exact, data)) fail("decompress, no slack: %s", name_of(exact.status));
+        const Result exact = decode(frame, data.size(), 0);
+        if (!same(exact, data)) fail("decompress, exact-size dst: %s", name_of(exact.status));
         const Bound b = bound_of(frame);
         if (b.status != Status::kOk || b.value < data.size() || (o.size && !o.streamed && b.value != data.size()))
             fail("output_bound: %s %zu", name_of(b.status), b.value);
@@ -1801,7 +1801,7 @@ void window_cases() {
                        std::to_string(reach.before.size()) + " blocks from " + std::to_string(reach.before[0]);
         const std::optional<Bytes> ref = oracle.one_shot(src, f.out.size());
         if (!ref || *ref != f.out) die("libzstd one-shot refuses an offset past the window");
-        const Result one = decode(src, f.out.size(), f.out.size());
+        const Result one = decode(src, f.out.size());
         if (!same(one, f.out)) fail("decompress: %s, wanted kOk", name_of(one.status));
         for (const size_t capacity : {size_t{7}, size_t{4096}, size_t{1} << 20}) {
             const Result r = stream_decode(src, capacity);
@@ -1824,7 +1824,7 @@ void window_cases() {
         current_case = "match 100 bytes past a 1 MB window";
         const std::optional<Bytes> ref = oracle.one_shot(src, f.out.size());
         if (!ref || *ref != f.out) die("libzstd one-shot refuses an offset past the window");
-        const Result one = decode(src, f.out.size(), f.out.size());
+        const Result one = decode(src, f.out.size());
         if (!same(one, f.out)) fail("decompress: %s, wanted kOk", name_of(one.status));
         for (const size_t capacity : {size_t{4096}, size_t{2} << 20}) {
             const Result r = stream_decode(src, capacity);
@@ -1842,7 +1842,7 @@ void window_cases() {
         o.window_byte = byte;
         const Bytes f = small.build(o);
         current_case = "window over kMaxStreamWindow " + std::to_string(byte);
-        const Result one = decode(f, small.out.size(), small.out.size());
+        const Result one = decode(f, small.out.size());
         if (!same(one, small.out)) fail("decompress has no window limit, but gave %s", name_of(one.status));
         const Result s = stream_decode(f, 4096);
         if (s.status != Status::kWindowTooLarge) fail("StreamReader: %s, wanted kWindowTooLarge", name_of(s.status));
@@ -1945,7 +1945,7 @@ void truncation_cases(const std::vector<Sample>& set) {
             const std::optional<Bytes> ref = oracle.one_shot(src, s.size);
             if (cut == start) {
                 if (!ref) die("libzstd refuses a cut at a frame boundary");
-                const Result r = decode(src, s.size, s.size);
+                const Result r = decode(src, s.size);
                 if (!same(r, *ref)) fail("cut between frames: decompress %s", name_of(r.status));
                 const Result st = stream_decode(src, 7);
                 if (!same(st, *ref)) fail("cut between frames: StreamReader %s", name_of(st.status));
@@ -1956,7 +1956,7 @@ void truncation_cases(const std::vector<Sample>& set) {
             if (ref) die("libzstd accepts a truncated input");
             // With 1 to 3 bytes of a frame there is no telling it was going to be one.
             const bool knowable = cut - start >= 4;
-            const Result r = decode(src, s.size, s.size + mz::kOutputSlack);
+            const Result r = decode(src, s.size);
             if (r.status == Status::kOk || (knowable && r.status != Status::kTruncated))
                 fail("decompress: %s, wanted kTruncated; input %s", name_of(r.status), hex(src).c_str());
             const Result st = stream_decode(src, cut % 2 ? 7 : 4096);
@@ -2017,7 +2017,7 @@ void bit_flip_cases(const std::vector<Sample>& set) {
                      name_of(r.status), r.out.size(), ref ? ref->size() : 0, limit, hex(src).c_str());
             };
             const std::optional<Bytes> ref = oracle.one_shot(src, limit);
-            const Result r = decode(src, limit, bit % 2 ? limit : limit + mz::kOutputSlack);
+            const Result r = decode(src, limit, bit % 2 ? 0 : kGuard);
             compare("decompress", r, ref);
             const Result streamed = stream_decode(src, 4096);
             if (streamed.status != Status::kWindowTooLarge || !stream_oracle.window_too_large(src))
@@ -2057,7 +2057,7 @@ void thread_cases(const std::vector<Sample>& set) {
             for (int round = 0; round < 6; ++round) {
                 for (size_t i = 0; i < work.size(); ++i) {
                     const auto& [src, want] = work[(i + t) % work.size()];
-                    const Result r = decode(src, want.size(), want.size() + mz::kOutputSlack);
+                    const Result r = decode(src, want.size());
                     if (!same(r, want)) fail("thread %d: decompress %s on input %zu", t, name_of(r.status), i);
                 }
             }
