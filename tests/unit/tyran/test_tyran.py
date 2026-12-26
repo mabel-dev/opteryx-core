@@ -585,9 +585,10 @@ def _agrees_with_re2(pattern, subjects):
     assert [regex.replace(s) for s in subjects] == pyarrow.compute.replace_substring_regex(
         array, pattern=pattern, replacement=r"<\0>"
     ).to_pylist()
-    assert [regex.count(s) for s in subjects] == pyarrow.compute.count_substring_regex(
-        array, pattern=pattern
-    ).to_pylist()
+    # a count is the replacements made; pyarrow's own count differs on empty matches
+    marker = b"<~match~>"
+    marked = pyarrow.compute.replace_substring_regex(array, pattern=pattern, replacement=marker)
+    assert [regex.count(s) for s in subjects] == [m.count(marker) for m in marked.to_pylist()]
 
 
 @pytest.mark.parametrize("pattern", ["[0-9]", "[0-9]+", "[^0-9]+", "[0-9]x", "[A-Z0-9]+", "[\\x80-\\xff]+"])
