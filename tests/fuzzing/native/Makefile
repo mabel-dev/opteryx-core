@@ -194,12 +194,24 @@ TYRAN_DEPS := $(TYRAN_SRCS) $(wildcard $(ROOT)/tyran/include/tyran/*.h)
 TYRAN_SECONDS ?= 60
 TYRAN_JOBS    ?= 4
 
+# --- mabel zstd ---------------------------------------------------------------
+# DIFFERENTIAL against libzstd. The HUF_ flags make libzstd require every Huffman
+# stream to end exactly, as ours does, so no exemption is needed for that; they are
+# this target's only, its libzstd being compiled into it alone. No compressor, and
+# no assembly: the flags leave nothing for huf_decompress_amd64.S to do.
+MZSTD_DIR  := $(ROOT)/third_party/mabel/zstd
+MZSTD_INC  := -fno-sanitize-recover=all -DHUF_FORCE_DECOMPRESS_X1 -DHUF_DISABLE_FAST_DECODE -DZSTD_DISABLE_ASM=1 \
+              -I$(MZSTD_DIR) -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common
+MZSTD_SRCS := $(MZSTD_DIR)/mabel_zstd.cpp \
+              $(wildcard $(ZSTD_DIR)/common/*.cpp) \
+              $(wildcard $(ZSTD_DIR)/decompress/*.cpp)
+
 # Overridable so a release pipeline gates on its OWN parsers and nothing else:
 # skene's floor should not go red because a Parquet corpus input regressed, and
 # rugo's should not go red because a .skene one did.
 #   make replay TARGETS=skene
 #   make replay TARGETS="parquet jsonl csv"
-TARGETS ?= skene parquet jsonl csv avro tyran tyran_blob
+TARGETS ?= skene parquet jsonl csv avro tyran tyran_blob zstd
 
 # Rebuild when the code under test changes, not only when a harness does.
 # Without these a developer edits skene/reader.cpp, runs `make fuzz-native`, and
@@ -211,6 +223,7 @@ SKENE_DEPS   := $(SKENE_SRCS) $(wildcard $(ROOT)/skene/include/skene/*.h) \
 PARQUET_DEPS := $(PARQUET_SRCS) $(PARQUET_CSRCS) $(wildcard $(ROOT)/rugo/src/parquet/*.hpp)
 JSONL_DEPS   := $(JSONL_SRCS) $(wildcard $(ROOT)/rugo/src/jsonl/core/*.hpp)
 CSV_DEPS     := $(CSV_SRCS) $(wildcard $(ROOT)/rugo/src/csv/core/*.hpp)
+MZSTD_DEPS   := $(MZSTD_SRCS) $(MZSTD_DIR)/mabel_zstd.hpp
 AVRO_DEPS    := $(filter-out %.S,$(AVRO_SRCS)) $(AVRO_CSRCS) $(wildcard $(ROOT)/rugo/src/avro/*.hpp)
 
 .PHONY: all replay fuzz run clean check-fuzzer corpus-dirs tyran-search
@@ -251,6 +264,9 @@ $(BUILD)/tyran_replay: fuzz_tyran.cpp replay_main.cpp $(TYRAN_DEPS) | $(BUILD)
 
 $(BUILD)/tyran_blob_replay: fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_DEPS) | $(BUILD)
 	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
+
+$(BUILD)/zstd_replay: fuzz_zstd.cpp replay_main.cpp $(MZSTD_DEPS) | $(BUILD)
+	$(CXX) $(BASE) $(MZSTD_INC) fuzz_zstd.cpp replay_main.cpp $(MZSTD_SRCS) -o $@
 
 REPLAY_BINS := $(addprefix $(BUILD)/,$(addsuffix _replay,$(TARGETS)))
 
@@ -305,6 +321,9 @@ $(BUILD)/tyran_fuzz: fuzz_tyran.cpp $(TYRAN_DEPS) | $(BUILD)
 
 $(BUILD)/tyran_blob_fuzz: fuzz_tyran_blob.cpp $(TYRAN_DEPS) | $(BUILD)
 	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_SAN) $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
+
+$(BUILD)/zstd_fuzz: fuzz_zstd.cpp $(MZSTD_DEPS) | $(BUILD)
+	$(CXX) $(BASE) -fsanitize=fuzzer $(MZSTD_INC) $< $(MZSTD_SRCS) -o $@
 
 FUZZ_BINS := $(addprefix $(BUILD)/,$(addsuffix _fuzz,$(TARGETS)))
 

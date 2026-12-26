@@ -12,6 +12,11 @@ error model — the format "memcpys buffers and rebuilds absolute pointers from
 stored offsets, so continuing past a detected inconsistency is memory corruption
 rather than a wrong answer" (`skene/status.h`).
 
+`fuzz_zstd.cpp` covers our own zstd decoder (`third_party/mabel/zstd`) and is
+**differential, against the vendored libzstd**: any accept, size or byte that
+differs aborts, apart from the ruled differences listed at the top of the file.
+Its seeds come from `dev/generate_zstd_fuzz_corpus.py`.
+
 ## Running it
 
 ```

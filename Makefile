@@ -355,7 +355,7 @@ NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-te
 	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
 	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test string-intern-table-test \
-	compression-thread-exit-test
+	compression-thread-exit-test mabel-zstd-test
 
 nt: ## Run every native C++ test binary (runs them all; fails if any failed)
 	@status=0; failed=''; \
@@ -562,6 +562,22 @@ compression-thread-exit-test: ## Build and run the test that decompression conte
 	    compression_thread_exit_codecs.o -o compression_thread_exit_test
 	@$(NATIVE_TEST_DIR)/compression_thread_exit_test
 	$(call print_green,"✓ Decompression context thread-exit test passed")
+
+mabel-zstd-test: ## Build and run the mabel zstd decoder tests against libzstd, under ASan/UBSan
+	$(call print_blue,"Building and running mabel zstd decoder tests...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	    -fno-omit-frame-pointer -pthread -DZSTD_DISABLE_ASM=1 \
+	    -DHUF_FORCE_DECOMPRESS_X1 -DHUF_DISABLE_FAST_DECODE \
+	    -I$(CURDIR)/third_party/zstd -I$(CURDIR)/third_party/zstd/common -I$(CURDIR)/third_party/cyan4973 \
+	    $(CURDIR)/third_party/mabel/zstd/mabel_zstd_test.cpp \
+	    $(CURDIR)/third_party/mabel/zstd/mabel_zstd.cpp \
+	    $(CURDIR)/third_party/zstd/common/*.cpp \
+	    $(CURDIR)/third_party/zstd/compress/*.cpp \
+	    $(CURDIR)/third_party/zstd/decompress/*.cpp \
+	    -o $(NATIVE_TEST_DIR)/mabel_zstd_test
+	@$(NATIVE_TEST_DIR)/mabel_zstd_test
+	$(call print_green,"✓ mabel zstd decoder tests passed")
 
 chunk-cache-test: ## Build and run the chunk cache policy tests (S3-FIFO admission, cost-weighted CLOCK)
 	$(call print_blue,"Building and running chunk cache policy tests...")

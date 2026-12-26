@@ -1,7 +1,6 @@
 # Our own zstd: design and plan
 
-Status: PHASE 0 DONE 2026-12-26 on the M5 and i5 (§9); the stop condition did not trigger.
-No decoder code exists. D1 RULED 2026-12-26; D2-D4 are open and needed before Phase 1.
+Status: DECODER BUILT AND FASTER THAN LIBZSTD ON ALL SIX SETS, 2026-12-26 (§9, last part). Not used by the engine yet. Next: a long fuzz run, then the gate decision (CORE-34). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
 
 Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
 
@@ -152,37 +151,18 @@ What the loop should do about it:
 **Out, each a clear error and never a silent skip**
 - Dictionaries: a non-zero dictionary ID is refused.
 - Pre-1.0 legacy and "magicless" frames.
-- Streaming windows above a fixed limit. Proposed: 128 MB, libzstd's default.
+- Streaming windows above a fixed limit. 128 MB, libzstd's default (§10, D4).
 
 **Not built at all:** C ABI compatibility, custom allocators, tuning parameters,
 multithreading inside a frame, 32-bit or big-endian support.
 
 ## 5. Interface
 
-Header plus one `.cpp`, C++20, no Python, no dependency on draken or rugo. Working name
-`mabel/zstd`, namespace `mabel::zstd` (§10, D2).
+Header plus one `.cpp`, C++20, no Python, no dependency on draken or rugo. It lives
+in `third_party/mabel/zstd`, namespace `mabel::zstd` (§10, D2).
 
-```cpp
-enum class Status : uint8_t {
-    kOk, kCorrupt, kTruncated, kOutputTooSmall, kChecksum, kDictionary, kWindowTooLarge
-};
-const char* status_text(Status) noexcept;
-
-struct Workspace;               // entropy tables + literal buffer, fixed size
-Workspace& thread_workspace();  // one per thread, freed at thread exit
-
-// Decodes every frame in src. `dst_writable` >= `dst_limit`: the bytes past dst_limit
-// that may be scribbled on.
-Status decompress(const uint8_t* src, size_t src_size,
-                  uint8_t* dst, size_t dst_limit, size_t dst_writable,
-                  size_t* produced, Workspace&) noexcept;
-
-// Upper bound on the output, from frame and block headers alone. No entropy decode.
-Status output_bound(const uint8_t* src, size_t src_size, size_t* bound) noexcept;
-
-// .zst text only: same block decoder, caller-bounded memory.
-class StreamReader;  // Status read(uint8_t* dst, size_t cap, size_t* produced)
-```
+The contract is the header itself, `third_party/mabel/zstd/mabel_zstd.hpp`: `decompress`,
+`output_bound`, `StreamReader`, and a `Workspace` per thread.
 
 Why this shape:
 
@@ -292,6 +272,18 @@ Required checks: every table description is validated for total probability and 
 symbol; offsets never reach before the output start or the window; literal and match
 lengths are bounded by both the remaining block and the output; bitstreams must end
 exactly; block size is limited to min(window, 128 KB).
+
+**We refuse some corrupt input that libzstd accepts.** All of it breaks the format:
+- A Huffman stream that doesn't end exactly. libzstd's fast loops don't check; built with
+  `HUF_FORCE_DECOMPRESS_X1` and `HUF_DISABLE_FAST_DECODE` it does, so differential tests use
+  that build as the oracle.
+- A block, or a compressed block's output, over min(window, 128 KB).
+- A table description that runs off the end of its section.
+
+Ours must never accept what libzstd refuses. One-shot decoding checks offsets against the start
+of the output, not the window, as libzstd does. `StreamReader` refuses an
+offset reaching more than a window back from the start of the current block: measuring from the
+exact byte would add a test to every sequence, and the bytes in between are valid output.
 
 **No check is dropped because the caller knows the size.** A page header comes from the
 same untrusted file as the frame. A check may be moved, never removed:
@@ -467,10 +459,44 @@ Not covered yet: an x86 CPU without the erratum, the ARM server CPU, all-core ru
 the M5 spends its time the way it does (no counters were read there).
 
 
+**Loop probe results, 2026-12-26** [M]. `scratch/zstd_probe/candidate_fast.cpp` replaces
+libzstd's sequence loop; libzstd still does everything else. Three interleaved rounds, one
+thread, measured by a different agent from the loop's author. Change against libzstd:
+
+| Set | i5 loop | i5 total | M5 loop | M5 total |
+|---|---|---|---|---|
+| `clickbench_rugo` (gate) | -28% | **-23%** | -11% | -8% |
+| `tpch_lineitem` (gate) | -40% | **-37%** | -22% | -19% |
+| `clickbench_iceberg` | -27% | -22% | -11% | -8% |
+| `tpch_other` | -37% | -34% | -18% | -16% |
+| `clickbench_orc` | -23% | -18% | -9% | -6% |
+| `clickbench_jsonl` | -5% | -3% | -6% | -3% |
+
+i5 figures are padded against padded. lineitem varied by 3.7% between rounds there.
+
+- **Go.** The loop alone meets the D1 numbers on the i5, and no set is slower on either
+  machine. This is not the gate itself: that needs the whole decoder, all cores, an x86 CPU
+  without the erratum, and Axion (CORE-34).
+- The loop runs 85 (ClickBench) and 72 (lineitem) instructions per sequence on the i5,
+  against libzstd's 137 and a target of 115.
+- **Biggest single idea:** our own table layout, where adding a sequence's three entries gives
+  its total bit count and flags anything unusual, so one test replaces several.
+- H14 pays on lineitem: without it the loop is 11% slower on the M5 and 8% on the i5. H11 pays
+  only on ClickBench on the M5 (5%), and costs 4% on lineitem on the i5.
+- **The margin on ORC and JSONL is thin.** JSONL was 20% slower on the M5 until the loop
+  learned to pick a path per block, so every change is timed on all six sets.
+- None of the six sets uses the "last offset minus one" repeat code. `rare.zfs`, in the probe
+  folder, does; every check includes it.
+
 **Phase 1: loop probe, then correct decoder.**
-- First, the sequence-loop probe described above.
+- First, the sequence-loop probe described above. **Passed.**
 - Plain C++, complete format, full §7 suite. Speed is recorded but not judged.
 - *Done when* it matches the oracle on everything and fuzzing is clean.
+- **Written 2026-12-26:** `third_party/mabel/zstd/mabel_zstd.cpp`, 941 lines. It matches libzstd
+  on all six frame sets, `rare.zfs` and the zstd frames in `testdata/`. As expected for the
+  plain version it is slow: 2.9x libzstd's time on ClickBench and 2.4x on lineitem (M5) [M].
+- **Phase 2 therefore needs a fast Huffman decoder as well as the fast loop.** The probe's
+  totals had libzstd's Huffman code behind them.
 
 **Phase 2: fast decoder, then the gate.**
 - Build the fast loops and SIMD copies together, then ablate each one. Anything that
@@ -502,14 +528,40 @@ assembly is on. No recorded profile splits its time by stage; that is Phase 0's 
 alignment problem moved this exact benchmark by 18%, so confirm on an unaffected CPU.
 The Pi 5 is for correctness only.
 
+### Phase 2 result: the fast decoder, 2026-12-26 [M]
+
+`third_party/mabel/zstd/mabel_zstd.cpp`, 1,274 lines, sha256 `00f52e9d3da1`. Total decode time
+against libzstd 1.5.7 with a reused context, best of 3 interleaved rounds:
+
+| Set | M5 | i5, padded branches | i5, unpadded |
+|---|---|---|---|
+| clickbench_rugo (gate) | -21.8% | -19.9% | -30.3% |
+| tpch_lineitem (gate) | -30.0% | -27.6% | -38.1% |
+| clickbench_orc | -18.3% | -17.6% | -26.9% |
+| clickbench_jsonl | -8.4% | -5.1% | -9.8% |
+| clickbench_iceberg | -20.6% | -19.5% | -30.0% |
+| tpch_other | -26.7% | -26.1% | -36.8% |
+
+An independent rerun on the M5 agreed within about 1.5 points on every set. Axion is not measured.
+
+- **Output slack (H1, H2) earned nothing** and was removed. Nothing is written past `dst_limit`,
+  and `dst_writable` is ignored. This supersedes what §5 and §6 say about slack.
+- **Also removed for not paying:** double-symbol Huffman tables (H9), 64-byte matches in the fast
+  loop, and the per-block choice of loop.
+- **JSONL on the i5 has the least margin.** Re-time it after any change to the sequence loop.
+- **Checks:** the unit tests on both machines and in the generic build; 300,000 corrupt inputs per
+  machine against libzstd and again against the plain decoder, with no unexplained difference; 62
+  planted bugs, 50 caught by tests, 3 refused by the compiler, 9 survivors argued harmless; and a
+  9.5-minute fuzz of 2,794,053 inputs on the i5, clean. A longer fuzz is still to do.
+
 ## 10. Decisions
 
-| | Decision | Ruling or recommendation |
+| | Decision | Ruling |
 |---|---|---|
 | **D1** | What must the decoder achieve to replace libzstd? | **RULED 2026-12-26, replacing the earlier 5% overall gate:** at least 10% less decode time on ClickBench parquet **and** on TPC-H lineitem, each on its own, on at least one architecture; **and** no corpus slower beyond noise on either architecture. Baseline is libzstd 1.5.7 with context reuse. Otherwise the decoder is deleted. |
-| **D2** | Name and location? | `third_party/mabel/zstd`, alongside our other components. You may prefer a proper name. |
-| **D3** | Include the encoder now? | No. Decide after Phase 3. |
-| **D4** | Streaming window limit for `.zst` text? | 128 MB, which matches today's behaviour. |
+| **D2** | Name and location? | **RULED 2026-12-26:** `third_party/mabel/zstd`, alongside our other components. |
+| **D3** | Include the encoder now? | **RULED 2026-12-26:** no. Decide after Phase 3. |
+| **D4** | Streaming window limit for `.zst` text? | **RULED 2026-12-26:** 128 MB, which matches today's behaviour. |
 
 ## 11. Cheaper alternatives
 
