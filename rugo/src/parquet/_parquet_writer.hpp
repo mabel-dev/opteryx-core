@@ -2226,8 +2226,11 @@ inline bool build_string_dict(const StrSlice *vals, const uint8_t *validity,
 // Build a dictionary page (PLAIN-encoded dict values) followed by an
 // RLE_DICTIONARY data page. `col` must point its typed buffers at the
 // `col.dict_count` dictionary values, with `col.codes` (one per logical row)
-// and `col.validity` (per logical row) set. Returns the concatenated page
-// bytes plus the dictionary-page length so the caller can locate the data page.
+// and `col.validity` (per logical row) set. Only the entries a valid row uses
+// are written: a PRESERVE dictionary may be shared with rows outside this row
+// group (a scan morsel holds its source row group's whole dictionary). Returns
+// the concatenated page bytes plus the dictionary-page length so the caller can
+// locate the data page.
 struct DictColumnBuild {
   std::vector<uint8_t> bytes;
   size_t uncompressed_total; // both page headers + both raw bodies
@@ -2265,19 +2268,37 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
   // We emit the dictionary-page values in sorted order and remap each row's
   // code through the inverse permutation; column stats and bloom were computed
   // from the original codes upstream, so they are unaffected.
-  const uint32_t D = col.dict_count;
   const bool is_decimal = col.type == PT_FLBA && col.logical == LK_DECIMAL;
-  bool sorted = (col.type == PT_INT32 || col.type == PT_INT64 ||
-                 col.type == PT_BYTE_ARRAY || is_decimal);
-  std::vector<uint32_t> inv;     // inv[old_code] = new_code (sorted only)
-  std::vector<int32_t> s_i32;    // dict values reordered for the dict page
+  const bool sorted = (col.type == PT_INT32 || col.type == PT_INT64 ||
+                       col.type == PT_BYTE_ARRAY || is_decimal);
+  // perm[new_code] = old_code, over the used entries only; inv is its inverse.
+  std::vector<uint32_t> perm;
+  std::vector<uint32_t> inv(col.dict_count, 0);
+  {
+    std::vector<uint8_t> used(col.dict_count, 0);
+    uint32_t n_used = 0;
+    for (size_t i = 0; i < num_rows && n_used < col.dict_count; i++) {
+      if (!is_valid(col.validity, i))
+        continue;
+      uint8_t &u = used[col.codes[i]];
+      n_used += !u;
+      u = 1;
+    }
+    perm.reserve(n_used);
+    for (uint32_t k = 0; k < col.dict_count; k++)
+      if (used[k])
+        perm.push_back(k);
+    if (perm.empty() && col.dict_count > 0)
+      perm.push_back(0); // no valid row: keep one entry, not an empty page
+  }
+  const uint32_t D = (uint32_t)perm.size();
+  std::vector<int32_t> s_i32;    // the written entries, in dictionary-page order
   std::vector<int64_t> s_i64;
+  std::vector<float> s_f32;
+  std::vector<double> s_f64;
   std::vector<StrSlice> s_str;
   std::vector<uint8_t> s_dec;
-  if (sorted && D > 0) {
-    std::vector<uint32_t> perm(D); // perm[new_code] = old_code
-    for (uint32_t k = 0; k < D; k++)
-      perm[k] = k;
+  if (D > 0) {
     // Order in the DECLARED domain: an unsigned value at or above the signed
     // midpoint occupies a negative slot, so a signed compare would emit a
     // dictionary that is not actually ordered while still advertising
@@ -2294,8 +2315,8 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
       });
     else if (is_decimal) {
       const size_t w = (size_t)col.dec_width;
-      std::vector<__int128> key(D);
-      for (uint32_t k = 0; k < D; k++) {
+      std::vector<__int128> key(col.dict_count);
+      for (uint32_t k : perm) {
         const uint8_t *p = col.dec_raw + (size_t)k * w;
         if (w == 8) {
           int64_t t;
@@ -2307,41 +2328,41 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
       }
       std::sort(perm.begin(), perm.end(),
                 [&](uint32_t a, uint32_t b) { return key[a] < key[b]; });
-    } else // PT_BYTE_ARRAY
+    } else if (col.type == PT_BYTE_ARRAY)
       std::sort(perm.begin(), perm.end(), [&](uint32_t a, uint32_t b) {
         return str_lt(col.strs[a], col.strs[b]);
       });
-    inv.assign(D, 0);
     for (uint32_t k = 0; k < D; k++)
       inv[perm[k]] = k;
-    if (is_decimal) {
+    auto pick = [&](const auto *src, auto &dst) {
+      dst.resize(D);
+      for (uint32_t k = 0; k < D; k++)
+        dst[k] = src[perm[k]];
+      return dst.data();
+    };
+    switch (col.type) {
+    case PT_INT32:      dv.i32 = pick(col.i32, s_i32); break;
+    case PT_INT64:      dv.i64 = pick(col.i64, s_i64); break;
+    case PT_FLOAT:      dv.f32 = pick(col.f32, s_f32); break;
+    case PT_DOUBLE:     dv.f64 = pick(col.f64, s_f64); break;
+    case PT_BYTE_ARRAY: dv.strs = pick(col.strs, s_str); break;
+    case PT_FLBA: {
       const size_t w = (size_t)col.dec_width;
       s_dec.resize((size_t)D * w);
       for (uint32_t k = 0; k < D; k++)
         std::memcpy(s_dec.data() + (size_t)k * w,
                     col.dec_raw + (size_t)perm[k] * w, w);
       dv.dec_raw = s_dec.data();
-    } else if (col.type == PT_INT64) {
-      s_i64.resize(D);
-      for (uint32_t k = 0; k < D; k++)
-        s_i64[k] = col.i64[perm[k]];
-      dv.i64 = s_i64.data();
-    } else if (col.type == PT_INT32) {
-      s_i32.resize(D);
-      for (uint32_t k = 0; k < D; k++)
-        s_i32[k] = col.i32[perm[k]];
-      dv.i32 = s_i32.data();
-    } else {
-      s_str.resize(D);
-      for (uint32_t k = 0; k < D; k++)
-        s_str[k] = col.strs[perm[k]];
-      dv.strs = s_str.data();
+      break;
+    }
+    default:
+      throw std::logic_error("parquet writer: a dictionary over an unsupported physical type");
     }
   }
 
   // ---- dictionary page: PLAIN values, all present (in sorted order) ----
   std::vector<uint8_t> dict_body;
-  encode_values(dv, col.dict_count, dict_body);
+  encode_values(dv, D, dict_body);
   size_t dict_uncompressed = dict_body.size();
   std::vector<uint8_t> dict_stored = (codec == CODEC_ZSTD)
                                          ? zstd_compress_block(dict_body, zstd_level)
@@ -2355,7 +2376,7 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
     dh.writeI32Field(3, (int32_t)stored_size);       // compressed_page_size
     dh.writeFieldHeader(CT_STRUCT, 7);               // dictionary_page_header
     dh.structBegin();
-    dh.writeI32Field(1, (int32_t)col.dict_count);    // num_values
+    dh.writeI32Field(1, (int32_t)D);                 // num_values
     dh.writeI32Field(2, ENC_PLAIN);                  // encoding (PLAIN values)
     dh.writeBoolField(3, sorted);                    // is_sorted (see above)
     dh.structEnd();
@@ -2372,7 +2393,7 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
   // stream, so a reader that jumps straight to page k still needs the
   // dictionary page but no other data page — which is what makes page-level
   // pruning work on a dict-encoded column.
-  const int bw = dict_bit_width(col.dict_count);
+  const int bw = dict_bit_width(D);
   const size_t rows_per_page =
       (max_page_bytes == 0 || num_rows <= 1)
           ? num_rows
@@ -2389,7 +2410,7 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
     present.reserve(count);
     for (size_t i = start; i < start + count; i++)
       if (is_valid(col.validity, i))
-        present.push_back(sorted ? inv[col.codes[i]] : col.codes[i]);
+        present.push_back(inv[col.codes[i]]);
     std::vector<uint8_t> idx =
         encode_dict_indices(present.data(), present.size(), bw);
     data_body.insert(data_body.end(), idx.begin(), idx.end());

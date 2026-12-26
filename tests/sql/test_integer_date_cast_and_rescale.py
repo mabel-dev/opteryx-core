@@ -115,6 +115,29 @@ def test_out_of_range_date_literal_fails_loud_and_try_cast_is_null():
     assert _scalar("SELECT TRY_CAST(3000000 AS DATE)") is None
 
 
+@pytest.mark.parametrize("target", ["", "[s]", "[ms]", "[us]", "[ns]", "[d]"])
+@pytest.mark.parametrize(
+    "source, text",
+    [
+        ("TIMESTAMP", "2020-01-01 12:34:56.789012"),
+        ("TIMESTAMP", "1600-01-01"),
+        ("TIMESTAMP", "1970-01-01 00:00:00.05"),
+        ("DATE", "2020-01-01"),
+        ("DATE", "1600-01-01"),
+    ],
+)
+def test_temporal_literal_keeps_its_instant_under_a_timestamp_unit(source, text, target):
+    """The unit says how to read a bare number; a literal's stored ticks are not one."""
+    expected = datetime.datetime.fromisoformat(text).replace(tzinfo=datetime.timezone.utc)
+    cast = f"CAST(CAST({{}} AS {source}) AS TIMESTAMP{target})"
+    folded = _scalar(f"SELECT {cast.format(repr(text))}")
+    from_column = _rows(
+        f"SELECT {cast.format('d')} FROM "
+        f"(SELECT CASE WHEN id > 0 THEN '{text}' ELSE name END AS d FROM $planets) AS t"
+    )[0][0]
+    assert folded == from_column == expected
+
+
 # ---------------------------------------------------------------------------
 # The predicate rescale must select the same rows as the un-rewritten form
 # ---------------------------------------------------------------------------

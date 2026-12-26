@@ -1,13 +1,13 @@
-make clickbench-rugo                       2582ms    (25-DEC) [0.25x]
-make clickbench-vortex                     6831ms    (24-DEC)
-make clickbench-skene                      4893ms    (14-DEC) [0.48x]
+make clickbench-rugo                       2536ms    (25-DEC) [0.25x]
+make clickbench-vortex                     6192ms    (26-DEC)
+make clickbench-skene                      3754ms    (26-DEC) [0.37x]
 make clickbench-canon                      4199ms    (24-DEC) [0.41x]
-make clickbench-canon-single               5180ms    (14-DEC) [0.51x]
-make clickbench-rugo-extended              6146ms    (04-DEC) [0.33x]
+make clickbench-canon-single               4706ms    (26-DEC) [0.46x]
+make clickbench-rugo-extended              4944ms    (26-DEC) [0.27x]
 make clickbench-json                     427180ms    (12-OCT) [3-runs only] [396,240ms 07-NOV, 1 fail]
 make clickbench-avro                     140630ms    (12-OCT) [3-runs only]
-make clickbench-orc                        6486ms    (29-OCT)
-make clickbench-iceberg                    3305ms    (24-DEC)
+make clickbench-orc                        5966ms    (26-OCT)
+make clickbench-iceberg                    3304ms    (26-DEC)
 make tpch-sf1                             265.4ms    (07-NOV) [0.76x]
 make tpch-sf10                           1427.9ms    (06-DEC) [0.39x]
 make tpch-sf100                         18973.5ms    (07-NOV) [0.79x]
@@ -18,7 +18,7 @@ make ssb-sf10                             560.4ms    (06-NOV) [0.66x]
 make ssb-sf100                           5404.4ms    (06-NOV) [0.69x]
 make medicare1                            114.1ms    (27-OCT) [0.66x]
 make job                                 3491.2ms    (06-DEC) [0.54x]
-make h2o                                 9682.6ms    (06-NOV) [0.76x] [MEDIUM]
+make h2o                                 9663.6ms    (26-DEC) [0.76x] [MEDIUM]
 make jsonbench-10-jsonl                   848.6ms    (23-NOV) [0.28x] [0.9.187 @ 954.0ms last JSONBench]
 make jsonbench-10-variant                  43.4ms    (04-DEC) [0.02x] [0.10.2 @ 68.6ms latest]
 make dash                                  71.6ms    (01-NOV) [0.82x]

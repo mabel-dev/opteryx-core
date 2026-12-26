@@ -184,8 +184,7 @@ def compile_set(patterns):
 
     A walk of a subject answers which patterns match the WHOLE subject, as a
     bitmask: bit i is patterns[i]. Patterns are bytes and ASCII-only, and take
-    no assertions other than an outer ^ and $ (which change nothing) and no
-    case-insensitive matching. Raises ValueError, naming the pattern, when one
+    no assertions other than an outer ^ and $ (which change nothing). Raises ValueError, naming the pattern, when one
     is refused or the set needs too many states."""
     cdef list held = [bytes(p) for p in patterns]
     cdef vector[string_view] views

@@ -115,6 +115,7 @@ struct LikeProgram {
     uint64_t prefix_mask;   // 0 when prefix_len > 8 (memcmp path)
     const uint8_t* prefix_lit;
     uint8_t first_op;       // index of the first op the loop runs (1 if hoisted)
+    bool contains;          // one SEARCH and nothing else: match() goes straight to it
 };
 
 // First occurrence of lit[0..len) starting at any position in [bp, limit), or
@@ -334,6 +335,8 @@ inline int decode(const uint8_t* blob, size_t blob_len, LikeProgram* prog) {
         prog->prefix_lit = prog->ops[0].lit;
         prog->first_op = 1;
     }
+    prog->contains = op_count == 2 && prog->flags == 0 && prog->ops[0].type == LMOP_SEARCH &&
+                     prog->ops[1].type == LMOP_ACCEPT;
     return 1;
 }
 
@@ -482,6 +485,10 @@ inline int match_rlike(const LikeProgram* prog, const uint8_t* s, uint32_t slen)
 // non-dotall gaps (LFLAG_LINE_DRIVER) runs the per-line driver.
 __attribute__((always_inline)) inline int match(
         const LikeProgram* prog, const uint8_t* s, uint32_t slen) {
+    if (prog->contains) {
+        const Op& o = prog->ops[0];
+        return o.len <= slen && search_literal(s, s + slen - o.len + 1, o.lit, o.len) != nullptr;
+    }
     if (prog->flags & LFLAG_LINE_DRIVER) return match_rlike(prog, s, slen);
     return match_window(prog, s, 0, slen);
 }

@@ -71,6 +71,11 @@ same byte sequence the other engine sees.
 This is not a bug in the regex engine; it is the byte-vs-codepoint model surfacing
 through pattern matching.
 
+`LIKE ... ESCAPE 'c'` follows the standard, and there is no default escape character. Opteryx
+refuses some forms rather than answer them wrongly: a non-literal pattern, and a wildcard `_`
+in the same pattern (or pattern list) as an escaped `%` or `_`. The full list is in
+`_apply_like_escape` (`opteryx/planner/logical_planner/logical_planner_builders.py`).
+
 `REGEXP_REPLACE` and `REGEXP_EXTRACT` return their input's string type. `.` matches one
 byte even on `NVARCHAR`, so a pattern can cut a character in half (`REGEXP_REPLACE(n, '^.', '')`);
 on `NVARCHAR` that query fails, because the result would not be text.

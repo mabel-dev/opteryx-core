@@ -1646,6 +1646,14 @@ void test_cast_date32_to_timestamp_range() {
         free_res(r);
         free_vector(v);
     }
+    // Garbage under a NULL is not a date.
+    v = dense<int32_t>({0, INT32_MAX}, DRAKEN_DATE32);
+    const uint8_t valid[] = {1, 0};
+    set_validity(v, valid, 2);
+    r = draken_cast_date32_to_timestamp(&ns, v);
+    CHECK(!is_error(r)); CHECK(val_at<int64_t>(r, 0) == 0);
+    free_res(r);
+    free_vector(v);
 }
 void test_cast_timestamp_rescale_dict_shape_preserved() {
     run_cast_dict<int64_t, int64_t>(draken_cast_timestamp_rescale, uctx(2, 0), DRAKEN_TIMESTAMP64,

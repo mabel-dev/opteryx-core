@@ -102,6 +102,14 @@ def test_values_can_match_several_patterns(regex_set):
     assert mask == (1 << 0) | (1 << 11)
 
 
+def test_case_insensitive_patterns_join_a_set():
+    regex_set = tyran.RegexSet(tyran.compile_set([rb"(?i)cve-\d+", rb"CVE-\d+", rb"(?i)[a-c]+", rb"a(?i)b"]))
+    for subject, mask in (
+        (b"CVE-1", 0b0011), (b"cVe-1", 0b0001), (b"aBC", 0b0100), (b"aB", 0b1100), (b"AB", 0b0100), (b"d", 0),
+    ):
+        assert regex_set.match_mask(subject) == mask, subject
+
+
 def test_outer_anchors_change_nothing():
     plain = tyran.RegexSet(tyran.compile_set([rb"CVE-\d+"]))
     anchored = tyran.RegexSet(tyran.compile_set([rb"^CVE-\d+$"]))
@@ -115,7 +123,6 @@ def test_outer_anchors_change_nothing():
     [
         [],
         [rb"a"] * 32,
-        [rb"(?i)abc"],
         [rb"a\bb"],
         [rb"(unclosed"],
         [b"caf\xc3\xa9"],

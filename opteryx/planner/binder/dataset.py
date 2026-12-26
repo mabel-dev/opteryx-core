@@ -1009,7 +1009,7 @@ def visit_function_dataset(
             )
         external_names = physical_names
 
-        relation_name = node.alias or f"$read_jsonl-{random_string()}"
+        relation_name = node.alias
 
         schema_columns = []
         for physical_name, external_name in zip(physical_names, external_names):
@@ -1040,7 +1040,6 @@ def visit_function_dataset(
         schema = RelationSchema(name=relation_name, columns=schema_columns)
         context.schemas[relation_name] = schema
 
-        node.alias = relation_name
         # node.columns is deliberately left unset here (matching visit_scan's Scan
         # nodes, which never set it at bind time either): ProjectionPushdownStrategy
         # populates it for the first time from `node.schema.columns` filtered to
@@ -1122,7 +1121,7 @@ def visit_function_dataset(
                 "new_name wrapper to rename individual columns."
             )
 
-        relation_name = node.alias or f"$read_avro-{random_string()}"
+        relation_name = node.alias
         schema_columns = [
             context.plan_context.columns.relation_column(
                 relation_name, name, column_type=column_type, origin=[relation_name]
@@ -1132,7 +1131,6 @@ def visit_function_dataset(
         schema = RelationSchema(name=relation_name, columns=schema_columns)
         context.schemas[relation_name] = schema
 
-        node.alias = relation_name
         # node.columns is left unset, as for READ_JSONL: projection pushdown fills it.
         node.schema = schema
         node.dataset = path
@@ -1180,7 +1178,7 @@ def visit_function_dataset(
                 "new_name wrapper to rename individual columns."
             )
 
-        relation_name = node.alias or f"$read_orc-{random_string()}"
+        relation_name = node.alias
         schema_columns = [
             context.plan_context.columns.relation_column(
                 relation_name, name, column_type=column_type, origin=[relation_name]
@@ -1190,7 +1188,6 @@ def visit_function_dataset(
         schema = RelationSchema(name=relation_name, columns=schema_columns)
         context.schemas[relation_name] = schema
 
-        node.alias = relation_name
         # node.columns is left unset, as for READ_AVRO: projection pushdown fills it.
         node.schema = schema
         node.dataset = path
@@ -1239,7 +1236,7 @@ def visit_function_dataset(
                 "new_name wrapper to rename individual columns."
             )
 
-        relation_name = node.alias or f"$read_vortex-{random_string()}"
+        relation_name = node.alias
         schema_columns = [
             context.plan_context.columns.relation_column(
                 relation_name, name, column_type=column_type, origin=[relation_name]
@@ -1249,7 +1246,6 @@ def visit_function_dataset(
         schema = RelationSchema(name=relation_name, columns=schema_columns)
         context.schemas[relation_name] = schema
 
-        node.alias = relation_name
         # node.columns is left unset, as for READ_ORC: projection pushdown fills it.
         node.schema = schema
         node.dataset = path
@@ -1370,7 +1366,7 @@ def visit_function_dataset(
         finally:
             stream.close()
 
-        relation_name = node.alias or f"$read_parquet-{random_string()}"
+        relation_name = node.alias
         physical_schema = rugo_to_relation_schema(rugo_metadata, schema_name=relation_name)
         physical_names = [c.name for c in physical_schema.columns]
 
@@ -1444,7 +1440,6 @@ def visit_function_dataset(
         )
         table.schema = schema
 
-        node.alias = relation_name
         # node.columns deliberately left unset -- see the identical comment on the
         # READ_JSONL branch above; ProjectionPushdownStrategy populates it later.
         node.schema = schema
@@ -1647,7 +1642,7 @@ def visit_function_dataset(
             )
         external_names = physical_names
 
-        relation_name = node.alias or f"$read_csv-{random_string()}"
+        relation_name = node.alias
 
         schema_columns = []
         for physical_name, external_name in zip(physical_names, external_names):
@@ -1671,7 +1666,6 @@ def visit_function_dataset(
         schema = RelationSchema(name=relation_name, columns=schema_columns)
         context.schemas[relation_name] = schema
 
-        node.alias = relation_name
         # node.columns deliberately left unset -- see the identical comment on the
         # READ_JSONL branch above; ProjectionPushdownStrategy populates it later.
         node.schema = schema

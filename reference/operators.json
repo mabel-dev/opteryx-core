@@ -1812,7 +1812,8 @@
         "documentation": "Returns true when the left string matches the SQL ILIKE pattern on the right without case sensitivity.",
         "implemented": true,
         "syntax_forms": [
-            "<haystack> ILIKE <pattern>"
+            "<haystack> ILIKE <pattern>",
+            "<haystack> ILIKE <pattern> ESCAPE '<character>'"
         ],
         "operands": [
             {
@@ -1943,7 +1944,7 @@
             ],
             "note": "Pattern matching binds LOOSER than comparison. Postgres has it tighter, so `a = b LIKE c` is `(a = b) LIKE c` here and `a = (b LIKE c)` there."
         },
-        "notes": "Case folding is ASCII-only: `'ABC' ILIKE 'abc'` is true, but `'\u00c9COLE' ILIKE '\u00e9cole'` is FALSE - accented and other non-ASCII letters are compared as written. Where that matters, fold explicitly with a function instead."
+        "notes": "Case folding is ASCII-only: `'ABC' ILIKE 'abc'` is true, but `'\u00c9COLE' ILIKE '\u00e9cole'` is FALSE - accented and other non-ASCII letters are compared as written. Where that matters, fold explicitly with a function instead. `ESCAPE` works as it does for LIKE, except that a pattern with non-ASCII letters cannot escape a `%` or `_`."
     },
     "IPContainedBy": {
         "ast_symbol": "IPContainedBy",
@@ -2275,7 +2276,8 @@
         "documentation": "Returns true when the left string matches the SQL LIKE pattern on the right.",
         "implemented": true,
         "syntax_forms": [
-            "<haystack> LIKE <pattern>"
+            "<haystack> LIKE <pattern>",
+            "<haystack> LIKE <pattern> ESCAPE '<character>'"
         ],
         "operands": [
             {
@@ -2308,6 +2310,12 @@
             },
             {
                 "sql": "SELECT 'abc' LIKE 'a_c', 'abcd' LIKE 'a_c';",
+                "result": [
+                    "true | false"
+                ]
+            },
+            {
+                "sql": "SELECT 'a_b' LIKE 'a!_b' ESCAPE '!', 'axb' LIKE 'a!_b' ESCAPE '!';",
                 "result": [
                     "true | false"
                 ]
@@ -2407,7 +2415,7 @@
             ],
             "note": "Pattern matching binds LOOSER than comparison. Postgres has it tighter, so `a = b LIKE c` is `(a = b) LIKE c` here and `a = (b LIKE c)` there."
         },
-        "notes": "Matching is case-sensitive; ILIKE is the case-insensitive form. A NULL on either side is not matched."
+        "notes": "Matching is case-sensitive; ILIKE is the case-insensitive form. A NULL on either side is not matched. There is no default escape character: a backslash is an ordinary character. `ESCAPE` names one, which makes the `%` or `_` after it ordinary text and, doubled, means itself. With `ESCAPE` the pattern must be a literal. A pattern that escapes a `%` or `_` cannot also use `_` as a wildcard; use RLIKE for that."
     },
     "LongArrow": {
         "ast_symbol": "LongArrow",
@@ -4136,7 +4144,8 @@
         "documentation": "Returns true when the left string does not match the SQL ILIKE pattern on the right.",
         "implemented": true,
         "syntax_forms": [
-            "<haystack> NOT ILIKE <pattern>"
+            "<haystack> NOT ILIKE <pattern>",
+            "<haystack> NOT ILIKE <pattern> ESCAPE '<character>'"
         ],
         "operands": [
             {
@@ -4263,7 +4272,7 @@
             ],
             "note": "Pattern matching binds LOOSER than comparison. Postgres has it tighter, so `a = b LIKE c` is `(a = b) LIKE c` here and `a = (b LIKE c)` there."
         },
-        "notes": "Case folding is ASCII-only, exactly as for ILIKE."
+        "notes": "Case folding is ASCII-only, exactly as for ILIKE. `ESCAPE` works as it does for ILIKE."
     },
     "NotInList": {
         "ast_symbol": "NotInList",
@@ -4446,7 +4455,8 @@
         "documentation": "Returns true when the left string does not match the SQL LIKE pattern on the right.",
         "implemented": true,
         "syntax_forms": [
-            "<haystack> NOT LIKE <pattern>"
+            "<haystack> NOT LIKE <pattern>",
+            "<haystack> NOT LIKE <pattern> ESCAPE '<character>'"
         ],
         "operands": [
             {
@@ -4573,7 +4583,7 @@
             ],
             "note": "Pattern matching binds LOOSER than comparison. Postgres has it tighter, so `a = b LIKE c` is `(a = b) LIKE c` here and `a = (b LIKE c)` there."
         },
-        "notes": "Case-sensitive, like `LIKE` itself. NOT ILIKE is the case-insensitive form."
+        "notes": "Case-sensitive, like `LIKE` itself. NOT ILIKE is the case-insensitive form. `ESCAPE` works as it does for LIKE."
     },
     "NotRLike": {
         "ast_symbol": "NotRLike",

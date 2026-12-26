@@ -77,7 +77,7 @@ struct Matcher {
     std::vector<Str> exact, prefix, suffix, glob;
     uint32_t ac_n = 0;
     const uint8_t* accept = nullptr;      // accept bitmap (ac_n bits)
-    const uint32_t* next = nullptr;       // ac_n * 256 transition table (LE targets)
+    const uint8_t* next = nullptr;        // ac_n * 256 uint32 LE targets, at any byte offset
 
     bool parse(const uint8_t* b, size_t len) {
         if (len < 8) return false;
@@ -112,7 +112,7 @@ struct Matcher {
             size_t tbl = static_cast<size_t>(ac_n) * 256 * 4;
             if (static_cast<size_t>(end - q) != abl + tbl) return false;
             accept = q;
-            next = reinterpret_cast<const uint32_t*>(q + abl);
+            next = q + abl;
         } else if (q != end) {
             return false;
         }
@@ -167,7 +167,7 @@ struct Matcher {
             uint32_t st = 0;
             if (ac_accepts(0)) return true;
             for (uint32_t i = 0; i < sll; ++i) {
-                st = next[st * 256u + sl[i]];
+                std::memcpy(&st, next + (static_cast<size_t>(st) * 256u + sl[i]) * 4u, 4u);
                 if (ac_accepts(st)) return true;
             }
         }

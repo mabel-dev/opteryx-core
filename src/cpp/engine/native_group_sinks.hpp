@@ -2720,6 +2720,17 @@ inline uint64_t gb_mix2(uint64_t a, uint64_t b) {
 // ungrouped finalize absorb also stays per key — batching it measured flat (x86 1.01x).
 // Keys per mark_new call: bounds the per-call verdict buffer that lives on the stack.
 constexpr size_t kCDChunk = 2048;
+// GROUPED COUNT(DISTINCT) over 128-bit value ids: a flush window whose set probes found
+// at least this share of new pairs removes too few repeats to pay for its set, so the
+// next kGBCdAppendWindows windows append pairs unprobed and the merge (which dedups every
+// queued pair whatever the window did) settles them. Then one window probes again.
+constexpr double   kGBCdAppendMinNew = 0.9;
+constexpr uint32_t kGBCdAppendWindows = 7;
+// One COUNT(DISTINCT) spec's state in one worker.
+struct GBCdAppend {
+    uint64_t probes = 0;   // set probes this window
+    uint32_t left = 0;     // windows still to append; 0 = this window probes
+};
 
 // Per-(spec, partition) COUNT(DISTINCT) dedup. Draken owns the value hash
 // (cxx_hash_c over the operand column, or every column for COUNT(DISTINCT *));
@@ -2762,6 +2773,12 @@ struct GBCountDistinct {
             return true;
         }
         return false;
+    }
+    // Record the pair without asking the set: it may repeat one already held.
+    void append(uint32_t gid, const draken::ops::KeyId128& v) {
+        pair_gid.push_back(gid);
+        pair_vhash.push_back(v.lo);
+        pair_vhi.push_back(v.hi);
     }
     // Record (gid, vhash); returns true iff this pair is NEW to the set.
     bool insert(uint32_t gid, uint64_t vhash) {
@@ -5643,6 +5660,7 @@ struct GroupByLocalT : LocalSinkState {
     // per spec. The partition that replaces it reserves that much up front instead
     // of doubling up from carchar's minimum capacity again every flush window.
     std::array<std::vector<uint32_t>, kGBParts> cd_hint;
+    std::vector<GBCdAppend> cd_append;   // per spec
     // ADAPTIVE RAW MODE (see kGBRawSwitchRatio): set at a flush (or from the planner's
     // estimate at make_local), never cleared.
     bool raw = false;
@@ -5997,6 +6015,7 @@ struct GroupBySink : GroupBySinkBase {
         for (size_t p = 0; p < kGBParts; ++p) type_keycols(l.parts[p], l.key_meta);
         l.meta.resize(specs.size());
         l.kinds.resize(specs.size());
+        l.cd_append.resize(specs.size());
         l.has_rows = false;
         for (size_t s = 0; s < specs.size(); ++s) {
             if (specs[s].col_idx == kAggNoOperand) {
@@ -6299,7 +6318,7 @@ struct GroupBySink : GroupBySinkBase {
         for (size_t s = 0; s < nspecs && s < hint.size(); ++s) {
             if (hint[s] == 0) continue;
             if (specs[s].value_wide) {
-                P.cd[s].seen_w.reserve(hint[s]);
+                if (l.cd_append[s].left == 0) P.cd[s].seen_w.reserve(hint[s]);
                 P.cd[s].pair_vhi.reserve(hint[s]);
             } else {
                 P.cd[s].seen.reserve(hint[s]);
@@ -7200,6 +7219,24 @@ struct GroupBySink : GroupBySinkBase {
         finish_and_emit(g, merged, nullptr, out_morsels, err);
     }
 
+    // At a flush: whether the next window appends its COUNT(DISTINCT) pairs unprobed
+    // (kGBCdAppendMinNew).
+    void cd_append_decide(GroupByLocal& l) {
+        for (size_t s = 0; s < l.cd_append.size(); ++s) {
+            GBCdAppend& a = l.cd_append[s];
+            if (a.left != 0) {
+                --a.left;
+            } else if (a.probes != 0) {
+                size_t held = 0;
+                for (const GBPartition& P : l.parts)
+                    if (s < P.cd.size()) held += P.cd[s].size();
+                if (static_cast<double>(held) >= kGBCdAppendMinNew * static_cast<double>(a.probes))
+                    a.left = kGBCdAppendWindows;
+            }
+            a.probes = 0;
+        }
+    }
+
     // The flush trigger, plus the adaptive raw-mode decision it is the natural point
     // for: a flush is where the tables' size is compared to the rows that built them.
     // Groups only — COUNT(DISTINCT) pairs count toward the flush but say nothing
@@ -7238,6 +7275,7 @@ struct GroupBySink : GroupBySinkBase {
                 gb_stats.raw_switches.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        cd_append_decide(l);
         flush_locals(g, l, err);
         l.rows_since_flush = 0;
     }
@@ -7504,21 +7542,37 @@ struct GroupBySink : GroupBySinkBase {
                     if (!compute_key_ids(in, vcol, vid, err)) return false;
                     // A row repeating the previous valid row's (partition, group, value
                     // hash) is already in the set: skip its probe (clustered data repeats).
-                    size_t prev_p = SIZE_MAX;
-                    uint32_t prev_e = 0;
-                    Id prev_h{};
-                    for (uint32_t i = 0; i < rows; ++i) {
-                        if (!row_ok(i)) continue;
-                        const size_t pi = gb_part(mkh[i]);
-                        const uint32_t e = mke[i];
-                        const Id h = vid[i];
-                        if (pi == prev_p && e == prev_e && h == prev_h) continue;
-                        prev_p = pi;
-                        prev_e = e;
-                        prev_h = h;
+                    auto each_pair = [&](auto&& record) {
+                        size_t prev_p = SIZE_MAX;
+                        uint32_t prev_e = 0;
+                        Id prev_h{};
+                        for (uint32_t i = 0; i < rows; ++i) {
+                            if (!row_ok(i)) continue;
+                            const size_t pi = gb_part(mkh[i]);
+                            const uint32_t e = mke[i];
+                            const Id h = vid[i];
+                            if (pi == prev_p && e == prev_e && h == prev_h) continue;
+                            prev_p = pi;
+                            prev_e = e;
+                            prev_h = h;
+                            record(pi, e, h);
+                        }
+                    };
+                    if constexpr (!std::is_integral_v<Id>) {
+                        if (l.cd_append[s].left != 0) {
+                            each_pair([&](size_t pi, uint32_t e, const Id& h) {
+                                l.parts[pi].cd[s].append(e, h);
+                            });
+                            return true;
+                        }
+                    }
+                    uint64_t probes = 0;
+                    each_pair([&](size_t pi, uint32_t e, const Id& h) {
+                        ++probes;
                         if (l.parts[pi].cd[s].insert(e, h))
                             lanes_of(pi).valid[e] += 1;
-                    }
+                    });
+                    l.cd_append[s].probes += probes;
                     return true;
                 };
                 if (!(specs[s].value_wide ? dedup(l.cd_vid) : dedup(l.cd_vhash)))

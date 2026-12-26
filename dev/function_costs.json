@@ -3,8 +3,8 @@
   "driver": "sweep_function_costs.py (subprocess-isolated)",
   "timestamp": 1787050014.2794838,
   "sample_size": 250000,
-  "measured_kernels": 65,
-  "failed_kernels": 34,
+  "measured_kernels": 72,
+  "failed_kernels": 32,
   "crashed_functions": [],
   "functions": {
     "ABS": [
@@ -719,16 +719,50 @@
         "error": null
       }
     ],
+    "REGEXP_COUNT": [
+      {
+        "function_name": "REGEXP_COUNT",
+        "overload_id": "REGEXP_COUNT_2",
+        "kernel": "REGEXP_COUNT/default",
+        "current_cost": 26767.88,
+        "cost_us_per_million": 25762.67,
+        "ns_per_row": 25.7627,
+        "success": true,
+        "error": null
+      }
+    ],
+    "REGEXP_EXTRACT": [
+      {
+        "function_name": "REGEXP_EXTRACT",
+        "overload_id": "REGEXP_EXTRACT_2",
+        "kernel": "REGEXP_EXTRACT/default",
+        "current_cost": 26767.88,
+        "cost_us_per_million": 28760.05,
+        "ns_per_row": 28.76,
+        "success": true,
+        "error": null
+      },
+      {
+        "function_name": "REGEXP_EXTRACT",
+        "overload_id": "REGEXP_EXTRACT_3",
+        "kernel": "REGEXP_EXTRACT/default",
+        "current_cost": 26767.88,
+        "cost_us_per_million": 28760.05,
+        "ns_per_row": 28.76,
+        "success": true,
+        "error": null
+      }
+    ],
     "REGEXP_REPLACE": [
       {
         "function_name": "REGEXP_REPLACE",
         "overload_id": "REGEXP_REPLACE_3",
-        "kernel": "regex_replace",
+        "kernel": "REGEXP_REPLACE/default",
         "current_cost": 26767.88,
-        "cost_us_per_million": null,
-        "ns_per_row": null,
-        "success": false,
-        "error": "UnsupportedSyntaxError: REGEXP_REPLACE is only supported natively as whole-match capture extraction \u2014 REGEXP_REPLACE(s, pattern, '\\1') where `pattern` compiles to a DFA program (anchored, consuming the whole input). General regex replacement (arbitrary replacement templates or non-compilable patterns) is not supported: the RE2 runtime matcher has been removed from the execution path."
+        "cost_us_per_million": 34846.04,
+        "ns_per_row": 34.846,
+        "success": true,
+        "error": null
       }
     ],
     "REPLACE": [
@@ -1149,6 +1183,42 @@
         "current_cost": 1955.83,
         "cost_us_per_million": 2862.784,
         "ns_per_row": 2.8628,
+        "success": true,
+        "error": null
+      }
+    ],
+    "_TYRAN_COUNT": [
+      {
+        "function_name": "_TYRAN_COUNT",
+        "overload_id": "_TYRAN_COUNT_2",
+        "kernel": "_TYRAN_COUNT/default",
+        "current_cost": 26767.88,
+        "cost_us_per_million": 25762.67,
+        "ns_per_row": 25.7627,
+        "success": true,
+        "error": null
+      }
+    ],
+    "_TYRAN_EXTRACT": [
+      {
+        "function_name": "_TYRAN_EXTRACT",
+        "overload_id": "_TYRAN_EXTRACT_3",
+        "kernel": "_TYRAN_EXTRACT/default",
+        "current_cost": 26767.88,
+        "cost_us_per_million": 28760.05,
+        "ns_per_row": 28.76,
+        "success": true,
+        "error": null
+      }
+    ],
+    "_TYRAN_REPLACE": [
+      {
+        "function_name": "_TYRAN_REPLACE",
+        "overload_id": "_TYRAN_REPLACE_2",
+        "kernel": "_TYRAN_REPLACE/default",
+        "current_cost": 26767.88,
+        "cost_us_per_million": 34846.04,
+        "ns_per_row": 34.846,
         "success": true,
         "error": null
       }

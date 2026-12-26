@@ -289,8 +289,8 @@ Not proposed: `REGEXP_LIKE` (it is `RLIKE`), a `'g'` flag, `REGEXP_EXTRACT_ALL`
    - `RLIKE` compiles with `tyran.compile(pattern, match_only=True)` (C++
      `tyran::compile_for_match`). That allows two match-only tiers that carry
      a walker blob (program blob version 5): `kLiteralProgram` (literals
-     joined by `.*`/`.+`, tried first) and `kTable` (any pattern without inner
-     assertions whose DFA fits 512 states; `(?i)` since 2026-12-24). Everything else
+     joined by `.*`/`.+`, tried first) and `kTable` (any pattern
+     whose DFA fits 512 states; `(?i)` since 2026-12-24, inner assertions since 2026-12-26). Everything else
      keeps the tyran tiers. `draken_rlike` decodes only tyran programs.
    - `vector_rlike.pyx` was dead (no caller) and is deleted; `vector_ops` no
      longer compiles RE2 at all.

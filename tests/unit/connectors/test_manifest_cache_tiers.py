@@ -58,6 +58,9 @@ class FakeFileIO:
     def delete(self, location):
         return ("delete", location)
 
+    def delete_many(self, locations):
+        return {"delete_many": locations}
+
     def exists(self, location):
         return True
 
@@ -215,6 +218,7 @@ def test_non_manifest_operations_delegate_untouched(tmp_path):
 
     assert caching.new_output("x") == ("output", "x")
     assert caching.delete("x") == ("delete", "x")
+    assert caching.delete_many(["x"]) == {"delete_many": ["x"]}
     assert caching.exists("x") is True
     assert caching.list_files("p") == ["p"]
     assert caching.ls("p") == ["p"]

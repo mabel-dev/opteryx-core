@@ -73,6 +73,14 @@ class TestShapedHashParity:
         dense, mat, hv = _parity(v)
         assert mat == dense
 
+    def test_more_stored_values_than_rows_hashes_rows_only(self):
+        for valid in (None, [True, False, True]):
+            v = dn.vector_from_dict(values=list(range(100)), codes=[7, 93, 7], nullable=valid)
+            assert v.data_length == 100
+            dense, mat, hv = _parity(v)
+            assert hv.data_length == 3
+            assert mat == dense
+
     def test_empty(self):
         v = dn.vector_int64_from_sequence([])
         dense, mat, hv = _parity(v)

@@ -18,10 +18,9 @@ the engine does:
      a LITERAL node per ``constant_only`` argument — then resolve it through the
      function catalog (the same path the binder uses).
   2. ``lower()`` + ``build_bytecode()`` it once.
-  3. Time ``execute_bytecode(bc, morsel)`` over a large morsel, many iterations,
-     taking the median.
-  4. Subtract an identity-expression baseline (a bare column load + return) to
-     isolate the marginal per-row cost of the function itself.
+  3. Time ``evaluate_c_native(bc, morsel)`` over a large morsel, many iterations,
+     taking the median. The per-call overhead is spread over the whole morsel, so
+     it is not subtracted.
 
 The reported number is ``cost_us_per_million`` — microseconds to apply the
 function to 1,000,000 rows — which is what the catalog stores.
@@ -57,7 +56,10 @@ from draken.interop.vector_sequence import vector_from_sequence
 from draken.morsels.morsel import Morsel
 from opteryx.compiled.expression.compiled_expression import build_bytecode, lower
 from opteryx.expression import NodeType
-from opteryx.expression.evaluator import execute_bytecode
+from opteryx.expression.evaluator._impl import evaluate_c_native
+from opteryx.models import QueryTelemetry
+from opteryx.planner.binder.pattern_compile import TYRAN_FUNCTIONS, compile_regexp_call
+from opteryx.planner.plan_context import PlanContext
 from opteryx.expression.functions import get_catalog
 from opteryx.expression.functions.registrar import get_builtin_constant_functions
 
@@ -78,12 +80,7 @@ from opteryx.types.logical_type import (
     VARCHAR,
     VARIANT,
 )
-from opteryx.types.schema import (
-    ConstantColumn,
-    FunctionColumn,
-    SchemaColumn,
-    mint_column_identity,
-)
+from opteryx.types.schema import FunctionColumn
 
 # Functions excluded by default: not scalar-expression kernels, or require an
 # external resource we don't want a benchmark to pull in.
@@ -157,6 +154,7 @@ FAMILIES: Dict[str, FamilySpec] = {
     "date": FamilySpec("DATE", DATE, _gen_dates, date(2021, 6, 1)),
     "timestamp": FamilySpec("TIMESTAMP", TIMESTAMP(), _gen_timestamps, datetime(2021, 6, 1, 12)),
     "temporal": FamilySpec("TIMESTAMP", TIMESTAMP(), _gen_timestamps, datetime(2021, 6, 1, 12)),
+    "datetime": FamilySpec("TIMESTAMP", TIMESTAMP(), _gen_timestamps, datetime(2021, 6, 1, 12)),
     "array": FamilySpec("ARRAY", ARRAY(VARIANT), _gen_arrays, [1, 2, 3]),
     "binary": FamilySpec("VARBINARY", VARBINARY, _gen_bytes, b"AB"),
 }
@@ -173,6 +171,16 @@ CONST_PARAM_TOKENS: Dict[str, Any] = {
     "mode": "words",      # HUMANIZE — the default ladder, so the cost is the
                           # one the no-mode call pays. The other modes walk a
                           # table of the same shape; none is the outlier.
+}
+
+# The constant arguments of the regex functions. One match that reads the whole value:
+# a pattern that finds nothing in 12 random letters would cost as little as LOWER,
+# where on real text the median regex costs several times more. The cost does depend
+# on the pattern, but on how it meets the data, which the planner cannot know.
+REGEX_ARGUMENTS: Dict[str, Tuple[Any, ...]] = {
+    "REGEXP_REPLACE": ("(.+)", "<\\1>"),
+    "REGEXP_EXTRACT": ("(.+)", 1),
+    "REGEXP_COUNT": ("(.+)",),
 }
 
 # Non-const params whose data must satisfy a per-element shape the generic
@@ -203,58 +211,60 @@ class CostBench:
         self.budget_s = budget_s
         self.reps = reps
         self.catalog = get_catalog()
-        self._columns: Dict[str, Tuple[bytes, Any]] = {}  # family -> (identity, column_type)
+        self.context = PlanContext()
+        self._columns: Dict[str, Any] = {}  # family -> schema column
         self._morsel = self._build_morsel()
-        self._baseline_ns = self._measure(self._baseline_bytecode())
 
     # -- test data -------------------------------------------------------
     def _build_morsel(self) -> Morsel:
         names: List[bytes] = []
         vectors: List[Any] = []
         # One column per concrete dtype (families that share a dtype share a column).
-        seen_dtype: Dict[str, bytes] = {}
+        seen_dtype: Dict[str, Any] = {}
         for family, spec in FAMILIES.items():
             if spec.dtype in seen_dtype:
-                self._columns[family] = (seen_dtype[spec.dtype], spec.column_type)
+                self._columns[family] = seen_dtype[spec.dtype]
                 continue
-            ident = mint_column_identity("bench", family)
+            column = self.context.columns.relation_column(
+                "bench", family, column_type=spec.column_type
+            )
             vec = vector_from_sequence(spec.gen(self.n), spec.dtype)
-            names.append(ident)
+            names.append(column.identity)
             vectors.append(vec)
-            seen_dtype[spec.dtype] = ident
-            self._columns[family] = (ident, spec.column_type)
+            seen_dtype[spec.dtype] = column
+            self._columns[family] = column
         # Single-character VARCHAR column for params (LPAD/RPAD `fill`) that
         # require exactly one character per element.
-        char_ident = mint_column_identity("bench", "_char1")
-        names.append(char_ident)
+        char_column = self.context.columns.relation_column("bench", "_char1", column_type=VARCHAR)
+        names.append(char_column.identity)
         vectors.append(vector_from_sequence(
             [random.choice(string.ascii_letters) for _ in range(self.n)], "VARCHAR"))
-        self._columns["_char1"] = (char_ident, VARCHAR)
+        self._columns["_char1"] = char_column
         return Morsel.from_vectors(names, vectors)
 
     def _identifier_node(self, family: str) -> Expression:
-        ident, column_type = self._columns[family]
-        sc = SchemaColumn(name=family, identity=ident, column_type=column_type)
-        return LogicalColumn(node_type=NodeType.IDENTIFIER, source_column=family, schema_column=sc)
+        return LogicalColumn(
+            node_type=NodeType.IDENTIFIER,
+            source_column=family,
+            schema_column=self._columns[family],
+            arena=self.context.expressions,
+        )
 
-    def _literal_node(self, family: str, param_name: Optional[str] = None) -> Expression:
+    def _literal_node(
+        self, family: str, param_name: Optional[str] = None, value: Any = None
+    ) -> Expression:
         spec = FAMILIES[family]
-        value = spec.literal
-        if param_name is not None and param_name.lower() in CONST_PARAM_TOKENS:
-            value = CONST_PARAM_TOKENS[param_name.lower()]
+        if value is None:
+            value = CONST_PARAM_TOKENS.get((param_name or "").lower(), spec.literal)
         # VARCHAR/binary sequence edge is bytes-only; encode str literals.
         if isinstance(value, str):
             value = value.encode("utf-8")
         return Literal(
             value=value,
             type=spec.column_type,
-            schema_column=ConstantColumn(name="lit", column_type=spec.column_type, value=value),
+            schema_column=self.context.columns.constant("lit", column_type=spec.column_type, value=value),
+            arena=self.context.expressions,
         )
-
-    def _baseline_bytecode(self):
-        # Bare column load + return: the per-call VM + load/return overhead we
-        # subtract from every function so the reported cost is marginal.
-        return build_bytecode(lower(self._identifier_node("string")))
 
     # -- node construction ----------------------------------------------
     def _param_nodes(self, overload) -> List[Expression]:
@@ -276,7 +286,16 @@ class CostBench:
         return nodes
 
     def _function_bytecode(self, func_name: str, overload):
-        params = self._param_nodes(overload)
+        # An internal _TYRAN_* function is what the binder makes of its REGEXP_* one.
+        func_name = {v: k for k, v in TYRAN_FUNCTIONS.items()}.get(func_name, func_name)
+        if func_name in REGEX_ARGUMENTS:
+            overload = self.catalog.get_definition(func_name).overloads[-1]
+            params = [self._identifier_node("string")] + [
+                self._literal_node(p.type_family, value=value)
+                for p, value in zip(overload.parameters[1:], REGEX_ARGUMENTS[func_name])
+            ]
+        else:
+            params = self._param_nodes(overload)
         resolved = self.catalog.resolve(func_name, params)
         if resolved is None:
             raise Unsupported("catalog.resolve returned None")
@@ -284,10 +303,16 @@ class CostBench:
             value=func_name,
             parameters=params,
             function_ref=resolved,
-            schema_column=FunctionColumn(
-                name=f"{func_name.lower()}_r", column_type=resolved.inferred_return_type
+            schema_column=self.context.columns.computed(
+                FunctionColumn, f"{func_name.lower()}_r", column_type=resolved.inferred_return_type
             ),
+            arena=self.context.expressions,
         )
+        if func_name in REGEX_ARGUMENTS:
+            compile_regexp_call(
+                fn, resolved, telemetry=QueryTelemetry.detached(), plan_context=self.context
+            )
+            fn.function_ref = resolved = self.catalog.resolve(fn.value, list(fn.parameters))
         return build_bytecode(lower(fn)), resolved
 
     def _validate(self, result) -> None:
@@ -311,9 +336,9 @@ class CostBench:
 
         morsel = self._morsel
         for _ in range(3):
-            execute_bytecode(bc, morsel)
+            evaluate_c_native(bc, morsel)
         t0 = time.monotonic_ns()
-        execute_bytecode(bc, morsel)
+        evaluate_c_native(bc, morsel)
         one = max(time.monotonic_ns() - t0, 1)
         iters = max(3, min(5000, int(self.budget_s * 1e9 / one)))
         samples: List[float] = []
@@ -323,7 +348,7 @@ class CostBench:
                 gc.collect()
                 t0 = time.monotonic_ns()
                 for _ in range(iters):
-                    execute_bytecode(bc, morsel)
+                    evaluate_c_native(bc, morsel)
                 samples.append((time.monotonic_ns() - t0) / iters)
         finally:
             gc.enable()
@@ -356,9 +381,9 @@ class CostBench:
             # swallows it to produce a fake cost.
             try:
                 bc, _ = self._function_bytecode(func_def.name, overload)
-                self._validate(execute_bytecode(bc, self._morsel))
+                self._validate(evaluate_c_native(bc, self._morsel))
                 func_ns = self._measure(bc)
-                ns_per_row = (func_ns - self._baseline_ns) / self.n
+                ns_per_row = func_ns / self.n
                 cost = ns_per_row * 1000.0  # ns/row -> us per 1,000,000 rows
                 results.append(
                     OverloadResult(
@@ -443,10 +468,9 @@ def main() -> int:
                 print(f"  FAIL {r.overload_id:<22} {r.error}")
 
     payload = {
-        "method": "marginal per-row cost via bytecode evaluator (func - identity baseline)",
+        "method": "per-row cost via the native evaluator",
         "timestamp": time.time(),
         "sample_size": args.sample_size,
-        "baseline_ns_per_call": round(bench._baseline_ns, 2),
         "measured_kernels": measured,
         "failed_kernels": failed,
         "functions": all_results,

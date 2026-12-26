@@ -805,7 +805,7 @@ static inline void draken_ordinalize(const DrakenVector& v, int64_t* out, uint32
 // result is the payload rather than a hash seed.
 //
 // Returns an INT64 VecResult, self-contained (owned data/selection):
-//   dense (dl == n) -> data = n ordinal keys, global identity selection
+//   not compressed (dl >= n) -> data = n ordinal keys, global identity selection
 //   compressed       -> data = k ordinal keys (k+1 with a trailing
 //                        ORDINAL_NULL slot for nullable columns), selection
 //                        = OWNED copy of codes (null rows -> the extra slot)
@@ -842,7 +842,7 @@ static inline VecResult draken_ordinalize_shaped(const DrakenVector& v) {
         return r;
     }
 
-    if (n == 0u || draken_is_dense(&v)) {
+    if (n == 0u || !draken_is_compressed(&v)) {
         int64_t* data = static_cast<int64_t*>(
             draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t)));
         if (data == nullptr) throw std::bad_alloc();
@@ -930,7 +930,7 @@ static inline void draken_hash_distinct(const DrakenVector& v, uint64_t* out) {
 //
 // Returns an INT64 VecResult, self-contained (owned data/selection), validity
 // always NULL:
-//   dense (dl == n)        -> data = n hashes (NULL_HASH baked per-row by kernel),
+//   not compressed (dl >= n) -> data = n hashes (NULL_HASH baked per-row by kernel),
 //                             global identity selection
 //   non-null compressed    -> data = k hashes, selection = OWNED copy of codes
 //   nullable compressed    -> data = (k+1) hashes, data[k] = NULL_HASH,
@@ -946,9 +946,10 @@ static inline VecResult draken_hash_shaped(const DrakenVector& v) {
     r.ts_unit          = 0xFFu;
     const uint32_t n   = v.length;
 
-    // Dense (and the n==0 corner): one hash per row, NULL_HASH baked by the
-    // kernel for null rows. Global identity selection.
-    if (n == 0u || draken_is_dense(&v)) {
+    // Not compressed (and the n==0 corner): one hash per row, NULL_HASH baked by the
+    // kernel for null rows. Global identity selection. Includes data_length > length
+    // (a lazy filter or join view of a large block): never hash values no row reads.
+    if (n == 0u || !draken_is_compressed(&v)) {
         uint64_t* data = static_cast<uint64_t*>(
             draken_malloc((n > 0u ? n : 1u) * sizeof(uint64_t)));
         if (data == nullptr) throw std::bad_alloc();

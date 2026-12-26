@@ -11,6 +11,7 @@
 #include "tyran/literal_program.h"
 #include "tyran/program.h"
 #include "tyran/set_walk.h"
+#include "tyran/table_walk.h"
 
 namespace tyran {
 
@@ -400,29 +401,78 @@ bool exact_string(Regexp* re, std::string& out, bool* folded) {
     }
 }
 
+// The most bytes `re` can match, or -1 when there is no limit.
+int max_width(Regexp* re) {
+    switch (re->op()) {
+    case re2::kRegexpLiteral:
+    case re2::kRegexpCharClass:
+    case re2::kRegexpAnyChar:
+    case re2::kRegexpAnyByte:
+        return 1;
+    case re2::kRegexpLiteralString:
+        return re->nrunes();
+    case re2::kRegexpEmptyMatch:
+    case re2::kRegexpBeginLine:
+    case re2::kRegexpEndLine:
+    case re2::kRegexpWordBoundary:
+    case re2::kRegexpNoWordBoundary:
+    case re2::kRegexpBeginText:
+    case re2::kRegexpEndText:
+        return 0;
+    case re2::kRegexpCapture:
+    case re2::kRegexpQuest:
+        return max_width(re->sub()[0]);
+    case re2::kRegexpConcat:
+    case re2::kRegexpAlternate: {
+        int width = 0;
+        for (int i = 0; i < re->nsub(); ++i) {
+            const int sub = max_width(re->sub()[i]);
+            if (sub < 0) return -1;
+            width = re->op() == re2::kRegexpConcat ? width + sub : std::max(width, sub);
+        }
+        return width;
+    }
+    default:
+        return -1;
+    }
+}
+
 // The longest byte string every match of `re` contains (empty when none is known).
+// `lead`: the most bytes a match can have before it, or -1 when there is no limit.
 // shortcut: an alternation contributes nothing, even when its branches share a
 // literal; extend if alternations of literals turn out to be common.
-std::string required_literal(Regexp* re, bool* folded) {
+std::string required_literal(Regexp* re, bool* folded, int& lead) {
     std::string whole;
+    lead = 0;
     if (exact_string(re, whole, folded)) return whole;
     switch (re->op()) {
     case re2::kRegexpCapture:
     case re2::kRegexpPlus:
-        return required_literal(re->sub()[0], folded);
+        return required_literal(re->sub()[0], folded, lead);
     case re2::kRegexpConcat: {
         std::string best;
         std::string run;
+        int before = 0; // the most bytes ahead of `run`, or of the next part when it is empty
         for (int i = 0; i < re->nsub(); ++i) {
             std::string piece;
             if (exact_string(re->sub()[i], piece, folded)) {
                 run += piece;
-                if (run.size() > best.size()) best = run;
+                if (run.size() > best.size()) {
+                    best = run;
+                    lead = before;
+                }
                 continue;
             }
+            if (before >= 0) before += static_cast<int>(run.size());
             run.clear();
-            std::string inner = required_literal(re->sub()[i], folded);
-            if (inner.size() > best.size()) best = std::move(inner);
+            int inner_lead;
+            std::string inner = required_literal(re->sub()[i], folded, inner_lead);
+            if (inner.size() > best.size()) {
+                best = std::move(inner);
+                lead = before < 0 || inner_lead < 0 ? -1 : before + inner_lead;
+            }
+            const int width = max_width(re->sub()[i]);
+            before = before < 0 || width < 0 ? -1 : before + width;
         }
         return best;
     }
@@ -684,6 +734,7 @@ struct Nfa {
         std::vector<uint32_t> eps;
         ByteSet bytes{};
         uint32_t target = 0xFFFFFFFFu;
+        uint8_t look = 0; // an Assert: the epsilon edges are taken only where it holds
     };
     struct Fragment {
         uint32_t start;
@@ -691,7 +742,7 @@ struct Nfa {
     };
     std::vector<State> states;
     bool reversed = false; // build the pattern backwards
-    bool fold = false;     // take case-insensitive literals
+    bool looks = false;    // take assertions
 
     uint32_t add() {
         states.emplace_back();
@@ -736,8 +787,24 @@ struct Nfa {
     }
 };
 
-// The NFA for `re`; false when the table tier does not take it (assertions,
-// case folding, an empty class, or too many states).
+// The Assert `re` is, as the walk meets it (backwards when `reversed`); 0 when it is not one.
+uint8_t look_kind(Regexp* re, bool reversed) {
+    const auto pick = [&](Assert forward, Assert backward) {
+        return static_cast<uint8_t>(reversed ? backward : forward);
+    };
+    switch (re->op()) {
+    case re2::kRegexpBeginText: return pick(Assert::kBeginText, Assert::kEndText);
+    case re2::kRegexpEndText: return pick(Assert::kEndText, Assert::kBeginText);
+    case re2::kRegexpBeginLine: return pick(Assert::kBeginLine, Assert::kEndLine);
+    case re2::kRegexpEndLine: return pick(Assert::kEndLine, Assert::kBeginLine);
+    case re2::kRegexpWordBoundary: return static_cast<uint8_t>(Assert::kWordBoundary);
+    case re2::kRegexpNoWordBoundary: return static_cast<uint8_t>(Assert::kNotWordBoundary);
+    default: return 0;
+    }
+}
+
+// The NFA for `re`; false when the table tier does not take it (assertions unless
+// nfa.looks, an empty class, or too many states).
 bool build_fragment(Nfa& nfa, Regexp* re, Nfa::Fragment& out) {
     if (nfa.states.size() > kMaxInsts) return false;
     ByteSet set{};
@@ -751,7 +818,6 @@ bool build_fragment(Nfa& nfa, Regexp* re, Nfa::Fragment& out) {
     case re2::kRegexpLiteral:
     case re2::kRegexpLiteralString: {
         const bool fold = (re->parse_flags() & Regexp::FoldCase) != 0;
-        if (fold && !nfa.fold) return false;
         if (!literal_bytes(re, bytes) || bytes.empty()) return false;
         bool first = true;
         for (char c : bytes) {
@@ -802,40 +868,106 @@ bool build_fragment(Nfa& nfa, Regexp* re, Nfa::Fragment& out) {
     }
     case re2::kRegexpCapture: // RLIKE answers yes/no: a group is its contents
         return build_fragment(nfa, re->sub()[0], out);
-    default: // assertions, no-match
-        return false;
+    default: { // assertions, no-match
+        const uint8_t look = look_kind(re, nfa.reversed);
+        if (look == 0 || !nfa.looks) return false;
+        const uint32_t s = nfa.add();
+        const uint32_t t = nfa.add();
+        nfa.states[s].look = look;
+        nfa.states[s].eps.push_back(t);
+        out = {s, {t}};
+        return true;
+    }
     }
 }
 
-// The NFA from `start` as a byte-DFA: `sets` gets each DFA state's NFA states
-// in the order they are found, `next` its row (-1: dead). False when it needs
-// more than max_states. Bytes that no edge tells apart share a class, so a row
-// takes one closure per class, at the class's first byte: the states are found
-// in the same order as byte by byte, and the table is the same.
-bool subset_construct(const Nfa& nfa, uint32_t start, size_t max_states,
-                      std::vector<std::vector<uint32_t>>& sets, std::vector<std::vector<int32_t>>& next) {
-    std::array<uint16_t, 256> cls{};
-    for (const Nfa::State& st : nfa.states) {
-        if (st.target == 0xFFFFFFFFu) continue;
-        std::array<int16_t, 512> split; // (class, in this edge's set) -> new class
-        split.fill(-1);
-        int16_t classes = 0;
-        for (int b = 0; b < 256; ++b) {
-            const int key = 2 * cls[b] + st.bytes.has(static_cast<uint8_t>(b));
-            if (split[key] < 0) split[key] = classes++;
-            cls[b] = static_cast<uint16_t>(split[key]);
-        }
+// What a byte, or an end of the subject, is to an assertion.
+constexpr uint8_t kSideOther = 0, kSideWord = 1, kSideNewline = 2, kSideEdge = 3;
+
+uint8_t side_of(int b) {
+    if (b == '\n') return kSideNewline;
+    const bool word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+    return word ? kSideWord : kSideOther;
+}
+
+bool look_holds(uint8_t kind, uint8_t before, uint8_t after) {
+    switch (static_cast<Assert>(kind)) {
+    case Assert::kBeginText: return before == kSideEdge;
+    case Assert::kEndText: return after == kSideEdge;
+    case Assert::kBeginLine: return before == kSideEdge || before == kSideNewline;
+    case Assert::kEndLine: return after == kSideEdge || after == kSideNewline;
+    case Assert::kWordBoundary: return (before == kSideWord) != (after == kSideWord);
+    case Assert::kNotWordBoundary: return (before == kSideWord) == (after == kSideWord);
     }
+    return false;
+}
+
+// `before` as far as the assertions in `set` can tell, so that sets they treat alike
+// are one state.
+uint8_t side_seen(const Nfa& nfa, const std::vector<uint32_t>& set, uint8_t before) {
+    bool word = false, line = false, text = false;
+    for (uint32_t s : set) {
+        const auto kind = static_cast<Assert>(nfa.states[s].look);
+        word |= kind == Assert::kWordBoundary || kind == Assert::kNotWordBoundary;
+        line |= kind == Assert::kBeginLine;
+        text |= kind == Assert::kBeginText;
+    }
+    if (before == kSideWord) return word ? kSideWord : kSideOther;
+    if (before == kSideEdge && !text) before = kSideNewline;
+    if (before == kSideNewline && !line) return kSideOther;
+    return before;
+}
+
+constexpr int32_t kNowhere = -1; // no match possible
+constexpr int32_t kMatched = -2; // an assertion this byte settled completed a match
+
+// The byte-DFA of an NFA (subset_construct).
+struct Subsets {
+    std::vector<std::vector<uint32_t>> sets; // each DFA state's NFA states
+    std::vector<std::vector<int32_t>> next;  // its row: a state, kNowhere or kMatched
+    std::vector<std::vector<uint32_t>> last; // its NFA states when the subject ends there
+};
+
+// The NFA from `start` as a byte-DFA, its states in the order they are found.
+// False when it needs more than max_states. Bytes that no edge or assertion tells
+// apart share a class, so a row takes one closure per class, at the class's first
+// byte: the states are found in the same order as byte by byte, and the table is
+// the same. An assertion waits in its state until the byte after it is known;
+// `accepting` states reached that way make the byte's entry kMatched.
+bool subset_construct(const Nfa& nfa, uint32_t start, size_t max_states,
+                      const std::vector<uint8_t>& accepting, Subsets& out) {
+    bool looks = false;
+    std::array<uint16_t, 256> cls{};
+    int16_t classes = 1;
+    const auto split = [&](const auto& has) {
+        std::array<int16_t, 512> to; // (class, whether `has` it) -> new class
+        to.fill(-1);
+        classes = 0;
+        for (int b = 0; b < 256; ++b) {
+            const int key = 2 * cls[b] + has(b);
+            if (to[key] < 0) to[key] = classes++;
+            cls[b] = static_cast<uint16_t>(to[key]);
+        }
+    };
+    for (const Nfa::State& st : nfa.states) {
+        looks |= st.look != 0;
+        if (st.target != 0xFFFFFFFFu) split([&](int b) { return st.bytes.has(static_cast<uint8_t>(b)); });
+    }
+    if (looks)
+        for (uint8_t side : {kSideWord, kSideNewline}) split([&](int b) { return side_of(b) == side; });
 
     std::vector<uint32_t> mark(nfa.states.size(), 0), stack;
     uint32_t generation = 0;
-    const auto closure = [&](std::vector<uint32_t>& seed) { // in place, sorted
+    // In place, sorted. `passes` says which assertions hold.
+    const auto closure = [&](std::vector<uint32_t>& seed, const auto& passes) {
         ++generation;
         stack = seed;
         for (uint32_t s : seed) mark[s] = generation;
         while (!stack.empty()) {
             const uint32_t s = stack.back();
             stack.pop_back();
+            const uint8_t look = nfa.states[s].look;
+            if (look != 0 && !passes(look)) continue;
             for (uint32_t t : nfa.states[s].eps)
                 if (mark[t] != generation) {
                     mark[t] = generation;
@@ -846,37 +978,62 @@ bool subset_construct(const Nfa& nfa, uint32_t start, size_t max_states,
         std::sort(seed.begin(), seed.end());
     };
 
-    std::map<std::vector<uint32_t>, uint32_t> index;
-    sets.assign(1, {start});
-    closure(sets[0]);
-    index.emplace(sets[0], 0);
-    next.clear();
+    const auto none = [](uint8_t) { return false; };
+    const auto between = [](uint8_t before, uint8_t after) {
+        return [=](uint8_t look) { return look_holds(look, before, after); };
+    };
+    // One assertion can wait behind another (`\b^`): look through them all.
+    const auto side_for = [&](std::vector<uint32_t> set, uint8_t before) {
+        if (looks) closure(set, [](uint8_t) { return true; });
+        return side_seen(nfa, set, before);
+    };
+
+    std::map<std::pair<std::vector<uint32_t>, uint8_t>, uint32_t> index;
+    std::vector<uint8_t> sides; // each state's side_seen
+    out = Subsets{};
+    out.sets.assign(1, {start});
+    closure(out.sets[0], none);
+    sides.push_back(side_for(out.sets[0], kSideEdge));
+    index.emplace(std::pair(out.sets[0], sides[0]), 0);
     std::array<int32_t, 256> by_class;
-    for (size_t d = 0; d < sets.size(); ++d) {
-        std::vector<int32_t> row(256, -1);
-        by_class.fill(-2); // -2: class not seen in this row yet
+    for (size_t d = 0; d < out.sets.size(); ++d) {
+        std::vector<int32_t> row(256, kNowhere);
+        by_class.fill(-3); // -3: class not seen in this row yet
+        std::vector<uint32_t> here = out.sets[d];
         for (int b = 0; b < 256; ++b) {
             int32_t& to = by_class[cls[b]];
-            if (to == -2) {
-                to = -1;
+            if (to == -3) {
+                to = kNowhere;
+                if (looks) {
+                    here = out.sets[d];
+                    closure(here, between(sides[d], side_of(b)));
+                }
                 std::vector<uint32_t> set;
-                for (uint32_t s : sets[d])
+                for (uint32_t s : here) {
+                    if (looks && accepting[s]) to = kMatched;
                     if (nfa.states[s].target != 0xFFFFFFFFu && nfa.states[s].bytes.has(static_cast<uint8_t>(b)))
                         set.push_back(nfa.states[s].target);
-                if (!set.empty()) {
-                    closure(set);
-                    auto found = index.find(set);
+                }
+                if (to != kMatched && !set.empty()) {
+                    closure(set, none);
+                    const uint8_t side = side_for(set, side_of(b));
+                    auto key = std::pair(std::move(set), side);
+                    auto found = index.find(key);
                     if (found == index.end()) {
-                        if (sets.size() >= max_states) return false;
-                        found = index.emplace(set, static_cast<uint32_t>(sets.size())).first;
-                        sets.push_back(std::move(set));
+                        if (out.sets.size() >= max_states) return false;
+                        out.sets.push_back(key.first);
+                        sides.push_back(side);
+                        found = index.emplace(std::move(key), static_cast<uint32_t>(out.sets.size() - 1)).first;
                     }
                     to = static_cast<int32_t>(found->second);
                 }
             }
             row[b] = to;
         }
-        next.push_back(std::move(row));
+        out.next.push_back(std::move(row));
+        here = out.sets[d];
+        if (looks) closure(here, between(sides[d], kSideEdge));
+        out.last.push_back(std::move(here));
     }
     return true;
 }
@@ -901,12 +1058,13 @@ bool runs_on(const std::vector<std::vector<int32_t>>& next) {
 }
 
 // The pattern as a byte-DFA transition table (table_walk.h, blob version 3), or,
-// `reversed`, the table of an `x$` pattern backwards. `long_walk` is runs_on.
-bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
+// `reversed`, the table of an `x$` pattern backwards. `long_walk` is runs_on. Assertions
+// inside the pattern are refused unless `looks`.
+bool build_table(Regexp* re, bool reversed, bool looks, std::string& out, bool& long_walk) {
     Anchored a;
     if (!split_anchors(re, a)) return false;
     Nfa nfa;
-    nfa.fold = true;
+    nfa.looks = looks;
     if (reversed) {
         if (a.begin || !a.end || a.body.empty()) return false;
         nfa.reversed = true;
@@ -934,14 +1092,21 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     std::vector<uint8_t> accepting(nfa.states.size(), 0);
     for (uint32_t s : pattern.accepts) accepting[s] = 1;
 
-    std::vector<std::vector<uint32_t>> sets;
-    std::vector<std::vector<int32_t>> next; // -1: dead
-    if (!subset_construct(nfa, start, kMaxTableStates, sets, next)) return false;
+    // With assertions a match is also known one byte late (kMatched), or only at the end.
+    looks = std::any_of(nfa.states.begin(), nfa.states.end(), [](const Nfa::State& s) { return s.look != 0; });
+    Subsets dfa;
+    // Pinned to the end, a match counts only there: nothing settles early.
+    if (!subset_construct(nfa, start, kMaxTableStates,
+                          a.end ? std::vector<uint8_t>(nfa.states.size(), 0) : accepting, dfa))
+        return false;
+    const std::vector<std::vector<int32_t>>& next = dfa.next;
     long_walk = runs_on(next);
-    const size_t count = sets.size();
-    std::vector<uint8_t> accepts(count, 0);
-    for (size_t d = 0; d < count; ++d)
-        for (uint32_t s : sets[d]) accepts[d] |= accepting[s];
+    const size_t count = dfa.sets.size();
+    std::vector<uint8_t> accepts(count, 0), accepts_last(count, 0);
+    for (size_t d = 0; d < count; ++d) {
+        for (uint32_t s : dfa.sets[d]) accepts[d] |= accepting[s];
+        for (uint32_t s : dfa.last[d]) accepts_last[d] |= accepting[s];
+    }
 
     // A state that maps to itself on every byte but up to 3 lets the walk jump
     // to the next of those bytes.
@@ -956,41 +1121,51 @@ bool build_table(Regexp* re, bool reversed, std::string& out, bool& long_walk) {
     // The prefilter pays only when the start state is not anchored (dead on
     // fewer than half the bytes): an anchored start rejects on its first byte.
     int start_dead = 0;
-    for (int b = 0; b < 256; ++b) start_dead += next[0][b] < 0;
+    for (int b = 0; b < 256; ++b) start_dead += next[0][b] == kNowhere;
     // With any case-insensitive part the whole literal is looked for in either case:
     // that rejects fewer rows than it might, never a match.
     bool folded = false;
-    std::string literal = required_literal(re, &folded);
+    int lead;
+    std::string literal = required_literal(re, &folded, lead);
     if (folded)
         for (char& c : literal)
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     if (literal.size() < 2 || start_dead >= 128) literal.clear();
     if (literal.size() > 255) literal.resize(255);
+    // When a match can begin only so far before its literal, a state with no match under way
+    // (it holds what the start does) jumps to the next one. With assertions the byte before
+    // a match matters too: only when the literal itself is its front.
+    const bool seeks = !literal.empty() && !reversed && !a.begin && lead >= 0 && lead <= (looks ? 0 : 255);
+    std::vector<uint8_t> idle(count, 0);
+    for (size_t d = 0; seeks && d < count; ++d) {
+        idle[d] = dfa.sets[d] == dfa.sets[0];
+        accelerated[d] |= idle[d];
+    }
 
     out.clear();
     out.push_back(3);
-    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end ? 2 : 0) | (accelerated[0] && !reversed ? 4 : 0) |
-                                    (reversed ? 8 : 0) | (folded ? 16 : 0)));
+    out.push_back(static_cast<char>((a.begin ? 1 : 0) | (a.end || looks ? 2 : 0) | (accelerated[0] && !idle[0] && !reversed ? 4 : 0) |
+                                    (reversed ? 8 : 0) | (folded ? 16 : 0) | (seeks && looks ? 32 : 0)));
     out.push_back(static_cast<char>(count & 0xFF));
     out.push_back(static_cast<char>(count >> 8));
     out.push_back(static_cast<char>(literal.size()));
-    out.push_back(0);
+    out.push_back(static_cast<char>(seeks ? lead : 0));
     out += literal;
     if (out.size() & 1) out.push_back(0);
     for (size_t d = 0; d < count; ++d) {
-        const size_t n = accelerated[d] ? escapes[d].size() : 0;
-        out.push_back(static_cast<char>(n));
+        const size_t n = accelerated[d] && !idle[d] ? escapes[d].size() : 0;
+        out.push_back(static_cast<char>(idle[d] ? table::kFindLiteral : n));
         for (size_t i = 0; i < 3; ++i) out.push_back(i < n ? static_cast<char>(escapes[d][i]) : 0);
     }
     std::string bitmap((count + 7) / 8, '\0');
     for (size_t d = 0; d < count; ++d)
-        if (accepts[d]) bitmap[d >> 3] = static_cast<char>(bitmap[d >> 3] | (1 << (d & 7)));
+        if (accepts_last[d]) bitmap[d >> 3] = static_cast<char>(bitmap[d >> 3] | (1 << (d & 7)));
     if (bitmap.size() & 1) bitmap.push_back(0);
     out += bitmap;
     for (size_t d = 0; d < count; ++d)
         for (int b = 0; b < 256; ++b) {
             const int32_t to = next[d][b];
-            uint16_t entry = 0xFFFF;
+            uint16_t entry = to == kMatched ? 0x8000 : 0xFFFF;
             if (to >= 0) {
                 entry = static_cast<uint16_t>(to);
                 if (accepts[to] && !a.end) entry |= 0x8000;
@@ -1026,13 +1201,13 @@ bool open_tail(Regexp* re, bool& fixed_front) {
 bool build_table(Regexp* re, std::string& out) {
     std::string back;
     bool back_long = false, unused = false;
-    const bool has_back = build_table(re, true, back, back_long);
+    const bool has_back = build_table(re, true, true, back, back_long);
     bool fixed_front;
     if (has_back && !open_tail(re, fixed_front)) {
         out = std::move(back);
         return true;
     }
-    if (build_table(re, false, out, unused)) return true;
+    if (build_table(re, false, true, out, unused)) return true;
     out = std::move(back);
     return has_back;
 }
@@ -1060,8 +1235,7 @@ bool build_set(const std::vector<Regexp*>& patterns, std::string& out, std::stri
         }
         if (!ok) {
             error = "pattern " + std::to_string(i) +
-                    " cannot be part of a set: sets take no assertions other than an outer ^ "
-                    "and $, and no case-insensitive matching";
+                    " cannot be part of a set: sets take no assertions other than an outer ^ and $";
             return false;
         }
         nfa.states[start].eps.push_back(pattern.start);
@@ -1070,14 +1244,13 @@ bool build_set(const std::vector<Regexp*>& patterns, std::string& out, std::stri
     std::vector<uint32_t> accepting(nfa.states.size(), 0);
     for (const auto& [state, bit] : tagged) accepting[state] |= bit;
 
-    std::vector<std::vector<uint32_t>> sets;
-    std::vector<std::vector<int32_t>> next; // -1: dead
-    if (!subset_construct(nfa, start, set::kMaxSetStates, sets, next)) {
+    Subsets dfa;
+    if (!subset_construct(nfa, start, set::kMaxSetStates, {}, dfa)) {
         error = "the pattern set needs more than " + std::to_string(set::kMaxSetStates) + " states";
         return false;
     }
 
-    const size_t count = sets.size();
+    const size_t count = dfa.sets.size();
     out.clear();
     out.push_back(static_cast<char>(set::kVersion));
     out.push_back(static_cast<char>(patterns.size()));
@@ -1085,12 +1258,12 @@ bool build_set(const std::vector<Regexp*>& patterns, std::string& out, std::stri
     out.push_back(static_cast<char>(count >> 8));
     for (size_t d = 0; d < count; ++d) {
         uint32_t mask = 0;
-        for (uint32_t s : sets[d]) mask |= accepting[s];
+        for (uint32_t s : dfa.sets[d]) mask |= accepting[s];
         for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((mask >> (8 * i)) & 0xFF));
     }
     for (size_t d = 0; d < count; ++d)
         for (int b = 0; b < 256; ++b) {
-            const int32_t to = next[d][b];
+            const int32_t to = dfa.next[d][b];
             const uint16_t entry = to < 0 ? set::kDead : static_cast<uint16_t>(to);
             out.push_back(static_cast<char>(entry & 0xFF));
             out.push_back(static_cast<char>(entry >> 8));
@@ -1143,11 +1316,12 @@ bool compile_program(std::string_view pattern, const std::string_view* replaceme
     choose_tier(simplified, program);
     if (program.tier == Tier::kGeneral) build_steps(simplified, program);
     if (program.tier == Tier::kGeneral) {
-        program.literals = required_literal(simplified, nullptr);
+        int unused_lead;
+        program.literals = required_literal(simplified, nullptr, unused_lead);
         program.prefilter_len = static_cast<uint32_t>(program.literals.size());
         std::string unused;
         bool fixed_front;
-        program.from_end = build_table(simplified, true, unused, program.long_tail) &&
+        program.from_end = build_table(simplified, true, false, unused, program.long_tail) &&
                            (!open_tail(simplified, fixed_front) || fixed_front);
     }
 

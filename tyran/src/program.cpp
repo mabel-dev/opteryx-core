@@ -167,8 +167,10 @@ bool decode(const uint8_t* blob, size_t size, Program& out, std::string& error) 
             if (entry != table::kDead && (entry & table::kStateMask) >= table.num_states)
                 return fail(error, "table transition out of range");
         }
+        const bool seeks = table.lit_len != 0 && !table.reversed;
         for (size_t s = 0; s < table.num_states; ++s)
-            if (table.accel[s * 4] > 3) return fail(error, "table escape count out of range");
+            if (table.accel[s * 4] > 3 && !(seeks && table.accel[s * 4] == table::kFindLiteral))
+                return fail(error, "table escape count out of range");
     } else if (program.tier == Tier::kLiteralProgram) {
         literal_program::LikeProgram literal;
         if (!literal_program::decode(walk, program.walk.size(), &literal))

@@ -1064,6 +1064,14 @@ class TestShapePreservation:
         assert keys[1] == ORDINAL_NULL
         assert keys[0] == 5 and keys[2] == 5
 
+    def test_more_stored_values_than_rows_ordinalizes_rows_only(self):
+        v = dn.vector_from_dict(
+            values=list(range(100)), codes=[7, 93, 7], nullable=[True, False, True]
+        )
+        ov = v.ordinalize()
+        assert ov.data_length == 3
+        assert ov.to_pylist() == [7, ORDINAL_NULL, 7]
+
     def test_dict_matches_dense_equivalent(self):
         # A dict-shaped vector and the equivalent dense vector of the same
         # logical values must ordinalize to the same per-row result.

@@ -24,7 +24,6 @@ Where tyran is slower than RE2 today, worst first (time per row, 2026-12-24):
 
 | Pattern | tyran | RE2 | Ratio | Item |
 |---|---|---|---|---|
-| `\.php[^/]*$` match, 64 KiB rows | 144 ns | 79 ns | 1.8 | 2b |
 | `(?s)\?.*$` replace, 64 KiB rows | 104 us | 90 us | 1.15 | 2b |
 | two fuzz inputs, and the DFA-thrashing case | | | 1.2 | 2k |
 | `^ftp://([^/]+)` extract, no row matches | 5.0 ns | 4.2 ns | 1.2 | |
@@ -40,8 +39,8 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   required literal in either case (NEON and SSE2). Per row: `(?i)google\.(com|ru)` 33 -> 8.1 ns,
   level with the same pattern without `(?i)` (RE2 36); 64 KiB rows 21.3 -> 2.1 us (RE2 14.8);
   `(?i)\.(html|php)$` 30 -> 2.4 (RE2 18).
-  **Not covered:** `COUNT`, `EXTRACT` and `REPLACE` still have no literal search under `(?i)`, and
-  pattern sets still refuse it.
+  Pattern sets take `(?i)` since 2026-12-26.
+  **Not covered:** `COUNT`, `EXTRACT` and `REPLACE` still have no literal search under `(?i)`.
 - **2b. End-anchored patterns were read from the front.** Done 2026-12-23. `RLIKE` walks a
   table of the pattern backwards from the last byte; `COUNT`, `EXTRACT` and `REPLACE` go straight
   to finding where the match begins. Before and after, per row: `\.(html|php)$` 69 -> 4.2 ns
@@ -58,10 +57,17 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   text comes before an uncaptured one.
   Cost: when the byte the tail excludes is not in the data, going back reads more:
   `\?[a-z]+=[^ ]*$` match 18 -> 30 ns (RE2 93), count 31 -> 42 (RE2 96). The plan cannot know that.
-- [CORE-10](https://opteryx.atlassian.net/browse/CORE-10) **2c. `\b` and `(?m)` also miss the table tier** and run one row at a time on the lazy
-  DFA. That DFA already carries the byte class behind each state, so the table could too.
-- [CORE-10](https://opteryx.atlassian.net/browse/CORE-10) **2d. A plain literal is slower than an alternation.** `google` (literal program) took
-  9.0 ns and `google\.(com|ru)` (table) 8.1.
+  Tried 2026-12-26 and dropped: looking for the `?` first, 29.6 -> 32 ns (URLs have 0.66 each).
+  Long rows, 2026-12-26: the literal was looked for in the whole row before the walk from the end.
+  Now a row past 256 bytes (`kTailFirst`) is walked that far back first. 64 KiB rows:
+  `\.php[^/]*$` 142 -> 11 ns (RE2 79), `\.phpq[^/]*$` 1,370 -> 9 (RE2 84), `[?&]zid=[^&]*$`
+  1,365 -> 218 (RE2 208).
+- **2c. `\b` and `(?m)` missed the table tier.** Done 2026-12-26 for `RLIKE`: a table state also
+  carries the kind of byte before it, and an assertion is settled by the byte after it. Per row:
+  `\b(auto|moto)` 49 -> 30 ns (RE2 119), `\b[0-9]+\b` 35 -> 28 (RE2 97), `(?m)^https?://` 9.4 -> 8.3
+  (RE2 21), `\bauto\b` 10.7 -> 9.5 (RE2 119).
+- **2d. A plain literal was slower than an alternation.** Done 2026-12-26: a program that is one
+  search skips the op loop. `google` 8.7 -> 7.5 ns, against 8.1 for `google\.(com|ru)`.
 - [CORE-7](https://opteryx.atlassian.net/browse/CORE-7) **2e. One accelerated state turns interleaving off** for the whole table program, and the
   lazy DFA never interleaves. Retest the rule and the lane count on Axion.
 
@@ -74,8 +80,12 @@ Grouped by operation. The gaps to RE2 that are left are small or rare; pick by w
   When every match has the same text at a fixed place (`[?&]text=`: one byte in), `next_start`
   jumps to it, and the separate prefilter pass is dropped. `[?&]text=([^&]*)` extract 57 -> 16 ns
   (RE2 121), and 6.9 -> 0.7 us on 64 KiB rows (RE2 10.0). `\]\(([^)\s/]+\.md)\)` now beats RE2.
-  **Not covered:** the table tier (`RLIKE`) still restarts from the front, and `(?i)` text is not
-  looked for here. Cost: `(?m)` match 9.7 -> 10.3 ns.
+  Done 2026-12-26 for the table tier too: when a match can begin only so far before its literal,
+  the walk starts there, and jumps to the next one whenever no match is under way
+  (`kFindLiteral`). `[?&]text=[a-z]` 11.1 -> 9.3 ns, and 10.8 -> 1.7 us on 64 KiB rows (RE2 60);
+  `//[0-9]` 48 -> 14 ns (RE2 60); `(?i)auto[0-9]` on 64 KiB rows 30 -> 3.4 us (RE2 16).
+  Cost: about 0.1 ns on short end-anchored matches (`[0-9]+$` 2.1 -> 2.2).
+  **Not covered:** `(?i)` text is not looked for here. Cost: `(?m)` match 9.7 -> 10.3 ns.
 - **2h. `^` extracts skipped the fast paths.** Done 2026-12-24. They used the backtracker,
   which cleared a bitmap sized to the whole value, or the thread-list NFA on long values. Now a
   one-pass pattern takes a single walk from offset 0 (`find_onepass_first`), and the rest find

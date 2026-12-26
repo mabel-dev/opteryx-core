@@ -83,6 +83,18 @@ class LocalDiskIO:
     def delete(self, path):
         os.remove(path)
 
+    def delete_many(self, paths):
+        """path -> reason for each one that failed; one already gone is a success."""
+        failures = {}
+        for path in paths:
+            try:
+                self.delete(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                failures[path] = str(exc)
+        return failures
+
     # The listings expiration and deep clean reconcile a dataset's location against.
     def list_files(self, prefix):
         return set(self.list_files_with_stats(prefix))

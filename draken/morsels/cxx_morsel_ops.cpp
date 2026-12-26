@@ -1838,10 +1838,11 @@ bool key_string_ids(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128 null
     return key_string_ids_put(ctx, v, null_id, n, [out](uint32_t i, KeyId128 id) { out[i] = id; });
 }
 
-// One column of a multi-column key, as the fused build reads it per row: a <= 8-byte
+// One column of a multi-column key, as the fold reads it: a <= 8-byte
 // value is its 64-bit draken_hash with hi = 0 (`h64`; the final mix is a bijection, so
 // this is exact and keeps draken_hash's equality across integer widths); a string,
-// UUID or DECIMAL128 is a 128-bit component (`wide`). A DECIMAL128 that fits int64
+// UUID or DECIMAL128 is a 128-bit component (`wide`), one per row, or one per distinct
+// value read through `codes`. A DECIMAL128 that fits int64
 // matches the DECIMAL(<=18) of equal value (hash_decimal128's contract); one that does
 // not is {lo, hi ^ sext(lo)}, never hi = 0. A UUID is its two words. A NULL row is
 // NULL_ID, read from `validity` (nullptr: no NULL rows).
@@ -1850,6 +1851,7 @@ bool key_string_ids(const KeyId128Ctx& ctx, const DrakenVector& v, KeyId128 null
 struct KeyColumn {
     const uint64_t* h64 = nullptr;
     const KeyId128* wide = nullptr;
+    const uint32_t* codes = nullptr;
     const DrakenVector* v = nullptr;
     bool all_null = false;
 };
@@ -1860,6 +1862,15 @@ bool key_column(const KeyId128Ctx& ctx, const DrakenVector& v, uint32_t n, KeyCo
     kc.v = &v;
     if (v.type == DRAKEN_NULL) { kc.all_null = true; return true; }
     if (draken_is_string_family(v.type)) {
+        const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v.data);
+        if (sa->payloads_elided) return false;
+        if (draken_is_compressed(&v)) {
+            KeyId128* ids = kid_scratch(wide, v.data_length);
+            for (uint32_t d = 0; d < v.data_length; ++d) ids[d] = ctx.string_id(&sa->slots[d], sa->arena);
+            kc.wide = ids;
+            kc.codes = v.selection;
+            return true;
+        }
         if (!key_string_ids(ctx, v, ctx.null_id, kid_scratch(wide, n), n)) return false;
         kc.wide = wide.data();
         return true;
@@ -1892,6 +1903,36 @@ bool key_column(const KeyId128Ctx& ctx, const DrakenVector& v, uint32_t n, KeyCo
     return true;
 }
 
+// Fold component `comp(i)` of rows [i0, i1) into the running ids; the first column starts
+// them. `ctx` is by value so the round keys stay in registers across the stores.
+template <class Comp>
+__attribute__((always_inline)) inline void key_fold_rows(const KeyId128Ctx ctx, KeyId128* out, uint32_t i0,
+                                                         uint32_t i1, bool first, aes::v128 w, Comp comp) {
+    if (first)
+        for (uint32_t i = i0; i < i1; ++i)
+            aes::store(out + i, ctx.combine_v(aes::words(0, 0), comp(i), w));
+    else
+        for (uint32_t i = i0; i < i1; ++i)
+            aes::store(out + i, ctx.combine_v(aes::load(out + i), comp(i), w));
+}
+
+// One column over rows [i0, i1): its component source and NULLs are settled here, not per row.
+void key_fold_column(const KeyId128Ctx& ctx, const KeyColumn& kc, KeyId128* out, uint32_t i0,
+                     uint32_t i1, bool first, aes::v128 w) {
+    const aes::v128 null_v = aes::words(ctx.null_id.lo, ctx.null_id.hi);
+    if (kc.all_null) return key_fold_rows(ctx, out, i0, i1, first, w, [&](uint32_t) { return null_v; });
+    const auto fold = [&](auto comp) {
+        if (kc.v->validity == nullptr) return key_fold_rows(ctx, out, i0, i1, first, w, comp);
+        key_fold_rows(ctx, out, i0, i1, first, w,
+                      [&](uint32_t i) { return kid_valid(*kc.v, i) ? comp(i) : null_v; });
+    };
+    if (kc.h64 != nullptr) return fold([h = kc.h64](uint32_t i) { return aes::words(h[i], 0); });
+    if (kc.codes == nullptr) return fold([x = kc.wide](uint32_t i) { return aes::load(x + i); });
+    fold([x = kc.wide, codes = kc.codes](uint32_t i) { return aes::load(x + codes[i]); });
+}
+
+constexpr uint32_t kKeyFoldChunk = 1024;   // rows folded per column at a time: 16 KB of ids, in L1
+
 }  // namespace
 
 extern "C" const DrakenKeyId128Keys* draken_key_id128_keys(void) {
@@ -1901,8 +1942,7 @@ extern "C" const DrakenKeyId128Keys* draken_key_id128_keys(void) {
 
 // Each row's id: out[i] for i < num_rows. A single string key is its string id
 // (NULL_ID for NULL rows); any other key set folds its columns' components, and a
-// NULL single key is NULL_ID. The fold is one pass over the rows: every column's
-// component is read per row and the running id stays in a register.
+// NULL single key is NULL_ID. The fold goes a column at a time over chunks of rows.
 // Returns 0, or 1 when a key value cannot be identified (elided string payloads).
 extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs,
                                      uint32_t n_cols, draken::ops::KeyId128* out) {
@@ -1914,27 +1954,16 @@ extern "C" int draken_key_id128_rows(const CxxMorsel* m, const int32_t* col_idxs
     thread_local std::vector<std::vector<KeyId128, draken::TrackedUninitAllocator<KeyId128>>> t_wide;
     if (t_h64.size() < n_cols) { t_h64.resize(n_cols); t_wide.resize(n_cols); }
     std::vector<KeyColumn> cols(n_cols);
-    std::vector<aes::v128> w(n_cols);
-    for (uint32_t c = 0; c < n_cols; ++c) {
+    for (uint32_t c = 0; c < n_cols; ++c)
         if (!key_column(ctx, m->columns[col_idxs[c]].view, n, cols[c], t_h64[c], t_wide[c])) return 1;
-        w[c] = ctx.combine_key(c);
+    for (uint32_t i0 = 0; i0 < n; i0 += kKeyFoldChunk) {
+        const uint32_t i1 = n - i0 < kKeyFoldChunk ? n : i0 + kKeyFoldChunk;
+        for (uint32_t c = 0; c < n_cols; ++c)
+            key_fold_column(ctx, cols[c], out, i0, i1, c == 0, ctx.combine_key(c));
     }
-    const aes::v128 null_v = aes::words(ctx.null_id.lo, ctx.null_id.hi);
-    for (uint32_t i = 0; i < n; ++i) {
-        aes::v128 acc = aes::words(0, 0);
-        bool any_null = false;
-        for (uint32_t c = 0; c < n_cols; ++c) {
-            const KeyColumn& kc = cols[c];
-            const bool is_null = kc.all_null || (kc.v->validity != nullptr && !kid_valid(*kc.v, i));
-            any_null |= is_null;
-            const aes::v128 comp = is_null ? null_v
-                                 : kc.h64 != nullptr ? aes::words(kc.h64[i], 0)
-                                                     : aes::load(kc.wide + i);
-            acc = ctx.combine_v(acc, comp, w[c]);
-        }
-        // a NULL single key is NULL_ID itself, not a fold of it
-        aes::store(out + i, n_cols == 1 && any_null ? null_v : acc);
-    }
+    if (n_cols == 1)   // a NULL single key is NULL_ID itself, not a fold of it
+        for (uint32_t i = 0; i < n; ++i)
+            if (cols[0].all_null || !kid_valid(*cols[0].v, i)) out[i] = ctx.null_id;
     return 0;
 }
 

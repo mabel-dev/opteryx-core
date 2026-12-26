@@ -5651,7 +5651,7 @@
                 "execution": {
                     "kernel_id": "default",
                     "engine": "draken",
-                    "cost_us_per_million": 26767.88
+                    "cost_us_per_million": 25762.67
                 },
                 "parameters": [
                     {
@@ -5753,7 +5753,7 @@
                 "execution": {
                     "kernel_id": "default",
                     "engine": "draken",
-                    "cost_us_per_million": 26767.88
+                    "cost_us_per_million": 28760.05
                 },
                 "parameters": [
                     {
@@ -5814,7 +5814,7 @@
                 "execution": {
                     "kernel_id": "default",
                     "engine": "draken",
-                    "cost_us_per_million": 26767.88
+                    "cost_us_per_million": 28760.05
                 },
                 "parameters": [
                     {
@@ -5930,7 +5930,7 @@
                 "execution": {
                     "kernel_id": "default",
                     "engine": "draken",
-                    "cost_us_per_million": 26767.88
+                    "cost_us_per_million": 34846.04
                 },
                 "parameters": [
                     {

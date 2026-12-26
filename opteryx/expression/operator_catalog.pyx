@@ -493,7 +493,10 @@ OPERATOR_DEFINITIONS = {
         category="comparison",
         node_kind="comparison",
         friendly_name="Like",
-        syntax_forms=("<haystack> LIKE <pattern>",),
+        syntax_forms=(
+            "<haystack> LIKE <pattern>",
+            "<haystack> LIKE <pattern> ESCAPE '<character>'",
+        ),
         operands=(
             OperandDefinition(
                 "haystack",
@@ -518,11 +521,19 @@ OPERATOR_DEFINITIONS = {
                 "SELECT 'abc' LIKE 'a_c', 'abcd' LIKE 'a_c';",
                 ("true | false",),
             ),
+            ExampleDefinition(
+                "SELECT 'a_b' LIKE 'a!_b' ESCAPE '!', 'axb' LIKE 'a!_b' ESCAPE '!';",
+                ("true | false",),
+            ),
         ),
         see_also=("NotLike", "ILike", "RLike"),
         notes=(
             "Matching is case-sensitive; ILIKE is the case-insensitive form. A NULL on "
-            "either side is not matched."
+            "either side is not matched. There is no default escape character: a backslash "
+            "is an ordinary character. `ESCAPE` names one, which makes the `%` or `_` after "
+            "it ordinary text and, doubled, means itself. With `ESCAPE` the pattern must be "
+            "a literal. A pattern that escapes a `%` or `_` cannot also use `_` as a "
+            "wildcard; use RLIKE for that."
         ),
     ),
     "NotLike": OperatorDefinition(
@@ -532,7 +543,10 @@ OPERATOR_DEFINITIONS = {
         category="comparison",
         node_kind="comparison",
         friendly_name="Not like",
-        syntax_forms=("<haystack> NOT LIKE <pattern>",),
+        syntax_forms=(
+            "<haystack> NOT LIKE <pattern>",
+            "<haystack> NOT LIKE <pattern> ESCAPE '<character>'",
+        ),
         operands=(
             OperandDefinition("haystack", "The value tested against the pattern."),
             OperandDefinition(
@@ -548,7 +562,10 @@ OPERATOR_DEFINITIONS = {
             ),
         ),
         see_also=("Like", "NotILike"),
-        notes="Case-sensitive, like `LIKE` itself. NOT ILIKE is the case-insensitive form.",
+        notes=(
+            "Case-sensitive, like `LIKE` itself. NOT ILIKE is the case-insensitive form. "
+            "`ESCAPE` works as it does for LIKE."
+        ),
     ),
     "ILike": OperatorDefinition(
         summary="Case-insensitive pattern match comparison.",
@@ -557,7 +574,10 @@ OPERATOR_DEFINITIONS = {
         category="comparison",
         node_kind="comparison",
         friendly_name="Case-insensitive like",
-        syntax_forms=("<haystack> ILIKE <pattern>",),
+        syntax_forms=(
+            "<haystack> ILIKE <pattern>",
+            "<haystack> ILIKE <pattern> ESCAPE '<character>'",
+        ),
         operands=(
             OperandDefinition("haystack", "The value tested against the pattern."),
             OperandDefinition(
@@ -580,7 +600,9 @@ OPERATOR_DEFINITIONS = {
         notes=(
             "Case folding is ASCII-only: `'ABC' ILIKE 'abc'` is true, but `'ÉCOLE' ILIKE "
             "'école'` is FALSE - accented and other non-ASCII letters are compared as "
-            "written. Where that matters, fold explicitly with a function instead."
+            "written. Where that matters, fold explicitly with a function instead. "
+            "`ESCAPE` works as it does for LIKE, except that a pattern with non-ASCII "
+            "letters cannot escape a `%` or `_`."
         ),
     ),
     "NotILike": OperatorDefinition(
@@ -590,7 +612,10 @@ OPERATOR_DEFINITIONS = {
         category="comparison",
         node_kind="comparison",
         friendly_name="Not case-insensitive like",
-        syntax_forms=("<haystack> NOT ILIKE <pattern>",),
+        syntax_forms=(
+            "<haystack> NOT ILIKE <pattern>",
+            "<haystack> NOT ILIKE <pattern> ESCAPE '<character>'",
+        ),
         operands=(
             OperandDefinition("haystack", "The value tested against the pattern."),
             OperandDefinition(
@@ -605,7 +630,10 @@ OPERATOR_DEFINITIONS = {
             ),
         ),
         see_also=("ILike", "NotLike"),
-        notes="Case folding is ASCII-only, exactly as for ILIKE.",
+        notes=(
+            "Case folding is ASCII-only, exactly as for ILIKE. `ESCAPE` works as it does "
+            "for ILIKE."
+        ),
     ),
     "RLike": OperatorDefinition(
         summary="Regular expression match comparison.",

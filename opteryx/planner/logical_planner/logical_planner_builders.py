@@ -1515,6 +1515,11 @@ def _cast_literal_value(literal_node, target_type: str, kind: str, alias, params
             alias=alias,
             arena=literal_node.arena,
         )
+    elif base_type == "TIMESTAMP" and _node_cat == LogicalCategory.TIMESTAMP:
+        # Already an instant: as on a column, a [unit] says how to read a bare number.
+        return Literal(
+            type=literal_node.type, value=literal_node.value, alias=alias, arena=literal_node.arena
+        )
     # Special case: INTEGER to TIMESTAMP conversion
     elif base_type == "TIMESTAMP" and (
         _node_cat in (LogicalCategory.INTEGER, LogicalCategory.DATE)
@@ -1528,15 +1533,13 @@ def _cast_literal_value(literal_node, target_type: str, kind: str, alias, params
             )
 
         int_value = int(literal_node.value)
-        # If unit was specified, use it; otherwise use default behavior for dates
-        if unit:
+        # A DATE is a count of days whatever the unit.
+        if unit and _node_cat != LogicalCategory.DATE:
             value = timestamp_to_int64_us(parse_timestamp_value(int_value, unit=unit))
-        elif _node_cat == LogicalCategory.DATE or abs(int_value) < 100_000:
+        else:
             value = timestamp_to_int64_us(
                 (_EPOCH_DT + datetime.timedelta(days=int_value)).replace(tzinfo=None)
             )
-        else:
-            value = timestamp_to_int64_us(parse_timestamp_value(int_value))
         return Literal(type=_CT_TIMESTAMP(), value=value, alias=alias, arena=literal_node.arena)
     else:
         from opteryx.types.logical_type import parse_column_type
@@ -3281,6 +3284,83 @@ def _all_quantifier_patterns(pattern_branch):
     return patterns
 
 
+# The regular-expression operator each LIKE form becomes when an ESCAPE makes a `%`
+# or `_` literal. `LIKE ALL` has no single-regex form.
+_ESCAPED_LIKE_OPS = {
+    "Like": "RLike",
+    "ILike": "RLike",
+    "NotLike": "NotRLike",
+    "NotILike": "NotRLike",
+    "AnyOpLike": "RLike",
+    "AnyOpILike": "RLike",
+    "AllOpNotLike": "NotRLike",
+    "AllOpNotILike": "NotRLike",
+}
+
+
+def _apply_like_escape(key, right, escape_branch, *, plan_context):
+    """The operator and pattern literal that `LIKE <right> ESCAPE <escape_branch>` means.
+
+    The LIKE kernels have no escape character, so it is resolved here. A pattern
+    left with no literal `%` or `_` is still a LIKE; any other is the regular
+    expression that matches the same values. What neither can express is refused.
+    """
+    from opteryx.planner import build_literal_node
+    from opteryx.planner.binder.pattern_compile import like_to_regex, unescape_like
+
+    escape = build(escape_branch, plan_context=plan_context)
+    escape_text = escape.value if escape.node_type == NodeType.LITERAL else None
+    if isinstance(escape_text, bytes):
+        escape_text = escape_text.decode("utf-8")
+    if not isinstance(escape_text, str) or len(escape_text) != 1:
+        raise UnsupportedSyntaxError("`ESCAPE` must be a single character, for example `ESCAPE '!'`.")
+    if right.node_type != NodeType.LITERAL:
+        raise UnsupportedSyntaxError("**LIKE** with `ESCAPE` needs a literal pattern.")
+    if right.value is None:
+        return key, right
+
+    quantified = isinstance(right.value, tuple)
+    patterns = right.value if quantified else (right.value,)
+    if not all(p is None or isinstance(p, bytes) for p in patterns):
+        raise UnsupportedSyntaxError("**LIKE** with `ESCAPE` needs a string pattern.")
+    unescaped = [
+        (None, frozenset()) if p is None else unescape_like(p, escape_text.encode("utf-8"))
+        for p in patterns
+    ]
+    if not any(literal_at for _, literal_at in unescaped):
+        values = tuple(p for p, _ in unescaped)
+        return key, right.replace(value=values if quantified else values[0])
+
+    if key not in _ESCAPED_LIKE_OPS or None in patterns:
+        raise UnsupportedSyntaxError(
+            "`ESCAPE` cannot make `%` or `_` literal in **LIKE ALL**, or in a list of patterns "
+            "that holds a NULL. Write one **LIKE** per pattern, joined with `AND` or `OR`."
+        )
+    # `_` is one byte of a VARCHAR and is refused for an NVARCHAR, and the column's
+    # type is not known until binding.
+    if any(
+        byte == 0x5F and offset not in literal_at
+        for pattern, literal_at in unescaped
+        for offset, byte in enumerate(pattern)
+    ):
+        raise UnsupportedSyntaxError(
+            "A **LIKE** pattern cannot use `_` as a wildcard when `ESCAPE` makes a `%` or `_` "
+            "literal. Use `RLIKE`, where `.` is the single-character wildcard."
+        )
+    case_insensitive = key.endswith("ILike")
+    if case_insensitive and not all(pattern.isascii() for pattern, _ in unescaped):
+        raise UnsupportedSyntaxError(
+            "An **ILIKE** pattern with non-ASCII characters cannot use `ESCAPE` to make `%` or "
+            "`_` literal."
+        )
+    regex = (b"(?is)" if case_insensitive else b"(?s)") + b"|".join(
+        like_to_regex(pattern, literal_at) for pattern, literal_at in unescaped
+    )
+    return _ESCAPED_LIKE_OPS[key], build_literal_node(
+        regex, suggested_type=_CT_VARCHAR, plan_context=plan_context
+    )
+
+
 def pattern_match(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
     negated = branch["negated"]
     left = build(branch["expr"], plan_context=plan_context)
@@ -3330,6 +3410,10 @@ def pattern_match(branch, alias: Optional[List[str]] = None, key=None, *, plan_c
             right.type = _CT_ARRAY(
                 right.type if isinstance(right.type, ColumnType) else _CT_VARCHAR
             )
+    if branch.get("escape_char") is not None:
+        key, right = _apply_like_escape(
+            key, right, branch["escape_char"], plan_context=plan_context
+        )
     return Comparison(
         value=key,
         left=left,

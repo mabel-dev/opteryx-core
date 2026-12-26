@@ -16,6 +16,7 @@ import re
 
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.exceptions import NotSupportedError
+from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
 from opteryx.expression import format_expression
 from opteryx.types import logical_type as _lt
@@ -41,34 +42,65 @@ def fresh_literal(literal, *, plan_context):
     return literal.replace(schema_column=plan_context.columns.constant(name))
 
 
-def like_to_regex(pattern: bytes) -> bytes:
+def like_to_regex(pattern: bytes, literal_at=frozenset()) -> bytes:
     """A SQL LIKE pattern as the tyran regex that matches the same strings.
 
     LIKE matches the whole value; `%` is any run of bytes, newlines included, and
-    `_` is one byte (the byte semantics of LIKE over VARCHAR). tyran parses
+    `_` is one byte (the byte semantics of LIKE over VARCHAR), except at the
+    offsets in `literal_at`, where an ESCAPE made them text. tyran parses
     Latin-1, so `\\xHH` is exactly byte HH. A leading or trailing `%` drops the
     anchor on that side instead of becoming `.*`, which keeps the required
     literal at the edge where tyran's prefilters look for it. Returned without
     flags: the caller puts `(?s)` in front.
     """
-    pattern = re.sub(rb"%+", b"%", pattern)
-    anchor_start = not pattern.startswith(b"%")
-    anchor_end = not pattern.endswith(b"%")
-    body = pattern[(0 if anchor_start else 1) :]
-    body = body if anchor_end else body[:-1]
-    out = [b"^"] if anchor_start else []
-    for byte in body:
-        if byte == 0x25:  # %
-            out.append(b".*")
-        elif byte == 0x5F:  # _
+    out = []
+    for offset, byte in enumerate(pattern):
+        if byte == 0x25 and offset not in literal_at:  # %
+            if not out or out[-1] != b".*":
+                out.append(b".*")
+        elif byte == 0x5F and offset not in literal_at:  # _
             out.append(b".")
         elif 0x30 <= byte <= 0x39 or 0x41 <= byte <= 0x5A or 0x61 <= byte <= 0x7A:
             out.append(bytes((byte,)))
         else:
             out.append(b"\\x%02x" % byte)
-    if anchor_end:
+    if out == [b".*"]:
+        return b""
+    if out and out[0] == b".*":
+        del out[0]
+    else:
+        out.insert(0, b"^")
+    if out[-1] == b".*":
+        del out[-1]
+    else:
         out.append(b"$")
     return b"".join(out)
+
+
+def unescape_like(pattern: bytes, escape: bytes):
+    """A LIKE pattern with its ESCAPE characters removed, and the offsets in the
+    result where a `%` or `_` is text rather than a wildcard."""
+    out = bytearray()
+    literal_at = set()
+    offset = 0
+    while offset < len(pattern):
+        if pattern.startswith(escape, offset):
+            offset += len(escape)
+            if pattern.startswith(escape, offset):
+                if escape in (b"%", b"_"):
+                    literal_at.add(len(out))
+                out += escape
+                offset += len(escape)
+                continue
+            if pattern[offset : offset + 1] not in (b"%", b"_"):
+                raise UnsupportedSyntaxError(
+                    "In a **LIKE** pattern the `ESCAPE` character must be followed by `%`, `_` "
+                    "or itself. To match the escape character as text, write it twice."
+                )
+            literal_at.add(len(out))
+        out.append(pattern[offset])
+        offset += 1
+    return bytes(out), literal_at
 
 
 def compile_rlike_pattern(predicate, *, plan_context) -> None:

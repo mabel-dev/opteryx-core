@@ -3888,6 +3888,10 @@ def create_node_relation(relation: dict, *, plan_context):
                 # re-deriving it from the live alias at bind time is what broke
                 # every CTE over GENERATE_SERIES.
                 function_step.series_column = function_step.alias
+        else:
+            # An unaliased file reader. Named here, not at bind: a set operation or join
+            # collects the names of its legs' relations while the plan is being built.
+            function_step.alias = f"${function_name.lower()}-{random_string(6)}"
 
         args = []
         named_args = {}

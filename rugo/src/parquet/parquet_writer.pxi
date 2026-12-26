@@ -175,8 +175,9 @@ def write_parquet(Morsel morsel not None, str compression="zstd",
     dictionary: True (default) dictionary-encodes eligible columns
         (VARCHAR/NVARCHAR/VARBINARY/VARIANT, INT8/16/32/64, FLOAT32/64, DATE32,
         TIMESTAMP64). A column arriving dict/constant-shaped keeps its existing
-        dictionary (zero re-hash); a low-cardinality dense column is
-        auto-dictionaried; otherwise not dictionary-encoded. False disables
+        dictionary (zero re-hash), less the entries no row of the row group
+        uses; a low-cardinality dense column is auto-dictionaried; otherwise
+        not dictionary-encoded. False disables
         dictionary encoding. A chunk that is not dictionary-encoded is written
         DELTA_BINARY_PACKED when its parquet physical type is INT32/INT64
         (array leaves excepted), PLAIN otherwise.

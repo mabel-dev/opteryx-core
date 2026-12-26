@@ -14,12 +14,14 @@
 //               subject's last byte to its first (`x$`: most rows die in a byte or
 //               two). It accepts early, and its accelerated states jump backwards.
 //               bit4 the literal is lower case and occurs in either case
+//               bit5 the pattern has assertions, and the literal is the front of every match
 //   u16 num_states
 //   u8  lit_len (0 = no prefilter)
-//   u8  pad
+//   u8  lit_lead: the most bytes a match has before the literal (kFindLiteral states only)
 //   lit_len bytes: a literal every match contains (the required-literal prefilter)
 //   pad to even
-//   num_states * 4 bytes accel entries: [escape_count (0..3), e0, e1, e2]
+//   num_states * 4 bytes accel entries: [escape_count (0..3), e0, e1, e2], or
+//       [kFindLiteral, 0, 0, 0]: no match is under way, so jump to the next literal
 //   accept_bitmap: ceil(num_states / 8) bytes, padded to even
 //   num_states * 256 u16 transitions. Low 14 bits = target state; flag bits:
 //     0x8000 target accepts AND the pattern is not end-anchored (early accept)
@@ -51,6 +53,7 @@ constexpr uint16_t kSpecial = 0x4000u;
 constexpr uint16_t kAccept = 0x8000u;
 constexpr uint16_t kAccel = 0x4000u;
 constexpr uint16_t kStateMask = 0x3FFFu;
+constexpr uint8_t kFindLiteral = 0xFFu;
 
 struct DfaProgram {
     const uint16_t* table;
@@ -58,13 +61,20 @@ struct DfaProgram {
     const uint8_t* accel;     // num_states * 4
     const uint8_t* lit;
     uint32_t lit_len;
+    uint32_t lit_lead;
     uint16_t num_states;
     bool has_end;
     bool start_accel;
     bool reversed;
     bool lit_folded;
+    bool lit_look;
+    bool seeks;               // the start state is kFindLiteral
     bool interleave;          // match_all walks rows through match_rows<kLanes>
 };
+
+// A reversed walk of a longer row tries this many of its last bytes before it searches the
+// whole row for the literal: most rows are settled there.
+constexpr size_t kTailFirst = 256;
 
 // Lanes for match_rows. Measured on ARM (M-series, 2026-10-26): 8 beats 4/6/12/16.
 constexpr uint32_t kLanes = 8;
@@ -93,7 +103,10 @@ inline int decode(const uint8_t* blob, size_t blob_len, DfaProgram* p) {
 
     p->lit = blob + 6;
     p->lit_len = lit_len;
+    p->lit_lead = blob[5];
+    p->lit_look = (flags & 0x20) != 0;
     p->accel = blob + accel_off;
+    p->seeks = p->accel[0] == kFindLiteral;
     p->accept = blob + accept_off;
     p->table = reinterpret_cast<const uint16_t*>(blob + table_off);
     p->num_states = num_states;
@@ -184,18 +197,42 @@ inline const uint8_t* find_escape_back(const uint8_t* s, const uint8_t* end,
     return s;
 }
 
+// The first place the literal occurs in [from, end), or nullptr.
+inline const uint8_t* find_literal(const DfaProgram* p, const uint8_t* from, const uint8_t* end) {
+    if (p->lit_len > static_cast<size_t>(end - from)) return nullptr;
+    const uint8_t* const limit = end - p->lit_len + 1;
+    return p->lit_folded ? literal_program::search_folded(from, limit, p->lit, p->lit_len)
+                         : literal_program::search_literal(from, limit, p->lit, p->lit_len);
+}
+
+// No match is under way at *cp and the next literal is at `hit`: move to the first place
+// a match can begin before it.
+inline int settle(const DfaProgram* p, const uint8_t* hit, const uint8_t** cp, uint32_t* state) {
+    if (p->lit_look) { // the literal comes first: only the byte before it matters
+        if (hit == *cp) return -1;
+        const uint32_t nx = p->table[hit[-1]];
+        if (nx == kDead) return 0;
+        *state = nx & kStateMask;
+        *cp = hit;
+    } else if (static_cast<size_t>(hit - *cp) > p->lit_lead) {
+        *state = 0;
+        *cp = hit - p->lit_lead;
+    }
+    return -1;
+}
+
+// No match is under way at *cp: find the next literal and settle. 0 when there is none, else -1.
+inline int seek(const DfaProgram* p, const uint8_t** cp, const uint8_t* end, uint32_t* state) {
+    const uint8_t* const hit = find_literal(p, *cp, end);
+    return hit == nullptr ? 0 : settle(p, hit, cp, state);
+}
+
 // Row prologue: the start-state accept, the required-literal prefilter and the
 // start-state skip. Returns the verdict (0/1) when one is already known, else -1
 // with *cp = where the walk resumes (always < end, in state 0).
 inline int begin(const DfaProgram* p, const uint8_t* s, const uint8_t* end, const uint8_t** cp) {
     if (!p->has_end && accepts(p, 0)) return 1;
-    const uint32_t slen = static_cast<uint32_t>(end - s);
-    if (p->lit_len != 0 &&
-        (p->lit_len > slen ||
-         (p->lit_folded ? literal_program::search_folded(s, end - p->lit_len + 1, p->lit, p->lit_len)
-                        : literal_program::search_literal(s, end - p->lit_len + 1, p->lit, p->lit_len)) ==
-             nullptr))
-        return 0;
+    if (p->lit_len != 0 && find_literal(p, s, end) == nullptr) return 0;
     const uint8_t* c = s;
     if (p->start_accel) {
         c = find_escape(c, end, p->accel + 1, p->accel[0]);
@@ -208,6 +245,7 @@ inline int begin(const DfaProgram* p, const uint8_t* s, const uint8_t* end, cons
 
 // Resolve a special transition (>= kSpecial) taken at c. Returns the verdict
 // (0/1), or -1 with *state set and *cp advanced to the next escape byte (or end).
+template <bool Seeks = false>
 inline int special(const DfaProgram* p, uint32_t nx, const uint8_t** cp, const uint8_t* end,
                    uint32_t* state) {
     if (nx == kDead) return 0;
@@ -215,24 +253,37 @@ inline int special(const DfaProgram* p, uint32_t nx, const uint8_t** cp, const u
     *state = nx & kStateMask;
     // Accelerated: every non-escape byte maps this state to itself.
     const uint8_t* a = p->accel + (static_cast<size_t>(*state) << 2);
+    if constexpr (Seeks)
+        if (a[0] == kFindLiteral) return seek(p, cp, end, state);
     const uint8_t* c = find_escape(*cp, end, a + 1, a[0]);
     *cp = (c == nullptr) ? end : c;
     return -1;
 }
 
-// Walk [c, end) from `state` to a verdict.
+// Walk [c, end) from `state` to a verdict. `Seeks` is p->seeks.
+template <bool Seeks = false>
 inline int walk(const DfaProgram* p, const uint8_t* c, const uint8_t* end, uint32_t state) {
     const uint16_t* const table = p->table;
     while (c < end) {
         const uint32_t nx = table[(state << 8) + *c++];
         if (nx < kSpecial) { state = nx; continue; }
-        const int v = special(p, nx, &c, end, &state);
+        const int v = special<Seeks>(p, nx, &c, end, &state);
         if (v >= 0) return v;
     }
     return (p->has_end && accepts(p, state)) ? 1 : 0;
 }
 
-// Walk a reversed program from `end` back to `s`.
+// Walk [s, end), its first literal at `hit`. Kept out of the row loop, where most rows
+// have no literal.
+__attribute__((noinline)) inline int walk_from(const DfaProgram* p, const uint8_t* s, const uint8_t* hit,
+                                               const uint8_t* end) {
+    uint32_t state = 0;
+    return settle(p, hit, &s, &state) == 0 ? 0 : walk<true>(p, s, end, state);
+}
+
+// Walk a reversed program from `end` back to `s`. With `More`, the subject goes on before
+// `s`: a walk that gets there unsettled is -1.
+template <bool More>
 inline int walk_back(const DfaProgram* p, const uint8_t* s, const uint8_t* end) {
     const uint16_t* const table = p->table;
     uint32_t state = 0;
@@ -245,20 +296,34 @@ inline int walk_back(const DfaProgram* p, const uint8_t* s, const uint8_t* end) 
         const uint8_t* a = p->accel + (static_cast<size_t>(state) << 2);
         end = find_escape_back(s, end, a + 1, a[0]);
     }
-    return 0;
+    if constexpr (More) return -1;
+    return (p->has_end && accepts(p, state)) ? 1 : 0;
 }
 
 // Walk a decoded program over one subject. Returns 1/0 for match/no-match.
-inline int match(const DfaProgram* p, const uint8_t* s, uint32_t slen) {
+template <bool Seeks>
+inline int match_as(const DfaProgram* p, const uint8_t* s, uint32_t slen) {
     const uint8_t* const end = s + slen;
+    if constexpr (Seeks) {
+        const uint8_t* const hit = find_literal(p, s, end);
+        return hit == nullptr ? 0 : walk_from(p, s, hit, end);
+    }
     if (p->reversed) {
         const uint8_t* unused;
+        if (p->lit_len != 0 && slen > kTailFirst) {
+            const int v = walk_back<true>(p, end - kTailFirst, end);
+            if (v >= 0) return v;
+        }
         const int v = begin(p, s, end, &unused);
-        return v >= 0 ? v : walk_back(p, s, end);
+        return v >= 0 ? v : walk_back<false>(p, s, end);
     }
     const uint8_t* c = nullptr;
     const int v = begin(p, s, end, &c);
     return v >= 0 ? v : walk(p, c, end, 0);
+}
+
+inline int match(const DfaProgram* p, const uint8_t* s, uint32_t slen) {
+    return p->seeks ? match_as<true>(p, s, slen) : match_as<false>(p, s, slen);
 }
 
 // Batch walk: rows [0, n) through L interleaved lanes. One row's walk is a serial
@@ -339,12 +404,16 @@ inline void match_all(const DfaProgram* p, uint32_t n, Row&& row, Emit&& emit) {
         match_rows<kLanes>(p, n, row, emit);
         return;
     }
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint8_t* s;
-        uint32_t len;
-        if (!row(i, &s, &len)) continue;
-        emit(i, match(p, s, len));
-    }
+    const auto rows = [&](const auto& one) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint8_t* s;
+            uint32_t len;
+            if (!row(i, &s, &len)) continue;
+            emit(i, one(p, s, len));
+        }
+    };
+    if (p->seeks) rows([](const DfaProgram* q, const uint8_t* s, uint32_t len) { return match_as<true>(q, s, len); });
+    else rows([](const DfaProgram* q, const uint8_t* s, uint32_t len) { return match_as<false>(q, s, len); });
 }
 
 // One-shot decode + match. Returns 1/0, or -1 for a malformed blob.

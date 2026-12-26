@@ -25,7 +25,7 @@ bool compile_for_match(std::string_view pattern, std::string& blob, std::string&
 // whose walk of a subject answers which of them match the WHOLE subject, as a
 // bitmask (bit i = patterns[i]). Every pattern is anchored at both ends, with
 // or without `^`/`$`. Refused, with a user-facing `error`, when a pattern is
-// invalid, uses what the table tier cannot (other assertions, case folding),
+// invalid, uses another assertion (or anything else the table tier cannot),
 // or the set needs more than set::kMaxSetStates states.
 bool compile_set(const std::vector<std::string_view>& patterns, std::string& blob,
                  std::string& error);

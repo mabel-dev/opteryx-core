@@ -122,6 +122,12 @@ inline bool fk_ts_out_of_range(const DrakenVector* v, bool phys, int64_t limit) 
     return false;
 }
 
+// Widen one value. fk_ts_out_of_range has passed every row, so only a slot no row reads
+// (garbage under a NULL) can wrap here; unsigned keeps that wrap defined.
+inline int64_t fk_ts_widen(int64_t value, int64_t mul) {
+    return static_cast<int64_t>(static_cast<uint64_t>(value) * static_cast<uint64_t>(mul));
+}
+
 // Finish a temporal cast's output buffer. Compressed (`phys`): `out` holds one
 // value per physical slot and the result keeps the operand's encoding. Dense:
 // one value per row, identity selection. Throws std::bad_alloc (callers run
@@ -265,9 +271,9 @@ VecResult draken_cast_date32_to_timestamp(void* ctx, const DrakenVector* v) {
         int64_t* out = static_cast<int64_t*>(draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t)));
         if (!out) return draken_error_sentinel("Allocation failed");
         if (phys) {
-            for (uint32_t j = 0u; j < n; ++j) out[j] = static_cast<int64_t>(src[j]) * mult;
+            for (uint32_t j = 0u; j < n; ++j) out[j] = fk_ts_widen(src[j], mult);
         } else {
-            for (uint32_t j = 0u; j < n; ++j) out[j] = static_cast<int64_t>(src[v->selection[j]]) * mult;
+            for (uint32_t j = 0u; j < n; ++j) out[j] = fk_ts_widen(src[v->selection[j]], mult);
         }
         return fk_ts_emit(out, DRAKEN_TIMESTAMP64, static_cast<uint8_t>(ts_unit), v, phys);
     });
@@ -806,7 +812,7 @@ inline bool fk_ts_rescale(const DrakenVector* v, int64_t src_ticks, int64_t dst_
     const uint32_t n = fk_ts_count(v, Phys);
     if (src_ticks < dst_ticks) {
         const int64_t mul = dst_ticks / src_ticks;
-        for (uint32_t j = 0u; j < n; ++j) out[j] = fk_ts_at<Phys>(src, sel, j) * mul;
+        for (uint32_t j = 0u; j < n; ++j) out[j] = fk_ts_widen(fk_ts_at<Phys>(src, sel, j), mul);
         return true;
     }
     switch (src_ticks / dst_ticks) {

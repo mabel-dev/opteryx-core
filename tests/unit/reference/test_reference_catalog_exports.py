@@ -202,7 +202,10 @@ def test_operator_catalog_includes_documentation_metadata():
     catalog = export_operator_catalog()
 
     like = catalog["Like"]
-    assert like["syntax_forms"] == ["<haystack> LIKE <pattern>"]
+    assert like["syntax_forms"] == [
+        "<haystack> LIKE <pattern>",
+        "<haystack> LIKE <pattern> ESCAPE '<character>'",
+    ]
     haystack, pattern = like["operands"]
     assert haystack["name"] == "haystack"
     assert haystack["types"] == ["nvarchar", "varbinary", "varchar"]

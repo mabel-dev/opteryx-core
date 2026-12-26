@@ -55,6 +55,12 @@ PATTERNS = [
     "[ab]+$", "a|b$", "(a|b)$", "(a|ab)(c|bcd)$", "(a+)(b?)$", "a.{2}$", "a*b$", "(?:a|)b?$", "(b|a)*c$",
     "[ab]+?$", "(a)|(b)$", "a.*[bc]$", "(?s)a.$", "x?$",
     "[^a]*$", "a[^b]*$", "(a.*)$", "b(?s).*.$",
+    # assertions inside the table: at the front, the back, the middle, one behind another,
+    # in a loop, and read backwards
+    r"\bab\b", r"\Bab\B", r"\bab|c\b", r"a\b.", r"a\B.", r"(?m)c$|^b", "(?m)a$\n^b", r"\b^.{2,}a", r"(?m)^\b",
+    r"(?m)\b$", "(^a|b$)", r"(?:\ba|b)+c", r"\bab$", r"\b[ab]+$", "(?m)^[ab]*$\n?b", r"\b\B", r"(?i)\bab\b",
+    # the literal more than once, with the first place it occurs no match
+    "abc[^a]a", "[ab]?abX", "(?i)[^b]abc.*A", r"\babc\b.*1",
 ]
 # fmt: on
 
@@ -98,9 +104,9 @@ MATCH_TIERS = [
     ("[aeiou]", "table"), ("a|ab", "table"), ("(a|ab)(c|bcd)", "table"), ("(?s)a.c", "table"),
     ("a{1,3}", "table"), (r"\d+", "table"), ("^$", "table"), ("^", "table"), (".*", "table"),
     ("a.{3}$", "table"), ("abc|", "table"), ("é", "literal-program"), (r"\xff+", "table"),
-    # the table takes no assertions but the outer `^` / `$`, and no huge DFA
-    (r"\bab", "general"), ("(?m)^a", "general"), ("(?i)abc", "table"), ("$", "general"),
-    ("a.{12}b", "general"), ("a.{12}$", "table"), ("(^a|b)", "general"), ("a(?i)b", "table"),
+    # ... assertions inside the pattern too, but no huge DFA
+    (r"\bab", "table"), ("(?m)^a", "table"), ("(?i)abc", "table"), ("$", "general"),
+    ("a.{12}b", "general"), ("a.{12}$", "table"), ("(^a|b)", "table"), ("a(?i)b", "table"),
 ]
 # fmt: on
 
@@ -292,6 +298,19 @@ def test_match_only_literal_with_a_newline():
     # newline stays out of it.
     for pattern, subject in ((rb"\n-.*?/", b"\n-/"), (rb"(?:\n).+?a", b"\n+a"), (rb"\xe9\n.*ab", b"\xe9\nab")):
         assert tyran.Regex(tyran.compile(pattern, match_only=True)).is_match(subject), pattern
+
+
+def test_table_reads_the_end_of_a_long_row_first():
+    # A reversed table settles most long rows in their last 256 bytes, then looks for its
+    # literal in the whole row, then walks all of it.
+    regex = tyran.Regex(tyran.compile(rb"\.php[^/]*$", match_only=True))
+    assert regex.tier == "table"
+    for before in (0, 1, 250, 251, 252, 253, 255, 256, 257, 300, 5000):
+        for after in (0, 1, 250, 251, 252, 253, 255, 256, 257, 300, 5000):
+            subject = b"x" * before + b".php" + b"y" * after
+            assert regex.is_match(subject), (before, after)
+            assert not regex.is_match(subject + b"/"), (before, after)
+            assert not regex.is_match(subject.replace(b".", b"/")), (before, after)
 
 
 def test_general_tier_match_end_is_leftmost_first():

@@ -639,3 +639,210 @@ rotated) and on the x86 box (a `-maes` build, confirmed first). Read per query:
 TPC-H's multi-column keys show which of its joins and GROUP BYs pack. A part that
 is slower in its own leave-one-out is removed. Each report also gives the total
 against pre-E39, so it shows how much of the 7–14% gap packing closes.
+
+## 11. Combined codes for compressed multi-column keys (PROPOSED 2026-12-26)
+
+Status: **PROPOSED, recommendation: do not build** (census 2026-12-26, §11.9). Nothing is
+built. It is a shape specialization (CLAUDE.md §11), so it would need the architect's
+agreement.
+
+### 11.1 The problem
+
+A string key column is already hashed once per distinct value, then expanded to one
+id per row. `draken_key_id128_rows` then folds the columns with 4 AES rounds per row
+per column. When every key column is compressed, a morsel has at most
+`D = D1 × D2 × …` distinct keys, and that is often far fewer than its rows.
+
+Single compressed keys already avoid this: `compute_key_ids_shaped` returns ids plus
+codes, and GROUP BY and DISTINCT probe once per code. This section gives multi-column
+keys the same result.
+
+### 11.2 The mechanism
+
+- **Digits.** Column c has `Dc = data_length` digits, plus one for NULL if it has a
+  validity mask. A `DRAKEN_NULL` column has one digit, NULL.
+- **Code.** `code[i] = ((digit1 × D2) + digit2) × D3 + …`, a `uint32_t` per row.
+- **Ids.** `ids[code]` for each of the D combinations.
+- **Gate**, from column headers only, before any row is read: `D <= kMaxCodes` and
+  `D * kMinRatio <= rows`, with D computed in 64 bits and the product abandoned as
+  soon as it passes the cap. A dense column has `Dc = rows`, so it fails the ratio
+  without a separate shape test. A constant column has `Dc = 1`, so it costs nothing.
+
+**The ids come from the existing functions.** Build a D-row morsel whose key columns
+share the real columns' data buffers, with selections (and validity, where there is a
+NULL digit) that enumerate the combinations. Then call `draken_key_id128_rows`, or
+`draken_key_id128_rows_packed` when the operator has a pack. There is no second copy
+of the fold, so the ids equal the per-row ids by construction, for every key type, for
+NULLs and for packed sets. That equality is required: one operator will take this path
+for some morsels and not others, and the ids must meet in the same table. The views
+must clear the source's layout flags, since their selections are new.
+
+### 11.3 Stage 1: GROUP BY and DISTINCT keep the codes
+
+`compute_key_ids_shaped` gains the multi-column case (and takes the pack). Then:
+
+| Consumer (`native_group_sinks.hpp`) | Change |
+|---|---|
+| GROUP BY sink, `dict_path` | drop `key_idx.size() == 1` from the gate; `shapeable` becomes the §11.2 gate |
+| DISTINCT sink, `dict_path` | drop `nkey == 1`; the early stop needs every code used, so multi-column keys scan all rows |
+
+The rest is already right for this. Both sinks take a representative row per code and
+store key values from that row, for any number of columns. Both skip codes that no row
+uses, so a combination that never occurs cannot become a group.
+
+Per morsel this replaces a 16 B id per row with a 4 B code per row, and one probe per
+row with one probe per combination in use.
+
+### 11.4 Stage 2: consumers that need one id per row
+
+Joins, window top-K and COUNT(DISTINCT *) read an id per row. For them, and for keys
+where only the leading columns pass the gate, `draken_key_id128_rows` becomes:
+
+1. take the longest leading run of columns whose product passes the gate;
+2. build its table of running values and start each row from `table[code[i]]`;
+3. fold the remaining columns one column at a time, in 1,024-row chunks.
+
+A run of one column is the JSONBench Q3 prototype (tarchia
+`jsonbench_q3_multikey_id_fold_2026_12_26`), and a run of none is the plain
+column-at-a-time fold. So Stage 2 extends that work and comes after it lands. The run
+must be leading because each column's fold takes the previous result as input.
+`GroupBySink::wide_ids` already holds another column-at-a-time fold; the two should
+become one function.
+
+Packed key sets already cost one 4-round mix per row (0.47–0.84 ns, §10.5), so a table
+may not beat them here. They stay as they are unless the sweep shows a win.
+
+### 11.5 Where the size limit should sit
+
+The two stages touch different memory per code, so they get separate limits:
+
+| Stage | Random access per row | Bytes per code |
+|---|---|---|
+| 1, COUNT(*) | `dict_cnt`, four lanes | 16 |
+| 1, other aggregates | `dict_part`, `dict_gid` | 5 |
+| 2 | `table` | 16 |
+
+At 16 bytes per code:
+
+| Machine | L1 data | codes in L1 | L2 | codes in L2 |
+|---|---|---|---|---|
+| x86 box (i5-8500) | 32 KB | 2,048 | 256 KB | 16,384 |
+| Mac, performance core | 128 KB | 8,192 | 16 MB, shared | 1,048,576 |
+| Axion (n4a) | read from the box | | read from the box | |
+
+The current single-key limits are 16,384 codes and 2 rows per code. At 16 bytes that
+is 256 KB: past L1 on every machine above, and all of L2 on the x86 box. **So Stage 1
+starts from the existing limits, not an L1 limit.** Stage 2 has no precedent, and its
+lookup replaces only 4 to 8 rounds, so its limit may be lower.
+
+**Hypotheses**
+- **H1:** the gain ends where the table leaves L1.
+- **H2:** it ends where the table leaves L2.
+- **H3:** cache is not the limit; it ends where building D entries costs more than
+  the rows save, which is a ratio to rows and not a fixed size.
+
+**Microbenchmark** (`scratch/`), per-row fold against combined codes:
+- D from 64 to 65,536 in powers of two; rows 4,096, 16,384 and 65,536 (the most a
+  sink received in the census, §11.9);
+- codes uniform random (worst case) and skewed (typical);
+- build time and per-row time reported separately;
+- **the arm that separates H1/H2 from H3:** pad each entry from 16 to 32 bytes. If the
+  knee moves to half as many codes, it is cache. If it stays, it is build cost. If it
+  moves with the row count, it is the ratio;
+- on x86, L1 and L2 miss counts from `perf stat` alongside the times.
+
+The Mac cannot settle L1 against L2, because its L2 is 64 times the x86 box's. The x86
+box can, and Axion has to confirm, since it is the production fleet.
+
+**Choosing the numbers.** For each stage take the largest D that is still faster with
+uniform codes on every machine, and the smallest ratio that is. Both are compile-time
+constants. If one machine's limit costs another more than 3%, use a constant per
+architecture. No cache-size detection at run time.
+
+### 11.6 What it can and cannot win
+
+An August measurement (tarchia `multikey_groupby_dict_path_measured_ceiling`) declined
+this same extension: about 6% on TPC-H Q1 with a 10% ceiling, and about 0 on ClickBench,
+where only Q12, Q41 and Q42 had few enough distinct keys. **What changed is E39.** Then
+the per-row hash was 1.61 ns for two columns. The 128-bit fold costs more, 2.1–2.4 ns for
+two integers on the Mac (§10.5), and more again on x86. The shapes that qualify have not
+changed, and that measurement counted keys that occur, while this gate uses the product,
+which is larger.
+
+- **Should win:** several low-cardinality strings, such as JSONBench
+  `(event, op, kind)`, and TPC-H Q1.
+- **Will not win:** JSONBench Q3 `(event, hour)`. `hour` is computed from a
+  near-unique timestamp, so it should arrive dense and fail the gate (to be confirmed
+  by the census). Q3's gain is the column-at-a-time fold. Reaching it from here would
+  need codes from `value - min` for narrow integer ranges, which is not proposed.
+- **Will not win:** keys with a high-cardinality column, which is most of the slow
+  ClickBench queries.
+
+### 11.7 Order of work
+
+1. **Census, before any engine code.** For each multi-column GROUP BY, DISTINCT and
+   join key in ClickBench, TPC-H and JSONBench: each column's shape and `data_length`
+   per morsel, the product, and the share of rows that passes at 2,048, 16,384 and
+   65,536 codes. **Stop here if nothing beyond TPC-H Q1 and `(event, op, kind)`
+   passes**, and bring the result to the architect.
+2. The column-at-a-time fold lands (separate work, already prototyped).
+3. The §11.5 microbenchmark, giving the starting limits.
+4. Stages 1 and 2 built together in a private tree with a kill switch each.
+5. All on, then each stage off in turn, on ARM and x86, interleaved. A stage that is
+   not faster is deleted, and the kill switches go before it lands.
+
+### 11.8 Tests
+
+- **Ids:** for every key type, two to four columns, with and without NULLs, packed and
+  folded: `ids[code[i]]` equals `draken_key_id128_rows`' id for row i. This covers a
+  constant column, an all-NULL column, unused dictionary values, and a compressed
+  column with duplicate dictionary values.
+- **Mixed morsels:** one query whose morsels fall on both sides of the gate gives one
+  group per key.
+- **Phantom groups:** `(a, x)` and `(b, y)` occur, `(a, y)` and `(b, x)` do not. GROUP BY
+  and DISTINCT return two rows.
+- **Limits:** D at the cap, one over it, and a product that would overflow 32 bits.
+- **The path is taken:** a groupby_diagnostics counter, so a test cannot pass on the
+  per-row path.
+
+### 11.9 Census result (2026-12-26)
+
+`scratch/combined_key_census.py`, on the Mac. It reads shapes and times nothing. "Passes"
+is D <= 16,384 and 2D <= rows. The passing share was the same at 2,048 and 16,384 codes for
+every query, and at 65,536 for all but Q47 (0.5% of rows). Data: ClickBench part 0 of
+`hits_rugo_262k` (14.2M rows; the `CounterID = 62` queries on the full set), TPC-H SF1 rugo,
+JSONBench VARIANT (110M rows). The GROUP BY sink received the same number of morsels as the
+probe for each query; TPC-H Q18's subquery adds a second GROUP BY.
+
+| Query | rows to the sink | median D per column | rows that pass |
+|---|---|---|---|
+| TPC-H Q1 | 5.9M | 3, 2 | **100%** |
+| ClickBench Q11 | 0.6M | 15, 10 | **100%** |
+| ClickBench Q46, extended set only | 14.2M | 14, 21 | **100%** |
+| JSONBench event, op, kind (not a suite query) | 110M | 1, 1, 1 | **100%** |
+| ClickBench Q14 | 1.7M | 24, 3,096 | 0% |
+| ClickBench Q30 | 1.7M | 24, 5,734 | 0% |
+| ClickBench Q41 | 0.1M | 779, 861 | 0% |
+| JSONBench Q3 | 64M | 1, dense | 0% |
+| ClickBench Q16-18, Q31, Q32, Q39, Q40 | | | 0% |
+| ClickBench Q47, extended set only | 14.2M | 15,551, 23,002 | 0% |
+| TPC-H Q3, Q7, Q9, Q10, Q16, Q18; Q9's two-column join keys | | | 0% |
+
+- **Two official suite queries pass:** TPC-H Q1 and ClickBench Q11. Q11 sends 4% of the
+  table to the sink, and its time is in COUNT(DISTINCT), not key ids (tarchia
+  `gb_dict_path_already_covers_all_kinds`).
+- **The size limit decides nothing here.** Keys that pass have at most a few hundred
+  combinations; keys that fail miss by far more than the L1 to L2 range. The §11.5
+  benchmark has no workload that depends on its answer.
+- **Stage 2 needs only a run of one.** JSONBench Q3 and ClickBench Q14 have one small
+  leading column, which the column-at-a-time fold already folds once per distinct value.
+  Only ClickBench Q39 has a longer small run (8 x 16 x 2), on 0.7M rows.
+- **Morsels** reaching the sinks held at most about 65,536 rows, not the 250k of the
+  August measurement.
+- **Low-cardinality strings leave most joins dense.** TPC-H Q9's nation name (25 values)
+  reaches GROUP BY with one stored value per row, because `gather_rows`
+  (`draken/morsels/sort.hpp`) writes one value per output row whatever its input's shape.
+  The one compressed path, a consolidated build side, declined three of the four joins that
+  carry the name. Keeping it compressed would not make Q9 pass: the year is dense too.
+
+Not covered: SSB, TPC-DS and H2O, and any production workload.

@@ -174,8 +174,8 @@ def _render_bare_reader(node: PlanStep, label: str, auto_alias_prefix: str) -> s
     dataset = node.dataset
     path = f" ('{dataset}')" if dataset else ""
 
-    # node.alias is never None by render time (opteryx.planner.binder.dataset always
-    # sets it, minting an auto_alias_prefix-prefixed name when the user gave none) --
+    # node.alias is never None (the logical planner mints an auto_alias_prefix-prefixed
+    # name when the user gave none) --
     # unlike render_scan's `relation != alias` check, so an unstable internal name
     # isn't shown as if the user had written it. AS alias(col1, col2, ...) is not
     # supported (rejected at bind time), so alias is always a plain relation name,

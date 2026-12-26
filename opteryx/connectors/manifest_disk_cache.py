@@ -286,6 +286,9 @@ class CachingFileIO:
     def delete(self, location: str) -> None:
         return self._inner.delete(location)
 
+    def delete_many(self, locations: List[str]) -> dict:
+        return self._inner.delete_many(locations)
+
     def exists(self, location: str) -> bool:
         return self._inner.exists(location)
 

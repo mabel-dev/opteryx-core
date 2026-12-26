@@ -337,9 +337,8 @@ def rename_relations(plan: LogicalPlan, prefix: str = VIEW_ALIAS_PREFIX, *, plan
     # and returns its alias, so it reaches a join's left/right_relation_names too. A copy
     # that kept the original's subquery alias put two relations of one name in front of
     # the Binder (a window over a CTE died with a misleading SEMI-join error).
-    # Guard on a non-empty alias: some FunctionDataset nodes (READ_JSONL/READ_PARQUET/
-    # READ_CSV) are not required to carry one, and mapping `None` as a relations-dict
-    # key would make every unrelated `.source is None` column reference match it.
+    # Guard on a non-empty alias: mapping `None` as a relations-dict key would make
+    # every unrelated `.source is None` column reference match it.
     for nid, node in [
         (nid, node)
         for (nid, node) in plan.nodes(True)

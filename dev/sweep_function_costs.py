@@ -100,7 +100,7 @@ def main() -> int:
     failed = sum(1 for ovs in merged.values() for o in ovs if not o["success"])
 
     payload = {
-        "method": "marginal per-row cost via bytecode evaluator (func - identity baseline)",
+        "method": "per-row cost via the native evaluator",
         "driver": "sweep_function_costs.py (subprocess-isolated)",
         "timestamp": time.time(),
         "sample_size": args.sample_size,

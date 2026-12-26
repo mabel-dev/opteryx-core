@@ -418,15 +418,12 @@ VecResult draken_octet_length(void* /*ctx*/, const DrakenVector* const* args, ui
 
     uint8_t* validity = nullptr;
     if (v->validity != nullptr) {
-        const uint32_t bm     = (n + 7u) >> 3;
-        const uint32_t padded = (bm + 7u) & ~7u;
-        const size_t   vbytes = padded > 0u ? padded : 8u;
-        validity = static_cast<uint8_t*>(draken_malloc(vbytes));
+        validity = fse_alloc_validity_all_valid(n);
         if (validity == nullptr) {
             draken_free(out);
             return draken_error_sentinel("draken_octet_length: allocation failed");
         }
-        std::memcpy(validity, v->validity, vbytes);
+        std::memcpy(validity, v->validity, (static_cast<size_t>(n) + 7u) >> 3);
     }
 
     for (uint32_t i = 0u; i < n; ++i) {
@@ -614,15 +611,12 @@ VecResult draken_to_ascii(void* /*ctx*/, const DrakenVector* const* args, uint32
 
     uint8_t* validity = nullptr;
     if (v->validity != nullptr) {
-        const uint32_t bm     = (n + 7u) >> 3;
-        const uint32_t padded = (bm + 7u) & ~7u;
-        const size_t   vbytes = padded > 0u ? padded : 8u;
-        validity = static_cast<uint8_t*>(draken_malloc(vbytes));
+        validity = fse_alloc_validity_all_valid(n);
         if (validity == nullptr) {
             draken_free(out);
             return draken_error_sentinel("draken_to_ascii: allocation failed");
         }
-        std::memcpy(validity, v->validity, vbytes);
+        std::memcpy(validity, v->validity, (static_cast<size_t>(n) + 7u) >> 3);
     }
 
     for (uint32_t i = 0u; i < n; ++i) {
