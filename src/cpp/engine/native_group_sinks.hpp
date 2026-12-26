@@ -2720,16 +2720,22 @@ inline uint64_t gb_mix2(uint64_t a, uint64_t b) {
 // ungrouped finalize absorb also stays per key — batching it measured flat (x86 1.01x).
 // Keys per mark_new call: bounds the per-call verdict buffer that lives on the stack.
 constexpr size_t kCDChunk = 2048;
-// GROUPED COUNT(DISTINCT) over 128-bit value ids: a flush window whose set probes found
+// GROUPED COUNT(DISTINCT col): a flush window whose set probes found
 // at least this share of new pairs removes too few repeats to pay for its set, so the
 // next kGBCdAppendWindows windows append pairs unprobed and the merge (which dedups every
 // queued pair whatever the window did) settles them. Then one window probes again.
 constexpr double   kGBCdAppendMinNew = 0.9;
 constexpr uint32_t kGBCdAppendWindows = 7;
+// Above this share of rows differing from the row before, the repeat test is a branch
+// (it predicts well); below it the kept rows are listed without one. A/B 2026-12-26:
+// branch-free is Q08 0.95x where 0.23 are kept, a 2-7% loss at 0.85 and up. 128-bit
+// ids always branch: branch-free lost 5% on x86 (COUNT(DISTINCT SearchPhrase)).
+constexpr double   kGBCdBranchMinKept = 0.75;
 // One COUNT(DISTINCT) spec's state in one worker.
 struct GBCdAppend {
     uint64_t probes = 0;   // set probes this window
     uint32_t left = 0;     // windows still to append; 0 = this window probes
+    bool branch = false;   // the last morsel kept more than kGBCdBranchMinKept
 };
 
 // Per-(spec, partition) COUNT(DISTINCT) dedup. Draken owns the value hash
@@ -2779,6 +2785,10 @@ struct GBCountDistinct {
         pair_gid.push_back(gid);
         pair_vhash.push_back(v.lo);
         pair_vhi.push_back(v.hi);
+    }
+    void append(uint32_t gid, uint64_t vhash) {
+        pair_gid.push_back(gid);
+        pair_vhash.push_back(vhash);
     }
     // Record (gid, vhash); returns true iff this pair is NEW to the set.
     bool insert(uint32_t gid, uint64_t vhash) {
@@ -5701,6 +5711,7 @@ struct GroupByLocalT : LocalSinkState {
     std::vector<uint32_t> dict_cnt;   // per code x4 lanes: rows using it (COUNT(*) histogram)
     std::vector<uint64_t> cd_vhash;   // per row: value hash for a CountDistinct spec
     std::vector<draken::ops::KeyId128> cd_vid;   // per row: the same, for a value_wide spec
+    std::vector<uint32_t> cd_rows;    // CountDistinct: rows kept after skipping repeats
     // Every spec is COUNT(*) or a row-kind (gb_kind_row_resolvable) without a
     // DISTINCT operand: the shapes the dict code pass and the direct array cover.
     bool row_kinds_only = false;
@@ -6321,7 +6332,7 @@ struct GroupBySink : GroupBySinkBase {
                 if (l.cd_append[s].left == 0) P.cd[s].seen_w.reserve(hint[s]);
                 P.cd[s].pair_vhi.reserve(hint[s]);
             } else {
-                P.cd[s].seen.reserve(hint[s]);
+                if (l.cd_append[s].left == 0) P.cd[s].seen.reserve(hint[s]);
             }
             P.cd[s].pair_gid.reserve(hint[s]);
             P.cd[s].pair_vhash.reserve(hint[s]);
@@ -7540,31 +7551,61 @@ struct GroupBySink : GroupBySinkBase {
                 auto dedup = [&](auto& vid) -> bool {
                     using Id = typename std::remove_reference_t<decltype(vid)>::value_type;
                     if (!compute_key_ids(in, vcol, vid, err)) return false;
-                    // A row repeating the previous valid row's (partition, group, value
-                    // hash) is already in the set: skip its probe (clustered data repeats).
+                    // A row repeating the previous row's (partition, group, value hash) is
+                    // already recorded: skip it (clustered data repeats).
+                    GBCdAppend& a = l.cd_append[s];
                     auto each_pair = [&](auto&& record) {
-                        size_t prev_p = SIZE_MAX;
-                        uint32_t prev_e = 0;
-                        Id prev_h{};
-                        for (uint32_t i = 0; i < rows; ++i) {
-                            if (!row_ok(i)) continue;
-                            const size_t pi = gb_part(mkh[i]);
-                            const uint32_t e = mke[i];
-                            const Id h = vid[i];
-                            if (pi == prev_p && e == prev_e && h == prev_h) continue;
-                            prev_p = pi;
-                            prev_e = e;
-                            prev_h = h;
-                            record(pi, e, h);
+                        size_t nkept = 0;
+                        if (!std::is_integral_v<Id> || a.branch) {
+                            size_t prev_p = SIZE_MAX;
+                            uint32_t prev_e = 0;
+                            Id prev_h{};
+                            for (uint32_t i = 0; i < rows; ++i) {
+                                if (!row_ok(i)) continue;
+                                const size_t pi = gb_part(mkh[i]);
+                                const uint32_t e = mke[i];
+                                const Id h = vid[i];
+                                if (pi == prev_p && e == prev_e && h == prev_h) continue;
+                                prev_p = pi;
+                                prev_e = e;
+                                prev_h = h;
+                                ++nkept;
+                                record(pi, e, h);
+                            }
+                        } else if (rows != 0) {
+                            l.cd_rows.resize(rows);
+                            uint32_t* kept = l.cd_rows.data();
+                            auto list_kept = [&](auto&& valid_at) {
+                                // A NULL row's hash is not a value: the row after one is
+                                // never a repeat.
+                                bool prev_ok = valid_at(0);
+                                kept[0] = 0;
+                                nkept = prev_ok;
+                                for (uint32_t i = 1; i < rows; ++i) {
+                                    const bool ok = valid_at(i);
+                                    const bool same = (mke[i] == mke[i - 1])
+                                                    & (gb_part(mkh[i]) == gb_part(mkh[i - 1]))
+                                                    & (vid[i] == vid[i - 1]);
+                                    kept[nkept] = i;
+                                    nkept += ok & !(prev_ok & same);
+                                    prev_ok = ok;
+                                }
+                            };
+                            if (vvalid == nullptr) list_kept([](uint32_t) { return true; });
+                            else list_kept(row_ok);
+                            for (size_t k = 0; k < nkept; ++k) {
+                                const uint32_t i = kept[k];
+                                record(gb_part(mkh[i]), mke[i], vid[i]);
+                            }
                         }
+                        a.branch = static_cast<double>(nkept)
+                                   > kGBCdBranchMinKept * static_cast<double>(rows);
                     };
-                    if constexpr (!std::is_integral_v<Id>) {
-                        if (l.cd_append[s].left != 0) {
-                            each_pair([&](size_t pi, uint32_t e, const Id& h) {
-                                l.parts[pi].cd[s].append(e, h);
-                            });
-                            return true;
-                        }
+                    if (a.left != 0) {
+                        each_pair([&](size_t pi, uint32_t e, const Id& h) {
+                            l.parts[pi].cd[s].append(e, h);
+                        });
+                        return true;
                     }
                     uint64_t probes = 0;
                     each_pair([&](size_t pi, uint32_t e, const Id& h) {
@@ -7572,7 +7613,7 @@ struct GroupBySink : GroupBySinkBase {
                         if (l.parts[pi].cd[s].insert(e, h))
                             lanes_of(pi).valid[e] += 1;
                     });
-                    l.cd_append[s].probes += probes;
+                    a.probes += probes;
                     return true;
                 };
                 if (!(specs[s].value_wide ? dedup(l.cd_vid) : dedup(l.cd_vhash)))
