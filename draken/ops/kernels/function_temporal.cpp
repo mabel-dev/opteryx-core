@@ -46,6 +46,9 @@
 // TIME_BUCKET follow the existing draken_date_part/draken_date_trunc precedent —
 // dense over `length` via the uniform data[selection[i]] access pattern.
 
+#include <vector>
+#include <type_traits>
+#include <memory>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -440,6 +443,149 @@ VecResult ft_date_diff_impl(void* ctx, const DrakenVector* const* args, uint32_t
     return r;
 }
 
+// The week and calendar floors of TIME_BUCKET, shared by its constant-width and
+// per-row-width loops. `floor_to(v)` is the multiple of the width at or below `v`;
+// `x` and the result are in ticks, `tps` / `tpd` to the second / day.
+template <typename FloorTo>
+inline int64_t tb_week(int64_t x, int64_t tpd, FloorTo floor_to) {
+    const int64_t weeks_from_ref = ta_floor_div(ta_floor_div(x, tpd) + 3LL, 7LL);
+    return (-3LL + floor_to(weeks_from_ref) * 7LL) * tpd;
+}
+template <typename FloorTo>
+inline int64_t tb_month(int64_t x, int64_t tps, int64_t tpd, FloorTo floor_to) {
+    const int64_t days = ta_floor_div(ta_floor_div(x, tps), 86400LL);
+    int yr, mo, dy; ta_days_to_ymd(days, &yr, &mo, &dy);
+    const int64_t mtot = (static_cast<int64_t>(yr) - 1970) * 12 + (mo - 1);
+    const int64_t mb   = floor_to(mtot);
+    const int64_t by   = 1970 + ta_floor_div(mb, 12);
+    const int     bm   = static_cast<int>(mb - ta_floor_div(mb, 12) * 12) + 1;
+    return ta_ymd_to_days(static_cast<int>(by), bm, 1) * tpd;
+}
+template <typename FloorTo>
+inline int64_t tb_quarter(int64_t x, int64_t tps, int64_t tpd, FloorTo floor_to) {
+    const int64_t days = ta_floor_div(ta_floor_div(x, tps), 86400LL);
+    int yr, mo, dy; ta_days_to_ymd(days, &yr, &mo, &dy);
+    const int64_t qtot = (static_cast<int64_t>(yr) - 1970) * 4 + (mo - 1) / 3;
+    const int64_t qb   = floor_to(qtot);
+    const int64_t by   = 1970 + ta_floor_div(qb, 4);
+    const int     bq   = static_cast<int>(qb - ta_floor_div(qb, 4) * 4);
+    return ta_ymd_to_days(static_cast<int>(by), bq * 3 + 1, 1) * tpd;
+}
+template <typename FloorTo>
+inline int64_t tb_year(int64_t x, int64_t tps, int64_t tpd, FloorTo floor_to) {
+    const int64_t days = ta_floor_div(ta_floor_div(x, tps), 86400LL);
+    int yr, mo, dy; ta_days_to_ymd(days, &yr, &mo, &dy);
+    const int64_t by = 1970 + floor_to(static_cast<int64_t>(yr) - 1970);
+    return ta_ymd_to_days(static_cast<int>(by), 1, 1) * tpd;
+}
+
+// `magnitude` x unit in ticks; false when that does not fit an int64. A calendar unit
+// counts at its longest, so a width that fits here floors without overflowing.
+inline bool tb_period(int64_t magnitude, uint8_t unit_kind, int64_t tps, int64_t* period) {
+    static constexpr int64_t unit_seconds[9] = {
+        0, 1, 60, 3600, 86400, 7 * 86400, 31 * 86400, 92 * 86400, 366 * 86400};
+    const int64_t unit = unit_seconds[unit_kind];
+    int64_t as_us = 0;   // also bounds the width to ~292,000 years, so a year fits an int
+    return !__builtin_mul_overflow(unit * US_PER_SECOND, magnitude, &as_us)
+        && !__builtin_mul_overflow(unit * tps, magnitude, period);
+}
+
+// Per-row widths as int64, 1 where the row's width is NULL. A UINT64 above INT64_MAX
+// reads as INT64_MAX, which tb_period refuses for every unit.
+template <typename T>
+void tb_gather_widths(const DrakenVector* w, uint32_t n, int64_t* out) {
+    const T* d = static_cast<const T*>(w->data);
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (!ft_row_valid(w, i)) { out[i] = 1; continue; }
+        const T x = d[w->selection[i]];
+        if constexpr (std::is_same<T, uint64_t>::value)
+            out[i] = x > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(x);
+        else
+            out[i] = static_cast<int64_t>(x);
+    }
+}
+
+// TIME_BUCKET whose width is an integer VECTOR, one per row. NULL where either operand
+// is; a width below 1, or too wide for the timestamp, is an error in any other row.
+VecResult tb_per_row_width(const time_bucket_ctx* c, const DrakenVector* w, const DrakenVector* v,
+                           int out_unit, DrakenType out_type) {
+    const uint32_t n = v->length;
+    if (w->length != n)
+        return draken_error_sentinel("draken_time_bucket: magnitude and date lengths differ");
+    const bool null_width = (w->type == DRAKEN_NULL);   // self-describing: no data, no validity
+
+    std::vector<int64_t> widths(n, 1);
+    switch (w->type) {
+        case DRAKEN_NULL:   break;
+        case DRAKEN_INT8:   tb_gather_widths<int8_t>(w, n, widths.data()); break;
+        case DRAKEN_INT16:  tb_gather_widths<int16_t>(w, n, widths.data()); break;
+        case DRAKEN_INT32:  tb_gather_widths<int32_t>(w, n, widths.data()); break;
+        case DRAKEN_INT64:  tb_gather_widths<int64_t>(w, n, widths.data()); break;
+        case DRAKEN_UINT8:  tb_gather_widths<uint8_t>(w, n, widths.data()); break;
+        case DRAKEN_UINT16: tb_gather_widths<uint16_t>(w, n, widths.data()); break;
+        case DRAKEN_UINT32: tb_gather_widths<uint32_t>(w, n, widths.data()); break;
+        case DRAKEN_UINT64: tb_gather_widths<uint64_t>(w, n, widths.data()); break;
+        default:
+            return draken_error_sentinel_fmt(
+                "draken_time_bucket: magnitude must be an integer, got DrakenType %d",
+                static_cast<int>(w->type));
+    }
+
+    std::unique_ptr<int64_t, void (*)(int64_t*)> out(
+        static_cast<int64_t*>(draken_malloc((n > 0u ? n : 1u) * sizeof(int64_t))),
+        [](int64_t* p) { draken_free(p); });
+    if (!out) return draken_error_sentinel("draken_time_bucket: allocation failed");
+
+    const uint8_t kind = c->unit_kind;
+    int64_t bad_width = 0;
+    bool bad = false, too_wide = false;
+    ta_with_ticks_per_second(out_unit, [&](auto k) {
+        constexpr int64_t tps = decltype(k)::value;
+        constexpr int64_t tpd = tps * 86400LL;
+        const bool is_date32 = (v->type == DRAKEN_DATE32);
+        for (uint32_t i = 0u; i < n; ++i) {
+            out.get()[i] = 0;
+            if (null_width || !ft_row_valid(w, i) || !ft_row_valid(v, i)) continue;
+            const int64_t m = widths[i];
+            int64_t period = 0;
+            if (m < 1 || !tb_period(m, kind, tps, &period)) {
+                bad = true; too_wide = (m >= 1); bad_width = m;
+                return;
+            }
+            const uint32_t at = v->selection[i];
+            const int64_t x = is_date32 ? static_cast<const int32_t*>(v->data)[at] * tpd
+                                        : static_cast<const int64_t*>(v->data)[at];
+            const auto floor_to = [m](int64_t value) { return ta_floor_div(value, m) * m; };
+            int64_t r;
+            switch (kind) {
+                case 5:  r = tb_week(x, tpd, floor_to); break;
+                case 6:  r = tb_month(x, tps, tpd, floor_to); break;
+                case 7:  r = tb_quarter(x, tps, tpd, floor_to); break;
+                case 8:  r = tb_year(x, tps, tpd, floor_to); break;
+                default: r = ta_floor_div(x, period) * period; break;
+            }
+            out.get()[i] = r;
+        }
+    });
+    if (bad)
+        return draken_data_error_sentinel_fmt(
+            too_wide ? "TIME_BUCKET: magnitude %lld is wider than a timestamp can hold"
+                     : "TIME_BUCKET: magnitude must be at least 1, got %lld",
+            static_cast<long long>(bad_width));
+
+    uint8_t* validity = null_width ? nullptr : ft_merge_validity(w, v, n);
+    if (null_width) {
+        const size_t vb = (static_cast<size_t>(n) + 7u) / 8u;
+        validity = static_cast<uint8_t*>(draken_malloc(vb > 0u ? vb : 1u));
+        if (!validity) return draken_error_sentinel("draken_time_bucket: allocation failed");
+        std::memset(validity, 0, vb > 0u ? vb : 1u);
+    }
+    VecResult r = ft_dense_result<int64_t>(nullptr, out.release(), n, out_type);
+    r.validity = validity;
+    r.ts_unit  = static_cast<uint8_t>(out_unit);
+    return r;
+}
+
 }  // namespace
 
 extern "C" {
@@ -525,9 +671,10 @@ VecResult draken_unixtime(void* ctx, const DrakenVector* const* args, uint32_t n
 }
 
 // TIME_BUCKET(magnitude, units, date) — floor a TIMESTAMP64 or DATE32 operand to a
-// `magnitude`-wide bucket boundary. magnitude and units are bind-time literals,
-// consumed into ctx = time_bucket_ctx{magnitude, unit_kind, ts_unit}
-// (kernel_context.h); only `date` is pushed. Output is always TIMESTAMP64.
+// `magnitude`-wide bucket boundary. units is a bind-time literal, consumed into
+// ctx = time_bucket_ctx{magnitude, unit_kind, ts_unit} (kernel_context.h). A literal
+// magnitude is too, and only `date` is pushed; any other magnitude is pushed as an
+// integer vector before `date` (tb_per_row_width). Output is always TIMESTAMP64.
 //
 // unit_kind:
 //   1=second 2=minute 3=hour 4=day  — fixed-width integer floors from the epoch.
@@ -545,10 +692,11 @@ VecResult draken_unixtime(void* ctx, const DrakenVector* const* args, uint32_t n
 // convention date_trunc uses.
 VecResult draken_time_bucket(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
   try {
-        if (nargs != 1) return draken_error_sentinel("draken_time_bucket: expected 1 argument");
+        if (nargs != 1 && nargs != 2)
+            return draken_error_sentinel("draken_time_bucket: expected 1 or 2 arguments");
         if (ctx == nullptr) return draken_error_sentinel("draken_time_bucket: missing ctx");
         const auto* c = static_cast<const time_bucket_ctx*>(ctx);
-        const DrakenVector* v = args[0];
+        const DrakenVector* v = args[nargs - 1u];
         const bool is_date32 = (v->type == DRAKEN_DATE32);
         // A TIME (us since midnight) buckets as the TIMESTAMP on 1970-01-01 and stays
         // a TIME: a bucket's floor never passes the value, so it stays in the day.
@@ -559,16 +707,29 @@ VecResult draken_time_bucket(void* ctx, const DrakenVector* const* args, uint32_
                 static_cast<int>(v->type));
         if (is_time && c->unit_kind > 3u)
             return draken_error_sentinel("draken_time_bucket: a TIME buckets by second, minute or hour only");
+        if (c->unit_kind < 1u || c->unit_kind > 8u)
+            return draken_error_sentinel("draken_time_bucket: unsupported unit kind");
+        // DATE32 has no logical unit; work in microseconds and emit TIMESTAMP64(us).
+        const int     out_unit = is_date32 ? 2 : static_cast<int>(c->ts_unit);
+        const DrakenType out_type = is_time ? DRAKEN_TIME64 : DRAKEN_TIMESTAMP64;
+        if (nargs == 2u) return tb_per_row_width(c, args[0], v, out_unit, out_type);
         if (c->magnitude <= 0)
             return draken_error_sentinel_fmt(
                 "draken_time_bucket: magnitude must be positive, got %lld",
                 static_cast<long long>(c->magnitude));
-        if (c->unit_kind < 1u || c->unit_kind > 8u)
-            return draken_error_sentinel("draken_time_bucket: unsupported unit kind");
 
         const int64_t mag = c->magnitude;
-        // DATE32 has no logical unit; work in microseconds and emit TIMESTAMP64(us).
-        const int     out_unit = is_date32 ? 2 : static_cast<int>(c->ts_unit);
+        if (c->unit_kind <= 4u) {
+            bool fits = false;
+            int64_t period = 0;
+            ta_with_ticks_per_second(out_unit, [&](auto k) {
+                fits = tb_period(mag, c->unit_kind, decltype(k)::value, &period);
+            });
+            if (!fits)
+                return draken_data_error_sentinel_fmt(
+                    "TIME_BUCKET: magnitude %lld is wider than a timestamp can hold",
+                    static_cast<long long>(mag));
+        }
 
         // Compressed: bucket each of the data_length values once (`phys`); the
         // result keeps the operand's encoding.
@@ -625,6 +786,8 @@ VecResult draken_time_bucket(void* ctx, const DrakenVector* const* args, uint32_
                     o[i] = ft_row_valid(vec, i) ? src[sel[i]] : 0;
             }
 
+            const auto floor_to = [=](int64_t x) { return bucket_floor(m_dv, m_one, x) * m; };
+
             // Bucket in place. The switch is hoisted out of the row loop so each unit
             // kind runs a branch-free loop.
             switch (c->unit_kind) {
@@ -638,51 +801,24 @@ VecResult draken_time_bucket(void* ctx, const DrakenVector* const* args, uint32_
                     break;
                 }
                 case 5: {   // week — 7-day, anchored to the ISO Monday on/before epoch (day -3)
-                    for (uint32_t i = 0u; i < rows; ++i) {
-                        const int64_t days          = ta_floor_div(o[i], tpd);
-                        const int64_t weeks_from_ref = ta_floor_div(days + 3LL, 7LL);
-                        const int64_t bucket_week    = bucket_floor(m_dv, m_one, weeks_from_ref) * m;
-                        o[i] = (-3LL + bucket_week * 7LL) * tpd;
-                    }
+                    for (uint32_t i = 0u; i < rows; ++i) o[i] = tb_week(o[i], tpd, floor_to);
                     break;
                 }
                 case 6: {   // month — epoch-anchored calendar months
-                    for (uint32_t i = 0u; i < rows; ++i) {
-                        const int64_t days = ta_floor_div(ta_floor_div(o[i], tps), 86400LL);
-                        int yr, mo, dy; ta_days_to_ymd(days, &yr, &mo, &dy);
-                        const int64_t mtot = (static_cast<int64_t>(yr) - 1970) * 12 + (mo - 1);
-                        const int64_t mb   = bucket_floor(m_dv, m_one, mtot) * m;
-                        const int64_t by   = 1970 + ta_floor_div(mb, 12);
-                        const int     bm   = static_cast<int>(mb - ta_floor_div(mb, 12) * 12) + 1;
-                        o[i] = ta_ymd_to_days(static_cast<int>(by), bm, 1) * tpd;
-                    }
+                    for (uint32_t i = 0u; i < rows; ++i) o[i] = tb_month(o[i], tps, tpd, floor_to);
                     break;
                 }
                 case 7: {   // quarter — epoch-anchored calendar quarters (3-month blocks)
-                    for (uint32_t i = 0u; i < rows; ++i) {
-                        const int64_t days = ta_floor_div(ta_floor_div(o[i], tps), 86400LL);
-                        int yr, mo, dy; ta_days_to_ymd(days, &yr, &mo, &dy);
-                        const int64_t qtot = (static_cast<int64_t>(yr) - 1970) * 4 + (mo - 1) / 3;
-                        const int64_t qb   = bucket_floor(m_dv, m_one, qtot) * m;
-                        const int64_t by   = 1970 + ta_floor_div(qb, 4);
-                        const int     bq   = static_cast<int>(qb - ta_floor_div(qb, 4) * 4);
-                        o[i] = ta_ymd_to_days(static_cast<int>(by), bq * 3 + 1, 1) * tpd;
-                    }
+                    for (uint32_t i = 0u; i < rows; ++i) o[i] = tb_quarter(o[i], tps, tpd, floor_to);
                     break;
                 }
                 case 8: {   // year — epoch-anchored calendar years
-                    for (uint32_t i = 0u; i < rows; ++i) {
-                        const int64_t days = ta_floor_div(ta_floor_div(o[i], tps), 86400LL);
-                        int yr, mo, dy; ta_days_to_ymd(days, &yr, &mo, &dy);
-                        const int64_t by = 1970 + bucket_floor(m_dv, m_one, static_cast<int64_t>(yr) - 1970) * m;
-                        o[i] = ta_ymd_to_days(static_cast<int>(by), 1, 1) * tpd;
-                    }
+                    for (uint32_t i = 0u; i < rows; ++i) o[i] = tb_year(o[i], tps, tpd, floor_to);
                     break;
                 }
             }
         });
 
-        const DrakenType out_type = is_time ? DRAKEN_TIME64 : DRAKEN_TIMESTAMP64;
         if (phys) return ft_shaped_result(v, out, out_type, static_cast<uint8_t>(out_unit));
         VecResult r = ft_dense_result(v, out, n, out_type);
         if (r.data != nullptr) r.ts_unit = static_cast<uint8_t>(out_unit);

@@ -218,8 +218,9 @@ struct substring_ctx* kernel_alloc_substring_ctx(int32_t start, int32_t count,
 
 /**
  * Context for draken_time_bucket — TIME_BUCKET(magnitude, units, date).
- * magnitude/units are bind-time (literal) operands, consumed here rather than
- * pushed as vector operands; only the `date` operand is pushed. unit_kind
+ * units is a bind-time (literal) operand, consumed here rather than pushed as a
+ * vector operand, and so is a literal magnitude: only `date` is pushed. Any other
+ * magnitude is pushed before `date` and the field here is unread. unit_kind
  * selects the bucket period: 1-4 are fixed-width (second/minute/hour/day),
  * 5 is week (7-day, ISO-Monday anchored), 6-8 are epoch-anchored calendar
  * buckets (month/quarter/year). ts_unit is a TIMESTAMP64 operand's TimestampUnit

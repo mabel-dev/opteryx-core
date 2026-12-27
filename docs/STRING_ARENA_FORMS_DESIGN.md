@@ -29,8 +29,8 @@ The aim is speed, not memory.
 
 ## 2. Where it applies
 
-Only columns **already stored** as FSST. We never compress while scanning: FSST compresses at
-385 MB/s (`skene/BENCHMARKS.md`), slower than it would save.
+Only columns **already stored** as FSST. Compressing during the scan is feasible but not proposed;
+§2.1 says why.
 
 That makes the reach narrow today, and this is the main argument against building it now:
 
@@ -38,9 +38,49 @@ That makes the reach narrow today, and this is the main argument against buildin
   D6, superseded 2026-12-11).
 - FSST strings therefore come only from Vortex files made elsewhere, or by
   `write_vortex(posture="remote")`.
-- For Parquet, the matching work is testing `LIKE 'x%'`, `LIKE '%x'`, `=` and `IN` on raw pages
-  (`docs/PARQUET_PAGE_SEARCH_DESIGN.md` D4, plus equality). It needs no FSST, helps the tables we
-  have, and should come first.
+- For Parquet, the matching work was testing `LIKE 'x%'`, `LIKE '%x'`, `=` and `IN` on raw pages.
+  It needs no FSST and is built (2026-12-27, `docs/PARQUET_PAGE_SEARCH_DESIGN.md` §11).
+
+### 2.1 Compressing at scan time
+
+Raised by the architect 2026-12-27. It would cover every format, including Parquet.
+
+**Why it is not proposed for speed.** After a page is unpacked its text is already plain in memory.
+A stored FSST array gives us the codes for nothing and saves a decode; compressing at scan pays for
+the codes and saves no decode. `skene/BENCHMARKS.md`, one core:
+
+| Step | Speed | Per byte |
+|---|---:|---:|
+| FSST compress | 385 MB/s | 2.6 ns |
+| zstd-1 decompress | 1,552 MB/s | 0.64 ns |
+
+So it costs about four times what unpacking did. Against that, codes at about 0.37x the size make
+later copies, hashes and long compares cheaper. Those run at several GB/s on plain text, so a string
+would have to be reused dozens of times to pay. **That is an estimate, not a measurement.** `=` and
+`IN` gain little, because length and the slot's prefix already reject most rows. `LIKE '%x%'` gains
+nothing, and returning rows to the client gets slower.
+
+**What it has that stored FSST does not: one shared symbol table.** Vortex has a table per array, so
+codes cannot be compared across batches. At scan we could train one table per column for the whole
+query. Equal strings would then have equal codes in every batch, so `GROUP BY`, `DISTINCT` and joins
+could work on codes. A join needs the same table on both sides. Costs of its own:
+
+- The table must be trained, on a sample, before any worker compresses.
+- A sample that does not represent the column compresses badly. Answers stay exact, because 255
+  escapes any byte the table lacks.
+- Everything leaving the scan is coded, so it needs all of stage 2 (§6) first.
+
+**Where it could still pay:**
+
+- **Spill or memory pressure.** Smaller strings may avoid a spill or shrink it. Compress at that
+  point, on the rows that survived, not every row at scan. This is a memory gain, which is not the
+  aim here.
+- **Dictionary values.** Each distinct value is compressed once, so it is cheap. The gain is small
+  too: filters already test each value once.
+
+**The test that would settle it** (not run): a standalone `GROUP BY` on ClickBench `URL`, plain
+against codes under one shared table, counting training and compression. If codes lose there, drop
+scan-time FSST.
 
 ## 3. What happens today
 
@@ -154,7 +194,8 @@ both crashed on the trap offset instead of returning wrong rows.
 | length (not NVARCHAR, which counts codepoints) | yes, the slot keeps the decoded length |
 | case-sensitive `LIKE` prefix of up to 4 bytes | yes, from the slot |
 | returned to the client | yes, decoded at the edge |
-| `GROUP BY`, `DISTINCT`, joins, concat | only within one symbol table, so in practice no |
+| `GROUP BY`, `DISTINCT`, joins | only within one symbol table: no for stored FSST, yes with a table shared by the query (§2.1) |
+| concat | no |
 | ordering, `LIKE '%x%'`, substring, any other function | no |
 
 It would also need:
@@ -205,12 +246,15 @@ pay is deleted. If `=` with few matches is not clearly faster, the whole of stag
 
 ## 8. Decisions for the architect
 
-1. **Build stage 1 now, or after the Parquet raw-page filters?** Recommended: after. SQL only
-   writes Parquet, so few tables can use this yet (§2).
+1. **Build stage 1 now?** The Parquet raw-page filters, which this was to wait for, are built.
+   Recommended: still wait, until tables we query are stored as FSST. SQL only writes Parquet, so
+   few can use this yet (§2).
 2. **Arm files not written by rugo?** Recommended: yes for `vortex.fsst` arrays, where conformance
    passed. For FSST under dictionary values, decode the values and compare until that is tested.
    Dictionary values are few, so this costs little.
 3. **Is an allow-list the rule for stage 2?** Recommended: yes, whenever stage 2 is taken up.
+4. **Compress at scan time?** Recommended: no, for speed. Revisit only if the `GROUP BY` test in
+   §2.1 favours codes.
 
 ## 9. Work, stage 1
 

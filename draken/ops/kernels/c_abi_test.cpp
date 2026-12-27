@@ -3294,6 +3294,17 @@ void test_draken_time_bucket() {
     time_bucket_ctx* bad = kernel_alloc_time_bucket_ctx(1, 9, 2);
     expect_error(call(fn, bad, {d}));
     expect_error(call(fn, nullptr, {t}));
+    // A second operand first: one width per row, NULL where either is NULL.
+    DrakenVector* days = p.f(dense<int32_t>({19782, 19782, 19782, 19782}, DRAKEN_DATE32));
+    DrakenVector* widths = p.f(with_nulls(dense<int32_t>({1, 5, 0, 7}, DRAKEN_INT32), {1, 1, 0, 1}));
+    r = call(fn, d1, {widths, days});
+    CHECK(!is_error(r)); CHECK(r.ts_unit == 2);
+    expect_vals<int64_t>(r, DRAKEN_TIMESTAMP64, {19782 * day, 19780 * day, NUL, 19782 * day});
+    DrakenVector* zero = p.f(dense<int64_t>({1, 0, 1, 1}, DRAKEN_INT64));
+    expect_error(call(fn, d1, {zero, days}));
+    DrakenVector* wide = p.f(dense<uint64_t>({1, 1, 1, UINT64_MAX}, DRAKEN_UINT64));
+    expect_error(call(fn, d1, {wide, days}));
+    expect_error(call(fn, d1, {p.f(dense<double>({1, 1, 1, 1}, DRAKEN_FLOAT64)), days}));
     for (time_bucket_ctx* c : {q15, d1, w1, m1, bad}) kernel_free_context(c);
 }
 void test_time_bucket_dict_shape_preserved() {

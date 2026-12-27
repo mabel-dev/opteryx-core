@@ -15,6 +15,7 @@ Only the VALUE read is validated (architect ruling 2026-10-01); malformed conten
 elsewhere in the container is not looked at.
 """
 
+import json
 import os
 import sys
 
@@ -251,3 +252,34 @@ def test_interned_text_reports_the_first_bad_row():
     with pytest.raises(RuntimeError, match="row 70001"):
         read_jsonl(b"\n".join(rows) + b"\n", columns=["c->>'x'"], fail_on_error=True,
                    intern_nested_text=True)
+
+
+# A long line is indexed in growing steps, each a multiple of 64 bytes. The items' lengths
+# vary and hold escapes, so the step boundaries fall on quotes, backslashes and brackets.
+LONG_ITEMS = [{"n": i, "s": '\\"]}' * (i % 23) + "x" * (i % 71)} for i in range(20_000)]
+
+
+def _long_lines(*records):
+    return "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records).encode()
+
+
+def test_long_line_whose_wanted_key_holds_a_large_list():
+    data = _long_lines(
+        {"id": 1, "doc": {"list": LONG_ITEMS}, "z": 1},
+        {"id": 2, "doc": {"list": [1]}, "z": 2},
+        {"id": 3, "doc": {"list": LONG_ITEMS[:5000]}, "z": 3},
+    )
+    cols, _ = _read(data, columns=["id", "doc->'list'"])
+    assert cols["id"] == [1, 2, 3]
+    assert [json.loads(v) for v in cols["doc->'list'"]] == [LONG_ITEMS, [1], LONG_ITEMS[:5000]]
+
+
+def test_long_line_whose_wanted_keys_follow_a_large_value():
+    # One size per record, so the wanted keys land at many offsets within a step.
+    sizes = [20_000, 0, *range(1, 400), 5000]
+    data = _long_lines(
+        *({"pad": LONG_ITEMS[:n], "id": n, "doc": {"pad": LONG_ITEMS[:n], "x": f"v{n}"}, "z": 0} for n in sizes)
+    )
+    cols, _ = _read(data, columns=["id", "doc->>'x'"])
+    assert cols["id"] == sizes
+    assert cols["doc->>'x'"] == [f"v{n}" for n in sizes]

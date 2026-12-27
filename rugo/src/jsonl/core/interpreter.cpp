@@ -1068,9 +1068,9 @@ MapBuilder<kColumns> run_map(
             walk_window<kColumns, true>(b, StructuralWindow{buffer, index.data(), n}, blen, lines, li);
         }
     } else if (kColumns && proj->early_exit) {
-        // Early exit (build_columns): one line at a time. The line is indexed 64 bytes at a
-        // time (state carried), starting from what the previous line needed, and parsed as
-        // the index grows; each step looks for the newline only inside its own chunk.
+        // Early exit (build_columns): one line at a time. The line is indexed in steps of 64
+        // bytes, or a quarter of what is indexed once that is more (state carried),
+        // starting from what the previous line needed, and parsed as the index grows; each step looks for the newline only inside its own chunk.
         // Once the record is finished, check_line_tail reads the rest of the line once and
         // finds its end. A line whose record is not finished before the line ends, that is
         // malformed inside the indexed part, or that fails the tail check is indexed whole
@@ -1131,7 +1131,9 @@ MapBuilder<kColumns> run_map(
                     walk_window<kColumns, false>(b, StructuralWindow{buffer, index.data(), n}, blen, lines, li);
                     break;
                 }
-                take = 64;
+                // Grow with the line: each step parses again from the line's start, so a fixed
+                // step is quadratic. A multiple of 64 (scan_structural_index_cont).
+                take = std::max<size_t>(64, indexed / 4 & ~static_cast<size_t>(63));
             }
             scanned += line_end - a;
             if (scanned >= kWindowBytes) reserve_from_density();

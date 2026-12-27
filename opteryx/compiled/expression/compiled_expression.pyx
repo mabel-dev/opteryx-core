@@ -3308,11 +3308,10 @@ cdef Py_ssize_t _linearize(
                     return sub_depth
 
         # TIME_BUCKET(magnitude, units, date) — bind-time lowering to the C-ABI
-        # draken_time_bucket kernel. `magnitude` and `units` are effectively
-        # bind-time (only lowered when magnitude is ALSO a literal — the
-        # ParameterSpec allows a column, matching the SUBSTRING(start,...)
-        # precedent of only lowering the literal-args case); both are consumed
-        # into a time_bucket_ctx (kernel_context.h) — only `date` is pushed.
+        # draken_time_bucket kernel. `units` is bind-time, consumed into a
+        # time_bucket_ctx (kernel_context.h). A literal `magnitude` is too, and only
+        # `date` is pushed; any other integer magnitude is pushed before `date` and
+        # read per row.
         # Accepts a TIMESTAMP64 operand (result preserves its unit) or a DATE32
         # operand (promoted to microseconds; result is TIMESTAMP64(us), matching
         # the date_trunc DATE32 convention).
@@ -3320,10 +3319,11 @@ cdef Py_ssize_t _linearize(
         if _tb_func == "TIME_BUCKET" and n == 3 \
                 and node.parameters[0] != NULL and node.parameters[1] != NULL \
                 and node.parameters[2] != NULL \
-                and node.parameters[0].node_type == _NT_LITERAL \
                 and node.parameters[1].node_type == _NT_LITERAL \
                 and node.parameters[2].schema_column != NULL:
-            _tb_mag_val = <object>node.parameters[0].value
+            _tb_mag_val = (<object>node.parameters[0].value
+                           if node.parameters[0].node_type == _NT_LITERAL
+                           and node.parameters[0].value != NULL else None)
             _tb_units_val = <object>node.parameters[1].value
             if isinstance(_tb_units_val, bytes):
                 _tb_units_val = _tb_units_val.decode("utf-8")
@@ -3334,7 +3334,24 @@ cdef Py_ssize_t _linearize(
                 or (isinstance(_tb_mag_val, float) and _tb_mag_val.is_integer())
             _tb_kind = (_BUCKET_UNITS.get(str(_tb_units_val).upper(), 0)
                         if isinstance(_tb_units_val, str) else 0)
-            if _tb_mag_ok and int(_tb_mag_val) > 0 and _tb_kind != 0:
+            _tb_mag_ok = _tb_mag_ok and int(_tb_mag_val) > 0
+            if _tb_mag_val is not None and not _tb_mag_ok:
+                raise InvalidFunctionParameterError(
+                    "**TIME_BUCKET** argument 1 (`magnitude`) must be a whole number of at least "
+                    f"1, but `{_tb_mag_val}` was given."
+                )
+            # Not a literal, or a literal NULL: the kernel reads the width per row.
+            if node.parameters[0].node_type != _NT_LITERAL:
+                _tb_msc = (<object>node.parameters[0].schema_column
+                           if node.parameters[0].schema_column != NULL else None)
+                _tb_mct = (_tb_msc.column_type if _tb_msc is not None else None)
+                _tb_mphys = (_tb_mct.physical.name if _tb_mct is not None else "")
+                if _tb_mphys == "BOOL" or (_tb_mphys and _tb_mphys not in _INTEGER_ELEMENTS):
+                    raise InvalidFunctionParameterError(
+                        "**TIME_BUCKET** argument 1 (`magnitude`) must be an INTEGER when it is "
+                        "not a constant. Cast it, for example `CAST(width AS INTEGER)`."
+                    )
+            if _tb_kind != 0:
                 _tb_sc = <object>node.parameters[2].schema_column
                 _tb_ct = (_tb_sc.column_type if _tb_sc is not None else None)
                 _tb_phys = (_tb_ct.physical.name if _tb_ct is not None else "")
@@ -3349,19 +3366,23 @@ cdef Py_ssize_t _linearize(
                 if _tb_unit >= 0:
                     from draken.ops.kernels._kernel_registry import alloc_time_bucket_ctx as _tb_alloc
                     _tb_fn, _tb_ctx = _resolve_kernel_and_context(
-                        "draken_time_bucket", _tb_alloc, (int(_tb_mag_val), _tb_kind, _tb_unit))
+                        "draken_time_bucket", _tb_alloc,
+                        (int(_tb_mag_val) if _tb_mag_ok else 0, _tb_kind, _tb_unit))
                     if _tb_fn is not None:
-                        sub_depth = _linearize(node.parameters[2], bc, depth)
+                        sub_depth = depth
+                        if not _tb_mag_ok:
+                            sub_depth = _linearize(node.parameters[0], bc, sub_depth)
+                        _linearize(node.parameters[2], bc, sub_depth)
                         slot = bc._push_instr()
                         slot.opcode = BC_FUNCTION
-                        slot.arity = 1
+                        slot.arity = 1 if _tb_mag_ok else 2
                         slot.bool_value = 0
                         slot.flags = BC_INSTR_C_NATIVE
                         slot.kernel_fn = <void*>(<unsigned long long>_tb_fn)
                         if _tb_ctx is not None:
                             bc._hold(_tb_ctx)
                             slot.ctx_ptr = <void*>(<unsigned long long>_tb_ctx.ctx_ptr)
-                        return sub_depth
+                        return depth + 1
 
         # FORMAT_TIMESTAMP(pattern, date) / FORMAT_DATE(pattern, date) — bind-time
         # lowering to the C-ABI draken_date_format kernel (BigQuery argument

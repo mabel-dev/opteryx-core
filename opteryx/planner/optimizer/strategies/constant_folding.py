@@ -278,6 +278,8 @@ _PARAMETER_CARRIERS = frozenset(
     {NodeType.FUNCTION, NodeType.AGGREGATOR, NodeType.CAST, NodeType.DNF, NodeType.CNF}
 )
 
+_CENTRE_CARRIERS = frozenset({NodeType.UNARY_OPERATOR, NodeType.NOT, NodeType.NESTED})
+
 
 _EXACT_ARITHMETIC = {
     "Plus": operator.add,
@@ -643,6 +645,12 @@ def fold_constants(root: Expression, telemetry: QueryTelemetry, *, plan_context)
     if any(func.value in ("RANDOM", "RAND", "NORMAL", "RANDOM_STRING") for func in functions):
         # Although they have no params, these are evaluated per row
         return root
+
+    # `f(col, 2 + 3) IS NULL`: the constants inside the operand fold as they would bare.
+    if root.node_type in _CENTRE_CARRIERS and root.centre is not None:
+        centre = fold_constants(root.centre, telemetry, plan_context=plan_context)
+        if centre is not root.centre:
+            root = root.with_fields(centre=centre)
 
     # fold costants in function parameters - this is generally aggregations we're affecting here
     if root.node_type in _PARAMETER_CARRIERS and root.parameters:

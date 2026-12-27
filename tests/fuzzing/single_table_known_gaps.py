@@ -437,25 +437,6 @@ REGISTER: List[RegisteredDefect] = [
     # (tests/integration/sql_battery/test_shapes_basic.py, in `make q`), which checks
     # each answer against the filter written inside the subquery.
     RegisteredDefect(
-        id="time-bucket-non-integer-magnitude",
-        repro=(
-            "SELECT TIME_BUCKET(-125533.0000, 'week', '2021-02-03'::DATE) FROM testdata.planets"
-        ),
-        error_type="NotSupportedError",
-        signature="a function call in `TIME_BUCKET(",
-        detail=(
-            "A magnitude below 1 is refused with the generic 'a function call in "
-            "`TIME_BUCKET(...)`, outside the c-native kernel set, is not supported', which "
-            "names neither the argument nor its bound. (Until folding became native-only this "
-            "was a raw Python TypeError, 'Failed to extract integer scalar from constant "
-            "vector'.) THE CATALOG HALF OF THIS IS FIXED: TIME_BUCKET's `magnitude` declares "
-            "`minimum: 1` and `excludes: [DECIMAL]`, so the constraint is stated and the fuzzer "
-            "no longer emits a call that violates it. What survives is the diagnostic: a caller "
-            "who writes this by hand is told the function is unsupported, not that the "
-            "magnitude is out of range."
-        ),
-    ),
-    RegisteredDefect(
         id="case-rejects-two-identical-array-branches",
         repro=(
             "SELECT (CASE WHEN b_value = FALSE THEN arr_int ELSE arr_int END) "
@@ -690,26 +671,6 @@ REGISTER: List[RegisteredDefect] = [
             "answerable rather than refusable — CASE already answers its all-NULL form as an "
             "all-NULL column (draken_if_then_else's a_isnull && b_isnull block) — so what IIF and "
             "COALESCE should do here is an open architect question, not a settled gap."
-        ),
-    ),
-    RegisteredDefect(
-        id="non-native-function-call-in-an-expression-tree",
-        repro=(
-            "SELECT row_id FROM testdata.fuzzing.mixed "
-            "WHERE TIME_BUCKET(2 + 3, 'day', ts_null) IS NOT NULL"
-        ),
-        error_type="NotSupportedError",
-        signature="a function call in",
-        detail=(
-            "TIME_BUCKET has no native implementation when its magnitude is computed: "
-            "`i_group + 1` fails anywhere, and a constant such as `2 + 3` runs in a SELECT "
-            "list but fails under IS NOT NULL in a WHERE clause. The message is "
-            "'a function call in `...`, outside the c-native kernel set'.\n"
-            "\n"
-            "REPRO RE-POINTED 2026-12-27. The other shapes registered here, "
-            "RIGHT(CONCAT(...)) and IFNOTNULL(TRUNC(...), CAST(...)), now run. The old repro "
-            "sliced random bytes cast to VARCHAR, which is refused for cutting a UTF-8 "
-            "character in half."
         ),
     ),
 ]

@@ -12,6 +12,7 @@ only second/minute/hour/day wired up):
     DATE32 (testdata.astronauts.birth_date)
   * multiple magnitudes: 1, 2, 3, 5 (magnitude>1 exercises the epoch-anchored
     calendar arithmetic for month/quarter/year and the multi-week stride)
+  * a magnitude that is not a literal: a column, an expression, a constant expression
   * every result row is checked against an INDEPENDENT Python `datetime` oracle
     computed from the raw input column values (not from the engine).
 
@@ -35,7 +36,11 @@ import sys
 
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", ".."))
 
+import pytest
+
 import opteryx
+from opteryx.exceptions import DataError
+from opteryx.exceptions import InvalidFunctionParameterError
 
 _SESSION = opteryx.session()
 
@@ -170,17 +175,79 @@ def test_plural_units_match_singular():
         assert s == p, (singular, plural)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    import glob
+# ---------------------------------------------------------------------------
+# A magnitude that is not a literal: one width per row.
+# ---------------------------------------------------------------------------
+_MIXED = "testdata.fuzzing.mixed"
 
-    failed = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-                print(f"✓ {name}")
-            except Exception as exc:  # noqa: BLE001 — script harness, surface failures
-                failed += 1
-                print(f"✗ {name}: {exc}")
-    print("OK" if not failed else f"{failed} FAILED")
-    sys.exit(1 if failed else 0)
+
+def _mixed(select, where="TRUE = TRUE"):
+    sql = f"SELECT {select} FROM {_MIXED} WHERE {where}"
+    return [tuple(m[i]) for m in _SESSION.execute_to_morsels(sql) for i in range(len(m))]
+
+
+@pytest.mark.parametrize("unit", _UNITS)
+@pytest.mark.parametrize("column", ["ts_null", "dt_null"])
+def test_a_width_per_row(unit, column):
+    width = "CASE WHEN row_id % 5 = 0 THEN NULL ELSE row_id % 7 + 1 END"
+    rows = _mixed(f"{width}, {column}, TIME_BUCKET({width}, '{unit}', {column})")
+    assert any(w is None and v is not None for w, v, _ in rows)
+    assert any(w is not None and v is None for w, v, _ in rows)
+    for w, value, bucket in rows:
+        expected = None if w is None else _oracle(value, unit, w)
+        assert bucket == expected, (w, value)
+
+
+@pytest.mark.parametrize("width", ["2 + 3", "ABS(-5)", "CAST('5' AS INTEGER)", "row_id - row_id + 5"])
+def test_a_computed_width_is_the_literal_width_everywhere(width):
+    computed, literal = (f"TIME_BUCKET({w}, 'day', ts_null)" for w in (width, "5"))
+    for select, where in [
+        ("row_id, {}", "TRUE = TRUE"),
+        ("row_id, {} IS NULL", "TRUE = TRUE"),
+        ("row_id, CAST({} AS DATE)", "TRUE = TRUE"),
+        ("row_id, CASE WHEN {} IS NULL THEN 1 ELSE 2 END", "TRUE = TRUE"),
+        ("MAX({})", "TRUE = TRUE"),
+        ("row_id", "{} IS NULL"),
+        ("row_id", "NOT ({} IS NULL)"),
+        ("row_id", "({}) IS NOT NULL"),
+        ("row_id", "{} > '1990-01-01'::TIMESTAMP"),
+        ("row_id", "CAST({} AS DATE) > '1990-01-01'::DATE"),
+    ]:
+        got = _mixed(select.format(computed), where.format(computed))
+        assert got
+        assert sorted(got, key=repr) == sorted(
+            _mixed(select.format(literal), where.format(literal)), key=repr
+        ), (select, where)
+
+
+def test_order_and_group_by_a_computed_width():
+    counts = []
+    for width in ("2 + 3", "5"):
+        bucket = f"TIME_BUCKET({width}, 'year', ts_null)"
+        counts.append(_col(f"SELECT COUNT(*) AS r FROM {_MIXED} GROUP BY {bucket} ORDER BY {bucket}"))
+    assert counts[0] == counts[1] and len(counts[0]) > 1
+
+
+@pytest.mark.parametrize("width", ["0", "-5", "0 - 5", "2.5", "-125533.0000"])
+def test_a_bad_constant_width_is_named(width):
+    with pytest.raises(InvalidFunctionParameterError, match="whole number of at least 1"):
+        _mixed(f"TIME_BUCKET({width}, 'day', ts_null)")
+
+
+def test_a_bad_width_in_a_row_is_named():
+    with pytest.raises(DataError, match="magnitude must be at least 1, got 0"):
+        _mixed("TIME_BUCKET(row_id, 'day', ts_value)")
+    with pytest.raises(InvalidFunctionParameterError, match="must be an INTEGER"):
+        _mixed("TIME_BUCKET(f_value, 'day', ts_value)")
+    # The bad width is never read where the date is NULL.
+    assert set(_mixed("TIME_BUCKET(row_id - row_id, 'day', ts_null)", "ts_null IS NULL")) == {(None,)}
+
+
+@pytest.mark.parametrize("width", ["9999999999999", "row_id + 9999999999999"])
+def test_a_width_no_timestamp_can_hold_is_refused(width):
+    with pytest.raises(DataError, match="wider than a timestamp can hold"):
+        _mixed(f"TIME_BUCKET({width}, 'day', ts_value)")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(pytest.main([__file__, "-q"]))

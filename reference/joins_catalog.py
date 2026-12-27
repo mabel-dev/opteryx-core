@@ -18,7 +18,11 @@ JOIN_DEFINITIONS = {
         "syntax_forms": ["CROSS JOIN", "CROSS JOIN UNNEST"],
         "summary": "Cartesian product join.",
         "documentation": "Supported as a logical cross join and as the execution shape for UNNEST.",
-        "notes": "UNNEST is routed through the cross join path.",
+        "notes": (
+            "UNNEST is routed through the cross join path. Its source is an ARRAY, or a VARIANT "
+            "holding a JSON list, which gives one VARIANT per item; a VARIANT that is not a list "
+            "is an error. A NULL source and an empty list give no rows."
+        ),
     },
     "full_outer": {
         "canonical_name": "FULL OUTER JOIN",

@@ -322,8 +322,8 @@ struct RecordSet {
 // MapBuilder's line discipline), so a range can be cut at any newline.
 //
 // EARLY EXIT (proj.early_exit, unfiltered ranges only — not with `lines`): the range is
-// read a line at a time. Each line is indexed 64 bytes at a time (starting from what the
-// previous line needed) and parsed as it grows; once every wanted column is resolved — or
+// read a line at a time. Each line is indexed in steps (starting from what the previous
+// line needed; 64 bytes, or a quarter of what is indexed once that is more) and parsed as it grows; once every wanted column is resolved — or
 // an inline predicate failed — the rest of the line is NOT indexed or parsed. It is read
 // once by check_line_tail (structural_scan.hpp), which finds the line's end and accepts
 // the record iff, outside strings, its brackets close to depth 0 exactly once, at the

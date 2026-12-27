@@ -146,8 +146,10 @@ private:
         st.doc = std::make_unique<draken::ops::JDocGuard>(raw);
         yyjson_val* root = yyjson_doc_get_root(raw);
         if (!yyjson_is_arr(root)) {
-            // Numbers are read raw (kJsonReadFlags), which yyjson describes as "raw".
-            const char* kind = yyjson_is_raw(root) ? "number" : yyjson_get_type_desc(root);
+            // yyjson names a number read raw (kJsonReadFlags) "raw", and a boolean by its value.
+            const char* kind = yyjson_is_raw(root)    ? "number"
+                               : yyjson_is_bool(root) ? "boolean"
+                                                      : yyjson_get_type_desc(root);
             return data_error(err, std::string("CROSS JOIN UNNEST: a VARIANT value is not a JSON "
                                                "list, it is a JSON ") + kind + ".");
         }
