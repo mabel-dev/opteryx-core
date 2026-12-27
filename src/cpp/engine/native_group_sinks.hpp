@@ -3212,6 +3212,9 @@ struct UngroupedAggSink : Sink {
     std::vector<AggSpec2> specs;
     MorselBuffer* out;
     std::vector<AggSeed> seed;      // empty, or one per spec
+    // Per spec, the plan's operand type: what an aggregate that never saw a morsel
+    // emits its NULL as. A captured type (from data) takes precedence.
+    std::vector<AggColMeta> declared;
     // A GROUP BY whose keys were all constants (pruned by the binder): ONE group
     // over every row, so it follows the GROUP BY rule - zero input rows emit zero
     // rows, never the ungrouped aggregate's one row of COUNT()=0 / NULLs.
@@ -3224,8 +3227,9 @@ struct UngroupedAggSink : Sink {
     size_t spill_bytes = 0;
 
     UngroupedAggSink(std::vector<AggSpec2> s, MorselBuffer* b, std::vector<AggSeed> seeds,
-                     bool zero_key)
-        : specs(std::move(s)), out(b), seed(std::move(seeds)), zero_key_group(zero_key) {}
+                     std::vector<AggColMeta> declared_meta, bool zero_key)
+        : specs(std::move(s)), out(b), seed(std::move(seeds)),
+          declared(std::move(declared_meta)), zero_key_group(zero_key) {}
 
     std::unique_ptr<GlobalSinkState> make_global() override {
         return std::make_unique<UngroupedAggGlobal>();
@@ -3745,7 +3749,7 @@ struct UngroupedAggSink : Sink {
             g.tds.resize(specs.size());
             g.dpending.resize(specs.size());
             g.dappend.resize(specs.size());
-            g.meta.resize(specs.size());
+            g.meta = declared;
             g.init = true;
         }
         g.rows_seen += l.rows_seen;
@@ -3814,7 +3818,7 @@ struct UngroupedAggSink : Sink {
             g.tds.resize(specs.size());
             g.dpending.resize(specs.size());
             g.dappend.resize(specs.size());
-            g.meta.resize(specs.size());
+            g.meta = declared;
         }
         // Exact quantiles: merge the workers' parked buffers into ONE, reserved at the
         // exact total in a single reallocation. The largest is adopted, not copied

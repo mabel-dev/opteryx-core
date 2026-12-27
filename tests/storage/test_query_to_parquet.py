@@ -72,6 +72,32 @@ def test_rows_round_trip(sql):
     assert done.rows == len(written)
 
 
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        "SUM(CAST(gravity AS DECIMAL(15,2)))",
+        "SUM(CAST(gravity AS DECIMAL(15,2)) * CAST(gravity AS DECIMAL(15,2)))",
+        "SUM(gravity)",
+        "SUM(id)",
+        "AVG(CAST(gravity AS DECIMAL(15,2)))",
+        "MIN(CAST(gravity AS DECIMAL(15,2)))",
+        "MAX(name)",
+        "MIN(id > 4)",
+        "MAX(CAST('2020-01-01' AS DATE))",
+        "COUNT(name)",
+        "COUNT(DISTINCT *)",
+    ],
+)
+def test_aggregate_over_no_rows_has_its_declared_type(aggregate):
+    """No morsel reaches the aggregate, so its type can only come from the plan
+    (TPC-H Q19 at SF0.01: SUM(DECIMAL) came back as an INT64 NULL)."""
+    sql = f"SELECT {aggregate} AS a FROM $planets WHERE id < 0"
+    _, files, done = _write(sql)
+    written = [row for end in done.files for row in _rows(files[end.path])]
+    assert written == _expected(sql)
+    assert written == [(0 if aggregate.startswith("COUNT") else None,)]
+
+
 def test_order_by_holds_across_files():
     """ORDER BY runs one writer: the manifest's file order is the result's order."""
     sql = "SELECT * FROM testdata.satellites ORDER BY name DESC"

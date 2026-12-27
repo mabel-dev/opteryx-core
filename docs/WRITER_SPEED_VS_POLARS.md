@@ -314,7 +314,7 @@ JSONL writer's 6.5x scaling. Rulings needed are marked ⚖.
      `encode_values` share.
    - **The second uncompressed copy of every page,** made for the size-floor check.
    - **zstd level 4 vs polars' 3:** measured on polars at about +15 ms for −0.45 MB.
-     This is policy (`zstd_level_for`) and needs a ruling to change.
+     This is policy (`zstd_settings_for`) and needs a ruling to change.
 
 If fixes 1, 2 and 6 all land, Parquet at the defaults is estimated at about
 740 − 260 − 55 ≈ 425 ms on one thread, and about 65 ms with parallel encoding.

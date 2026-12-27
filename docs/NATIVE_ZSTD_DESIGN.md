@@ -1,6 +1,6 @@
 # Our own zstd: design and plan
 
-Status: DECODER BUILT AND FASTER THAN LIBZSTD ON ALL SIX SETS, 2026-12-26 (§9, last part). Not used by the engine yet. Next: a long fuzz run, then the gate decision (CORE-34). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
+Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). The parquet reader uses it. A 9.5-hour fuzz found no decoder fault. Next: the gate decision (CORE-34). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
 
 Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
 
@@ -553,7 +553,11 @@ An independent rerun on the M5 agreed within about 1.5 points on every set. Axio
 - **Checks:** the unit tests on both machines and in the generic build; 300,000 corrupt inputs per
   machine against libzstd and again against the plain decoder, with no unexplained difference; 62
   planted bugs, 50 caught by tests, 3 refused by the compiler, 9 survivors argued harmless; and a
-  9.5-minute fuzz of 2,794,053 inputs on the i5, clean. A longer fuzz is still to do.
+  9.5-minute fuzz of 2,794,053 inputs on the i5, clean.
+- **Overnight fuzz, i5, 27 Dec:** 142,785,467 inputs, no memory error, and nothing accepted that
+  libzstd refuses. One worker of five stopped early on a table description that runs off its section
+  (§6): libzstd takes the bit position modulo 32 and re-reads earlier bits, ours refuses. The harness
+  has no exemption for this yet, so each find ends a worker.
 
 ### Queries, before and after, 2026-12-26 [M]
 
@@ -571,6 +575,124 @@ decompressed-chunk cache is warm. Medians. CPU time covers the whole process, st
 Scans of long strings gain most on a first run: ClickBench Q20 -11%, Q22 -9%, Q05 -7%, Q28 -5%;
 TPC-H Q08 -7%. The §2 estimate for TPC-H (about 10% of CPU) was too high for the M5: it used the
 i5's October share of CPU. No queries have been timed on the i5 or Axion.
+
+### What the sequence loop waits for, 2026-12-26 [M]
+
+M5, one thread, median of 7 interleaved rounds, ns per sequence. "Decode only" is the loop with
+every copy removed. "Split" decodes a whole block into an array, then copies from it; its output
+was checked against the normal loop. `scratch/zstd_fast/split.py` and `split_bench.cpp`.
+
+| Set | Full loop | Decode only | Split: decode + copy |
+|---|---|---|---|
+| clickbench_rugo | 3.57 | 3.11 (87%) | 3.21 + 1.60 = 4.81 |
+| tpch_lineitem | 3.04 | 2.80 (92%) | 2.84 + 1.17 = 4.01 |
+| clickbench_orc | 4.23 | 3.39 (80%) | 3.44 + 1.86 = 5.30 |
+| clickbench_jsonl | 7.78 | 5.70 (73%) | 6.01 + 4.65 = 10.66 |
+
+- **On the M5, decoding sets the pace.** Copies cost 1.17 ns alone on lineitem but add 0.24 ns to
+  the loop, so the CPU has room to spare while it decodes. That points to the chain from one
+  sequence to the next, not to instruction count [E]; no counters were read.
+- **Decoding a whole block before copying is 25-37% slower.** A short look-ahead was not tried, but
+  free copies would save at most 8-13% of the loop on the gate sets.
+- Not measured on the i5 or Axion, where instruction count may matter more.
+
+### A shorter chain in the sequence loop, 2026-12-26 [M] (candidate, not in the tree)
+
+`scratch/zstd_fast/core42/candidate.cpp`, sha256 `7ce5cfa414fd`. Entries hold their bit counts negated
+and their next state at the top, so shift counts come straight from the sums and an entry's address
+is worked out before the bits arrive. Total decode time on the M5, median of 7 interleaved rounds:
+
+| Set | Tree version vs libzstd | Candidate vs libzstd | Candidate vs tree version |
+|---|---|---|---|
+| clickbench_rugo | -20.7% | -24.2% | -4.5% |
+| tpch_lineitem | -30.5% | -34.9% | -6.4% |
+| clickbench_orc | -17.7% | -20.1% | -3.0% |
+| clickbench_jsonl | -8.6% | -9.4% | -0.9%, noise |
+| clickbench_iceberg | -20.9% | -24.4% | -4.5% |
+| tpch_other | -26.4% | -31.5% | -6.8% |
+
+- **Latency is the main limit on the M5, confirmed:** a dependent step added to the loop costs most of
+  a cycle, an independent instruction about a tenth.
+- **x86 is a risk.** With g++ the common path grows from 82 to 92 instructions and from 8 to 14 stack
+  accesses. ARM (clang) goes from 70 to 69. Axion is below.
+- **Slower on the i5** (27 Dec, padded branches, against the tree version): ClickBench parquet +5.9%,
+  lineitem +8.4%, ORC +4.0%, JSONL +1.5%, Iceberg +5.2%, other TPC-H +7.7%. The `cand_index` layout is
+  no better. It still beats libzstd there on all six sets, by 3.5% to 22%.
+- **x86 does not decide this** (Justin, 27 Dec): odata is expected to leave x86 once a low cost barrier,
+  about £10 a month, is crossed. So one loop for every CPU, chosen on Axion.
+- **Fuzz:** 5,055,030 inputs; four workers of five stopped early on the libzstd fault above, nothing else.
+- **Two blocks decoded at once** was dropped: its best case beat this candidate only on ORC, by 3%.
+
+### Axion, 2026-12-27 [M]
+
+n4a-standard-4 (Neoverse N3), g++ 14.2, one pinned core, 5 interleaved rounds, run twice. Every third
+frame of each set (JSONL is one frame, whole). Output of both loops matched libzstd on all 17,932
+frames in both builds. Decode time against libzstd built with the same flags, run 1 / run 2:
+
+| Set | Tree, fleet flags | Candidate, fleet flags | Tree, floor flags | Candidate, floor flags |
+|---|---|---|---|---|
+| clickbench_rugo | +0.1% / +0.6% | -1.6% / -1.4% | -3.0% / -4.2% | -4.7% / -6.1% |
+| tpch_lineitem | -4.2% / -4.1% | -6.9% / -6.8% | -8.7% / -9.6% | -11.9% / -13.0% |
+| clickbench_orc | -3.6% / -3.6% | -5.0% / -5.0% | -8.6% / -9.3% | -9.5% / -10.1% |
+| clickbench_jsonl | +2.7% / +2.9% | +2.1% / +2.5% | +1.0% / -0.2% | +1.8% / +0.6% |
+| clickbench_iceberg | +0.5% / +0.7% | -1.6% / -1.3% | -2.8% / -3.8% | -4.5% / -5.0% |
+| tpch_other | -1.9% / -1.5% | -5.3% / -4.7% | -6.1% / -7.2% | -10.2% / -11.1% |
+
+Fleet flags are `OPTERYX_TARGET_SVE2`'s; floor flags are `-march=armv8-a+crc+aes -mtune=generic`.
+
+- **On the workers' build the tree's decoder is about level with libzstd on ClickBench**, not 20% faster
+  as on the M5 and i5. JSONL is slower. The D1 numbers are not met here.
+- **The fleet flags slow our decoder by 1% to 7% and leave libzstd within 2%.** Which flag, and why, is
+  not known.
+- **The candidate beats the tree version on every set with the fleet flags**, by 0.5% to 3.1%.
+- **The M5 is not a stand-in for Axion here.** Tune on Axion.
+- Script and log: `scratch/zstd_fast/core42/axion/`.
+
+### Minimum match length when writing, 2026-12-27 [M]
+
+Every frame of the two gate sets recompressed on the M5 with libzstd 1.5.7 (`scratch/zstd_fast/core39/sweep.cpp`).
+Decode is the tree's decoder, one thread, median of 5 interleaved rounds. Write time is one pass. The
+gate sets as stored are byte-for-byte the size of level 4 with its own minimum match (5), so that is
+the baseline.
+
+| Level, minimum match | ClickBench: size / decode / write | lineitem: size / decode / write |
+|---|---|---|
+| 4, own (today) | 872.5 MB / 975 ms / 5.5 s | 469.9 MB / 508 ms / 2.8 s |
+| 4, 6 | +1.7% / -6.5% / -10% | +0.8% / -2.2% / +2% |
+| 4, 7 | +10.4% / -10.9% / -15% | +1.5% / -5.7% / -1% |
+| 7, own | -7.7% / -6.8% / 2.8x | -3.7% / -3.5% / 3.3x |
+| 7, 6 | -6.7% / -12.8% / 2.5x | -4.0% / -7.9% / 3.2x |
+
+- **Fewer sequences decode faster, as expected:** ClickBench goes from 187M to 134M at 7 with 6.
+- libzstd gains about as much, so this does not depend on our decoder.
+- At level 7 a minimum match of 7 gives the same files as 6.
+- Not measured: x86, Axion, or whole queries.
+
+The same frames split by column type (`split_types.py`), median of 7 rounds, minimum match 6 against the
+level's own:
+
+| Columns | Level | ClickBench: size / decode / write | lineitem: size / decode / write |
+|---|---|---|---|
+| Strings | 7 (storage profile) | -0.5% / -5.6% / -9% | -2.2% / -6.5% / -10% |
+| Strings | 4 | +0.6% / -3.2% / -6% | +0.4% / -3.3% / +1% |
+| Numbers | 4 | +3.6% / -10.5% / -22% | +1.1% / -2.6% / -2% |
+
+- Level 7 still does nothing for numbers, which agrees with the August ruling.
+- **The strings row hides a loss.** Those columns hold text and dictionary codes, and only large text
+  pages gain. Level 7, minimum match 6 against its own:
+
+| Pages of string columns | ClickBench: size / decode | lineitem: size / decode |
+|---|---|---|
+| Text, over 1 MB | -1.2% / -5% | -2.4% / -6% |
+| Text, 256 KB to 1 MB | -0.8% / -3% | too few |
+| Text, up to 256 KB, in a file with large row groups | -2% / -7% | not measured |
+| Text, up to 256 KB, in a file with 62,500-row groups | +0.3% to +2% by column | not measured |
+| Dictionary codes | +3.8% / -13% | +2.9% / -12% |
+
+**In the writer from 2026-12-27 (approved that day):** minimum match 6 for the storage profile's text
+pages over 256 KB, and nothing else. Whole files in that profile: about -0.6% size and -2.9% decode on
+ClickBench, -0.9% and -2.7% on lineitem [E, summed from the parts]. Files without large text pages, and
+every file in the default profile, come out as before.
 
 ## 10. Decisions
 

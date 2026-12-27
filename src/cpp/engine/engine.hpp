@@ -1869,11 +1869,31 @@ public:
     }
     // `seed`: empty, or one AggSeed per spec - the planner's statistics seed (P3).
     // `zero_key_group`: a GROUP BY whose keys were all constants - zero input rows
-    // emit zero rows (see UngroupedAggSink).
+    // emit zero rows (see UngroupedAggSink). `operand_types` / `lt_*`: each spec's
+    // plan-known operand type, so zero input rows still emit typed columns.
     void set_agg_sink(size_t p, std::vector<AggSpec2> specs, size_t buf,
-                      std::vector<AggSeed> seed, bool zero_key_group) {
+                      std::vector<AggSeed> seed, std::vector<DrakenType> operand_types,
+                      std::vector<int> lt_kind, std::vector<int> lt_unit,
+                      std::vector<int> lt_precision, std::vector<int> lt_scale,
+                      std::vector<int> lt_dimension, bool zero_key_group) {
+        if (operand_types.size() != specs.size())
+            throw std::runtime_error(
+                "set_agg_sink: one operand type per aggregate spec is required");
+        auto logical = intern_logical_vec(lt_kind, lt_unit, lt_precision, lt_scale,
+                                          lt_dimension);
+        std::vector<AggColMeta> declared(specs.size());
+        for (size_t s = 0; s < specs.size(); ++s) {
+            const DrakenType t = operand_types[s];
+            declared[s].type = t;
+            declared[s].logical = logical[s];
+            declared[s].is_float = (t == DRAKEN_FLOAT32 || t == DRAKEN_FLOAT64);
+            declared[s].is_string = sort_type_is_string(t)
+                && (specs[s].fn == AggFn::Min || specs[s].fn == AggFn::Max
+                    || specs[s].fn == AggFn::AnyValue);
+        }
         auto sink = std::make_unique<UngroupedAggSink>(std::move(specs), sink_buffer_(buf),
-                                                       std::move(seed), zero_key_group);
+                                                       std::move(seed), std::move(declared),
+                                                       zero_key_group);
         sink->spill_env = &spill_env;
         sink->spill_bytes = groupby_spill_bytes_;   // COUNT(DISTINCT) sets spill past it
         set_sink_(p, std::move(sink));

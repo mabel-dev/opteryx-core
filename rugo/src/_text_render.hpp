@@ -20,10 +20,13 @@
 #include "ops/vec_result.h"      // VecResult
 #include "ops/kernels/cast_kernels.h"
 
+#include "yyjson.h"              // a VARIANT cell is written as the JSON it holds
 #include "_writer_pool.hpp"      // shared writer pool (also the Parquet writer's)
 #include "_column_names.hpp"     // shared duplicate-name refusal
 
 #include <algorithm>
+#include <cstdlib>
+#include <new>
 #include <future>
 #include <stdexcept>
 #include <string>
@@ -98,6 +101,24 @@ static void ej_quoted(std::string &o, Col &c, size_t i) {
   const char *p; uint32_t n;
   if (sv_cell(c.sv, i, p, n)) append_quoted_raw(o, p, n);
   else o.append("null");
+}
+// A VARIANT holds JSON text: written as that JSON (minified, numbers as they were
+// spelt), not as a string of it - read back, an object is an object. Text that is not
+// one JSON value is refused: written raw it would break the line it sits on.
+static void ej_variant(std::string &o, Col &c, size_t i) {
+  const char *p; uint32_t n;
+  if (!sv_cell(c.sv, i, p, n)) { o.append("null"); return; }
+  yyjson_read_err err;
+  yyjson_doc *doc = yyjson_read_opts(const_cast<char *>(p), n, YYJSON_READ_NUMBER_AS_RAW, nullptr, &err);
+  if (doc == nullptr)
+    throw std::invalid_argument(std::string("jsonl writer: a VARIANT holds invalid JSON: ") +
+                                (err.msg ? err.msg : "unknown error"));
+  size_t len = 0;
+  char *text = yyjson_val_write(yyjson_doc_get_root(doc), 0, &len);
+  yyjson_doc_free(doc);
+  if (text == nullptr) throw std::bad_alloc();
+  o.append(text, len);
+  free(text);   // yyjson_val_write allocates with libc malloc
 }
 static void ej_string(std::string &o, Col &c, size_t i) {
   const char *p; uint32_t n;
@@ -397,7 +418,9 @@ static void resolve_col(Col &c, const DrakenVector *dv,
     c.emit = csv ? ec_decimal : ej_decimal; return;
   case DRAKEN_TIME32: case DRAKEN_TIME64:
     c.emit = csv ? ec_time : ej_time; return;
-  case DRAKEN_VARCHAR: case DRAKEN_NVARCHAR: case DRAKEN_VARBINARY: case DRAKEN_VARIANT:
+  case DRAKEN_VARIANT:
+    c.sv = *dv; c.emit = csv ? (for_excel ? ec_string_x : ec_string) : ej_variant; return;
+  case DRAKEN_VARCHAR: case DRAKEN_NVARCHAR: case DRAKEN_VARBINARY:
     c.sv = *dv; c.emit = csv ? (for_excel ? ec_string_x : ec_string) : ej_string; return;
   case DRAKEN_ARRAY:
     c.emit = csv ? (for_excel ? ec_array_x : ec_array) : ej_array; return;

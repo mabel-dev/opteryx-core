@@ -32,7 +32,14 @@ _REPO_ROOT = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
 sys.path.insert(0, _REPO_ROOT)
 sys.path.insert(0, os.path.join(_REPO_ROOT, "tests", "performance"))
 
-from _common import print_banner, print_error_row, print_header, print_row, print_total_row  # noqa: E402
+from _common import (  # noqa: E402
+    open_results_csv,
+    print_banner,
+    print_error_row,
+    print_header,
+    print_row,
+    print_total_row,
+)
 
 _spec =importlib.util.spec_from_file_location("variant_load", os.path.join(_HERE, "load.py"))
 load = importlib.util.module_from_spec(_spec)
@@ -145,6 +152,7 @@ def main() -> int:
     print_header("Query", args.iterations, has_baseline=True)
 
     results = []
+    csv_rows = []
     wrong = 0
     opteryx_total = duckdb_total = 0.0
     suite_start = time.monotonic()
@@ -165,6 +173,19 @@ def main() -> int:
             print(f"  ours:   {ours[:5]}\n  duckdb: {theirs[:5]}")
             continue
         print_row(f"Q{q + 1}", o_ms, args.iterations, min(d_ms))
+        csv_rows.extend(
+            {
+                "variant": "variant",
+                "query": f"Q{q + 1}",
+                "run": run_ix,
+                "status": "ok",
+                "elapsed_ms": f"{ms:.3f}",
+                "row_count": len(ours),
+                "duckdb_min_ms": f"{min(d_ms):.3f}",
+                "error": "",
+            }
+            for run_ix, ms in enumerate(o_ms, start=1)
+        )
         opteryx_total += min(o_ms)
         duckdb_total += min(d_ms)
     print("─" * 100)
@@ -195,6 +216,13 @@ def main() -> int:
                 indent=2,
             )
         print(f"  results: {os.path.relpath(out, _REPO_ROOT)}")
+        # The bench page (dev/gui) reads this one, next to the other formats' runs.
+        writer, csv_path, handle = open_results_csv(
+            os.path.join(_HERE, "..", "results"), fieldnames=list(csv_rows[0])
+        )
+        with handle:
+            writer.writerows(csv_rows)
+        print(f"  results: {os.path.relpath(csv_path, _REPO_ROOT)}")
     return 0
 
 

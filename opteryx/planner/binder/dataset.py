@@ -1026,7 +1026,7 @@ def visit_function_dataset(
                 raise NotSupportedError(
                     f"READ_JSONL column '{physical_name}' has inferred type "
                     f"{physical_type!r}, which Stage 1 does not support (only "
-                    "INT64/FLOAT64/BOOL/VARCHAR/NULL/ARRAY/VARIANT are supported)."
+                    "INT64/UINT64/FLOAT64/BOOL/VARCHAR/NULL/ARRAY/VARIANT are supported)."
                 )
             schema_columns.append(
                 context.plan_context.columns.relation_column(

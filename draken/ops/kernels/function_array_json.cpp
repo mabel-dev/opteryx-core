@@ -106,10 +106,10 @@ using draken::ops::JDocGuard;
 // DrakenVector requires, boxed as an ARRAY result's child. CONSUMES `rows`
 // (vecresult_from_string_buffers frees the component buffers either way).
 //
-// For JSONB_OBJECT_KEYS the rows are VARIANT — matching the bind-time return type
-// ARRAY<VARIANT> declared in registrar/utility.pyx, and VARIANT renders to Python
-// as str (buffers.h), the same surface as the Python impl's list-of-str. For SORT
-// the caller passes the INPUT child's own tag straight through.
+// For JSONB_OBJECT_KEYS the rows are NVARCHAR — matching the bind-time return type
+// ARRAY<NVARCHAR> declared in registrar/utility.pyx: a key is decoded text, as `->>`
+// yields, not JSON. For SORT the caller passes the INPUT child's own tag straight
+// through.
 inline VecResult* finalize_child(StringRows& rows, const char* who) {
     VecResult child = vecresult_from_string_buffers(
         rows.slots, rows.arena, rows.arena_len, rows.validity, rows.length, rows.type);
@@ -1140,7 +1140,7 @@ inline bool cta_coerce_string(yyjson_val* v, std::string& out) {
 
 extern "C" {
 
-// JSONB_OBJECT_KEYS(json) -> ARRAY<VARIANT>
+// JSONB_OBJECT_KEYS(json) -> ARRAY<NVARCHAR>
 //
 // One JSON document per row; emits that object's top-level keys, in document
 // order, as an ARRAY row.
@@ -1238,7 +1238,7 @@ VecResult draken_jsonb_object_keys(void* ctx, const DrakenVector* const* args, u
         const uint32_t total = static_cast<uint32_t>(staged.size());
         StringRows rows;
         rows.length = total;
-        rows.type   = DRAKEN_VARIANT;
+        rows.type   = DRAKEN_NVARCHAR;   // keys are text yyjson has validated as UTF-8
         rows.slots  = sr_alloc_slots(total);
         struct RowsGuard {
             StringRows* r; bool released = false;
@@ -1372,11 +1372,20 @@ VecResult draken_json_path_exists(void* ctx, const DrakenVector* const* args, ui
             std::memcpy(validity, dv->validity, nb);
         }
 
-        draken::ops::JsonNav nav;
-        nav.tokens  = reinterpret_cast<const draken::ops::JsonPtrToken*>(
-                          extraction_ctx_tokens(c));
-        nav.ntokens = c->ntokens;
-        nav.blob    = extraction_ctx_blob(c);
+        // `(doc -> a -> b) @? c` binds as ONE path whose first `doc_tokens` tokens select
+        // the document (kernel_alloc_extraction_ctx_chain): where they select nothing,
+        // or JSON null, `doc -> a -> b` is NULL and so is the answer - not FALSE.
+        const uint32_t doc_tokens = static_cast<uint32_t>(c->index);
+        if (doc_tokens > c->ntokens)
+            return draken_error_sentinel("draken_json_path_exists: document tokens exceed the path");
+        draken::ops::JsonNav doc_nav;
+        doc_nav.tokens  = reinterpret_cast<const draken::ops::JsonPtrToken*>(
+                              extraction_ctx_tokens(c));
+        doc_nav.ntokens = doc_tokens;
+        doc_nav.blob    = extraction_ctx_blob(c);
+        draken::ops::JsonNav nav = doc_nav;
+        nav.tokens  += doc_tokens;
+        nav.ntokens  = c->ntokens - doc_tokens;
 
         const auto* sa = static_cast<const DrakenStringArena*>(dv->data);
         // One parse arena for the whole column — the same ReadPool `->` uses.
@@ -1385,7 +1394,9 @@ VecResult draken_json_path_exists(void* ctx, const DrakenVector* const* args, ui
         // Compressed: parse each LIVE value once and scatter the verdicts. A value
         // that does not parse falls through to the row loop, which raises with the
         // failing ROW's number (the error contract), exactly as before.
-        if (draken_is_compressed(dv)) {
+        // (A chain's document can be NULL per VALUE, which the two-state verdicts below
+        // cannot carry: it takes the row loop.)
+        if (draken_is_compressed(dv) && doc_tokens == 0u) {
             std::vector<uint8_t> live;
             const uint8_t* lv = kernel_live_slots(dv, live);
             const uint32_t k = dv->data_length;
@@ -1425,7 +1436,16 @@ VecResult draken_json_path_exists(void* ctx, const DrakenVector* const* args, ui
                     ": " + (perr.msg ? perr.msg : "parse error"));
 
             JDocGuard guard{raw};
-            if (draken::ops::nav_tokens(yyjson_doc_get_root(raw), nav) != nullptr)
+            yyjson_val* doc = draken::ops::nav_tokens(yyjson_doc_get_root(raw), doc_nav);
+            if (doc_tokens != 0u && (doc == nullptr || yyjson_is_null(doc))) {
+                if (validity == nullptr) {
+                    validity = ar_alloc_validity(n);   // padded, all-valid
+                    bg.val   = validity;
+                }
+                validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7u)));
+                continue;
+            }
+            if (draken::ops::nav_tokens(doc, nav) != nullptr)
                 out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
         }
 

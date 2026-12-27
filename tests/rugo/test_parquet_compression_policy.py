@@ -32,6 +32,8 @@ PyArrow is the read-side oracle only (tests may use pyarrow).
 
 import io
 import os
+import random
+import string
 import sys
 
 sys.path.insert(1, os.path.join(sys.path[0], "../.."))
@@ -203,6 +205,26 @@ def test_storage_profile_is_not_larger_on_strings():
     fast = write_parquet(morsel, profile="fast")
     storage = write_parquet(morsel, profile="storage")
     assert len(storage) <= len(fast)
+
+
+@pytest.mark.parametrize("rows, large", [(6000, True), (2000, False)])
+def test_large_storage_strings_ignore_matches_shorter_than_six(rows, large):
+    """Storage strings of more than 256 KB are written with a minimum match of 6,
+    everything else with the level's own. Here every repeat is 5 bytes long, so 6
+    misses them all and level 7 then loses to level 4."""
+    rng = random.Random(6)
+    alphabet = string.ascii_letters + string.digits
+    words = ["".join(rng.choices(alphabet, k=5)) for _ in range(1000)]
+    values = (
+        "".join(rng.choice(words) + "".join(rng.choices(alphabet, k=3)) for _ in range(8))
+        for _ in range(rows)
+    )
+    morsel = _morsel("SELECT * FROM (VALUES " + ", ".join(f"('{v}')" for v in values) + ") AS t(s)")
+    fast = write_parquet(morsel, profile="fast")
+    storage = write_parquet(morsel, profile="storage")
+    assert _codecs(storage)["s"] == {"ZSTD"}
+    assert (len(storage) > len(fast)) == large
+    assert _roundtrip(storage) == _roundtrip(fast)
 
 
 def test_streaming_writer_carries_the_profile():

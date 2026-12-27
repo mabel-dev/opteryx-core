@@ -185,8 +185,8 @@ def main() -> int:
     parser.add_argument(
         "--iterations",
         type=int,
-        default=1,
-        help="number of times to run each query (default: 1)",
+        default=5,
+        help="number of times to run each query; the fastest is reported (default: 5)",
     )
     args = parser.parse_args()
 
@@ -261,7 +261,7 @@ def main() -> int:
             rows_final = 0
             msg_final = ""
 
-            for iteration in range(args.iterations):
+            for _ in range(args.iterations):
                 status, elapsed_ms, rows, msg = run_one(sql, args.timeout)
                 counts[status] += 1
                 status_final = status
@@ -272,8 +272,7 @@ def main() -> int:
                     ok_times.append(elapsed_ms)
                     iteration_times.append(elapsed_ms)
 
-                query_label = f"{stem}" if args.iterations == 1 else f"{stem}.{iteration+1}"
-                writer.writerow([query_label, status, f"{elapsed_ms:.3f}", rows, msg])
+                writer.writerow([stem, status, f"{elapsed_ms:.3f}", rows, msg])
                 fh.flush()
 
             # Print the row using _common helpers

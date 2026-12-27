@@ -163,7 +163,7 @@ def main() -> int:
 
     csv_writer, csv_path, csv_handle = open_results_csv(
         _RESULTS_DIR,
-        fieldnames=["query", "run", "status", "elapsed_ms", "row_count", "duckdb_min_ms", "error"],
+        fieldnames=["variant", "query", "run", "status", "elapsed_ms", "row_count", "duckdb_min_ms", "error"],
     )
 
     passed = 0
@@ -189,6 +189,7 @@ def main() -> int:
                     had_failure = True
                     csv_writer.writerow(
                         {
+                            "variant": args.format,
                             "query": name,
                             "run": run_ix,
                             "status": "error",
@@ -204,6 +205,7 @@ def main() -> int:
                 times.append(elapsed_ms)
                 csv_writer.writerow(
                     {
+                        "variant": args.format,
                         "query": name,
                         "run": run_ix,
                         "status": "ok",

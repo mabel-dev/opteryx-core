@@ -10,9 +10,8 @@ Each try records ENGINE time, not what the client waited: after the rows are
 fetched, the job's verbose results (GET jobs.opteryx.app/api/v1/jobs/<id>/results
 ?verbose=true) give `time_taken_s` - the engine's `time_total`, which opens when the
 worker starts the statement, so queueing, submit, polling and result download are
-outside it. The worker's own result-part writes to GCS fall inside that window, so
-`worker_timings.write_results_in_stream` + `write_results_after_stream` are
-subtracted.
+outside it. The worker's own result-file uploads to GCS fall inside that window, so
+`worker_timings.write_results_in_stream` is subtracted.
 
 Credentials never touch the repo or the result file - they are read from
 Vaultwarden (dev/secret_store.py):
@@ -65,8 +64,7 @@ def engine_seconds(statement_handle: str, token) -> float:
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         payload = json.loads(resp.read())
-    writes = payload["worker_timings"]
-    return payload["time_taken_s"] - writes["write_results_in_stream"] - writes["write_results_after_stream"]
+    return payload["time_taken_s"] - payload["worker_timings"]["write_results_in_stream"]
 
 
 def run_benchmark(conn, token, collection: str) -> tuple[list, list]:

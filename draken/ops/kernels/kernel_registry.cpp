@@ -784,9 +784,11 @@ static extraction_ctx* extraction_ctx_build(uint16_t sub_op_code, const char* na
 }
 
 extraction_ctx* kernel_alloc_extraction_ctx_chain(uint16_t sub_op_code, const char* const* navs,
-                                                  const size_t* nav_lens, size_t n) {
+                                                  const size_t* nav_lens, size_t n, size_t doc_navs) {
     draken::ops::JsonPtrPath path;
+    size_t doc_tokens = 0u;
     for (size_t s = 0u; s < n; ++s) {
+        if (s == doc_navs) doc_tokens = path.tokens.size();
         const std::string converted =
             draken::ops::dotpath_to_jsonptr(navs[s], navs[s] == nullptr ? 0u : nav_lens[s]);
         const draken::ops::JsonPtrPath step =
@@ -798,7 +800,7 @@ extraction_ctx* kernel_alloc_extraction_ctx_chain(uint16_t sub_op_code, const ch
             path.tokens.push_back(t);
         }
     }
-    return extraction_ctx_build(sub_op_code, nullptr, 0u, 0, path);
+    return extraction_ctx_build(sub_op_code, nullptr, 0u, static_cast<int64_t>(doc_tokens), path);
 }
 
 extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* nav,
@@ -815,9 +817,8 @@ extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* na
     //
     // Non-JSON sub-ops navigate by `index` and keep their key bytes verbatim.
     if (is_json) {
-        extraction_ctx* ctx = kernel_alloc_extraction_ctx_chain(sub_op_code, &nav, &nav_len, 1u);
-        if (ctx) ctx->index = index;
-        return ctx;
+        (void)index;   // a JSON sub-op navigates by its path alone
+        return kernel_alloc_extraction_ctx_chain(sub_op_code, &nav, &nav_len, 1u, 0u);
     }
     return extraction_ctx_build(sub_op_code, nav, nav_len, index, draken::ops::JsonPtrPath{});
 }

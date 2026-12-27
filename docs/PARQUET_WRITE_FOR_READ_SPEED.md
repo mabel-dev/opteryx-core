@@ -40,7 +40,7 @@ Sources: [PARQUET_GROUPED_COLUMN_MAJOR_DESIGN.md](PARQUET_GROUPED_COLUMN_MAJOR_D
 
 | Rule | Value | Evidence |
 |---|---|---|
-| Codec | ZSTD; level 4, strings 7 under `profile="storage"` | [M] only BYTE_ARRAY responds to level (4→7: −13.7% string bytes, ~2% on ints for 2–3× compress time). Raw fallback when a chunk does not shrink [C]. |
+| Codec | ZSTD; level 4, strings 7 under `profile="storage"`, with a minimum match of 6 for text over 256 KB | [M] only BYTE_ARRAY responds to level (4→7: −13.7% string bytes, ~2% on ints for 2–3× compress time). Raw fallback when a chunk does not shrink [C]. |
 | Dictionaries | whole-chunk or none, byte-gated | [C] gate: dict page ≤ 1.05×PLAIN − code bytes, ceiling max(1 MiB, 0.75×PLAIN). Never a mid-chunk PLAIN spill: a mixed chunk disables the dictionary decode-skip and loses the zero-copy dict shape. [M] dictionary files 34% faster on string-heavy ClickBench queries. Foreign writers: raise the dictionary page limit well past 1 MiB or disable per high-NDV column. |
 | Sorted dictionaries | written, `is_sorted=true` for INT32/INT64/strings | [C] [SORTED_DICTIONARY_DESIGN.md](SORTED_DICTIONARY_DESIGN.md). |
 | Encodings | PLAIN, RLE_DICTIONARY, RLE (bool) | [C] DELTA_LENGTH_BYTE_ARRAY and BYTE_STREAM_SPLIT are rejected; DELTA_BYTE_ARRAY decodes whole-page to std::string and defeats raw-page LIKE search; DELTA_BINARY_PACKED decodes value by value. Data page v1 and v2 both read. |

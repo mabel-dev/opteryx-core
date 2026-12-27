@@ -2537,6 +2537,24 @@ class _Compiler:
         self._remember_types(aggs)
         return specs
 
+    def _agg_operand_types(self, specs, aggs):
+        """Each aggregate's plan-known operand type, as the physical DrakenType (int)
+        and logical tuple the native sinks take. ``specs`` are ``_parse_aggregates``'s,
+        one per entry of ``aggs``."""
+        types, logical = [], []
+        for spec, agg in zip(specs, aggs, strict=True):
+            if spec[2] < 0:   # COUNT(*) / COUNT(DISTINCT *): no single operand
+                types.append(DrakenType.INT64.value)
+                logical.append(None)
+                continue
+            psc = agg.parameters[0].schema_column
+            pt = _physical_type(psc)
+            if pt is None:
+                _unsupported("an aggregate operand with no resolved type")
+            types.append(pt.value)
+            logical.append(_logical_tuple(psc.column_type))
+        return types, logical
+
     # ---- node dispatch --------------------------------------------------------------
 
     def compile_node(self, nid):
@@ -2732,7 +2750,8 @@ class _Compiler:
                     request, partials = covered
                     seed = _coverage_seed_partials(request, partials, specs)
             buf = self.nplan.new_buffer()
-            self.nplan.set_agg_sink(p, specs, buf, seed, False)
+            self.nplan.set_agg_sink(p, specs, buf, seed,
+                                    *self._agg_operand_types(specs, aggregates), False)
             p2 = self.nplan.new_pipeline()
             self.nplan.set_buffer_source(p2, buf)
             out_layout = [spec[0] for spec in specs]
@@ -2782,7 +2801,8 @@ class _Compiler:
                 specs = (self._parse_aggregates(raw_aggs, layout, grouped=False)
                          if raw_aggs else [])
                 buf = self.nplan.new_buffer()
-                self.nplan.set_agg_sink(p, specs, buf, None, True)
+                self.nplan.set_agg_sink(p, specs, buf, None,
+                                        *self._agg_operand_types(specs, raw_aggs), True)
                 p2 = self.nplan.new_pipeline()
                 self.nplan.set_buffer_source(p2, buf)
                 out_layout = [spec[0] for spec in specs]
@@ -6043,18 +6063,7 @@ class _Compiler:
         specs = self._parse_aggregates(aggregates, oplayout)
         if len(specs) != len(aggregates):
             _unsupported("a groupjoin aggregate list the engine could not lower one-to-one")
-        operand_types, operand_logical = [], []
-        for spec, agg in zip(specs, aggregates):
-            if spec[1] == "CountStar":
-                operand_types.append(DrakenType.INT64.value)
-                operand_logical.append(None)
-                continue
-            psc = agg.parameters[0].schema_column
-            pt = _physical_type(psc)
-            if pt is None:
-                _unsupported("a groupjoin aggregate operand with no resolved type")
-            operand_types.append(pt.value)
-            operand_logical.append(_logical_tuple(psc.column_type))
+        operand_types, operand_logical = self._agg_operand_types(specs, aggregates)
         gj = self.nplan.new_groupjoin_state(ref, specs, operand_types, operand_logical)
         self.nplan.set_groupjoin_accum_sink(sp, gj, stream_key_idx, null_equal)
 

@@ -60,6 +60,7 @@ __all__ = [
 # (opteryx/planner/binder/dataset.py, above the READ_JSONL branch).
 JSONL_SUPPORTED_TYPES = {
     DrakenType.INT64,
+    DrakenType.UINT64,   # a column of non-negative integers with one past INT64_MAX
     DrakenType.FLOAT64,
     DrakenType.BOOL,
     DrakenType.VARCHAR,

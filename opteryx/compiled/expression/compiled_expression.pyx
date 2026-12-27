@@ -1717,6 +1717,7 @@ cdef Py_ssize_t _linearize(
     cdef Py_ssize_t _co_i
     cdef object extr_op_str, extr_key, extr_callable, extr_key_vec
     cdef tuple extr_inner
+    cdef CompiledExpression* jpe_operand
     cdef bint right_is_inlist_literal
     cdef object inlist_set_obj
     cdef int coerce_phys
@@ -2249,11 +2250,25 @@ cdef Py_ssize_t _linearize(
                 _jpe_path = _jpe_path.encode("utf-8")
             if isinstance(_jpe_path, bytes):
                 from draken.ops.kernels._kernel_registry import alloc_extraction_ctx as _jpe_alloc
+                # `(x -> a -> b) @? c`: the `->` steps select the document and ride in
+                # the ctx, so `x` is parsed once. Not `x ->> a`: that yields text, and
+                # `@?` parses the text.
+                _jpe_doc = ()
+                jpe_operand = node.left
+                if node.left.node_type == _NT_EXTRACTION_OPERATOR \
+                        and <object>node.left.value == "Arrow" \
+                        and node.left.left != NULL and node.left.right != NULL \
+                        and node.left.right.value != NULL \
+                        and <object>node.left.right.value is not None:
+                    _jpe_doc = <object>node.left.right.value
+                    if type(_jpe_doc) is not tuple:
+                        _jpe_doc = (_jpe_doc if type(_jpe_doc) is bytes else _jpe_doc.encode("utf-8"),)
+                    jpe_operand = node.left.left
                 _jpe_fn, _jpe_ctx = _resolve_kernel_and_context(
                     "draken_json_path_exists", _jpe_alloc,
-                    (BC_EXTR_JSON_PTR, _jpe_path, 0))
+                    (BC_EXTR_JSON_PTR, _jpe_path, 0, _jpe_doc, len(_jpe_doc) > 0))
                 if _jpe_fn is not None:
-                    sub_depth = _linearize(node.left, bc, depth)
+                    sub_depth = _linearize(jpe_operand, bc, depth)
                     slot = bc._push_instr()
                     slot.opcode = BC_FUNCTION
                     slot.arity = 1

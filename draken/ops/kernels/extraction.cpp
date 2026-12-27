@@ -226,7 +226,7 @@ VecResult draken_array_map_access(void* ctx, const DrakenVector* vector,
             case DRAKEN_VARBINARY:
             case DRAKEN_VARIANT: {
                 // VARIANT is German-string storage too (JSON text), so it takes the
-                // same row loop — this is what makes JSONB_OBJECT_KEYS(x)[0] work.
+                // same row loop.
                 auto rows = draken::ops::array_subscript_rows(vector, child, idx);
                 return finalize(rows);
             }

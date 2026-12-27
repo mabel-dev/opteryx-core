@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,12 +59,25 @@ using namespace rugo_alp;
 // ZSTD is gated on HAVE_ZSTD so the pure-C++ core (and the scratch test) still
 // compile and run uncompressed without linking zstd. Requesting zstd in a build
 // without it is a hard error — never a silent fallback to uncompressed.
+struct ZstdSettings {
+  int level;
+  int large_min_match;  // for more than 256 KB, where libzstd changes a level's own; 0 = keep that
+};
+
 inline std::vector<uint8_t> zstd_compress_block(const std::vector<uint8_t> &src,
-                                                int level) {
+                                                ZstdSettings zstd) {
 #ifdef HAVE_ZSTD
   size_t bound = ZSTD_compressBound(src.size());
   std::vector<uint8_t> out(bound);
-  size_t n = ZSTD_compress(out.data(), bound, src.data(), src.size(), level);
+  ZSTD_CCtx *ctx = ZSTD_createCCtx();
+  if (ctx == nullptr) throw std::bad_alloc();
+  size_t n = ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, zstd.level);
+  if (!ZSTD_isError(n))
+    n = ZSTD_CCtx_setParameter(ctx, ZSTD_c_minMatch,
+                               src.size() > (256u << 10) ? zstd.large_min_match : 0);
+  if (!ZSTD_isError(n))
+    n = ZSTD_compress2(ctx, out.data(), bound, src.data(), src.size());
+  ZSTD_freeCCtx(ctx);
   if (ZSTD_isError(n))
     throw std::runtime_error(std::string("parquet writer: zstd compress failed: ") +
                              ZSTD_getErrorName(n));
@@ -71,7 +85,7 @@ inline std::vector<uint8_t> zstd_compress_block(const std::vector<uint8_t> &src,
   return out;
 #else
   (void)src;
-  (void)level;
+  (void)zstd;
   throw std::runtime_error(
       "parquet writer: zstd compression requested but built without HAVE_ZSTD");
 #endif
@@ -389,11 +403,16 @@ inline int level_bit_width(uint32_t maxval) {
 // numerics stay at 4 in both profiles and only the string level moves; a
 // blanket level 7 costs 14% more compress time than "strings 7, ints 4" for
 // 1.2% fewer bytes.
-inline int zstd_level_for(const ColumnInput &col, int profile) {
+//
+// Storage strings of more than 256 KB also take a minimum match of 6, not level
+// 7's own 5: fewer, longer matches decode 5-6% faster and come out 1-2% smaller
+// (ClickBench and TPC-H lineitem text, M5, 2026-12-27). Smaller ones can grow by
+// 3%, dictionary codes by 3-12%, and numbers and level 4 strings grow too, so
+// none of those take it.
+inline ZstdSettings zstd_settings_for(const ColumnInput &col, int profile) {
   const PType t = col.is_array ? col.elem_type : col.type;
-  if (t == PT_BYTE_ARRAY)
-    return (profile == PROFILE_STORAGE) ? 7 : 4;
-  return 4;
+  if (t == PT_BYTE_ARRAY && profile == PROFILE_STORAGE) return {7, 6};
+  return {4, 0};
 }
 
 // ---- small endian helpers ----
@@ -1433,7 +1452,7 @@ inline std::vector<uint8_t> concat_page(const std::vector<uint8_t> &header,
 // omitted (max rep level = 0). The body is compressed per `codec`; the page
 // header records both uncompressed and compressed body sizes.
 inline PageBuild build_data_page(const ColumnInput &col, size_t num_rows,
-                                 int codec, int zstd_level) {
+                                 int codec, ZstdSettings zstd) {
   std::vector<uint8_t> body;
   std::vector<uint8_t> def = page_def_levels(col, 0, num_rows);
   put_u32_le(body, (uint32_t)def.size());
@@ -1465,7 +1484,7 @@ inline PageBuild build_data_page(const ColumnInput &col, size_t num_rows,
 
   PageBuild pb;
   if (codec == CODEC_ZSTD) {
-    std::vector<uint8_t> stored = zstd_compress_block(body, zstd_level);
+    std::vector<uint8_t> stored = zstd_compress_block(body, zstd);
     pb.bytes = concat_page(header(stored.size()), stored);
     pb.plain_bytes = concat_page(header(uncompressed_body), body);
     pb.uncompressed_total = pb.plain_bytes.size();
@@ -1483,7 +1502,7 @@ inline PageBuild build_data_page(const ColumnInput &col, size_t num_rows,
 // definition levels use the 3-level LIST scheme (max def = 3, bw 2). Only the
 // num_elements present (def==3) element values are PLAIN-encoded.
 inline PageBuild build_array_data_page(const ColumnInput &col, int codec,
-                                       int zstd_level) {
+                                       ZstdSettings zstd) {
   // All-nullable nesting scheme: max_rep == array_depth, max_def ==
   // 2*array_depth + 1. RLE level packing needs the bit width of each max
   // (depth 1: rep bw 1, def bw 2; depth 2: rep bw 2, def bw 3).
@@ -1527,7 +1546,7 @@ inline PageBuild build_array_data_page(const ColumnInput &col, int codec,
 
   PageBuild pb;
   if (codec == CODEC_ZSTD) {
-    std::vector<uint8_t> stored = zstd_compress_block(body, zstd_level);
+    std::vector<uint8_t> stored = zstd_compress_block(body, zstd);
     pb.bytes = concat_page(header(stored.size()), stored);
     pb.plain_bytes = concat_page(header(uncompressed_body), body);
     pb.uncompressed_total = pb.plain_bytes.size();
@@ -1566,10 +1585,10 @@ inline PageBuild build_array_data_page(const ColumnInput &col, int codec,
 // index is actually going to be written.
 
 inline PageBuild build_data_pages(const ColumnInput &col, size_t rg_rows,
-                                  int codec, int zstd_level,
+                                  int codec, ZstdSettings zstd,
                                   size_t max_page_bytes, bool want_index) {
   if (max_page_bytes == 0 || rg_rows <= 1) {
-    PageBuild pb = build_data_page(col, rg_rows, codec, zstd_level);
+    PageBuild pb = build_data_page(col, rg_rows, codec, zstd);
     if (want_index)
       pb.pages.push_back(make_page_meta(col, rg_rows, 0, pb, codec));
     return pb;
@@ -1584,7 +1603,7 @@ inline PageBuild build_data_pages(const ColumnInput &col, size_t rg_rows,
   for (size_t start = 0; start < rg_rows; start += rows_per_page) {
     size_t count = std::min(rows_per_page, rg_rows - start);
     ColumnInput sub = slice_rows(col, start);
-    PageBuild pb = build_data_page(sub, count, codec, zstd_level);
+    PageBuild pb = build_data_page(sub, count, codec, zstd);
     if (want_index)
       pages.push_back(make_page_meta(sub, count, (int64_t)start, pb, codec));
     out.insert(out.end(), pb.bytes.begin(), pb.bytes.end());
@@ -1601,10 +1620,10 @@ inline PageBuild build_data_pages(const ColumnInput &col, size_t rg_rows,
 }
 
 inline PageBuild build_array_data_pages(const ColumnInput &rg_col, int codec,
-                                        int zstd_level, size_t rg_rows,
+                                        ZstdSettings zstd, size_t rg_rows,
                                         size_t max_page_bytes) {
   if (max_page_bytes == 0 || rg_rows <= 1)
-    return build_array_data_page(rg_col, codec, zstd_level);
+    return build_array_data_page(rg_col, codec, zstd);
 
   // Derive this row group's own row->level and row->element boundaries by
   // walking its rep/def streams once (rep==0 marks a new row; def==max_def
@@ -1673,7 +1692,7 @@ inline PageBuild build_array_data_pages(const ColumnInput &rg_col, int codec,
     if (rg_col.boolean) sub.boolean = rg_col.boolean + el_s;
     if (rg_col.strs)    sub.strs    = rg_col.strs    + el_s;
     if (rg_col.dec_raw) sub.dec_raw = rg_col.dec_raw + (size_t)el_s * (size_t)rg_col.dec_width;
-    PageBuild pb = build_array_data_page(sub, codec, zstd_level);
+    PageBuild pb = build_array_data_page(sub, codec, zstd);
     out.insert(out.end(), pb.bytes.begin(), pb.bytes.end());
     plain_out.insert(plain_out.end(), pb.plain_bytes.begin(), pb.plain_bytes.end());
     total_uncompressed += pb.uncompressed_total;
@@ -2250,7 +2269,7 @@ struct DictColumnBuild {
 };
 
 inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows,
-                                         int codec, int zstd_level,
+                                         int codec, ZstdSettings zstd,
                                          size_t max_page_bytes, bool want_index) {
   ColumnInput dv = col;
   dv.validity = nullptr; // dict values carry no nulls
@@ -2365,7 +2384,7 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
   encode_values(dv, D, dict_body);
   size_t dict_uncompressed = dict_body.size();
   std::vector<uint8_t> dict_stored = (codec == CODEC_ZSTD)
-                                         ? zstd_compress_block(dict_body, zstd_level)
+                                         ? zstd_compress_block(dict_body, zstd)
                                          : dict_body;
 
   auto dict_header = [&](size_t stored_size) {
@@ -2416,8 +2435,9 @@ inline DictColumnBuild build_dict_column(const ColumnInput &col, size_t num_rows
     data_body.insert(data_body.end(), idx.begin(), idx.end());
 
     const size_t data_uncompressed = data_body.size();
+    // Codes repeat in short runs that a longer minimum match would miss.
     std::vector<uint8_t> data_stored =
-        (codec == CODEC_ZSTD) ? zstd_compress_block(data_body, zstd_level) : data_body;
+        (codec == CODEC_ZSTD) ? zstd_compress_block(data_body, {zstd.level, 0}) : data_body;
 
     auto data_header = [&](size_t stored_size) {
       TCompactWriter ph;
@@ -3270,9 +3290,9 @@ inline void encode_column_chunk(EncodedRowGroup &erg,
   };
 
   {
-    const int level = zstd_level_for(rg_cols[i], profile);
+    const ZstdSettings zstd = zstd_settings_for(rg_cols[i], profile);
     if (rg_cols[i].is_array) {
-      PageBuild pb = build_array_data_pages(rg_cols[i], codec, level,
+      PageBuild pb = build_array_data_pages(rg_cols[i], codec, zstd,
                                             rg_rows, max_page_bytes);
       keep_compressed(pb, i);
       meta.sizes[i]        = pb.bytes.size();
@@ -3351,7 +3371,7 @@ inline void encode_column_chunk(EncodedRowGroup &erg,
     BuiltDict bd;
     if (rg_cols[i].codes != nullptr) {
       use_dict = true;
-      dcb = build_dict_column(rg_cols[i], rg_rows, codec, level,
+      dcb = build_dict_column(rg_cols[i], rg_rows, codec, zstd,
                               max_page_bytes, want_index);
     } else if (rg_cols[i].dict_enabled) {
       const size_t present = present_rows;
@@ -3414,7 +3434,7 @@ inline void encode_column_chunk(EncodedRowGroup &erg,
       if (built) {
         dcol.codes = bd.codes.data();
         use_dict = true;
-        dcb = build_dict_column(dcol, rg_rows, codec, level,
+        dcb = build_dict_column(dcol, rg_rows, codec, zstd,
                                 max_page_bytes, want_index);
       }
     }
@@ -3436,7 +3456,7 @@ inline void encode_column_chunk(EncodedRowGroup &erg,
       relativise_pages(i, std::move(dcb.pages), (int64_t)dcb.dict_page_len);
       erg.chunks[i].bytes = std::move(dcb.bytes);
     } else {
-      PageBuild pb = build_data_pages(rg_cols[i], rg_rows, codec, level,
+      PageBuild pb = build_data_pages(rg_cols[i], rg_rows, codec, zstd,
                                       max_page_bytes, want_index);
       keep_compressed(pb, i);
       meta.sizes[i]        = pb.bytes.size();

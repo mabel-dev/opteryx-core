@@ -1,6 +1,6 @@
 {
   "system": "Opteryx (Parquet, one shredded VARIANT column)",
-  "date": "2026-12-26",
+  "date": "2026-12-27",
   "machine": "Justins-MacBook-Pro.local (arm64)",
   "size_millions": 10,
   "rows_loaded": 9999994,
@@ -8,12 +8,12 @@
   "result": [
     [
       0.005,
-      0.005,
+      0.004,
       0.004
     ],
     [
-      0.023,
-      0.024,
+      0.022,
+      0.017,
       0.017
     ],
     [
@@ -23,13 +23,13 @@
     ],
     [
       0.012,
-      0.01,
-      0.01
+      0.009,
+      0.009
     ],
     [
       0.011,
-      0.012,
-      0.011
+      0.01,
+      0.01
     ]
   ]
 }

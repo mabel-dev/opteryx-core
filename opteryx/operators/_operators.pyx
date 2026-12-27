@@ -818,7 +818,10 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_queue_sink(size_t p, shared_ptr[MorselQueue] q)
         void set_parquet_sink(size_t p, shared_ptr[ChunkQueue] q, ParquetWriteSpec spec) except +
         void set_agg_sink(size_t p, cppvector[AggSpec2] specs, size_t buf, cppvector[AggSeed] seed,
-                          bint zero_key_group)
+                          cppvector[DrakenType] operand_types,
+                          cppvector[int] lt_kind, cppvector[int] lt_unit,
+                          cppvector[int] lt_precision, cppvector[int] lt_scale,
+                          cppvector[int] lt_dimension, bint zero_key_group) except +
         void set_groupby_sink(size_t p, cppvector[size_t] key_idx,
                               cppvector[string] key_names,
                               cppvector[uint8_t] key_emit,
@@ -3177,7 +3180,8 @@ cdef class NativePlan:
         spec.chunk_bytes = chunk_bytes
         self._e.set_parquet_sink(p, q._q, spec)
 
-    def set_agg_sink(self, size_t p, list specs, size_t buf, list seed, bint zero_key_group):
+    def set_agg_sink(self, size_t p, list specs, size_t buf, list seed, list operand_types,
+                     list operand_logical, bint zero_key_group):
         """``specs`` = [(identity, fn:'CountStar'|'Count'|'Sum'|'Avg'|'Min'|'Max',
         operand col_idx | -1), ...] in output-column order.
 
@@ -3186,9 +3190,18 @@ cdef class NativePlan:
         groups' partial ``(rows, valid, sum, any_extreme, min, max, operand
         DrakenType)``, merged by the sink as if those rows had been sunk.
 
+        ``operand_types``/``operand_logical``: each spec's plan-known operand type
+        (any value for one with no single operand), the type of the NULL an
+        aggregate over zero rows emits.
+
         ``zero_key_group``: a GROUP BY whose keys were all constants - one group
         over every row, so zero input rows emit zero rows (never with a seed)."""
         cdef cppvector[AggSeed] seeds
+        cdef cppvector[DrakenType] ts
+        cdef cppvector[int] lk, lu, lp, lsc, ld
+        cdef cppvector[cppvector[int]] ec
+        _fill_payload_types(operand_types, operand_logical, None,
+                            ts, lk, lu, lp, lsc, ld, ec)
         if seed is not None:
             if len(seed) != len(specs):
                 from opteryx.exceptions import InvalidInternalStateError
@@ -3205,7 +3218,8 @@ cdef class NativePlan:
                     <bint>any_extreme, <int64_t?>low, <int64_t?>high,
                     # COUNT(*) has no operand: its type is never read
                     0 if operand_type is None else <int?>operand_type))
-        self._e.set_agg_sink(p, _agg_spec_from_list(specs), buf, seeds, zero_key_group)
+        self._e.set_agg_sink(p, _agg_spec_from_list(specs), buf, seeds,
+                             ts, lk, lu, lp, lsc, ld, zero_key_group)
 
     def set_groupby_sink(self, size_t p, list key_idx, list key_names, list key_emit,
                          list specs, size_t buf, int64_t ndv_estimate, bint wide,

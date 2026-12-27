@@ -359,7 +359,9 @@ def get_builtin_array_misc_functions() -> List[FunctionDefinition]:
         ),
         _make(
             "JSONB_OBJECT_KEYS",
-            _CT_ARRAY(_CT_VARIANT),
+            # A key is text, not a JSON value: NVARCHAR, as `->>` yields. (VARIANT is
+            # JSON text, and a bare key such as `name` is not.)
+            _CT_ARRAY(_CT_NVARCHAR),
             # "string", not "any": it parses its argument as a JSON document, so
             # a non-string never worked — it failed inside the native engine as
             # `ExprMultiProjectOperator: error code 1`, which names nothing the

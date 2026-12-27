@@ -21,6 +21,16 @@ inline bool fast_parse_int64(const uint8_t* data, uint32_t start, uint32_t end, 
     return answer.ec == std::errc() && answer.ptr == last;
 }
 
+// The same for an unsigned integer: false for a sign, a non-integer, or a value past
+// UINT64_MAX.
+inline bool fast_parse_uint64(const uint8_t* data, uint32_t start, uint32_t end, uint64_t& out) noexcept {
+    if (start > end) return false;
+    const char* first = reinterpret_cast<const char*>(data + start);
+    const char* last  = reinterpret_cast<const char*>(data + end + 1);
+    auto answer = fast_float::from_chars(first, last, out);
+    return answer.ec == std::errc() && answer.ptr == last;
+}
+
 // Fast float parser. Bounded by [start, end] via fast_float::from_chars — must NOT
 // use strtod here: the slice buffer is concatenated values with no separators, so
 // strtod would over-read past `end` into the next value. The whole slice must be

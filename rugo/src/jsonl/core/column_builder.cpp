@@ -498,6 +498,29 @@ static bool try_fill_int64(StringColumnResult& scr, uint32_t n,
     return true;
 }
 
+// The same for uint64: a column of non-negative integers, at least one past INT64_MAX.
+static bool try_fill_uint64(StringColumnResult& scr, uint32_t n,
+                            uint64_t* data, const RowExec& rows) {
+    const std::vector<RowRange> ranges = rows.split(n, 1);
+    std::vector<uint8_t> ok(ranges.size(), 1);
+    rows.run(ranges, [&](size_t ri) {
+        for_each_chunk_run(scr.bases, ranges[ri].begin, ranges[ri].end,
+                           [&](size_t from, size_t to, const uint8_t* base) {
+            for (size_t i = from; i < to; ++i) {
+                if (!row_valid(scr, static_cast<uint32_t>(i))) { data[i] = 0; continue; }
+                const uint32_t off = scr.offsets[i], len = scr.lengths[i];
+                if (len == 0 || !fast_parse_uint64(base, off, off + len - 1, data[i])) {
+                    ok[ri] = 0;
+                    return false;
+                }
+            }
+            return true;
+        });
+    });
+    for (uint8_t v : ok) if (!v) return false;
+    return true;
+}
+
 static bool try_fill_float64(StringColumnResult& scr, uint32_t n,
                              double* data, const RowExec& rows) {
     const std::vector<RowRange> ranges = rows.split(n, 1);
@@ -893,11 +916,21 @@ static ParsedColumn parse_typed_column(StringColumnResult& scr, const ParseConte
         return parse_varchar_column(scr, rows);
     }
 
-    // Numeric: speculate int64, widen to float64, else fall back to VARCHAR.
+    // Numeric: speculate int64, widen to uint64 (a value past INT64_MAX, as an array's
+    // elements widen), then to float64, else fall back to VARCHAR.
     {
         int64_t* data = static_cast<int64_t*>(draken_malloc(static_cast<size_t>(n) * sizeof(int64_t)));
         if (try_fill_int64(scr, n, data, rows)) {
             ParsedColumn pc; pc.type = DRAKEN_INT64; pc.length = n;
+            pc.data = data; pc.validity = own_validity_from_scr(scr, n);
+            return pc;
+        }
+        draken_free(data);
+    }
+    {
+        uint64_t* data = static_cast<uint64_t*>(draken_malloc(static_cast<size_t>(n) * sizeof(uint64_t)));
+        if (try_fill_uint64(scr, n, data, rows)) {
+            ParsedColumn pc; pc.type = DRAKEN_UINT64; pc.length = n;
             pc.data = data; pc.validity = own_validity_from_scr(scr, n);
             return pc;
         }

@@ -80,8 +80,11 @@ extraction_ctx* kernel_alloc_extraction_ctx(uint16_t sub_op_code, const char* na
 // The same for a JSON sub-op whose path is a CHAIN: `x -> a -> b ->> c` binds as the
 // `n` paths a, b, c in that order, resolved one by one (each by the single-path rules)
 // and walked as one token list, so the document is parsed once.
+// `doc_navs` is for `(x -> a -> b) @? c`: the first `doc_navs` paths select the DOCUMENT
+// the last is tested in, and the ctx's `index` holds how many tokens they resolved to.
+// 0 for `->` / `->>`, whose whole chain is the path.
 extraction_ctx* kernel_alloc_extraction_ctx_chain(uint16_t sub_op_code, const char* const* navs,
-                                                  const size_t* nav_lens, size_t n);
+                                                  const size_t* nav_lens, size_t n, size_t doc_navs);
 
 // Allocate context for draken_time_bucket (magnitude/unit_kind/ts_unit — see
 // kernel_context.h). Allocate context for draken_date_format (ts_unit + the
