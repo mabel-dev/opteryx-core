@@ -9,6 +9,13 @@
 // before it is used, and the first bad value ends the call, so no state from a refused block is
 // ever used again.
 
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#define MABEL_GCC_ARM 1
+// GCC's first scheduling pass delays the steps that the next sequence waits for. It must come before
+// the includes, so that every function here has the same options and can be inlined into any other.
+#pragma GCC optimize("no-schedule-insns")
+#endif
+
 #include "mabel_zstd.hpp"
 
 // All of xxHash's functions become static, so this file neither exports nor needs its symbols,
@@ -108,29 +115,34 @@ struct BackwardBits {
 // ---------------------------------------------------------------- FSE tables
 
 // An entry of a table, held in one register. By its lowest bit:
-//     0   all the bits it takes, extra and state
+//     0   minus its extra bits and, except for an offset, its state bits, in 8 bits
 //     8   state bits
-//    16   next state
-//    28   set if it means no literals, or a repeat of the last offset
-//    29   set if it is not for the fast loop
-//    32   extra bits
-//    40   base, to which the value of the extra bits is added
-// A sequence takes three, which can be added up: the low fields come to at most 89, 26 and 3 * 511,
-// so none runs into the next. Bits 29 to 31 of the sum are zero unless one of the three has bit 29,
-// or two have bit 28, which is a repeat of the offset before the last.
-constexpr uint32_t kStateBitsAt = 8, kStateAt = 16, kExtraAt = 32, kBaseAt = 40;
-constexpr uint64_t kHalfRare = 1u << 28;
-constexpr uint64_t kRare = 1u << 29;
-constexpr uint64_t kAnyRare = 7u << 29;
+//    16   set if it means no literals, or a repeat of the last offset
+//    17   set if it is not for the fast loop
+//    20   extra bits
+//    28   base, to which the value of the extra bits is added
+//    55   next state, above three zeros: shifted down by 52 it is an offset in bytes
+// A sequence's fields lie in its word from the top down: extra bits of offset, match and literals, then
+// states of literals, match and offset. One that ends E bits down is brought to the bottom by a shift
+// of 64 - E, of which only the low six bits count, so sums of the counts above are those shifts.
+// Those sums carry at most 2 out of the low byte and state bits come to at most 26, so nothing
+// reaches bit 16 from below. Bits 17 to 19 of a sum of three entries are zero unless one of them has
+// bit 17, or two have bit 16, which is a repeat of the offset before the last.
+constexpr uint32_t kStateBitsAt = 8, kExtraAt = 20, kBaseAt = 28, kStateAt = 55;
+// The base has 24 bits, clear of the three zeros, and the state the nine that are left.
+static_assert(kExtraAt + 8 == kBaseAt && kBaseAt + 24 == kStateAt - 3 && kStateAt + 9 == 64);
+constexpr uint64_t kHalfRare = 1u << 16;
+constexpr uint64_t kRare = 1u << 17;
+constexpr uint64_t kAnyRare = 7u << 17;
 
 constexpr uint64_t make_entry(uint64_t base, uint64_t extra, uint64_t flags) {
-    return base << kBaseAt | extra << kExtraAt | extra | flags;
+    return base << kBaseAt | extra << kExtraAt | (-extra & 0xFF) | flags;
 }
 
-MABEL_INLINE uint32_t next_state(uint64_t e) { return static_cast<uint32_t>(e >> kStateAt) & 0xFFF; }
+MABEL_INLINE uint32_t next_state(uint64_t e) { return static_cast<uint32_t>(e >> kStateAt); }
 MABEL_INLINE uint32_t state_bits(uint64_t e) { return static_cast<uint8_t>(e >> kStateBitsAt); }
 MABEL_INLINE constexpr uint32_t extra_bits(uint64_t e) { return static_cast<uint8_t>(e >> kExtraAt); }
-MABEL_INLINE uint32_t base_of(uint64_t e) { return static_cast<uint32_t>(e >> kBaseAt); }
+MABEL_INLINE uint32_t base_of(uint64_t e) { return static_cast<uint32_t>(e >> kBaseAt) & 0xFFFFFF; }
 
 struct FseCounts {
     int16_t count[256];  // -1 is a symbol rarer than one in the table's size
@@ -188,9 +200,9 @@ size_t read_fse_counts(const uint8_t* src, size_t size, uint32_t max_symbol, uin
 }
 
 // Fills 1 << log entries from counts that add up to exactly that. codes[s] is what an entry for
-// symbol s holds besides its states.
+// symbol s holds besides its states. Entries of offsets leave the state bits out of their low byte.
 constexpr void build_fse_table(const int16_t* count, uint32_t symbols, uint32_t log, const uint64_t* codes,
-                               uint64_t* table) {
+                               bool of_offsets, uint64_t* table) {
     const uint32_t size = 1u << log;
     uint16_t next[256];
     uint8_t symbol_at[512];
@@ -214,7 +226,8 @@ constexpr void build_fse_table(const int16_t* count, uint32_t symbols, uint32_t 
         const uint32_t s = symbol_at[i];
         const uint32_t state = next[s]++;
         const uint32_t bits = log + 1 - static_cast<uint32_t>(std::bit_width(state));
-        table[i] = codes[s] + bits + (uint64_t{bits} << kStateBitsAt) +
+        const uint64_t low = (codes[s] - (of_offsets ? 0 : bits)) & 0xFF;  // wraps within its byte
+        table[i] = (codes[s] & ~uint64_t{0xFF}) + low + (uint64_t{bits} << kStateBitsAt) +
                    (uint64_t{(state << bits) - size} << kStateAt);
     }
 }
@@ -225,7 +238,7 @@ constexpr void build_fse_table(const int16_t* count, uint32_t symbols, uint32_t 
 // Longer ones leave fewer sequences to any_sequence but cost every other one more instructions.
 constexpr uint32_t kMaxFastLiterals = 32;
 constexpr uint32_t kMaxFastMatch = 32;
-constexpr uint32_t kMaxFastOffsetBits = 64 - kBaseAt;  // the most whose base fits an entry
+constexpr uint32_t kMaxFastOffsetBits = kStateAt - 3 - kBaseAt;  // the most whose base fits an entry
 
 // Each length code starts where the one before it ends.
 template <size_t N>
@@ -258,7 +271,7 @@ constexpr auto kOffsetCodes = [] {
     std::array<uint64_t, 32> codes{};
     for (uint32_t i = 0; i < 32; ++i) {
         const uint64_t flags = (i == 0 ? kHalfRare : 0) | (i == 1 || i > kMaxFastOffsetBits ? kRare : 0);
-        codes[i] = make_entry(offset_base(i), i, flags);
+        codes[i] = make_entry(offset_base(i) & 0xFFFFFF, i, flags);
     }
     return codes;
 }();
@@ -272,20 +285,20 @@ constexpr uint32_t most_fast_bits(const std::array<uint64_t, N>& codes) {
 }
 
 template <uint32_t Log, size_t Symbols, size_t N>
-constexpr std::array<uint64_t, 1u << Log> predefined(const std::array<uint64_t, N>& codes,
+constexpr std::array<uint64_t, 1u << Log> predefined(const std::array<uint64_t, N>& codes, bool of_offsets,
                                                      const int16_t (&count)[Symbols]) {
     std::array<uint64_t, 1u << Log> entries{};
-    build_fse_table(count, Symbols, Log, codes.data(), entries.data());
+    build_fse_table(count, Symbols, Log, codes.data(), of_offsets, entries.data());
     return entries;
 }
 
 constexpr auto kLiteralPredefined = predefined<6>(
-    kLiteralCodes, {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2,
+    kLiteralCodes, false, {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2,
                     2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1});
 constexpr auto kOffsetPredefined = predefined<5>(
-    kOffsetCodes, {1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1});
+    kOffsetCodes, true, {1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1});
 constexpr auto kMatchPredefined = predefined<6>(
-    kMatchCodes, {1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    kMatchCodes, false, {1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
                   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1});
 
 // ---------------------------------------------------------------- the sequence loop's contract
@@ -364,7 +377,7 @@ size_t read_fse_weights(const uint8_t* src, size_t size, uint8_t* weights) {
     // basis in the format: they are what fits libzstd's workspace.
     if (counts.symbols > (counts.log == kMaxLog ? 12 : kMaxSymbols)) return 0;
     uint64_t table[1u << kMaxLog];
-    build_fse_table(counts.count, counts.symbols, counts.log, kCodes.data(), table);
+    build_fse_table(counts.count, counts.symbols, counts.log, kCodes.data(), false, table);
 
     BackwardBits in;
     if (!in.open(src + used, size - used)) return 0;
@@ -613,7 +626,8 @@ bool read_literals(Input& in, size_t block_max, Workspace& ws, SeqBlock& block) 
 // Sets a table's entries and log as its two mode bits say and moves `in` past any description of it.
 template <size_t N, size_t Size>
 bool read_table(Input& in, uint32_t mode, const std::array<uint64_t, N>& codes, uint32_t max_log,
-                const std::array<uint64_t, Size>& preset, bool has_previous, uint64_t* entries, uint32_t& log) {
+                const std::array<uint64_t, Size>& preset, bool of_offsets, bool has_previous,
+                uint64_t* entries, uint32_t& log) {
     enum { kPredefined, kRle, kFse, kRepeat };
     if (mode == kRepeat) return has_previous;
     if (mode == kPredefined) {
@@ -632,7 +646,7 @@ bool read_table(Input& in, uint32_t mode, const std::array<uint64_t, N>& codes, 
     const size_t used = read_fse_counts(in.at, in.left, N - 1, max_log, counts);
     if (used == 0) return false;
     log = counts.log;
-    build_fse_table(counts.count, counts.symbols, log, codes.data(), entries);
+    build_fse_table(counts.count, counts.symbols, log, codes.data(), of_offsets, entries);
     in.skip(used);
     return true;
 }
@@ -655,9 +669,9 @@ bool read_sequences_header(Input& in, Workspace& ws, SeqBlock& block) {
     in.skip(1);
     SeqEntries& entries = ws.entries;
     const bool repeat = ws.has_tables;
-    if (!read_table(in, modes >> 6, kLiteralCodes, 9, kLiteralPredefined, repeat, entries.ll, ws.logs.ll) ||
-        !read_table(in, modes >> 4 & 3, kOffsetCodes, 8, kOffsetPredefined, repeat, entries.of, ws.logs.of) ||
-        !read_table(in, modes >> 2 & 3, kMatchCodes, 9, kMatchPredefined, repeat, entries.ml, ws.logs.ml)) {
+    if (!read_table(in, modes >> 6, kLiteralCodes, 9, kLiteralPredefined, false, repeat, entries.ll, ws.logs.ll) ||
+        !read_table(in, modes >> 4 & 3, kOffsetCodes, 8, kOffsetPredefined, true, repeat, entries.of, ws.logs.of) ||
+        !read_table(in, modes >> 2 & 3, kMatchCodes, 9, kMatchPredefined, false, repeat, entries.ml, ws.logs.ml)) {
         return false;
     }
     ws.has_tables = true;
@@ -837,6 +851,22 @@ constexpr int64_t kMaxFastBits =  // with the largest tables, of 9, 9 and 8 bits
     9 + 9 + 8 + most_fast_bits(kLiteralCodes) + most_fast_bits(kOffsetCodes);
 static_assert(kMaxFastBits <= kMaxPeek && most_fast_bits(kMatchCodes) == 0);
 
+// Makes GCC on ARM hold this address as it is. Left alone it derives the three tables' addresses from
+// one, and adds the state after the bits have arrived: more steps for the next sequence to wait for.
+template <typename T>
+MABEL_INLINE const T* keep_address(const T* p) {
+#ifdef MABEL_GCC_ARM
+    asm("" : "+r"(p));
+#endif
+    return p;
+}
+
+// The entry at `index` past the next state of `e`. Only the index has to wait for the bitstream.
+MABEL_INLINE uint64_t entry_at(const uint64_t* table, uint64_t e, uint64_t index) {
+    const uint8_t* next = keep_address(reinterpret_cast<const uint8_t*>(table) + (e >> (kStateAt - 3)));
+    return reinterpret_cast<const uint64_t*>(next)[index];
+}
+
 // The room check: how many of the largest fast sequences surely fit what is left of the output,
 // the bitstream and `seen`, leaving out the block's last one, which updates no state. The fixed
 // copies of any one end within the kMaxFastOutput bytes set aside for it.
@@ -853,6 +883,9 @@ MABEL_INLINE Status all_sequences(const SeqBlock b, SeqState& s, uint32_t rep[3]
     s.top = 2;
     const uint8_t* const lit_end = b.literals + b.literals_size;
     const int64_t out_start = reinterpret_cast<int64_t>(b.out_start);
+    const uint64_t* const ll_table = keep_address(b.entries->ll);
+    const uint64_t* const ml_table = keep_address(b.entries->ml);
+    const uint64_t* const of_table = keep_address(b.entries->of);
 
     for (uint32_t todo = b.count; todo > 0;) {
         if (s.top > kSeen / 2) {
@@ -865,28 +898,27 @@ MABEL_INLINE Status all_sequences(const SeqBlock b, SeqState& s, uint32_t rep[3]
         uint32_t offset = seen[s.top];
         for (; n > 0; --n) {
             const uint64_t ll = s.ll, of = s.of, ml = s.ml;
-            const uint64_t of_ml = of + ml, all = of_ml + ll;
-            if (MABEL_RARE((all & kAnyRare) != 0)) break;
+            // Each is 64 less the bits down to the end of the fields so far, in the low six bits.
+            const uint64_t to_ll = of + ll, to_ml = of + (ll + ml);
+            if (MABEL_RARE((to_ml & kAnyRare) != 0)) break;
+            const uint64_t to_of = to_ml - state_bits(of);
 
-            // From the lowest bits up: the states of offset, match and literals, then the extra bits
-            // of literals and offset. Shifts look only at the low six bits of the count and
-            // low_bits at eight, so whatever is above them in an entry does no harm.
-            uint64_t field = peek(b.bits, s.left, all);
-            s.left -= static_cast<uint8_t>(all);
-            const uint64_t ml_field = shift_down(field, of >> kStateBitsAt);
-            const uint64_t ll_field = shift_down(field, of_ml >> kStateBitsAt);
-            s.of = b.entries->of[next_state(of) + low_bits(field, of >> kStateBitsAt)];
-            s.ml = b.entries->ml[next_state(ml) + low_bits(ml_field, ml >> kStateBitsAt)];
-            s.ll = b.entries->ll[next_state(ll) + low_bits(ll_field, ll >> kStateBitsAt)];
-            field = shift_down(field, all >> kStateBitsAt);
-            const uint64_t lit_len = (ll >> kBaseAt) + low_bits(field, ll >> kExtraAt);
-            field = shift_down(field, ll >> kExtraAt);
-            const uint64_t match_len = ml >> kBaseAt;  // the matches that need extra bits are longer
-            // 0 for a repeat of the last, and never for a real offset.
-            const uint32_t raw = base_of(of) + static_cast<uint32_t>(low_bits(field, of >> kExtraAt));
+            // The unread bits from the top down, 56 or more of them.
+            const uint64_t word = load_le(b.bits + (s.left >> 3) - 7, 8) << (8 - (s.left & 7));
+            s.left += static_cast<int8_t>(to_of);  // minus all the bits taken
+            const uint64_t ll_field = shift_down(word, to_ll);
+            s.ll = entry_at(ll_table, ll, low_bits(ll_field, ll >> kStateBitsAt));
+            s.ml = entry_at(ml_table, ml, low_bits(shift_down(word, to_ml), ml >> kStateBitsAt));
+            s.of = entry_at(of_table, of, low_bits(shift_down(word, to_of), of >> kStateBitsAt));
+            const uint64_t lit_len =
+                base_of(ll) + low_bits(shift_down(ll_field, ll >> kStateBitsAt), extra_bits(ll));
+            const uint64_t match_len = base_of(ml);  // the matches that need extra bits are longer
+            // Without extra bits it is a repeat of the last, and what is stored is left behind.
+            const bool real = (of & kHalfRare) == 0;
+            const uint32_t raw = base_of(of) + static_cast<uint32_t>(shift_down(word, of));
             seen[s.top + 1] = raw;
-            s.top += raw != 0;
-            offset = raw != 0 ? raw : offset;
+            s.top += real;
+            offset = real ? raw : offset;
 
             // `lit` is not past its end yet, so this reads no further than the slack.
             copy32(s.op, s.lit);

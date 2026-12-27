@@ -3469,7 +3469,7 @@ void test_draken_jsonb_object_keys() {
     func_fn fn = reg("draken_jsonb_object_keys");
     Pool p;
     DrakenVector* v = p.s(with_nulls(strs({"{\"a\":1,\"b\":{\"c\":2}}", "[1]", "{}"}), {1, 0, 1}));
-    expect_array_strs(call(fn, nullptr, {v}), DRAKEN_VARIANT, {SRow{{"a", "b"}}, NUL, SRow{{}}});
+    expect_array_strs(call(fn, nullptr, {v}), DRAKEN_NVARCHAR, {SRow{{"a", "b"}}, NUL, SRow{{}}});   // keys are text
     DrakenVector* arr = p.s(strs({"[1]"}));
     expect_error(call(fn, nullptr, {arr}));
     DrakenVector* junk = p.s(strs({"{not json"}));

@@ -1,6 +1,6 @@
 # Our own zstd: design and plan
 
-Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). The parquet reader uses it. A 9.5-hour fuzz found no decoder fault. Next: the gate decision (CORE-34). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
+Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). The parquet reader uses it. A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz is due by 06:30 on 28 Dec. Next: the gate decision (CORE-34). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
 
 Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
 
@@ -55,11 +55,11 @@ so ORC and skene pay that per chunk or section today. The new interface removes 
 
 | Caller | Level |
 |---|---|
-| Parquet writer | 4; strings 7 under `profile="storage"` |
+| Parquet writer | 4; strings 7 under `profile="storage"`, minimum match 6 on text pages over 256 KB |
 | Skene `for_storage` | 7 |
 | Avro writer | library default (3) |
 
-Spill uses no codec. Levels 3-4 are mostly the "double fast" match finder and level 7 is
+Spill uses lz4. Levels 3-4 are mostly the "double fast" match finder and level 7 is
 lazy matching; the exact strategy and parameters also depend on input size.
 
 ### What our frames contain [M]
@@ -507,6 +507,9 @@ i5 figures are padded against padded. lineitem varied by 3.7% between rounds the
 
 **Phase 3: switch over.**
 - Order: parquet, skene, ORC, Avro, `.zst` text. One change each.
+- **Only parquet matters for speed** (27 Dec). Iceberg's Avro metadata is gzip by default and
+  `opteryx-iceberg` writes deflate, spill is lz4, and ORC is not a priority (Justin). The rest would switch
+  only to be rid of libzstd's decoder.
 - Take `third_party/zstd/decompress` out of every native extension in both wheels
   (`build_common.py`, `setup.py`). The source stays, for the WebAssembly build, the
   decoder tests and the fuzzer (D5), with a note in the folder saying so.
@@ -557,7 +560,8 @@ An independent rerun on the M5 agreed within about 1.5 points on every set. Axio
 - **Overnight fuzz, i5, 27 Dec:** 142,785,467 inputs, no memory error, and nothing accepted that
   libzstd refuses. One worker of five stopped early on a table description that runs off its section
   (§6): libzstd takes the bit position modulo 32 and re-reads earlier bits, ours refuses. The harness
-  has no exemption for this yet, so each find ends a worker.
+  now exempts this (27 Dec): libzstd must read the description differently when zeros follow it,
+  which only an overrun can cause. The five inputs found pass, and one is in the corpus.
 
 ### Queries, before and after, 2026-12-26 [M]
 
@@ -596,7 +600,16 @@ was checked against the normal loop. `scratch/zstd_fast/split.py` and `split_ben
   free copies would save at most 8-13% of the loop on the gate sets.
 - Not measured on the i5 or Axion, where instruction count may matter more.
 
-### A shorter chain in the sequence loop, 2026-12-26 [M] (candidate, not in the tree)
+### A shorter chain in the sequence loop, 2026-12-26 [M] (in the tree since 2026-12-27)
+
+**In the tree:** the candidate below plus the fixes from the Axion profile, sha256 `bb0169c49be3`. The fixes
+are for GCC on ARM only (`MABEL_GCC_ARM`): `keep_address`, and a pragma that turns off GCC's first
+scheduling pass for the file. Clang on the M5 makes the same machine code as for the candidate, so
+the table below holds. On the i5, against libzstd: ClickBench parquet -15.3%, lineitem -21.1%, ORC -14.8%,
+JSONL -5.5%, Iceberg -15.0%, other TPC-H -20.0%; that is up to 9% slower than the loop it replaced.
+**Not yet measured:** Axion was timed with `-fno-schedule-insns` on the command line, not the pragma.
+
+The candidate:
 
 `scratch/zstd_fast/core42/candidate.cpp`, sha256 `7ce5cfa414fd`. Entries hold their bit counts negated
 and their next state at the top, so shift counts come straight from the sums and an entry's address
@@ -642,11 +655,52 @@ Fleet flags are `OPTERYX_TARGET_SVE2`'s; floor flags are `-march=armv8-a+crc+aes
 
 - **On the workers' build the tree's decoder is about level with libzstd on ClickBench**, not 20% faster
   as on the M5 and i5. JSONL is slower. The D1 numbers are not met here.
-- **The fleet flags slow our decoder by 1% to 7% and leave libzstd within 2%.** Which flag, and why, is
-  not known.
+- **The fleet flags slow our decoder by 1% to 7% and leave libzstd within 2%.** It is
+  `-mtune=neoverse-n2`; see the profile below.
 - **The candidate beats the tree version on every set with the fleet flags**, by 0.5% to 3.1%.
 - **The M5 is not a stand-in for Axion here.** Tune on Axion.
 - Script and log: `scratch/zstd_fast/core42/axion/`.
+
+### Axion profile, 2026-12-27 [M]
+
+Same machine type and data (no ORC or Iceberg). Fleet flags unless said. Decode time against libzstd,
+medians of 5 rounds, last run:
+
+| Build of the candidate | ClickBench | lineitem | Other TPC-H | JSONL |
+|---|---|---|---|---|
+| g++, as is | -1.9% | -6.6% | -4.1% | +2.1% |
+| g++, two address fixes, floor flags | -7.3% | -14.8% | -13.3% | +2.5% |
+| **g++, two address fixes, `-fno-schedule-insns`** | **-9.0%** | **-17.0%** | **-16.0%** | **+1.4%** |
+| clang 19, as is | -11.4% | -19.2% | -17.5% | -4.6% |
+
+- **The compiler is a large part of the difference between the M5 and Axion.** The M5 figures are clang's,
+  and the workers' build uses g++. The i5 figures are g++'s, so this does not explain x86.
+- **The table lookups set the pace.** g++ merges the three table addresses into one and adds the
+  difference back, and adds the state after the bits arrive. Both lengthen the chain from one sequence
+  to the next. An empty `asm` that hides an address from the optimiser stops each (`HIDE_T`, `HIDE_E`).
+- **`-mtune=neoverse-n2` then schedules that chain late.** Turning off g++'s first scheduling pass
+  for this file cures it. Whether an attribute on the one function does the same is untested.
+- **Matches from far back cost little.** Reading every match with an offset of 32 or more from a small
+  hot buffer instead saves only 4% to 6%.
+- **Trap:** `-march=armv9-a` with `-mtune=generic` makes JSONL 38% slower. Turning off vectorising
+  cures it. JSONL is the set with checksums, so the hash is the suspect. The fleet flags avoid it.
+- Hardware counters are not usable on n4a. The new builds matched libzstd on all 11,310 frames but have
+  not been fuzzed, nor timed on the M5 or i5.
+- Scripts and logs: `scratch/zstd_fast/core42/axion/` (`round3.sh` to `round5.sh`, `hcand.cpp`).
+
+How often a sequence leaves the fast loop, by first reason found, counted on the same samples:
+
+| Set | Leaves | Match over 32 | Literals over 32 | Repeat with no literals | Room or end of run |
+|---|---|---|---|---|---|
+| clickbench_rugo | 6.8% | 5.2% | 0.7% | 0.3% | 0.6% |
+| tpch_lineitem | 1.3% | 0.0% | 0.0% | 0.2% | 1.1% |
+| clickbench_orc | 11.3% | 7.9% | 2.0% | 1.2% | 0.2% |
+| clickbench_iceberg | 7.8% | 6.2% | 0.8% | 0.4% | 0.5% |
+| tpch_other | 2.6% | 0.0% | 0.2% | 0.8% | 1.7% |
+| clickbench_jsonl | 48.3% | 39.2% | 1.4% | 7.4% | 0.3% |
+
+So a repeat with no literals is not worth a fast path on parquet. Nearly half of JSONL's sequences
+leave, mostly for long matches, which is the likely reason it is the weak set.
 
 ### Minimum match length when writing, 2026-12-27 [M]
 

@@ -4,12 +4,11 @@
 // HUF_DISABLE_FAST_DECODE so that, like ours, it requires every Huffman stream to end exactly.
 // Ours may never accept what it refuses, nor give other bytes. Ours may refuse what it accepts
 // only for a ruled difference, each proved for the input at hand:
-//   - a block, or a compressed block's output, over min(window, 128 KB) (exempt_oversized);
+//   - a block, or a compressed block's output, over min(window, 128 KB) (exempt_block);
+//   - a table description running off its section, which libzstd wraps round (exempt_block);
 //   - StreamReader only: a window over 128 MB, or an offset reaching past the window
 //     (exempt_stream).
-// Dictionary ids need no exemption: libzstd refuses them too without the dictionary. A table
-// description running off its section, which libzstd may wrap round, has none either: it is
-// reported.
+// Dictionary ids need no exemption: libzstd refuses them too without the dictionary.
 //
 // Also checked: output_bound, StreamReader against decompress, the exact output limit, and that
 // nothing is written past dst_size. The sanitizers are a second oracle.
@@ -77,12 +76,55 @@ uint32_t le32(const uint8_t* p) {
     return p[0] | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24);
 }
 
+// Whether the table description at the start of p runs past n bytes: only then can what follows
+// them change how libzstd reads it.
+bool overruns(const uint8_t* p, size_t n, unsigned max_symbol, size_t* used) {
+    constexpr size_t kLongest = 1024;  // more than any description takes
+    uint8_t padded[2 * kLongest] = {};
+    std::memcpy(padded, p, std::min(n, kLongest));
+    short counts[256];
+    unsigned symbols = max_symbol, log;
+    *used = FSE_readNCount(counts, &symbols, &log, p, n);
+    symbols = max_symbol;
+    return FSE_readNCount(counts, &symbols, &log, padded, sizeof padded) != *used;
+}
+
+// Whether a table description in this compressed block, which libzstd accepts, overruns.
+bool has_overrun(const uint8_t* p, size_t n) {
+    const uint32_t type = p[0] & 3, format = p[0] >> 2 & 3;
+    size_t at, used;
+    if (type < 2) {
+        at = format == 1 ? 2 : format == 3 ? 3 : 1;
+        const uint32_t head = p[0] | (at > 1 ? uint32_t{p[1]} << 8 : 0) | (at > 2 ? uint32_t{p[2]} << 16 : 0);
+        at += type == 1 ? 1 : head >> (at == 1 ? 3 : 4);
+    } else {
+        const size_t head = format < 2 ? 3 : format + 2, bits = format < 2 ? 10 : format == 2 ? 14 : 18;
+        uint64_t value = 0;
+        for (size_t i = 0; i < head; ++i) value |= uint64_t{p[i]} << (8 * i);
+        if (type == 2 && p[head] < 128 && overruns(p + head + 1, p[head], 255, &used)) return true;
+        at = head + (value >> (4 + bits) & ((1u << bits) - 1));
+    }
+    at += p[at] < 128 ? 1 : p[at] < 255 ? 2 : 3;
+    if (at == n) return false;  // no sequences
+    const uint32_t modes = p[at++];
+    const struct { uint32_t mode; unsigned max_symbol; } tables[] = {
+        {modes >> 6, MaxLL}, {modes >> 4 & 3, MaxOff}, {modes >> 2 & 3, MaxML}};
+    for (const auto& t : tables) {
+        if (t.mode == 1) ++at;
+        if (t.mode != 2) continue;
+        if (overruns(p + at, n - at, t.max_symbol, &used)) return true;
+        at += used;
+    }
+    return false;
+}
+
 // ── walking src block by block with libzstd ──────────────────────────────────
 // Used only to prove an exemption. Returns the offset in src of the first block header for which
 // `refuses` holds, or kNone if there is none, or the walk cannot get that far.
 //   window_limited: libzstd decodes each block with only `window` bytes of history, which is
 //                   StreamReader's rule; stops at the first block that only then fails.
-//   otherwise:      stops at the first block over min(window, 128 KB).
+//   otherwise:      stops at the first block over min(window, 128 KB) or with a table description
+//                   that runs off its section.
 size_t walk(const uint8_t* src, size_t size, bool window_limited, size_t stop_after = kNone) {
     static uint8_t* const out = static_cast<uint8_t*>(std::malloc(kCap));
     ZSTD_DCtx* const dctx = oracle();
@@ -120,7 +162,7 @@ size_t walk(const uint8_t* src, size_t size, bool window_limited, size_t stop_af
                 }
                 produced = ZSTD_decompressBlock(dctx, out + pos, kCap - pos, src + at, block_size);
                 if (ZSTD_isError(produced)) return window_limited && block_at != stop_after ? block_at : kNone;
-                if (!window_limited && produced > block_max) return block_at;
+                if (!window_limited && (produced > block_max || has_overrun(src + at, block_size))) return block_at;
             } else {
                 if (!window_limited && block_size > block_max) return block_at;
                 if (block_size > kCap - pos) return kNone;
@@ -139,8 +181,8 @@ size_t walk(const uint8_t* src, size_t size, bool window_limited, size_t stop_af
     return kNone;
 }
 
-// Ours refused what libzstd accepts: true only if the first block over the maximum is why.
-bool exempt_oversized(const uint8_t* src, size_t size, Status status) {
+// Ours refused what libzstd accepts: true only if the first block that `walk` stops at is why.
+bool exempt_block(const uint8_t* src, size_t size, Status status) {
     if (status != Status::kCorrupt) return false;
     const size_t at = walk(src, size, false);
     if (at == kNone) return false;
@@ -270,12 +312,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (ours.status == Status::kOk) {
         if (!zstd_ok) fail("ACCEPTED what libzstd refuses");
         if (ours.produced != z) fail("size differs from libzstd");
-        if (walk(src, size, false) != kNone) fail("accepted a block over the maximum");
+        if (walk(src, size, false) != kNone) fail("accepted a block over the maximum, or a table past its section");
         if (z > 0 && std::memcmp(out.data.get(), expected, z) != 0) fail("bytes differ from libzstd");
         if (bounded != Status::kOk) fail("output_bound refused what decompress accepts", bounded);
         if (bound < z) fail("output_bound is under the output");
         if (bound != z && all_sizes_declared(src, size)) fail("output_bound is not exact with declared sizes");
-    } else if (zstd_ok && !exempt_oversized(src, size, ours.status)) {
+    } else if (zstd_ok && !exempt_block(src, size, ours.status)) {
         fail("refused what libzstd accepts", ours.status);
     }
 

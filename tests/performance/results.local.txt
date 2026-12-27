@@ -31,8 +31,8 @@ make clickbench-aistor-canon-single        7207ms    (07-NOV) [0.71x]
 make clickbench-aistor-rugo-split          6959ms    (06-DEC) [0.68x]
 make h2o-aistor                           11020ms    (07-NOV) [0.87x] [medium]
 make job-aistor                           16760ms    (07-NOV) [2.59x]
-make tpch-sf01-aistor                       651ms    (07-NOV) [5.75x]
-make tpcds-sf01-aistor                     5229ms    (07-NOV)
+make tpch-sf01-aistor                     640.6ms    (27-DEC) [5.65x]
+make tpcds-sf01-aistor                   3539.0ms    (27-DEC)
 make clickbench-aistor-canon-split-10      1633ms    (07-NOV) [0.71x] [10M rows]
 make clickbench-aistor-rugo-split-10       1424ms    (07-NOV) [0.64x] [10M rows]
 make h2o-small-aistor                       928ms    (07-NOV) [0.33x]

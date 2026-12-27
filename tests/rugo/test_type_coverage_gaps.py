@@ -227,20 +227,17 @@ def test_variant_parquet_write_is_a_parquet_variant():
     assert got == ['{"a":1,"b":"x"}', None, '{"c":[1,2]}']
 
 
-def test_variant_jsonl_write_reescapes_as_json_string_not_nested_object():
-    """Current behaviour: write_jsonl treats a VARIANT column as opaque raw-
-    JSON-text storage (matching its documented semantics -- "same raw-JSON-
-    text storage as VARCHAR, just tagged differently") and JSON-string-encodes
-    it, rather than inlining the parsed object back into the output line.
-    A VARIANT round-trip through JSONL is therefore string-preserving, not
-    structurally-inlining -- pinned down here, not asserted as a bug."""
+def test_variant_jsonl_write_is_the_json_not_a_string_of_it():
+    """write_jsonl writes a VARIANT cell as the JSON it holds, so a VARIANT round-trip
+    through JSONL gives back objects. (Until 2026-12-27 it wrote a JSON STRING of the
+    text, and this test pinned that: read back, an object had become a string.)"""
     objects = [{"a": 1, "b": "x"}, None]
     col = _variant_column(objects)
     m = _morsel("v", col)
     data = write_jsonl(m)
 
     rows = [json.loads(line) for line in data.decode().splitlines()]
-    assert rows == [{"v": '{"a": 1, "b": "x"}'}, {"v": None}]
+    assert rows == [{"v": {"a": 1, "b": "x"}}, {"v": None}]
 
 
 # ─────────────────────────────────────────────────────────────────────────────

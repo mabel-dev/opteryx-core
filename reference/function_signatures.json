@@ -3908,10 +3908,10 @@
                 "category": "Struct/JSON Functions",
                 "documentation": "Extract keys from JSON object.",
                 "related_functions": [],
-                "return_type": "ARRAY<VARIANT>",
+                "return_type": "ARRAY<NVARCHAR>",
                 "returns": {
-                    "type": "ARRAY<VARIANT>",
-                    "documentation": "Returns the computed result as `ARRAY<VARIANT>`."
+                    "type": "ARRAY<NVARCHAR>",
+                    "documentation": "Returns the computed result as `ARRAY<NVARCHAR>`."
                 },
                 "arity": {
                     "minimum": 1,
