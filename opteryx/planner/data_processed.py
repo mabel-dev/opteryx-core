@@ -53,8 +53,27 @@ Nothing else in the plan contributes: bytes materialised by a join, an
 aggregate or a sort are work the engine does, not data entering the system.
 
 
+READ_* FUNCTIONS (architect, 2026-12-27) read the customer's own files, with no
+manifest to size them, so the binder measures them (binder/read_sizes.py):
+
+  * READ_JSONL and READ_CSV bill the WHOLE uncompressed text of every file,
+    whichever columns are referenced: the text has to be read to find any of
+    them. A plain file's size is exact. A compressed file's is not known until
+    it is decompressed, so its compressed size is scaled by the ratio of the
+    first chunk of the first such file, which planning decompresses anyway:
+    exact for one file that fits in the chunk, otherwise an ESTIMATE.
+  * READ_PARQUET bills the referenced columns as a Scan does, from every file's
+    footer. A path taken out of a VARIANT bills the VARIANT column.
+  * READ_ORC, READ_AVRO and READ_VORTEX bill the referenced columns, from the
+    first file scaled to the size of all the files. ORC states the bytes of its
+    strings. What a file does not state - ORC's arrays and nested columns, and
+    every variable-width column of Avro and Vortex - planning finds by decoding
+    the first file's first rows and scaling up (architect, 2026-12-27): exact
+    for a file of up to 65,536 rows (in ORC, of one stripe), otherwise an
+    ESTIMATE.
+
 NOT READ, and deliberately:
-  * FunctionDataset (VALUES, FAKE, GENERATE_SERIES, UNNEST) — generated
+  * the other FunctionDatasets (VALUES, FAKE, GENERATE_SERIES, UNNEST) — generated
     in-process, nothing enters from storage. Reads zero (it is still BILLED —
     see below). These operators used to add their materialised in-memory size
     to the same counter, mixing a second quantity into it.
@@ -104,7 +123,7 @@ The billed figure, per statement:
     decided by the STATEMENT TYPE, not by what the plan contains.
   * Otherwise each DISTINCT RELATION bills max(MINIMUM_BILLED_BYTES, the sum
     of its scans' read bytes), and each FunctionDataset bills
-    MINIMUM_BILLED_BYTES. The minimum is per dataset, not per query and not
+    max(MINIMUM_BILLED_BYTES, its read bytes). The minimum is per dataset, not per query and not
     per read (architect, 2026-12-16): a five-way join of five datasets bills
     at least five minimums, while a self-join, a self-UNION, a recursive CTE
     or a quantified graph pattern that reads one relation many times bills
@@ -147,6 +166,8 @@ from typing import Optional
 
 from opteryx.constants.row_identity import ROW_ID
 from opteryx.constants.row_identity import ROW_IDENTITY_COLUMNS
+from opteryx.expression import NodeType
+from opteryx.expression import get_all_nodes_of_type
 from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner import LogicalPlanStepType
 
@@ -199,14 +220,36 @@ def _is_explain(plan: LogicalPlan) -> bool:
     return any(node.node_type == LogicalPlanStepType.Explain for _, node in plan.nodes(True))
 
 
+def _function_bytes(node) -> int:
+    """Logical bytes a FunctionDataset reads: a READ_*'s files, else nothing."""
+    if node.whole_file_bytes is not None:
+        return node.whole_file_bytes
+    if node.column_bytes is None:
+        return 0
+    paths = node.parquet_physical_by_identity or {}
+    referenced = list(node.columns or ()) + get_all_nodes_of_type(
+        list(node.predicates or ()), (NodeType.IDENTIFIER,)
+    )
+    # A path pushed into a VARIANT is a column of its own, named `<column>-><path>`.
+    names = {
+        paths[c.schema_column.identity].split("->", 1)[0]
+        if c.schema_column.identity in paths
+        else c.schema_column.name
+        for c in referenced
+    }
+    return sum(node.column_bytes.get(name, 0) for name in names)
+
+
 def _scan_bytes(node, plan_context) -> int:
-    """Dense logical bytes read by one Scan node: its base statistics (the
+    """Dense logical bytes read by one metered node. For a Scan: its base statistics (the
     query's memo, shared with the statistics refresh) summed over the columns
     with a known size. A column with no signal contributes nothing — see the
     module docstring; it is not an excuse to abandon the whole scan, and it is
     not a licence to invent a width. Row address columns are computed by the
     scan, not read, and are left out."""
-    if node.node_type != LogicalPlanStepType.Scan or node.relation == _ONE_ROW:
+    if node.node_type == LogicalPlanStepType.FunctionDataset:
+        return _function_bytes(node)
+    if node.relation == _ONE_ROW:
         return 0
     # No files is nothing to read. Asked of the file list, not the record count: a
     # manifest may carry 0 for a count nobody took (READ_* over a file).

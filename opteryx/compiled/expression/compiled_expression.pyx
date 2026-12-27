@@ -628,14 +628,14 @@ cdef dict _BUCKET_UNITS = {
 }
 
 
-def _pack_membership_blob(vals, int kind, int negate):
+def _pack_membership_blob(vals, int kind, int negate, int op=0):
     """Serialize a value collection into the in_list_ctx blob — the kernel contract
-    in kernel_context.h: [u32 count][u8 kind][u8 negate][u16 pad][payload].
+    in kernel_context.h: [u32 count][u8 kind][u8 negate][u8 op][u8 pad][payload].
 
     kind 0 payload is int64 SORTED ASCENDING (draken_in_list binary-searches it, so
     the sortedness is load-bearing, not cosmetic); kind 1 is (u32 len + bytes)
     entries; kind 2 is float64 with no order contract (draken_in_list sorts its
-    own copy and splits NaN out; draken_array_contains packs one entry); kind 3 is uint64
+    own copy and splits NaN out; draken_array_compare packs one entry); kind 3 is uint64
     SORTED ASCENDING (UNSIGNED int family — a separate kind from 0 so a value
     above INT64_MAX is never reinterpreted as negative). Shared by the
     IN-list lowering and the `@>`/`@>>`/single-item lowerings so they cannot
@@ -645,27 +645,29 @@ def _pack_membership_blob(vals, int kind, int negate):
     """
     import struct as _struct
 
+    if kind == 5:  # the NULL item of `NULL <op> ANY(arr)`; no payload
+        return _struct.pack("<IBBBB", 0, 5, negate, op, 0)
     if kind == 0:
         items = sorted(set(int(v) for v in vals))
-        blob = _struct.pack("<IBBH", len(items), 0, negate, 0)
+        blob = _struct.pack("<IBBBB", len(items), 0, negate, op, 0)
         return blob + b"".join(_struct.pack("<q", v) for v in items)
     if kind == 3:
         items = sorted(set(int(v) for v in vals))
-        blob = _struct.pack("<IBBH", len(items), 3, negate, 0)
+        blob = _struct.pack("<IBBBB", len(items), 3, negate, op, 0)
         return blob + b"".join(_struct.pack("<Q", v) for v in items)
     if kind == 4:
         # int128 (DECIMAL128 raw), 16-byte little-endian two's complement,
         # SORTED ASCENDING — draken_in_list binary-searches it like kind 0.
         items = sorted(set(int(v) for v in vals))
-        blob = _struct.pack("<IBBH", len(items), 4, negate, 0)
+        blob = _struct.pack("<IBBBB", len(items), 4, negate, op, 0)
         return blob + b"".join(v.to_bytes(16, "little", signed=True) for v in items)
     if kind == 2:
         items = sorted(set(float(v) for v in vals))
-        blob = _struct.pack("<IBBH", len(items), 2, negate, 0)
+        blob = _struct.pack("<IBBBB", len(items), 2, negate, op, 0)
         return blob + b"".join(_struct.pack("<d", v) for v in items)
     entries = sorted(set(
         v.encode("utf-8") if isinstance(v, str) else bytes(v) for v in vals))
-    blob = _struct.pack("<IBBH", len(entries), 1, negate, 0)
+    blob = _struct.pack("<IBBBB", len(entries), 1, negate, op, 0)
     for e in entries:
         blob += _struct.pack("<I", len(e)) + e
     return blob
@@ -897,9 +899,25 @@ def _micros_to_storage_unit(long long micros, int unit_value):
     return None
 
 
-def _build_single_item_blob(value, item_ct, element_ct):
-    """Serialize ONE scalar item — the LEFT (item) side of `item = ANY(arr)`
-    — into a one-element in_list_ctx blob. draken_array_contains compares raw
+# `item <op> ANY|ALL(arr)` → (op, negate) for draken_array_compare, which answers ANY:
+# an ALL form is the negated ANY of the opposite operator. The op codes are _OP_CODE's.
+cdef dict _QUANTIFIED_COMPARISONS = {
+    "AnyOpEq": (1, 0), "AnyOpNotEq": (2, 0), "AnyOpLt": (3, 0),
+    "AnyOpGt": (4, 0), "AnyOpLtEq": (5, 0), "AnyOpGtEq": (6, 0),
+    "AllOpEq": (2, 1), "AllOpNotEq": (1, 1), "AllOpLt": (6, 1),
+    "AllOpGt": (5, 1), "AllOpLtEq": (4, 1), "AllOpGtEq": (3, 1),
+}
+cdef dict _COMPARISON_SYMBOLS = {
+    "Eq": "=", "NotEq": "<>", "Lt": "<", "Gt": ">", "LtEq": "<=", "GtEq": ">=",
+}
+cdef frozenset _INTEGER_ELEMENTS = frozenset({
+    "INT8", "INT16", "INT32", "INT64", "UINT8", "UINT16", "UINT32", "UINT64", "BOOL"})
+cdef frozenset _STRING_ELEMENTS = frozenset({"VARCHAR", "NVARCHAR", "VARBINARY", "VARIANT"})
+
+
+def _build_single_item_blob(value, item_ct, element_ct, int op, int negate):
+    """Serialize ONE scalar item — the LEFT (item) side of `item <op> ANY|ALL(arr)`
+    — into a one-element in_list_ctx blob. draken_array_compare compares raw
     storage values with no runtime ctx, so every coercion happens HERE, keyed on
     `element_ct` (node.right's bound ColumnType.element — the array's element
     type; ARRAY_AGG propagates its operand's type, see binder
@@ -910,55 +928,62 @@ def _build_single_item_blob(value, item_ct, element_ct):
       DECIMAL array  -> int / float / Decimal item RESCALED to the element's
                         scale, kind 0 (the unscaled int64 the child stores). An
                         item that the scale cannot represent exactly, or that
-                        overflows int64, can never equal a stored value: it packs
-                        as the EMPTY kind-0 set, which the kernel answers FALSE
-                        (NULL on a NULL row) — exact, never a rounded neighbour.
+                        overflows int64, can never equal a stored value: for `=`
+                        and `<>` it packs as the EMPTY kind-0 set, never a rounded
+                        neighbour; the ordering forms decline it.
                         A float item is taken at its shortest round-trip repr.
       TIMESTAMP array-> int item (raw microseconds) converted to the element's
                         storage unit, kind 0; lossy -> declined.
-      otherwise      -> inferred from the item: bool/int kind 0, float kind 2,
-                        str/bytes kind 1.
-    Returns None (not eligible — caller falls through to plan-time refusal) for
-    NULL, a DATE item against a non-DATE array (or vice versa), DECIMAL128
-    elements (no int128 arm), and any item/element pairing not listed above.
+      NULL item      -> kind 5, whatever the element type.
+      otherwise      -> bool/int kind 0 (kind 3 above INT64_MAX), float kind 2,
+                        str/bytes kind 1, against elements of that family.
+    Returns None (the caller refuses) for a DATE item against a non-DATE array (or
+    vice versa), DECIMAL128 elements (no int128 arm), and any item/element pairing
+    not listed above. An element type the binder does not know is left to the kernel,
+    which checks the item against it at run time.
     """
     if value is None:
-        return None
+        return _pack_membership_blob((), 5, negate, op)
     elem = element_ct.physical.name if element_ct is not None else ""
     item_is_date = item_ct is not None and item_ct.physical.name == "DATE32"
     if elem == "DATE32" or item_is_date:
         if elem == "DATE32" and item_is_date and isinstance(value, int) \
                 and not isinstance(value, bool):
-            return _pack_membership_blob([value], 0, 0)
+            return _pack_membership_blob([value], 0, negate, op)
         return None
     if elem in ("FLOAT32", "FLOAT64"):
         if isinstance(value, bool) or not isinstance(value, (int, float, _decimal.Decimal)):
             return None
-        return _pack_membership_blob([float(value)], 2, 0)
+        return _pack_membership_blob([float(value)], 2, negate, op)
     if elem == "DECIMAL":
         if isinstance(value, bool) or not isinstance(value, (int, float, _decimal.Decimal)):
             return None
         if element_ct.logical is None or element_ct.logical.scale is None:
             return None
         raw = _decimal_unscaled(value, int(element_ct.logical.scale), _INT64_MIN, _INT64_MAX)
-        return _pack_membership_blob([] if raw is None else [raw], 0, 0)
+        if raw is None and op > 2:
+            return None
+        return _pack_membership_blob([] if raw is None else [raw], 0, negate, op)
     if elem == "DECIMAL128":
         return None
-    if isinstance(value, bool):
-        return _pack_membership_blob([int(value)], 0, 0)
     if isinstance(value, float):
-        return _pack_membership_blob([value], 2, 0)
+        return None if elem else _pack_membership_blob([value], 2, negate, op)
     if isinstance(value, int):
-        if elem == "TIMESTAMP64":
+        if elem == "TIMESTAMP64" and not isinstance(value, bool):
             if element_ct.logical is None or element_ct.logical.unit is None:
                 return None
-            raw = _micros_to_storage_unit(value, int(element_ct.logical.unit.value))
-            if raw is None:
+            value = _micros_to_storage_unit(value, int(element_ct.logical.unit.value))
+            if value is None:
                 return None
-            return _pack_membership_blob([raw], 0, 0)
-        return _pack_membership_blob([value], 0, 0)
-    if isinstance(value, (str, bytes)):
-        return _pack_membership_blob([value], 1, 0)
+        elif elem and elem not in _INTEGER_ELEMENTS:
+            return None
+        if _INT64_MIN <= value <= _INT64_MAX:
+            return _pack_membership_blob([value], 0, negate, op)
+        if 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+            return _pack_membership_blob([value], 3, negate, op)
+        return None
+    if isinstance(value, (str, bytes)) and (not elem or elem in _STRING_ELEMENTS):
+        return _pack_membership_blob([value], 1, negate, op)
     return None
 
 
@@ -2021,7 +2046,7 @@ cdef Py_ssize_t _linearize(
         # The pattern set NEVER becomes a Draken vector (which is exactly why the
         # old RE2 path errored: _eval_value could not construct one). Subject is
         # scalar string OR ARRAY<string> (any element matches → BC_C_NATIVE_CHILD,
-        # like draken_array_contains). Zero RE2, zero Python at run time.
+        # like draken_array_compare). Zero RE2, zero Python at run time.
         _la_modes = _LIKE_ANY_MODES.get(op_str, None)
         if _la_modes is not None and node.right != NULL \
                 and node.right.node_type == _NT_LITERAL:
@@ -2058,34 +2083,28 @@ cdef Py_ssize_t _linearize(
                             slot.ctx_ptr = <void*>(<unsigned long long>_la_ctx.ctx_ptr)
                         return sub_depth   # pops 1 (subject), pushes mask — net 0
 
-        # `item = ANY(arr)` (AnyOpEq) — the single-item containment test. Two
-        # native shapes, both GIL-free (no Python `anyop_eq`/`vector_anyop_eq`
-        # is ever reached — that GIL path is retired for this node type):
+        # `item <op> ANY(arr)` / `item <op> ALL(arr)`. Two native shapes, both GIL-free:
         #
-        # (a) node.right is a DIRECT ARRAY column, node.left a literal item —
-        #     pack the item into a one-element in_list_ctx blob and dispatch
-        #     draken_array_contains via the SAME BC_C_NATIVE_CHILD +
-        #     WRAP_AS_BOOL path `@>` uses, so the compare
-        #     admission gate (which refuses AnyOpEq) is never touched.
-        # (b) node.right is a LITERAL array (`x = ANY([1,2,3])`), node.left
-        #     anything (literal or
-        #     column) — this is exactly an IN-list test, so it reuses
-        #     draken_in_list directly: no new kernel, no new blob kind, and a
-        #     fully-literal expression (both sides) now constant-folds through
-        #     THIS same native instruction (fold_constants calls
-        #     evaluate_c_native on the compiled bytecode) instead of the old
-        #     GIL AnyOpEq fallback that could only see materialised Vectors,
-        #     not bare Python lists.
+        # (a) node.right is an ARRAY column, node.left a literal item — pack the item
+        #     into a one-element in_list_ctx blob and dispatch draken_array_compare
+        #     via the SAME BC_C_NATIVE_CHILD + WRAP_AS_BOOL path `@>` uses.
+        # (b) node.right is a LITERAL array (`x = ANY([1,2,3])`), node.left anything —
+        #     `= ANY` and `<> ALL` are exactly IN and NOT IN, so they reuse
+        #     draken_in_list, and a fully-literal expression constant-folds through
+        #     this same instruction.
         #
-        # A computed (non-column, non-literal) array, or an item type this
-        # kernel doesn't cover (see _build_single_item_blob), is not eligible
-        # and falls through to the generic compare, which the native engine
-        # then refuses (no fallback) — never a silent wrong answer.
-        if op_str == "AnyOpEq" and node.left != NULL and node.right != NULL:
+        # Everything else is refused here, naming the rewrite.
+        _quantified = _QUANTIFIED_COMPARISONS.get(op_str)
+        if _quantified is not None and node.left != NULL and node.right != NULL:
             if node.right.node_type == _NT_LITERAL and node.right.value != NULL:
                 _ari_obj = <object>node.right.value
-                if isinstance(_ari_obj, (list, tuple)):
-                    _ari_blob = _build_in_list_blob(_ari_obj, left_type, 0)
+                if isinstance(_ari_obj, (list, tuple)) and len(_ari_obj) == 0:
+                    return _push_bool_constant(bc, depth, op_str.startswith("AllOp"))
+                if node.left.node_type == _NT_LITERAL and node.left.value != NULL \
+                        and <object>node.left.value is None:
+                    return _push_null_bool(bc, depth)
+                if isinstance(_ari_obj, (list, tuple)) and _quantified[0] == 1:
+                    _ari_blob = _build_in_list_blob(_ari_obj, left_type, _quantified[1])
                     if _ari_blob is not None:
                         from draken.ops.kernels._kernel_registry import alloc_in_list_ctx as _ari_alloc
                         _ari_fn, _ari_ctx = _resolve_kernel_and_context(
@@ -2110,11 +2129,11 @@ cdef Py_ssize_t _linearize(
                     if node.right.schema_column != NULL else None
                 _ac_element_ct = getattr(_ac_right_ct, "element", None) if _ac_right_ct is not None else None
                 _ac_blob = _build_single_item_blob(<object>node.left.value, left_type,
-                                                   _ac_element_ct)
+                                                   _ac_element_ct, *_quantified)
                 if _ac_blob is not None:
                     from draken.ops.kernels._kernel_registry import alloc_in_list_ctx as _ac_alloc
                     _ac_fn, _ac_ctx = _resolve_kernel_and_context(
-                        "draken_array_contains", _ac_alloc, _ac_blob)
+                        "draken_array_compare", _ac_alloc, _ac_blob)
                     if _ac_fn is not None:
                         sub_depth = _linearize(node.right, bc, depth)
                         slot = bc._push_instr()
@@ -2131,6 +2150,16 @@ cdef Py_ssize_t _linearize(
                             bc._hold(_ac_ctx)
                             slot.ctx_ptr = <void*>(<unsigned long long>_ac_ctx.ctx_ptr)
                         return sub_depth   # value pushed, fn pops 1 pushes 1 — net 0
+            _q_name = "ANY" if op_str.startswith("AnyOp") else "ALL"
+            _q_sql = f"{_COMPARISON_SYMBOLS[op_str[5:]]} {_q_name}"
+            if node.right.node_type == _NT_LITERAL:
+                raise NotSupportedError(
+                    f"`{_q_sql}` over this list of values is not supported. Write one comparison "
+                    f"per value, joined with `{'OR' if _q_name == 'ANY' else 'AND'}`.")
+            raise NotSupportedError(
+                f"`{_q_sql}` over an array column needs a literal on its left that has the type of "
+                "the array's elements. To compare a column with the elements, use "
+                "`CROSS JOIN UNNEST(array_column) AS element` and compare with `element`.")
 
         # `arr @> (…)` (AtArrow, contains-ANY) and `arr @>> (…)` (ArrayContainsAll,
         # contains-ALL), lowered to draken_array_contains_any/all. These are the
@@ -2158,11 +2187,18 @@ cdef Py_ssize_t _linearize(
         # The needle literal is whatever the producer built — the rewriter emits a
         # list for AtArrow and a set for ArrayContainsAll — and
         # _build_array_membership_blob takes any of list/tuple/set/frozenset.
-        # A NULL needle set answers NULL for every array, column or literal — so it
-        # is settled here, before the column-only eligibility below.
-        if op_str in ("AtArrow", "ArrayContainsAll") and node.right != NULL \
+        # A NULL needle set answers NULL for every array, column or literal, and a NULL
+        # array for every needle set — so both are settled here, before the column-only
+        # eligibility below. A NULL address or network (`<<=` / `>>=`) is the same.
+        if op_str in ("AtArrow", "ArrayContainsAll", "IPContainedBy", "IPContains") \
+                and node.right != NULL \
                 and node.right.node_type == _NT_LITERAL and node.right.value != NULL \
                 and <object>node.right.value is None:
+            return _push_null_bool(bc, depth)
+        if op_str in ("AtArrow", "ArrayContainsAll", "IPContainedBy", "IPContains") \
+                and node.left != NULL \
+                and node.left.node_type == _NT_LITERAL and node.left.value != NULL \
+                and <object>node.left.value is None:
             return _push_null_bool(bc, depth)
         # An empty ARRAY literal holds no element, so no needle is in it: `@>` is
         # FALSE, `@>>` is TRUE only for an empty needle set. (Its element type is
@@ -2280,10 +2316,14 @@ cdef Py_ssize_t _linearize(
                         slot.ctx_ptr = <void*>(<unsigned long long>_jpe_ctx.ctx_ptr)
                     return sub_depth   # doc pushed, fn pops 1 pushes 1 — net 0
 
-        # A NULL value is NULL against any (non-empty) list.
+        # A NULL value is NULL against any list but an empty one, which holds nothing.
         if op_str in ("InList", "NotInList") and node.left != NULL \
                 and node.left.node_type == _NT_LITERAL and node.left.value != NULL \
                 and <object>node.left.value is None:
+            if node.right != NULL and node.right.value != NULL \
+                    and isinstance(<object>node.right.value, (list, tuple, set, frozenset)) \
+                    and len(<object>node.right.value) == 0:
+                return _push_bool_constant(bc, depth, op_str == "NotInList")
             return _push_null_bool(bc, depth)
 
         # IN-list — bind-time lowering to the C-ABI draken_in_list kernel for

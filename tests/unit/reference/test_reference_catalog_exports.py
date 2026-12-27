@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
+from opteryx.planner.physical_planner import _JOIN_OPERATORS
 from reference import export_aggregate_catalog
 from reference import export_clauses_catalog
 from reference import export_joins_catalog
@@ -335,12 +336,21 @@ def test_joins_catalog_includes_supported_join_types():
 
     inner = catalog["inner"]
     assert inner["normalized_to"] == "inner"
-    assert inner["physical_node"] == "DrakenInnerJoinNode"
+    assert inner["physical_node"] == "Inner Join"
     assert inner["status"] == "supported"
 
     right_semi = catalog["right_semi"]
     assert right_semi["status"] == "unsupported"
     assert right_semi["physical_node"] is None
+
+
+def test_joins_catalog_names_operators_the_planner_registers():
+    registered = {name for name, _ in _JOIN_OPERATORS.values()}
+    for key, join in export_joins_catalog().items():
+        if join["status"] == "supported":
+            assert join["physical_node"] in registered, key
+        if join["normalized_to"] in _JOIN_OPERATORS:
+            assert join["physical_node"] == _JOIN_OPERATORS[join["normalized_to"]][0], key
 
 
 def test_clauses_catalog_includes_query_and_statement_capabilities():

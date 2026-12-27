@@ -488,7 +488,15 @@ def _is_internal_operator(operator: str) -> bool:
 
 # shortcut: the comparisons known to return BOOLEAN; the operator catalog records no
 # result type — derive this from it if it ever does.
-_BOOLEAN_COMPARISONS = frozenset({"Eq", "NotEq", "Lt", "LtEq", "Gt", "GtEq", "InList", "NotInList"})
+_BOOLEAN_COMPARISONS = frozenset(
+    {
+        "Eq", "NotEq", "Lt", "LtEq", "Gt", "GtEq", "InList", "NotInList",
+        "Like", "NotLike", "ILike", "NotILike", "RLike", "NotRLike",
+        "AtArrow", "ArrayContainsAll", "AtQuestion", "IPContainedBy", "IPContains",
+        "AnyOpEq", "AnyOpNotEq", "AnyOpLt", "AnyOpLtEq", "AnyOpGt", "AnyOpGtEq",
+        "AllOpEq", "AllOpNotEq", "AllOpLt", "AllOpLtEq", "AllOpGt", "AllOpGtEq",
+    }
+)
 _NULL_ADOPTING_OPERATORS = frozenset(
     {
         "Plus", "Minus", "Multiply", "Divide", "Modulo", "MyIntegerDivide",

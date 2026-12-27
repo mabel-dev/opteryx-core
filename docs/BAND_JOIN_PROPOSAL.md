@@ -449,18 +449,19 @@ as a Theta Join; 2.1ms as a band join). Also, `_band_conjunct` now prefers the
 reading whose banded column is on the build leg when both operands are bare columns,
 so `p.v < b.t` and `b.t > p.v` plan alike.
 
-Still declined (unchanged): banded column on the probe leg (inversion not built), so
+Still declined (unchanged): banded column on the probe leg (inversion dropped), so
 `ON x + c > y` with `y` probed stays a Theta Join.
 
 ### Known gaps
 
-🔴 **Bound inversion is not implemented.** The band column must land on the BUILD
+**Bound inversion was dropped** (architect ruling 2026-12-27, CORE-61): of 67,789
+completed production jobs, none seen would have used it. The band column must land on the BUILD
 leg, which is `join_algorithm`'s existing cardinality choice — so whether the
 optimisation fires depends on which relation is smaller. A two-sided band with
 literal offsets IS invertible (`l.t <= f.t AND l.t > f.t - 20s` IS
 `f.t >= l.t AND f.t < l.t + 20s`), which is what the ruling on decision 4 relies on
-to leave the build-side rule untouched. Until it lands, a probe-side band declines
-to today's plan and is counted as
+to leave the build-side rule untouched. A probe-side band declines to a Theta Join
+and is counted as
 `optimization_band_join_declined_probe_side`. Pinned by
 `test_a_probe_side_band_declines_and_still_answers`.
 

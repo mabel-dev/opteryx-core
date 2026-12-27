@@ -136,14 +136,23 @@ def test_fully_literal_containment_still_folds():
 # --- refusal quality -----------------------------------------------------------
 
 
+def test_not_any_over_a_computed_array_is_the_complement():
+    test = "('d' = ANY(JSONB_OBJECT_KEYS(doc)))"
+    counts = [
+        len(execute_and_fetch_all(f"SELECT name FROM {DOCS} AS t WHERE {predicate}"))
+        for predicate in (test, f"NOT {test}", f"{test} IS NULL")
+    ]
+    assert sum(counts) == len(execute_and_fetch_all(f"SELECT name FROM {DOCS} AS t"))
+    assert counts[0] and counts[1]
+
+
 def test_refusal_names_the_construct_and_the_rewrite():
-    """`NOT (x = ANY(arr))` is a separate, still-open gap - it is refused for a
-    plain ARRAY column and for a literal array too, so it is not about computed
-    arrays. What it must do is say WHICH sub-expression is the problem and how to
-    rewrite it, rather than 'it will need rewriting to avoid that construct'."""
+    """`LIKE ANY` still needs its array to be a column. The refusal must say WHICH
+    sub-expression is the problem and how to rewrite it, rather than 'it will need
+    rewriting to avoid that construct'."""
     with pytest.raises(NotSupportedError) as err:
         execute_and_fetch_all(
-            f"SELECT name FROM {DOCS} AS t WHERE NOT ('d' = ANY(JSONB_OBJECT_KEYS(doc)))"
+            f"SELECT name FROM {DOCS} AS t WHERE JSONB_OBJECT_KEYS(doc) LIKE ANY ('d%', 'e%')"
         )
     message = str(err.value)
     assert "JSONB_OBJECT_KEYS(doc)" in message, message

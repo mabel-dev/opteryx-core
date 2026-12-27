@@ -1429,7 +1429,7 @@ class ParquetIOPipeline {
     };
     ankerl::unordered_dense::map<std::string, ColValuePred> value_preds_;
     // Page search (docs/PARQUET_PAGE_SEARCH_DESIGN.md §5): the columns carrying a
-    // contains / not-contains conjunct (kinds 4/5), in registration order — the
+    // searchable conjunct (add_search_col), in registration order — the
     // order the planner pushed the conjuncts — and the first one present in a
     // row group is the column the worker searches.
     std::vector<std::string> search_cols_;
@@ -1453,10 +1453,12 @@ class ParquetIOPipeline {
     // empty. Planner-proven (compiler._arm_scan_prefilter); never inferred here.
     bool range_settle_ = false;
     // String settlement (set_string_settle): the prefilter's predicate is EXACTLY
-    // one contains / not-contains conjunct (kind 4/5) over one column nothing
+    // one string conjunct (kinds 1..5) over one column nothing
     // downstream reads. The page search on raw bytes decides every row exactly, so
     // that column is never materialised and the predicate never re-evaluated; a row
     // group the search cannot decide takes the ordinary prefilter. Planner-proven.
+    // Runtime key admission wins over it: with key filters armed every row group
+    // takes the ordinary prefilter, whose result can carry a key mask.
     bool string_settle_ = false;
     std::atomic<uint64_t> settled_rows_{0};
     // Row identity: record each result's kept rows (MorselRef::kept_rows).
@@ -3348,7 +3350,7 @@ class ParquetIOPipeline {
             };
 
             // ── Page search (docs/PARQUET_PAGE_SEARCH_DESIGN.md §5) ──────────
-            // The first registered contains / not-contains column present in this
+            // The first registered searchable column present in this
             // row group decodes FIRST, with the search armed: it emits only the
             // rows that can pass its conjunct, and every other column then decodes
             // under those rows (selective decode). The scan's own filter still
@@ -3609,7 +3611,8 @@ class ParquetIOPipeline {
                 // The search column is the whole predicate: decide its rows from the
                 // page bytes / dictionary codes alone (mask_only), then decode the
                 // other columns under them. Not decided: the ordinary prefilter below.
-                if (string_settle_ && search_i != SIZE_MAX && !result.empty_filtered) {
+                if (string_settle_ && key_admit_.empty() && search_i != SIZE_MAX &&
+                    !result.empty_filtered) {
                     if (!is_pred[search_i] ||
                         std::count(is_pred.begin(), is_pred.end(), uint8_t{1}) != 1)
                         throw std::logic_error("string settlement: the predicate is not the "
@@ -4301,8 +4304,8 @@ class ParquetIOPipeline {
 
     // Register a pushed per-value predicate (ValuePredicate) for a column. Call
     // once per column before any submit. One predicate per column (last wins); a
-    // single conjunct is sound for skipping. String kinds 4/5 and every integer
-    // kind (0/6/7) also make the column a page-search candidate, in the order
+    // single conjunct is sound for skipping. Every string kind (1..5) and integer
+    // kind (0/6/7) also makes the column a page-search candidate, in the order
     // registered: the first candidate present in a row group is the one
     // searched (docs/PARQUET_PAGE_SEARCH_DESIGN.md §5), so callers register the
     // string conjuncts first — a string column costs more to decode, so dropping
@@ -4321,7 +4324,7 @@ class ParquetIOPipeline {
             throw std::logic_error("add_str_pred: case-insensitive is only defined for kinds 4/5, got " + std::to_string(kind));
         ColValuePred& p = value_preds_[column];
         p.kind = kind; p.str_vals = vals; p.ci = ci;
-        if (kind == 4 || kind == 5) add_search_col(column);
+        add_search_col(column);
     }
     // Inclusive int64 range conjunct (kind 6): PageIndex pruning, range
     // settlement, and the integer dictionary skip / search. A column already
@@ -4357,11 +4360,11 @@ class ParquetIOPipeline {
     // predicate columns EMPTY as filter-only, so a settled result has no rows to
     // carry a key mask over.
     void set_key_admissions(std::vector<KeyAdmission> admissions) {
-        if ((range_settle_ || string_settle_) && !admissions.empty())
-            throw std::logic_error("set_key_admissions: refused under settlement");
+        if (range_settle_ && !admissions.empty())
+            throw std::logic_error("set_key_admissions: refused under range settlement");
         key_admit_ = std::move(admissions);
     }
-    bool settle_armed() const { return range_settle_ || string_settle_; }
+    bool range_settle_armed() const { return range_settle_; }
     uint64_t key_filter_rows_in() const { return key_admit_rows_in_.load(std::memory_order_relaxed); }
     uint64_t key_filter_rows_out() const { return key_admit_rows_out_.load(std::memory_order_relaxed); }
     // Make the registered pass-1 predicate this scan's filter (scan prefilter).
@@ -4414,20 +4417,18 @@ class ParquetIOPipeline {
         range_settle_ = on && settle_enabled;
     }
     // Arm string settlement. Call after set_prefilter and the value predicates.
-    // Refuses (logic_error) anything but one predicate column carrying a kind 4/5
+    // Refuses (logic_error) anything but one predicate column carrying a string
     // conjunct that is also the searched column: the planner's proof and the
     // pipeline's state would disagree.
     void set_string_settle() {
         if (!prefilter_ || pass1_pred_.fn == nullptr || pass1_pred_.cols.size() != 1)
             throw std::logic_error("set_string_settle: needs the scan prefilter armed over one column");
-        if (!key_admit_.empty())
-            throw std::logic_error("set_string_settle: refused with key admission armed");
         const std::string& pc = pass1_pred_.cols[0];
         auto vit = value_preds_.find(pc);
-        if (vit == value_preds_.end() || (vit->second.kind != 4 && vit->second.kind != 5) ||
+        if (vit == value_preds_.end() || vit->second.kind < 1 || vit->second.kind > 5 ||
             std::find(search_cols_.begin(), search_cols_.end(), pc) == search_cols_.end())
             throw std::logic_error("set_string_settle: predicate column '" + pc +
-                                   "' carries no searched contains / not-contains conjunct");
+                                   "' carries no searched string conjunct");
         string_settle_ = true;
     }
     uint64_t settled_rows() const { return settled_rows_.load(std::memory_order_relaxed); }

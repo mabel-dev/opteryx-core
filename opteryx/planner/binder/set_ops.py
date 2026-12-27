@@ -1212,24 +1212,28 @@ def visit_unnest(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
             if identifier.schema_column is not None:
                 context.retained_columns.add(identifier.schema_column.identity)
 
-        # we can only UNNEST an ARRAY type column, we need to find it before we know its type
+        # we can only UNNEST a column that holds a list, we need to find it before we know its
+        # type. A VARIANT may hold a JSON list; the operator fails on a value that is not one.
         if node.unnest_column.schema_column.category not in (
             None,
             LogicalCategory.ARRAY,
             LogicalCategory.VECTOR,
+            LogicalCategory.VARIANT,
             LogicalCategory.NULL,
         ):
             from opteryx.exceptions import IncorrectTypeError
 
             raise IncorrectTypeError(
-                f"**CROSS JOIN UNNEST** requires an ARRAY or VECTOR type column, not {node.unnest_column.schema_column.category}."
+                f"**CROSS JOIN UNNEST** requires an ARRAY, VECTOR or VARIANT type column, not {node.unnest_column.schema_column.category}."
             )
 
         # Phase 2: resolve UNNEST element type from column_type (ARRAY carries element).
-        # VECTOR unnests to FLOAT64. Unknown arrays produce VARCHAR.
+        # VECTOR unnests to FLOAT64, VARIANT to VARIANT. Unknown arrays produce VARCHAR.
         unnest_sc = node.unnest_column.schema_column
         if unnest_sc and unnest_sc.category == LogicalCategory.VECTOR:
             elem_ct_unnest = _lt.FLOAT64
+        elif unnest_sc and unnest_sc.category == LogicalCategory.VARIANT:
+            elem_ct_unnest = _lt.VARIANT
         elif (
             unnest_sc is not None
             and unnest_sc.column_type is not None

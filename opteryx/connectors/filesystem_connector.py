@@ -674,7 +674,7 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         for blob_name in blob_names:
             file_obj = self.filesystem.open_input_file(blob_name)
             try:
-                schema_chunk = first_schema_chunk(file_obj.memoryview, blob_name)
+                schema_chunk, _, _ = first_schema_chunk(file_obj.memoryview, blob_name)
                 if schema_chunk is None:
                     # Zero-byte blob: no chunk at all, so no schema to infer.
                     # Falls through to the record-less skip below, the same as a

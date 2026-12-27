@@ -3404,6 +3404,13 @@ def pattern_match(branch, alias: Optional[List[str]] = None, key=None, *, plan_c
             )
         if right.node_type == NodeType.NESTED:
             right = right.centre
+        if right.node_type != NodeType.LITERAL:
+            _quantifier = "ANY" if is_any else "ALL"
+            raise UnsupportedSyntaxError(
+                f"**LIKE** {_quantifier} needs its patterns written as literals, for example "
+                f"`name LIKE {_quantifier} ('a%', 'b%')`. To use patterns held in an array column, "
+                "use `CROSS JOIN UNNEST(array_column) AS pattern` and write `name LIKE pattern`."
+            )
         _right_cat = right.type.category if isinstance(right.type, ColumnType) else right.type
         if _right_cat != LogicalCategory.ARRAY:
             right.value = (right.value,)

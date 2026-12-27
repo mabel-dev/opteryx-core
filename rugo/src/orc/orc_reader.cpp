@@ -709,6 +709,7 @@ OrcFile::OrcFile(const uint8_t* data, size_t size) : impl_(new Impl) {
         const uint32_t id = root.subtypes[i];
         if (id >= m.footer.types.size()) fail("a column refers to a type that does not exist (the file is corrupt)");
         m.columns.push_back(describe(m.footer.types, root.field_names[i], id));
+        if (id < m.footer.statistics.size()) m.columns.back().value_bytes = m.footer.statistics[id].value_bytes;
     }
     rugo::require_unique_column_names(
         "ORC file", m.columns.size(),

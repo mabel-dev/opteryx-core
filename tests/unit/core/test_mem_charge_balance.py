@@ -78,6 +78,22 @@ def test_join_build_memory_is_charged():
     )
 
 
+def test_wide_join_key_ids_are_charged_at_their_own_size():
+    # Under the radix threshold the build peaks holding, per row, its address twice
+    # (merging, 8 B + 8 B) and its key id: 16 B for a two-column key, 32 B in all; 24 B
+    # if the id is charged as a 64-bit hash. Pool warm-up only adds, so take the lowest.
+    rows = 130_000
+    side = f"(SELECT v, v + 1 AS w FROM generate_series(1, {rows}) AS v)"
+    sql = f"SELECT COUNT(*) FROM {side} AS a INNER JOIN {side} AS b ON a.v = b.v AND a.w = b.w"
+    peaks = []
+    for _ in range(20):
+        reset_process_memory_peak()
+        base = process_memory_charged()
+        _run(sql)
+        peaks.append(process_memory_peak() - base)
+    assert min(peaks) >= rows * 30, f"{min(peaks) / rows:.1f} B per build row"
+
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 

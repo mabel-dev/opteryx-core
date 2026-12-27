@@ -5665,7 +5665,7 @@ def test_decimal_without_precision_and_scale_shows_the_fix():
 def test_any_over_date_decimal_float_arrays():
     """
     VALUE-level regression for `item = ANY(arr)` over DATE, DECIMAL and FLOAT64
-    arrays. These used to reach draken_array_contains with an item it could not
+    arrays. These used to reach draken_array_compare with an item it could not
     compare and die with a raw RuntimeError — and, because the executor handed the
     driver a borrowed pointer into a worker thread's error buffer that a later
     failure on the same thread freed, sometimes a UnicodeDecodeError over random

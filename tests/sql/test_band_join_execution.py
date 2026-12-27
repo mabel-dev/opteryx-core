@@ -318,13 +318,34 @@ SELECT COUNT(*) AS n, SUM(b.t) AS sum_t
 
 
 def test_a_probe_side_band_declines_and_still_answers(unoptimized):
-    # KNOWN GAP, pinned so that closing it is a deliberate change to this test
-    # rather than a silent one: the band column is on the probe leg here, and bound
-    # INVERSION (`l.t <= f.t AND l.t > f.t - 20s` IS `f.t >= l.t AND f.t < l.t + 20s`)
-    # is not implemented, so this declines to the plan it has today. What must NOT
-    # change is the answer.
+    # The band column is on the probe leg here. Turning the bounds around
+    # (`l.t <= f.t AND l.t > f.t - 20s` IS `f.t >= l.t AND f.t < l.t + 20s`) was
+    # dropped by ruling (CORE-61), so this declines. What must NOT change is the answer.
     assert "Band Join" not in plan(PROBE_SIDE_BAND), plan(PROBE_SIDE_BAND)
     assert rows(PROBE_SIDE_BAND) == unoptimized(PROBE_SIDE_BAND)
+
+
+@pytest.mark.parametrize("on,declined,operator", [
+    ("l.event_time <= f.flow_start AND l.event_time > f.flow_start - INTERVAL '20' SECOND", 1, "THETA JOIN"),
+    ("l.event_time > f.flow_start - INTERVAL '20' SECOND AND l.event_time <= f.flow_start", 1, "THETA JOIN"),
+    ("l.event_time > f.flow_start - INTERVAL '20' SECOND", 1, "THETA JOIN"),
+    # Not a band on either leg: `<>` bounds nothing.
+    ("l.event_time <> f.flow_start", 0, "THETA JOIN"),
+    # Bare on both sides reads as a band on the build leg.
+    ("l.event_time <= f.flow_start", 0, "BAND JOIN"),
+])
+def test_telemetry_counts_probe_side_bands_and_names_the_join(on, declined, operator):
+    # The first spelling went uncounted: its bare comparison was read as banding the
+    # build leg's column and the computed one the probe leg's.
+    session = opteryx.session()
+    for _ in session.execute_to_morsels(
+        "SELECT f.client, l.tag FROM testdata.band_join.flows AS f"
+        f" INNER JOIN testdata.band_join.lookups AS l ON f.client = l.client AND {on}"
+    ):
+        pass
+    telemetry = session.telemetry
+    assert telemetry.get("optimization_band_join_declined_probe_side", 0) == declined
+    assert operator in [op["operator"] for op in telemetry["operations"].values()]
 
 
 @pytest.mark.parametrize("build_type,probe_type", [

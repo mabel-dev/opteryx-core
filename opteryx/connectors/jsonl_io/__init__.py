@@ -24,6 +24,7 @@ What lives here:
 
 from typing import Iterator
 from typing import Optional
+from typing import Tuple
 
 from draken.draken_native import DrakenType
 
@@ -188,9 +189,11 @@ def iter_newline_chunks(data, chunk_size: int = DEFAULT_CHUNK_SIZE) -> Iterator[
 
 def first_schema_chunk(
     data, path: str, chunk_size: int = DEFAULT_CHUNK_SIZE
-) -> Optional[memoryview]:
-    """The first chunk the native JSONL Source decodes from this file — the bytes
-    bind-time schema inference must read. None for a file with no bytes.
+) -> Tuple[Optional[memoryview], int, int]:
+    """(chunk, bytes_in, bytes_out): the first chunk the native JSONL Source decodes from
+    this file — the bytes bind-time schema inference must read, None for a file with no
+    bytes — and the file's bytes read to get it with the bytes they decompressed to (equal
+    for a plain file).
 
     A compressed file (gzip / zstd / lz4, by magic bytes) yields the first
     newline-aligned chunk of its DECOMPRESSED stream, decompressing only that far.
@@ -198,6 +201,7 @@ def first_schema_chunk(
     naming the file — compressed bytes are never handed to the parser as text.
     """
     if detect_compression(data, path) is None:
-        return next(iter_newline_chunks(data, chunk_size), None)
-    chunk = decompressed_first_chunk(data, path, chunk_size)
-    return None if chunk is None else memoryview(chunk)
+        size = len(data)
+        return next(iter_newline_chunks(data, chunk_size), None), size, size
+    chunk, bytes_in, bytes_out = decompressed_first_chunk(data, path, chunk_size)
+    return None if chunk is None else memoryview(chunk), bytes_in, bytes_out

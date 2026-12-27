@@ -179,8 +179,9 @@ def _and_conjuncts(condition):
     return [condition]
 
 
-def _band_conjunct(conjunct, left_relation_names, right_relation_names):
-    """Read one comparison as (banded_identifier, banded_leg, bound_expr, end, closed).
+def _band_conjunct(conjunct, band_names, bound_names):
+    """Read one comparison as (banded_identifier, bound_expr, end, closed), the banded
+    column being on the `band_names` leg, or None when it has no such reading.
 
     The banded operand must be a BARE column — it is the thing the build side gets
     sorted by, so it has to be a column that exists, not a value computed per pair.
@@ -195,10 +196,8 @@ def _band_conjunct(conjunct, left_relation_names, right_relation_names):
     if conjunct.left is None or conjunct.right is None:
         return None
 
-    # `a < b` with BOTH operands bare columns has two valid readings (band a, or band
-    # b). The band column must be on the LEFT (build) leg, so take that reading when
-    # it exists instead of whichever operand happens to be written first.
-    chosen = None
+    # `a < b` with BOTH operands bare columns can be read as a band on either one, so
+    # the caller names the leg rather than taking whichever operand is written first.
     for banded, bound, table in (
         (conjunct.left, conjunct.right, _BAND_BOUND_ON_LEFT),
         (conjunct.right, conjunct.left, _BAND_BOUND_ON_RIGHT),
@@ -207,19 +206,13 @@ def _band_conjunct(conjunct, left_relation_names, right_relation_names):
             continue
         if banded.schema_column is None:
             continue
-        banded_leg = band_operand_leg(banded, left_relation_names, right_relation_names)
-        bound_leg = band_operand_leg(bound, left_relation_names, right_relation_names)
-        if banded_leg is None or bound_leg is None:
+        if band_operand_leg(banded, band_names, bound_names) != "left":
             continue
-        if banded_leg == bound_leg:
+        if band_operand_leg(bound, band_names, bound_names) != "right":
             continue
         end, closed = table[conjunct.value]
-        reading = (banded, banded_leg, bound, end, closed)
-        if banded_leg == "left":
-            return reading
-        if chosen is None:
-            chosen = reading
-    return chosen
+        return banded, bound, end, closed
+    return None
 
 
 def _single_row_leg(plan, nid) -> bool:
@@ -241,33 +234,32 @@ def _single_row_leg(plan, nid) -> bool:
         nid = providers[0]
 
 
-def _recognize_band(node):
-    """The band descriptor for this join's ON clause, or None.
+def _recognize_band(on, band_names, bound_names):
+    """The descriptor of the band this ON clause puts on a column of the `band_names`
+    leg, or None.
 
-    Returns (banded_identifier, banded_leg, lower_expr, lower_closed, upper_expr,
-    upper_closed); an end the ON clause does not bound is (None, None). Called only
-    for INNER joins whose ON already carries a non-equi conjunct.
+    Returns (banded_identifier, lower_expr, lower_closed, upper_expr, upper_closed);
+    an end the ON clause does not bound is (None, None). Called only for INNER joins
+    whose ON already carries a non-equi conjunct.
     """
-    left_names = list(node.left_relation_names or ())
-    right_names = list(node.right_relation_names or ())
-    if not left_names or not right_names:
+    if not band_names or not bound_names:
         return None
 
     bounds = {}
     banded = None
-    for conjunct in _and_conjuncts(node.on):
+    for conjunct in _and_conjuncts(on):
         if (
             conjunct.node_type == NodeType.COMPARISON_OPERATOR
             and conjunct.value == "Eq"
         ):
             continue
-        read = _band_conjunct(conjunct, left_names, right_names)
+        read = _band_conjunct(conjunct, band_names, bound_names)
         if read is None:
             return None   # something in the ON this shape does not model
-        identifier, leg, bound, end, closed = read
+        identifier, bound, end, closed = read
         if banded is None:
-            banded = (identifier, leg)
-        elif identifier.schema_column.identity != banded[0].schema_column.identity:
+            banded = identifier
+        elif identifier.schema_column.identity != banded.schema_column.identity:
             return None   # two different columns banded — not one sorted run
         if end in bounds:
             return None   # two lower or two upper bounds do not close a band
@@ -293,7 +285,7 @@ def _recognize_band(node):
     # available here too, and deliberately not taken yet: a coercion changes which
     # values are equal, and the four inclusivity edges have to be re-argued against
     # the coerced type before it can be trusted. Declining leaves today's plan.
-    band_type = banded[0].schema_column.column_type
+    band_type = banded.schema_column.column_type
     for bound_expr in (lower_expr, upper_expr):
         if bound_expr is None:
             continue
@@ -301,7 +293,7 @@ def _recognize_band(node):
         if bound_column is None or bound_column.column_type != band_type:
             return None
 
-    return banded[0], banded[1], lower_expr, lower_closed, upper_expr, upper_closed
+    return banded, lower_expr, lower_closed, upper_expr, upper_closed
 
 
 def _join_key_identity(col):
@@ -834,31 +826,28 @@ class JoinAlgorithmStrategy(OptimizationStrategy):
         costed against is still ~180x low on frequency skew, i.e. wrong in exactly the
         direction that would decline the band. See docs/BAND_JOIN_PROPOSAL.md §Cost.
         """
-        band = _recognize_band(node)
-        if band is None:
-            return "nested loop"
-        identifier, banded_leg, lower_expr, lower_closed, upper_expr, upper_closed = band
-
         # `_compile_join` builds from the LEFT leg for INNER (mode 0) and probes the
         # right. The banded column is the one the build side gets SORTED by, so it has
         # to be the left leg here.
         #
         # The build side itself is NOT re-chosen for the band: the cardinality/NDV
         # rule and its row-count guard above have already run and stand. A band whose
-        # column landed on the probe leg is invertible when its bounds are
+        # column landed on the probe leg could be turned around when its bounds are
         # `column ± literal` (`l.t <= f.t AND l.t > f.t - 20s` IS
-        # `f.t >= l.t AND f.t < l.t + 20s`), which would let the band apply in either
-        # orientation. That inversion is NOT implemented yet — it needs the shifted
-        # bound expressions synthesised — so this declines and the join runs exactly
-        # as it does today.
-        if banded_leg != "left":
-            self.telemetry.optimization_band_join_declined_probe_side += 1
-            self.record_decision(
-                "band join",
-                "declined: the banded column is on the probe leg and bound inversion"
-                " is not implemented",
-            )
+        # `f.t >= l.t AND f.t < l.t + 20s`). Not done, by ruling (CORE-61, 2026-12-27):
+        # no production query seen would use it. The counter is what would show that
+        # changing.
+        build_names = list(node.left_relation_names or ())
+        probe_names = list(node.right_relation_names or ())
+        band = _recognize_band(node.on, build_names, probe_names)
+        if band is None:
+            if _recognize_band(node.on, probe_names, build_names) is not None:
+                self.telemetry.optimization_band_join_declined_probe_side += 1
+                self.record_decision(
+                    "band join", "declined: the banded column is on the probe leg"
+                )
             return "nested loop"
+        identifier, lower_expr, lower_closed, upper_expr, upper_closed = band
 
         node.band_column = identifier.schema_column.identity
         # Carried for EXPLAIN only. `band_column` is an IDENTITY, which is what the

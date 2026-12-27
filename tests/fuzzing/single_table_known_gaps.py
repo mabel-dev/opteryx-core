@@ -376,22 +376,6 @@ REGISTER: List[RegisteredDefect] = [
     # ELSE <timestamp> END` runs and answers). The generator's restriction of
     # temporal CASE branches to columns and literals went with it.
     RegisteredDefect(
-        id="all-op-not-eq-has-no-native-kernel",
-        repro=(
-            "SELECT row_id FROM testdata.fuzzing.mixed "
-            'WHERE NOT (-359066 = ANY("arr_int"))'
-        ),
-        error_type="NotSupportedError",
-        signature="ALLOPNOTEQ",
-        detail=(
-            "`x <> ALL(arr)` has no native kernel, and boolean simplification inverts "
-            "`NOT (x = ANY(arr))` into exactly that, so the NOT form is refused too: "
-            "'a comparison in a filter predicate `x ALLOPNOTEQ arr`, outside the c-native "
-            "kernel set'. `= ANY` itself runs. The fuzzer reaches it through the TLP "
-            "oracle's `NOT p` bucket whenever p is an `= ANY` test over an ARRAY column."
-        ),
-    ),
-    RegisteredDefect(
         id="count-star-over-a-ranking-window-subquery",
         repro=(
             "SELECT COUNT(*) FROM (SELECT row_id, ROW_NUMBER() OVER (ORDER BY row_id) AS rn "
@@ -711,17 +695,21 @@ REGISTER: List[RegisteredDefect] = [
     RegisteredDefect(
         id="non-native-function-call-in-an-expression-tree",
         repro=(
-            "SELECT RIGHT(CONCAT(CAST(bin_null AS VARCHAR), 'a'), 2) "
-            "FROM testdata.fuzzing.mixed"
+            "SELECT row_id FROM testdata.fuzzing.mixed "
+            "WHERE TIME_BUCKET(2 + 3, 'day', ts_null) IS NOT NULL"
         ),
         error_type="NotSupportedError",
         signature="a function call in",
         detail=(
-            "A family of function calls has no native implementation once it appears inside "
-            "another expression. Shapes the fuzzer hit: "
-            "RIGHT(CONCAT(...)), IFNOTNULL(TRUNC(...), CAST(...)), "
-            "and TIME_BUCKET over a computed argument. Each names itself in the message: "
-            "'a function call in `...`, outside the c-native kernel set'."
+            "TIME_BUCKET has no native implementation when its magnitude is computed: "
+            "`i_group + 1` fails anywhere, and a constant such as `2 + 3` runs in a SELECT "
+            "list but fails under IS NOT NULL in a WHERE clause. The message is "
+            "'a function call in `...`, outside the c-native kernel set'.\n"
+            "\n"
+            "REPRO RE-POINTED 2026-12-27. The other shapes registered here, "
+            "RIGHT(CONCAT(...)) and IFNOTNULL(TRUNC(...), CAST(...)), now run. The old repro "
+            "sliced random bytes cast to VARCHAR, which is refused for cutting a UTF-8 "
+            "character in half."
         ),
     ),
 ]
@@ -811,8 +799,8 @@ RATIFIED: List[RatifiedSemantic] = [
             "refusals, the return types and the absence of any object repr in a result.\n"
             "\n"
             "An untyped NULL stays legal and stays TRANSPARENT to overload selection "
-            "(catalog.pyx scores it 0.0 for these three families): `CONCAT(name, NULL)` is NULL, "
-            "as `name || NULL` always was. `NULL || NULL` is refused — no operand carries a "
+            "(catalog.pyx scores it 0.0 for these three families). `CONCAT(name, NULL)` skips the "
+            "NULL and is `name`, while `name || NULL` is NULL. `NULL || NULL` is refused — no operand carries a "
             "string type for the result to adopt, and it only ever produced an answer because "
             "constant folding ran it through the Python closure that has since been deleted."
         ),

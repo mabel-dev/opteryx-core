@@ -72,6 +72,26 @@ def test_null_operand_in_larger_predicates(sql, expected):
     assert _rows(sql) == expected
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "name LIKE NULL",
+        "name NOT LIKE NULL",
+        "name ILIKE NULL",
+        "name NOT ILIKE NULL",
+        "NULL LIKE name",
+        "NULL RLIKE 'a'",
+        "NULL NOT RLIKE 'a'",
+    ],
+)
+def test_null_operand_result_is_boolean(expression):
+    # The NULL is a BOOLEAN null, so anything that needs its operand's type can use it.
+    assert _rows(f"SELECT COUNT({expression}), MAX({expression}) FROM $planets") == [(0, None)]
+    assert _rows(f"SELECT COUNT(DISTINCT {expression}) FROM $planets") == [(0,)]
+    assert _rows(f"SELECT COUNT(x) FROM (SELECT {expression} AS x FROM $planets) AS t") == [(0,)]
+    assert _rows(f"SELECT DISTINCT {expression} AS x FROM $planets ORDER BY x") == [(None,)]
+
+
 if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 

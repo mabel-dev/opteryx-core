@@ -245,6 +245,14 @@ def test_every_column_read_out_of_a_variant_shares_one_read_of_it(tmp_path):
     assert held("data, data ->> 'kind', data -> 'commit' ->> 'rev'") == held("data")
 
 
+def test_a_path_bills_the_variant_column_once(data):
+    read = lambda select, pushed: _run(f"SELECT {select} FROM {data}", pushed)[2]._telemetry.read_bytes
+    whole = read("data", True)
+    assert whole > 0
+    for select in ("data ->> 'kind'", "data ->> 'kind', data -> 'commit' ->> 'rev', data"):
+        assert read(select, True) == read(select, False) == whole
+
+
 def test_re_parsing_a_string_is_not_a_chain(data):
     # `(data ->> 'commit') ->> 'collection'` parses the TEXT the inner step yields - another
     # operation. The inner step is still a path; the outer one is evaluated as before.

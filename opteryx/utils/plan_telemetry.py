@@ -299,6 +299,7 @@ _OPERATOR_LABELS = {
     "FilterNode": "FILTER",
     "ProjectionNode": "PROJECT",
     "WindowNode": "WINDOW",
+    "FramedWindowNode": "FRAMED WINDOW",
     # "AGGREGATE", not "HASHED AGGREGATE": hashed is how this operator groups,
     # not what it does, and it is the only grouped aggregate there is — so the
     # qualifier distinguished it from nothing while reading as jargon.
@@ -313,10 +314,13 @@ _OPERATOR_LABELS = {
     # the data structure it used to do it.
     "HeapSortNode": "SORT & LIMIT",
     "LimitNode": "LIMIT",
+    "ScalarGuardNode": "SCALAR GUARD",
+    "UnionNode": "UNION",
     # The join KIND is what a reader needs ("is this the inner join I wrote?");
     # hashing is the strategy, and the only one this operator has.
     "DrakenInnerJoinNode": "INNER JOIN",
     "NestedLoopJoinNode": "THETA JOIN",
+    "BandJoinNode": "BAND JOIN",
     "AsofJoinNode": "ASOF JOIN",
     "CrossJoinNode": "CROSS JOIN",
     "UnnestJoinNode": "UNNEST JOIN",

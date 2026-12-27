@@ -418,9 +418,9 @@ def test_string_concatenation_requires_homogeneous_string_types():
     assert value("SELECT CONCAT(CAST(-327484 AS VARCHAR), 'a') AS x FROM testdata.planets LIMIT 1") == "-327484a"
     assert value("SELECT CONCAT(CAST(id AS VARCHAR), name) AS x FROM testdata.planets LIMIT 1") == "1Mercury"
 
-    # A NULL operand stays legal and stays TRANSPARENT to overload selection — it
-    # is `||`'s dedicated NULL rule, and CONCAT must not disagree with it.
-    assert value("SELECT CONCAT(name, NULL) AS x FROM testdata.planets LIMIT 1") == "None"
+    # A NULL operand stays legal and stays TRANSPARENT to overload selection. The
+    # two spellings differ on it by ruling: CONCAT skips a NULL, `||` returns NULL.
+    assert value("SELECT CONCAT(name, NULL) AS x FROM testdata.planets LIMIT 1") == "Mercury"
     assert value("SELECT name || NULL AS x FROM testdata.planets LIMIT 1") == "None"
 
     # Mixed operands are refused for every spelling and both operand kinds. The

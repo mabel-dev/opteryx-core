@@ -807,6 +807,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                  cppvector[int] col_idx, cppvector[void*] lit_dv,
                                  ExprEvalFn fn, bint distinct)
         void add_cidr_unnest(size_t p, uint32_t cidr_idx, string target_name, bint drop_source)
+        void add_variant_unnest(size_t p, uint32_t source_idx, string target_name, bint drop_source)
         void add_unnest_literal(size_t p, shared_ptr[CxxMorsel] lit, string target_name)
         void add_grouping_expand(size_t p, cppvector[size_t] key_idx,
                                  cppvector[uint64_t] set_masks, string id_name)
@@ -4070,6 +4071,14 @@ cdef class NativePlan:
         cdef string nm = <string>(target_name if isinstance(target_name, bytes)
                                   else (<str>target_name).encode("utf-8"))
         self._e.add_cidr_unnest(p, <uint32_t>cidr_idx, nm, drop_source)
+
+    def add_variant_unnest(self, size_t p, size_t source_idx, target_name, bint drop_source):
+        """CROSS JOIN UNNEST on pipeline ``p`` over columns[source_idx], a VARIANT holding
+        a JSON list: one VARIANT row per item, under ``target_name``. Resumable, like
+        add_cidr_unnest."""
+        cdef string nm = <string>(target_name if isinstance(target_name, bytes)
+                                  else (<str>target_name).encode("utf-8"))
+        self._e.add_variant_unnest(p, <uint32_t>source_idx, nm, drop_source)
 
     def add_unnest_literal(self, size_t p, Morsel lit, target_name):
         """CROSS JOIN UNNEST over a LITERAL array: ``lit`` is a plan-constant

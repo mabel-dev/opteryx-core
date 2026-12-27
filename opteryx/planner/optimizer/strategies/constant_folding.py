@@ -509,6 +509,19 @@ def fold_constants(root: Expression, telemetry: QueryTelemetry, *, plan_context)
                 telemetry.optimization_constant_fold_reduce += 1
                 return node
 
+            # `@>` / `@>>` / `<<=` / `>>=` with a NULL on either side, or `@?` with a NULL path, is NULL
+            # for every row. A NULL document for `@?` is a type error, raised at lowering.
+            null_left = root.left.node_type == NodeType.LITERAL and root.left.value is None
+            null_right = root.right.node_type == NodeType.LITERAL and root.right.value is None
+            if (
+                root.value in ("AtArrow", "ArrayContainsAll", "IPContainedBy", "IPContains")
+                and (null_left or null_right)
+            ) or (root.value == "AtQuestion" and null_right and not null_left):
+                telemetry.optimization_constant_fold_reduce += 1
+                return build_literal_node(
+                    None, identity_of=root, suggested_type=BOOLEAN, plan_context=plan_context
+                )
+
     if root.node_type in {NodeType.AND, NodeType.OR, NodeType.XOR}:
         # try to fold each side of logical operators
         root = root.with_fields(

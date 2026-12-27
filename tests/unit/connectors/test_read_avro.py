@@ -320,13 +320,19 @@ def test_glob_file_that_cannot_resolve_fails_naming_it(tmp_path, caplog):
 
 
 def test_corrupt_file_fails_naming_it(tmp_path, caplog):
-    path = _write(tmp_path / "a.avro", _record([{"name": "id", "type": "long"}]), [{"id": i} for i in range(100)])
+    schema = _record([{"name": "id", "type": "long"}])
+    _write(tmp_path / "a.avro", schema, [{"id": 1}])
+    path = _write(tmp_path / "b.avro", schema, [{"id": i} for i in range(100)])
     data = bytearray(path.read_bytes())
     data[-1] ^= 0xFF  # the trailing sync marker
     path.write_bytes(bytes(data))
-    with pytest.raises(DatasetReadError, match=r"the read did not complete\. The cause has been logged"):
+    # Planning frames the first file's blocks to count its rows, so it finds the fault itself.
+    with pytest.raises(DatasetReadError, match=r"b\.avro.*could not be read.*sync marker"):
         _rows(f"SELECT id FROM READ_AVRO('{path}')")
-    assert re.search(r"a\.avro.*sync marker", caplog.text)
+    # Any later file is first read by the scan.
+    with pytest.raises(DatasetReadError, match=r"the read did not complete\. The cause has been logged"):
+        _rows(f"SELECT id FROM READ_AVRO('{tmp_path}/*.avro')")
+    assert re.search(r"b\.avro.*sync marker", caplog.text)
 
 
 def test_unreadable_header_fails_at_bind(tmp_path):

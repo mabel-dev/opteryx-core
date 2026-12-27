@@ -3,7 +3,7 @@
         "canonical_name": "CROSS JOIN",
         "logical_type": "cross join",
         "normalized_to": "cross join",
-        "physical_node": "CrossJoinNode",
+        "physical_node": "Cross Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -18,7 +18,7 @@
         "canonical_name": "FULL OUTER JOIN",
         "logical_type": "full outer",
         "normalized_to": "full outer",
-        "physical_node": "OuterJoinNode",
+        "physical_node": "Outer Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -33,7 +33,7 @@
         "canonical_name": "INNER JOIN",
         "logical_type": "inner",
         "normalized_to": "inner",
-        "physical_node": "DrakenInnerJoinNode",
+        "physical_node": "Inner Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -48,7 +48,7 @@
         "canonical_name": "LEFT ANTI JOIN",
         "logical_type": "left anti",
         "normalized_to": "left anti",
-        "physical_node": "FilterJoinNode",
+        "physical_node": "Filter Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -62,7 +62,7 @@
         "canonical_name": "LEFT OUTER JOIN",
         "logical_type": "left outer",
         "normalized_to": "left outer",
-        "physical_node": "OuterJoinNode",
+        "physical_node": "Outer Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -77,7 +77,7 @@
         "canonical_name": "LEFT SEMI JOIN",
         "logical_type": "left semi",
         "normalized_to": "left semi",
-        "physical_node": "FilterJoinNode",
+        "physical_node": "Filter Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -91,7 +91,7 @@
         "canonical_name": "NATURAL JOIN",
         "logical_type": "natural join",
         "normalized_to": "inner",
-        "physical_node": "DrakenInnerJoinNode",
+        "physical_node": "Inner Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -105,7 +105,7 @@
         "canonical_name": "NON-EQUI JOIN",
         "logical_type": "non equi",
         "normalized_to": "non equi",
-        "physical_node": "NonEquiJoinNode",
+        "physical_node": "Theta Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [
@@ -115,7 +115,7 @@
         ],
         "summary": "Non-equality join.",
         "documentation": "Supports join predicates other than equality.",
-        "notes": "Physically executed by the nested-loop join path."
+        "notes": "Executed as a hash join on any equality conditions, then filtered on the rest."
     },
     "right_anti": {
         "canonical_name": "RIGHT ANTI JOIN",
@@ -135,7 +135,7 @@
         "canonical_name": "RIGHT OUTER JOIN",
         "logical_type": "right outer",
         "normalized_to": "right outer",
-        "physical_node": "OuterJoinNode",
+        "physical_node": "Outer Join",
         "planner_support": "supported",
         "status": "supported",
         "syntax_forms": [

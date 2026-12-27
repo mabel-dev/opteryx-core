@@ -25,6 +25,7 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
 import opteryx
+from opteryx.connectors.io_systems._file_info import FileInfoLike
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.managers import secrets as secrets_module
 from opteryx.managers.secrets import ObjectStoreCredential
@@ -76,9 +77,13 @@ class _FakeStore:
     def _guard(self, path):
         assert self._credential.admits(path), f"store reached outside SCOPE: {path}"
 
-    def list_files(self, base_dir, recursive=True):
+    def list_file_infos(self, base_dir, recursive=True):
         self.listed.append(base_dir)
-        return sorted(p for p in self.objects if p.startswith(base_dir))
+        return [
+            FileInfoLike(path=p, size=len(self.objects[p]))
+            for p in sorted(self.objects)
+            if p.startswith(base_dir)
+        ]
 
     def open_input_file(self, path, columns=None, filters=None):
         self._guard(path)

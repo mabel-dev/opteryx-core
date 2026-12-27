@@ -1,12 +1,12 @@
 """
 Extended type coverage for the native `item = ANY(arr)` kernel
-(draken_array_contains, function_array_json.cpp) beyond the original INT64 +
+(draken_array_compare, function_array_json.cpp) beyond the original INT64 +
 string-family port covered in test_array_reducer_split_native.py.
 
 Adds: the full int/uint width family, FLOAT32/FLOAT64, BOOL, TIMESTAMP64 (with
 bind-time unit quantization), an out-of-range integer item (must be FALSE, not
 an error), a literal ARRAY on the right (`x = ANY([1,2,3])` — lowered to
-draken_in_list, not draken_array_contains), and the fully-literal constant-fold
+draken_in_list, not draken_array_compare), and the fully-literal constant-fold
 path (both sides literal) that used to raise `draken_vector_unwrap: expected
 ... Vector, got list` via the old GIL AnyOpEq fallback.
 
@@ -202,7 +202,7 @@ def test_array_contains_timestamp_item_finer_than_array_unit_is_refused(parquet_
 def test_array_contains_literal_array_on_right_over_column():
     # `<column> = ANY(<literal array>)` is a DIFFERENT native shape from the
     # array-is-a-column case: an IN-list test, lowered to draken_in_list (not
-    # draken_array_contains). Read positionally — bare `x = ANY(...)` doesn't
+    # draken_array_compare). Read positionally — bare `x = ANY(...)` doesn't
     # honour a column alias (pre-existing, reproduces on the already-shipped
     # `'Apollo 11' = ANY(missions)` shape too).
     ids, r1 = _values("SELECT id, id = ANY([2, 4, 6]) FROM $planets")

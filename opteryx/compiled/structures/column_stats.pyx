@@ -21,6 +21,9 @@ from libcpp.vector cimport vector
 
 from rugo.parquet_reader cimport AggColumnStat
 
+from draken.core.buffers cimport DrakenType
+from draken.core.buffers cimport draken_type_fixed_itemsize
+
 
 cdef class FileColumnStats:
     """Per-file column statistics from a Parquet footer.
@@ -73,3 +76,8 @@ cdef FileColumnStats file_column_stats_from_agg(vector[AggColumnStat]& src):
         name = src[i].name.decode('utf-8')
         obj._name_to_idx[name] = <int>i
     return obj
+
+
+def fixed_itemsize(int physical):
+    """Bytes one value of this DrakenType takes; 0 for a type with no fixed width."""
+    return draken_type_fixed_itemsize(<DrakenType>physical)

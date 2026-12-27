@@ -39,6 +39,8 @@ cdef extern from "compression/stream_decompress.hpp" namespace "rugo::compressio
     cdef cppclass LineChunker:
         LineChunker(unique_ptr[StreamDecoder] decoder)
         bint next(size_t target, ByteBuffer& out) except + nogil
+        size_t consumed()
+        size_t produced()
 
 
 cdef Codec _resolve_codec(str path, const uint8_t* ptr, size_t n) except *:
@@ -91,9 +93,10 @@ def decompress(data, str path=""):
 def decompressed_first_chunk(data, str path, size_t chunk_size):
     """The first newline-aligned chunk of the DECOMPRESSED stream — at least
     `chunk_size` bytes, cut at the first newline at or after that offset, or the whole
-    stream — exactly the chunk a streaming JSONL scan decodes first. None for an empty
-    stream. Only the bytes needed are decompressed. `data` must be compressed (see
-    detect_compression)."""
+    stream — exactly the chunk a streaming JSONL scan decodes first — as (chunk, bytes_in,
+    bytes_out): the chunk (None for an empty stream), the compressed bytes read to cut it
+    and the decompressed bytes they gave. Only the bytes needed are decompressed. `data`
+    must be compressed (see detect_compression)."""
     cdef const uint8_t[::1] view = memoryview(data).cast("B")
     cdef size_t n = view.shape[0]
     cdef const uint8_t* ptr = &view[0] if n > 0 else NULL
@@ -103,11 +106,14 @@ def decompressed_first_chunk(data, str path, size_t chunk_size):
     cdef LineChunker* chunker = new LineChunker(move(make_decoder(codec, ptr, n)))
     cdef ByteBuffer buf
     cdef bint got
+    cdef size_t bytes_in, bytes_out
     try:
         with nogil:
             got = chunker.next(chunk_size, buf)
+        bytes_in = chunker.consumed()
+        bytes_out = chunker.produced()
     finally:
         del chunker
     if not got:
-        return None
-    return PyBytes_FromStringAndSize(<char*>buf.data.get(), <Py_ssize_t>buf.len)
+        return None, bytes_in, bytes_out
+    return PyBytes_FromStringAndSize(<char*>buf.data.get(), <Py_ssize_t>buf.len), bytes_in, bytes_out

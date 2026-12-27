@@ -248,7 +248,8 @@ def test_a_path_predicate_runs_on_the_decode_workers(tmp_path):
     assert on == off
     assert on == sorted([(d["id"], d["commit"]["collection"]) for d in DOCS
                          if d.get("commit", {}).get("operation") == "create"], key=repr)
-    assert on_in == len(DOCS) and off_in == 0
+    # The page search drops non-matching rows of the leaf before the prefilter counts them.
+    assert len(on) <= on_in <= len(DOCS) and off_in == 0
     assert on_bytes < off_bytes
 
 

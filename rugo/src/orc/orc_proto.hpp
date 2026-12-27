@@ -167,6 +167,18 @@ struct PostScript {
     uint64_t block_size = 0;
 };
 
+// What a ColumnStatistics says (docs/ORC_READER_DESIGN.md §6.7): how many non-null values; an
+// integer or date column's range, from intStatistics or dateStatistics; and a string or binary
+// column's total value bytes. Nothing else is read.
+struct ColumnStats {
+    bool has_count = false;
+    uint64_t count = 0;
+    bool has_range = false;
+    int64_t min = 0;
+    int64_t max = 0;
+    int64_t value_bytes = -1;   // -1: not stated
+};
+
 struct Footer {
     uint64_t content_length = 0;
     uint64_t num_rows = 0;
@@ -174,6 +186,7 @@ struct Footer {
     bool encrypted = false;
     std::vector<StripeInfo> stripes;
     std::vector<Type> types;
+    std::vector<ColumnStats> statistics;   // whole file, per type id
 };
 
 enum class StreamKind : uint32_t {
@@ -202,17 +215,6 @@ struct StripeFooter {
 // Protobuf sint and ORC signed run-length values are zigzag encoded.
 inline int64_t unzigzag(uint64_t v) { return static_cast<int64_t>(v >> 1) ^ -static_cast<int64_t>(v & 1); }
 
-// What a ColumnStatistics says about an integer or date column (docs/ORC_READER_DESIGN.md §6.7):
-// how many non-null values, and their range from intStatistics or dateStatistics. Nothing else
-// is read.
-struct ColumnStats {
-    bool has_count = false;
-    uint64_t count = 0;
-    bool has_range = false;
-    int64_t min = 0;
-    int64_t max = 0;
-};
-
 inline ColumnStats parse_column_stats(Slice s) {
     ColumnStats cs;
     ProtoReader r(s);
@@ -238,6 +240,15 @@ inline ColumnStats parse_column_stats(Slice s) {
                 }
             }
             cs.has_range = has_min && has_max;
+        } else if ((field == 4 || field == 8) && wire == 2) {
+            // StringStatistics {minimum = 1; maximum = 2; sint64 sum = 3}; BinaryStatistics {sint64 sum = 1}.
+            const uint32_t sum_field = field == 4 ? 3 : 1;
+            ProtoReader sr(r.bytes());
+            uint32_t f, w;
+            while (sr.next(f, w)) {
+                if (f == sum_field && w == 0) cs.value_bytes = unzigzag(sr.varint());
+                else sr.skip(w);
+            }
         } else {
             r.skip(wire);
         }
@@ -383,6 +394,7 @@ inline Footer parse_footer(Slice s) {
             case 3: f.stripes.push_back(parse_stripe_info(r.bytes())); break;
             case 4: f.types.push_back(parse_type(r.bytes())); break;
             case 6: f.num_rows = r.varint(); break;
+            case 7: f.statistics.push_back(parse_column_stats(r.bytes())); break;
             case 8: f.row_index_stride = static_cast<uint32_t>(r.varint()); break;
             case 10: r.skip(wire); f.encrypted = true; break;
             default: r.skip(wire);

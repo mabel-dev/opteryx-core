@@ -1,8 +1,8 @@
 #pragma once
 // src/cpp/engine/native_join2.hpp — the engine's general hash join: multi-column
-// keys of any supported type (serialized with the SAME key encoding GROUP BY and
-// DISTINCT use — null byte + raw native bytes / length-prefixed strings, so
-// DECIMAL128 and string keys come for free), and four probe modes:
+// keys of any supported type, matched on a key id (native_key_hash.hpp: the 64-bit
+// draken hash for one fixed-width column of 8 B or less, else a 128-bit KeyId128) with
+// no key bytes stored or compared, and four probe modes:
 //
 //   INNER       — fan-out matches (build payload first, then probe payload).
 //   LEFT_OUTER  — probe side is the PRESERVED side (the compiler maps the plan's
@@ -112,6 +112,19 @@ inline bool array_child_missing(const CxxColumn& c) {
         if (o == nullptr || o->child_owner == nullptr) return true;
         if (o->child_owner->vec.type != DRAKEN_ARRAY) return false;
     }
+}
+
+// Build row ids are uint32 and UINT32_MAX means "no build row" (kNoBuildRow), so a build
+// holds at most this many rows, FULL OUTER's NULL-keyed tail included. One more would
+// wrap an id onto a wrong row.
+inline constexpr uint64_t kMaxBuildRows = UINT32_MAX;
+
+inline bool build_rows_fit(uint64_t rows, ErrCtx& err) {
+    if (rows <= kMaxBuildRows) return true;
+    err.code = kErrCodeDataError;
+    err.msg = "This join has to hold more than 4,294,967,295 rows from one of its inputs, "
+              "which is the most a join supports. Filter or aggregate that input before the join.";
+    return false;
 }
 
 // The build side RETAINS its payload columns rather than copying their values into a
@@ -237,8 +250,8 @@ inline AsofKey asof_key_of(const DrakenVector& v, uint32_t row, AsofKeyKind kind
 // collects row ids — so placement can be precomputed and the merge disappears.
 //
 // Match semantics are IDENTICAL to the index this replaced: CarcharJoinIndex keys on
-// the 64-bit draken hash alone (index_.lookup_fast(hash)), and so does this — bucket by
-// that hash, then compare the stored hash. Measured on TPC-H SF1: the isolated
+// the 64-bit draken hash alone (index_.lookup_fast(hash)), and this on the key id alone —
+// bucket by its routing word, then compare the stored id. Measured on TPC-H SF1: the isolated
 // build-heavy join went 1.15x → 2.88x across 1→8 workers (parallel fraction 0.15 →
 // 0.75), the 21-query total 1.93x → 2.48x (0.55 → 0.68), and Q21 480ms → 165ms.
 //
@@ -295,7 +308,7 @@ inline constexpr uint64_t kRadixMinBuildRows = 1u << 17;
 inline constexpr size_t kRadixPartBytes = 256u << 10;
 
 // ---- the radix-partitioned build table (large builds) -------------------------------
-// The build's entries are partitioned on the TOP `bits` of the 64-bit key hash, and
+// The build's entries are partitioned on the TOP `bits` of the key's routing word, and
 // each partition gets its own CSR sized to stay cache-resident (kRadixPartBytes).
 // What this buys is the BUILD: build_radix_table() needs no atomics and no shared
 // array, where build_join_csr()'s histogram is relaxed fetch_adds over one
@@ -308,8 +321,8 @@ inline constexpr size_t kRadixPartBytes = 256u << 10;
 // duplicate-heavy build. A per-partition open-addressing directory lost too (0.996;
 // 1.06 on SEMI/ANTI). Both were deleted.
 //
-// Match semantics are IDENTICAL to JoinCsr: equality is 64-bit hash identity, so
-// every entry stores the FULL hash. (A 32-bit stored hash, as in designs that verify
+// Match semantics are IDENTICAL to JoinCsr: equality is key-id identity, so every
+// entry stores the FULL id. (A 32-bit stored hash, as in designs that verify
 // the real key afterwards, would be a wrong answer here — nothing verifies the key.)
 //
 // Inside a partition, entries are grouped by bucket (the hash's LOW bits — disjoint
@@ -1222,6 +1235,10 @@ struct Join2BuildSink : Join2BuildSinkBase {
             l.row_hashes.push_back(rowh[i]);   // parallel to the build row just added
             ++l.next_row;
         }
+        // The unsigned difference is this morsel's rows even when next_row has wrapped.
+        if (!build_rows_fit(static_cast<uint64_t>(rows_before) + (l.next_row - rows_before)
+                                + l.null_row_m.size(), err))
+            return SinkResult::CONTINUE;
         // Nothing addresses this morsel (no keyed row and — under FULL OUTER —
         // no retained NULL-keyed row either): don't pin its buffers for the
         // lifetime of the build table.
@@ -1234,14 +1251,17 @@ struct Join2BuildSink : Join2BuildSinkBase {
             l.payload_charge.set(l.payload_charge.bytes() + small);
         }
         l.rows_charge.set(static_cast<int64_t>((l.row_m.capacity() + l.row_r.capacity()) * sizeof(uint32_t)));
-        l.hashes_charge.set(static_cast<int64_t>(l.row_hashes.capacity() * sizeof(uint64_t)));
+        l.hashes_charge.set(static_cast<int64_t>(l.row_hashes.capacity() * sizeof(K)));
         return SinkResult::CONTINUE;
     }
 
-    void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx&) override {
+    void combine(GlobalSinkState& gs, LocalSinkState& ls, ErrCtx& err) override {
         auto& g = static_cast<Join2BuildGlobal<K>&>(gs);
         auto& l = static_cast<Join2BuildLocal<K>&>(ls);
         std::lock_guard<std::mutex> lk(g.mtx);
+        if (!build_rows_fit(static_cast<uint64_t>(g.total_rows) + l.next_row
+                                + g.null_row_m.size() + l.null_row_m.size(), err))
+            return;
         g.saw_null_key = g.saw_null_key || l.saw_null_key;
         // Runtime min/max: two scalars per bounded key column, O(1) under the
         // lock. A worker that saw no non-null value for a column contributes
@@ -1772,7 +1792,7 @@ struct Join2ProbeOperator : Operator {
             } else {
                 size_t before = build_rows.size();
                 // const + thread-safe fan-out: appends (build_row, probe_row) for every
-                // build row whose key hash matches. Equality is 64-bit hash identity.
+                // build row whose key id matches. Equality is key-id identity.
                 g.probe_append(st.rowh[row], row, build_rows, probe_rows);
                 if (track_matches) {
                     std::atomic<uint8_t>* m = g.matched.get();
@@ -2504,8 +2524,8 @@ struct SemiAntiProbeOperator : Join2ProbeOperator<K>, EmitSubset {
             }
         }
 
-        // Existence: per-pair residual verdict when there is one, else 64-bit
-        // hash identity (const, thread-safe probe).
+        // Existence: per-pair residual verdict when there is one, else key-id
+        // identity (const, thread-safe probe).
         auto found_of = [&](uint32_t i) {
             return residual_fn != nullptr
                        ? (matched[i] != 0)
@@ -2756,7 +2776,7 @@ struct RadixSemiAntiProbeOperator : SemiAntiProbeOperator<K> {
 // Join2ProbeOperator::build_output — build payload first, then probe payload — and both
 // legs append into one shared buffer (the engine's UNION plumbing).
 struct UnmatchedBuildSourceGlobal : GlobalSourceState {
-    std::atomic<uint32_t> next{0};
+    std::atomic<size_t> next{0};   // steps past the last row id: a uint32 would wrap
 };
 
 struct UnmatchedBuildSource : Source {
@@ -2791,11 +2811,11 @@ struct UnmatchedBuildSource : Source {
         auto& gsrc = static_cast<UnmatchedBuildSourceGlobal&>(gs_);
         const Join2BuildGlobalBase& g = *ref->g;
         const uint32_t keyed = g.total_rows;
-        const uint32_t domain = keyed + g.tail_null_rows;
+        const size_t domain = keyed + g.tail_null_rows;
         for (;;) {
-            const uint32_t start = gsrc.next.fetch_add(kChunk);
+            const size_t start = gsrc.next.fetch_add(kChunk);
             if (start >= domain) return SourceResult::FINISHED;
-            const uint32_t end = std::min(domain, start + kChunk);
+            const size_t end = std::min(domain, start + kChunk);
 
             // Rows [0, keyed) are CSR-visible: emit iff no probe matched them.
             // Rows [keyed, domain) are the NULL-keyed build rows finalize()
@@ -2803,7 +2823,7 @@ struct UnmatchedBuildSource : Source {
             std::vector<uint32_t> order;
             order.reserve(end - start);
             const std::atomic<uint8_t>* matched = g.matched.get();
-            for (uint32_t r = start; r < end; ++r) {
+            for (uint32_t r = static_cast<uint32_t>(start); r < end; ++r) {
                 if (r >= keyed || matched[r].load(std::memory_order_relaxed) == 0)
                     order.push_back(r);
             }
@@ -2919,7 +2939,7 @@ struct UnmatchedBuildSource : Source {
 // unchanged. What the two share is the build-half gather, and that is `gather_rows`,
 // which both call directly.
 struct SemiAntiBuildSourceGlobal : GlobalSourceState {
-    std::atomic<uint32_t> next{0};
+    std::atomic<size_t> next{0};   // steps past the last row id: a uint32 would wrap
 };
 
 struct SemiAntiBuildSource : Source {
@@ -2947,16 +2967,16 @@ struct SemiAntiBuildSource : Source {
         // emit them (a NULL key equi-matches nothing, so NOT EXISTS holds); SEMI must
         // not. That is the same rule SemiAntiProbeOperator applies to a NULL PROBE key,
         // read from the side the exchange put them on.
-        const uint32_t domain = emit_matched ? keyed : keyed + g.tail_null_rows;
+        const size_t domain = emit_matched ? keyed : keyed + g.tail_null_rows;
         for (;;) {
-            const uint32_t start = gsrc.next.fetch_add(kChunk);
+            const size_t start = gsrc.next.fetch_add(kChunk);
             if (start >= domain) return SourceResult::FINISHED;
-            const uint32_t end = std::min(domain, start + kChunk);
+            const size_t end = std::min(domain, start + kChunk);
 
             std::vector<uint32_t> order;
             order.reserve(end - start);
             const std::atomic<uint8_t>* matched = g.matched.get();
-            for (uint32_t r = start; r < end; ++r) {
+            for (uint32_t r = static_cast<uint32_t>(start); r < end; ++r) {
                 const bool hit = r < keyed
                                  && matched[r].load(std::memory_order_relaxed) != 0;
                 if (hit == emit_matched) order.push_back(r);

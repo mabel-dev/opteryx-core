@@ -44,12 +44,10 @@
 // ARRAY of that string type, so its child rides out on VecResult::child exactly like
 // JSONB_OBJECT_KEYS.
 //
-// The single-item test `item = ANY(arr)` (AnyOpEq) IS in this file
-// (draken_array_contains, below): it bypasses the compare admission gate
-// entirely by dispatching as a BC_FUNCTION (same BC_C_NATIVE_CHILD path as the
-// `@>`/`@>>` kernels) rather than a BC_COMPARE — so AnyOpEq as a *compare*
-// stays refused, while this lowering never emits one. A literal array on the
-// right (`x = ANY([1,2,3])`) lowers separately, to draken_in_list.
+// The single-item tests `item <op> ANY(arr)` / `ALL(arr)` ARE in this file
+// (draken_array_compare, below): they dispatch as a BC_FUNCTION (same
+// BC_C_NATIVE_CHILD path as the `@>`/`@>>` kernels), never a BC_COMPARE. A literal
+// array on the right (`x = ANY([1,2,3])`) lowers separately, to draken_in_list.
 
 #include <algorithm>
 #include <cmath>
@@ -67,7 +65,7 @@
 #include "core/buffers.h"
 #include "core/string_slot.h"
 #include "core/vector_alloc.h"            // draken_identity_sel
-#include "ops/array_reductions.h"         // arr_reduce_int64/string — reference = ANY(arr) impl
+#include "ops/string_compare.h"           // str_eq_slots
 #include "ops/float_ops.h"                // fp_total_lt — Draken's canonical NaN-highest order
 #include "ops/json_extract.h"             // JsonNav/nav_tokens/ReadPool/JDocGuard — shared with `->`
 #include "ops/string_result.h"            // StringRows + sr_* helpers
@@ -95,6 +93,16 @@ inline bool aj_is_string_family(DrakenType t) {
 
 inline bool aj_row_valid(const DrakenVector* v, uint32_t i) noexcept {
     return v->validity == nullptr || ((v->validity[i >> 3] >> (i & 7u)) & 1u) != 0u;
+}
+
+// Allocate an all-valid, 8-byte-padded validity bitmap for `n` logical rows.
+inline uint8_t* ar_alloc_validity(uint32_t n) {
+    const uint32_t bm = (n + 7u) >> 3;
+    const uint32_t padded = (bm + 7u) & ~7u;
+    uint8_t* v = static_cast<uint8_t*>(draken_malloc(padded > 0u ? padded : 8u));
+    if (!v) throw std::bad_alloc();
+    std::memset(v, 0xFFu, padded > 0u ? padded : 8u);
+    return v;
 }
 
 // RAII for yyjson_doc*. This TU used to keep a local copy of it rather than pull in
@@ -403,17 +411,34 @@ inline int32_t acm_find_string(const uint8_t* payload, uint32_t count,
     return -1;
 }
 
+// The kernels' BOOL result over `out`: NULL where the array row is NULL.
+inline VecResult acm_result(uint8_t* out, const DrakenVector* parent) {
+    const uint32_t n = parent->length;
+    uint8_t* validity = nullptr;
+    if (parent->validity != nullptr) {
+        validity = ar_alloc_validity(n);
+        for (uint32_t i = 0; i < n; ++i)
+            if (!aj_row_valid(parent, i))
+                validity[i >> 3] &= ~static_cast<uint8_t>(1u << (i & 7u));
+    }
+    VecResult r{};
+    r.data           = out;
+    r.validity       = validity;
+    r.selection      = draken_identity_sel(n);
+    r.owns_selection = false;
+    r.data_length    = n;
+    r.length         = n;
+    r.type           = DRAKEN_BOOL;
+    r.flags          = DRAKEN_SEL_IDENTITY;
+    return r;
+}
+
 // Shared driver for both kernels. want_all=false -> ANY (row ∩ needles ≠ ∅);
 // want_all=true -> ALL (needles ⊆ row).
 //
-// NULL semantics deliberately match the Python implementation being replaced: a
-// NULL array ROW yields FALSE, not NULL — the observable contract these kernels
-// took over. (The catalog used to declare a null_policy="passthru" for these,
-// contradicting that; the field described nothing and was read by nothing, and
-// was removed outright — see KernelSpec in catalog.pyx. The kernel is now the
-// single statement of its own null semantics.) NULL ELEMENTS inside a row simply
-// never match: the needle set can never contain NULL (_membership_values rejects
-// such literals), exactly as Python's set(row).intersection(needles) behaves.
+// A NULL array ROW is NULL, as it is for `= ANY` (which the optimizer merges into these).
+// NULL ELEMENTS inside a row never match: the needle set can never contain NULL
+// (_membership_values rejects such literals).
 VecResult acm_run(void* ctx, const DrakenVector* const* args, uint32_t nargs,
                   bool want_all, const char* who) {
     if (!args || nargs != 2u || !args[0] || !args[1])
@@ -434,7 +459,6 @@ VecResult acm_run(void* ctx, const DrakenVector* const* args, uint32_t nargs,
     const int32_t* offsets = static_cast<const int32_t*>(parent->data);
     const size_t nb = (static_cast<size_t>(n) + 7u) / 8u;
 
-    // Result is a never-null bit-packed BOOL (a NULL row answers false, not null).
     auto* out = static_cast<uint8_t*>(draken_malloc(nb > 0 ? nb : 1));
     if (!out) throw std::bad_alloc();
     std::memset(out, 0, nb > 0 ? nb : 1);
@@ -445,16 +469,7 @@ VecResult acm_run(void* ctx, const DrakenVector* const* args, uint32_t nargs,
         if (want_all)
             for (uint32_t i = 0; i < n; ++i)
                 if (aj_row_valid(parent, i)) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
-        VecResult r{};
-        r.data           = out;
-        r.validity       = nullptr;
-        r.selection      = draken_identity_sel(n);
-        r.owns_selection = false;
-        r.data_length    = n;
-        r.length         = n;
-        r.type           = DRAKEN_BOOL;
-        r.flags          = DRAKEN_SEL_IDENTITY;
-        return r;
+        return acm_result(out, parent);
     }
 
     const bool str_kind = (c->kind == 1);
@@ -495,7 +510,7 @@ VecResult acm_run(void* ctx, const DrakenVector* const* args, uint32_t nargs,
     if (want_all) seen.resize(ncount);
 
     for (uint32_t i = 0; i < n; ++i) {
-        if (!aj_row_valid(parent, i)) continue;          // NULL row -> false
+        if (!aj_row_valid(parent, i)) continue;          // NULL row -> NULL (acm_result)
         const int32_t start = offsets[parent->selection[i]];
         const int32_t end   = offsets[parent->selection[i] + 1u];
         if (want_all) std::fill(seen.begin(), seen.end(), 0u);
@@ -553,16 +568,7 @@ VecResult acm_run(void* ctx, const DrakenVector* const* args, uint32_t nargs,
         if (result) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
     }
 
-    VecResult r{};
-    r.data           = out;
-    r.validity       = nullptr;      // never null — a NULL row answered false
-    r.selection      = draken_identity_sel(n);
-    r.owns_selection = false;
-    r.data_length    = n;
-    r.length         = n;
-    r.type           = DRAKEN_BOOL;
-    r.flags          = DRAKEN_SEL_IDENTITY;
-    return r;
+    return acm_result(out, parent);
 }
 
 // ---------------------------------------------------------------------------
@@ -579,16 +585,6 @@ VecResult acm_run(void* ctx, const DrakenVector* const* args, uint32_t nargs,
 // first NaN. This deliberately differs from SORT (where NaN sorts highest);
 // GREATEST/LEAST match the reducer they replace. An array carries ONE element
 // type, so there is no mixed-type ordering question at this layer.
-
-// Allocate an all-valid, 8-byte-padded validity bitmap for `n` logical rows.
-inline uint8_t* ar_alloc_validity(uint32_t n) {
-    const uint32_t bm = (n + 7u) >> 3;
-    const uint32_t padded = (bm + 7u) & ~7u;
-    uint8_t* v = static_cast<uint8_t*>(draken_malloc(padded > 0u ? padded : 8u));
-    if (!v) throw std::bad_alloc();
-    std::memset(v, 0xFFu, padded > 0u ? padded : 8u);
-    return v;
-}
 
 template <typename T>
 VecResult reduce_numeric_child(const DrakenVector* parent, const DrakenVector* child,
@@ -763,19 +759,15 @@ inline VecResult reduce_string_child(const DrakenVector* parent, const DrakenVec
 }
 
 // ---------------------------------------------------------------------------
-// ANY-EQ reducers for draken_array_contains (item = ANY(arr)). Same null-row/
-// element semantics as reduce_numeric_child/reduce_bool_child above (NULL
-// parent row -> NULL result row, NULL elements skipped) EXCEPT an empty or
-// all-null row is FALSE, not NULL — that is the reference `= ANY` contract
-// (array_reductions.h's arr_reduce_int64/arr_reduce_string), unlike GREATEST/
-// LEAST where an empty row has no winner and must be NULL. Deliberately not
-// unified with reduce_numeric_child: the "no NULL-when-empty" rule makes them
-// different reducers, not a parameterization of the same one.
-template <typename T>
-VecResult contains_numeric_child(const DrakenVector* parent, const DrakenVector* child, T needle) {
+// `item <op> ANY(arr)` for draken_array_compare. TRUE iff a non-NULL element matches;
+// `negate` flips it, which is how every ALL form runs: `x < ALL(arr)` is
+// NOT(`x >= ANY(arr)`). A NULL row is NULL. NULL elements are skipped, so an empty or
+// all-NULL row is FALSE for ANY and TRUE for ALL.
+template <typename Match>
+VecResult any_element(const DrakenVector* parent, const DrakenVector* child, bool negate,
+                      Match match) {
     const uint32_t n = parent->length;
     const int32_t* offsets = static_cast<const int32_t*>(parent->data);
-    const T* cdata = static_cast<const T*>(child->data);
 
     const uint32_t obytes = ((n + 7u) >> 3) > 0u ? ((n + 7u) >> 3) : 1u;
     uint8_t* out = static_cast<uint8_t*>(draken_malloc(obytes));
@@ -796,10 +788,9 @@ VecResult contains_numeric_child(const DrakenVector* parent, const DrakenVector*
         bool found = false;
         for (int32_t j = start; j < end && !found; ++j) {
             const uint32_t jj = static_cast<uint32_t>(j);
-            if (!aj_row_valid(child, jj)) continue;
-            if (cdata[child->selection[jj]] == needle) found = true;
+            if (aj_row_valid(child, jj)) found = match(child->selection[jj]);
         }
-        if (found) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
+        if (found != negate) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
     }
     if (!any_null) { draken_free(validity); validity = nullptr; }
 
@@ -815,58 +806,10 @@ VecResult contains_numeric_child(const DrakenVector* parent, const DrakenVector*
     return r;
 }
 
-inline VecResult contains_bool_child(const DrakenVector* parent, const DrakenVector* child,
-                                     bool needle) {
+// A NULL item is unknown (NULL) against any element; only an empty row has an answer.
+inline VecResult any_element_null_item(const DrakenVector* parent, bool negate) {
     const uint32_t n = parent->length;
     const int32_t* offsets = static_cast<const int32_t*>(parent->data);
-    const uint8_t* cbits = static_cast<const uint8_t*>(child->data);
-
-    const uint32_t obytes = ((n + 7u) >> 3) > 0u ? ((n + 7u) >> 3) : 1u;
-    uint8_t* out = static_cast<uint8_t*>(draken_malloc(obytes));
-    if (!out) throw std::bad_alloc();
-    std::memset(out, 0, obytes);
-
-    uint8_t* validity = ar_alloc_validity(n);
-    bool any_null = false;
-
-    for (uint32_t i = 0; i < n; ++i) {
-        if (!aj_row_valid(parent, i)) {
-            validity[i >> 3] &= ~static_cast<uint8_t>(1u << (i & 7u));
-            any_null = true;
-            continue;
-        }
-        const int32_t start = offsets[parent->selection[i]];
-        const int32_t end   = offsets[parent->selection[i] + 1u];
-        bool found = false;
-        for (int32_t j = start; j < end && !found; ++j) {
-            const uint32_t jj = static_cast<uint32_t>(j);
-            if (!aj_row_valid(child, jj)) continue;
-            const uint32_t phys = child->selection[jj];
-            const bool v = ((cbits[phys >> 3] >> (phys & 7u)) & 1u) != 0u;
-            if (v == needle) found = true;
-        }
-        if (found) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
-    }
-    if (!any_null) { draken_free(validity); validity = nullptr; }
-
-    VecResult r{};
-    r.data           = out;
-    r.validity       = validity;
-    r.selection      = draken_identity_sel(n);
-    r.owns_selection = false;
-    r.data_length    = n;
-    r.length         = n;
-    r.type           = DRAKEN_BOOL;
-    r.flags          = DRAKEN_SEL_IDENTITY;
-    return r;
-}
-
-// A row where the item can provably never equal any element of the target
-// integer width (out-of-range needle, e.g. item=9999 against a UINT8 array) —
-// legitimately FALSE (not an error, not NULL) for every non-null row, same
-// row-null propagation as contains_numeric_child.
-inline VecResult contains_never_match(const DrakenVector* parent) {
-    const uint32_t n = parent->length;
     const uint32_t obytes = ((n + 7u) >> 3) > 0u ? ((n + 7u) >> 3) : 1u;
     uint8_t* out = static_cast<uint8_t*>(draken_malloc(obytes));
     if (!out) throw std::bad_alloc();
@@ -875,9 +818,12 @@ inline VecResult contains_never_match(const DrakenVector* parent) {
     uint8_t* validity = ar_alloc_validity(n);
     bool any_null = false;
     for (uint32_t i = 0; i < n; ++i) {
-        if (!aj_row_valid(parent, i)) {
+        const uint32_t slot = parent->selection[i];
+        if (!aj_row_valid(parent, i) || offsets[slot] != offsets[slot + 1u]) {
             validity[i >> 3] &= ~static_cast<uint8_t>(1u << (i & 7u));
             any_null = true;
+        } else if (negate) {
+            out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7u));
         }
     }
     if (!any_null) { draken_free(validity); validity = nullptr; }
@@ -894,18 +840,75 @@ inline VecResult contains_never_match(const DrakenVector* parent) {
     return r;
 }
 
-// Does int64 payload `v` fit exactly in T's range (no silent truncation)?
+// Picks the loop for ctx->op once per morsel. eq/lt/gt answer `item <op> element` for a
+// physical element index, under a total order (so `<=` is NOT `>`).
+template <typename Eq, typename Lt, typename Gt>
+VecResult any_element_op(const DrakenVector* parent, const DrakenVector* child,
+                         const in_list_ctx* c, Eq eq, Lt lt, Gt gt) {
+    const bool negate = c->negate != 0u;
+    switch (c->op) {
+        case 1: return any_element(parent, child, negate, eq);
+        case 2: return any_element(parent, child, negate, [=](uint32_t p) { return !eq(p); });
+        case 3: return any_element(parent, child, negate, lt);
+        case 4: return any_element(parent, child, negate, gt);
+        case 5: return any_element(parent, child, negate, [=](uint32_t p) { return !gt(p); });
+        case 6: return any_element(parent, child, negate, [=](uint32_t p) { return !lt(p); });
+        default:
+            return draken_error_sentinel_fmt("draken_array_compare: bad op code %d", (int)c->op);
+    }
+}
+
+// std::cmp_* compare by value across widths and signedness, so an item outside the
+// element type's range needs no special case.
+template <typename T, typename V>
+VecResult any_int_element(const DrakenVector* parent, const DrakenVector* child,
+                          const in_list_ctx* c, V v) {
+    const T* e = static_cast<const T*>(child->data);
+    return any_element_op(parent, child, c,
+        [=](uint32_t p) { return std::cmp_equal(v, e[p]); },
+        [=](uint32_t p) { return std::cmp_less(v, e[p]); },
+        [=](uint32_t p) { return std::cmp_greater(v, e[p]); });
+}
+
+template <typename V>
+VecResult any_int_child(const DrakenVector* parent, const DrakenVector* child,
+                        const in_list_ctx* c, V v) {
+    switch (child->type) {
+        case DRAKEN_INT8:   return any_int_element<int8_t>(parent, child, c, v);
+        case DRAKEN_INT16:  return any_int_element<int16_t>(parent, child, c, v);
+        case DRAKEN_INT32:
+        case DRAKEN_DATE32: return any_int_element<int32_t>(parent, child, c, v);
+        case DRAKEN_INT64:
+        case DRAKEN_TIMESTAMP64:
+        case DRAKEN_DECIMAL: return any_int_element<int64_t>(parent, child, c, v);
+        case DRAKEN_UINT8:  return any_int_element<uint8_t>(parent, child, c, v);
+        case DRAKEN_UINT16: return any_int_element<uint16_t>(parent, child, c, v);
+        case DRAKEN_UINT32: return any_int_element<uint32_t>(parent, child, c, v);
+        case DRAKEN_UINT64: return any_int_element<uint64_t>(parent, child, c, v);
+        case DRAKEN_BOOL: {
+            const uint8_t* bits = static_cast<const uint8_t*>(child->data);
+            const auto e = [=](uint32_t p) { return (bits[p >> 3] >> (p & 7u)) & 1; };
+            return any_element_op(parent, child, c,
+                [=](uint32_t p) { return std::cmp_equal(v, e(p)); },
+                [=](uint32_t p) { return std::cmp_less(v, e(p)); },
+                [=](uint32_t p) { return std::cmp_greater(v, e(p)); });
+        }
+        default:
+            return draken_error_sentinel_fmt(
+                "draken_array_compare: integer item but array elements are type %d "
+                "(supported: int/uint family, BOOL, TIMESTAMP, DATE, DECIMAL)",
+                (int)child->type);
+    }
+}
+
 template <typename T>
-inline bool numeric_item_fits(int64_t v) {
-    if constexpr (std::is_same<T, int64_t>::value) {
-        return true;
-    } else if constexpr (std::is_unsigned<T>::value) {
-        if (v < 0) return false;
-        return static_cast<uint64_t>(v) <= static_cast<uint64_t>(std::numeric_limits<T>::max());
-    } else {
-        return v >= static_cast<int64_t>(std::numeric_limits<T>::min())
-            && v <= static_cast<int64_t>(std::numeric_limits<T>::max());
-    }
+VecResult any_float_element(const DrakenVector* parent, const DrakenVector* child,
+                            const in_list_ctx* c, T v) {
+    const T* e = static_cast<const T*>(child->data);
+    return any_element_op(parent, child, c,
+        [=](uint32_t p) { return draken::ops::fp_total_eq(v, e[p]); },
+        [=](uint32_t p) { return draken::ops::fp_total_lt(v, e[p]); },
+        [=](uint32_t p) { return draken::ops::fp_total_lt(e[p], v); });
 }
 
 // Shared dispatch for GREATEST (want_max=true) / LEAST (want_max=false). ctx is
@@ -1717,136 +1720,104 @@ VecResult draken_array_contains_all(void* ctx, const DrakenVector* const* args, 
     }
 }
 
-// `item = ANY(arr)` -> BOOL. The item is a
-// bind-time LITERAL packed into a one-element in_list_ctx blob (the same vehicle
-// `@>` uses), NOT a vector operand — a per-row item column is not
-// supported (same as the GIL anyop_eq it replaces). args[0]=parent (offsets),
-// args[1]=child (elements, via BC_C_NATIVE_CHILD), nargs==2; item via ctx.
-//
-// Semantics are the reference SQL `= ANY` (arr_reduce_int64/arr_reduce_string in
-// array_reductions.h for kind 0/1; contains_numeric_child/contains_bool_child
-// above match that SAME contract for the wider type set), which is THREE-VALUED
-// and differs from `@>` (acm_run): a NULL array row -> NULL
-// (validity cleared), an empty row -> FALSE, a NULL element is skipped, TRUE iff
-// any non-null element equals the item.
+// `item <op> ANY(arr)` / `item <op> ALL(arr)` -> BOOL. The item is a bind-time LITERAL
+// packed into a one-element in_list_ctx blob (the same vehicle `@>` uses), NOT a vector
+// operand — a per-row item column is not supported. args[0]=parent (offsets),
+// args[1]=child (elements, via BC_C_NATIVE_CHILD), nargs==2; item, op and negate via ctx.
+// NULL and empty-row rules: any_element, above.
 //
 // Item kinds (in_list_ctx.kind, kernel_context.h):
-//   0 int64   -> INT8/16/32/64, UINT8/16/32/64 (range-checked — an
-//                out-of-range item is a legitimate FALSE, not an error),
-//                BOOL (0/1), TIMESTAMP64 (raw instant, PRE-QUANTIZED to the
-//                array's own storage unit at bind time by
-//                compiled_expression.pyx — the kernel does a plain int64
-//                compare, no runtime unit ctx needed), DATE32 (days since
-//                epoch, int32 storage — same arm as INT32), DECIMAL (the
-//                unscaled int64, item PRE-RESCALED to the array's scale at bind
-//                time by the same packer).
-//                count == 0 is the EMPTY set: the item cannot be represented in
-//                the element's storage (a DECIMAL item finer than the scale, or
-//                out of int64), so it matches nothing — FALSE, NULL on a NULL row.
-//   1 string  -> VARCHAR/NVARCHAR/VARBINARY/VARIANT, via arr_reduce_string
-//                directly (bypassing arr_any_eq's VARCHAR-only dispatch) so
-//                the whole string family works from one call, no duplicated
-//                logic.
-//   2 float64 -> FLOAT32/FLOAT64.
+//   0 int64   -> INT8/16/32/64, UINT8/16/32/64, BOOL (0/1), TIMESTAMP64 (raw instant,
+//                PRE-QUANTIZED to the array's own storage unit at bind time by
+//                compiled_expression.pyx), DATE32 (days since epoch), DECIMAL (the
+//                unscaled int64, item PRE-RESCALED to the array's scale at bind time).
+//                count == 0: the item cannot be represented in the element's storage (a
+//                DECIMAL item finer than the scale), so it equals no element. `=` and
+//                `<>` only; the packer refuses the ordering forms.
+//   1 string  -> VARCHAR/NVARCHAR/VARBINARY/VARIANT.
+//   2 float64 -> FLOAT32/FLOAT64, in the ruled total order (NaN = NaN, NaN highest).
+//   3 uint64  -> as kind 0, for an item above INT64_MAX.
+//   5 NULL    -> any element type.
 // DECIMAL128 elements are absent (no int128 arm): the packer declines them at
 // bind time, so they never reach here.
-VecResult draken_array_contains(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
+VecResult draken_array_compare(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
     try {
         if (!args || nargs != 2u || !args[0] || !args[1])
             return draken_error_sentinel(
-                "draken_array_contains: expects (array, child) — 2 arguments; a "
+                "draken_array_compare: expects (array, child) — 2 arguments; a "
                 "non-column array operand has no resolvable child on this kernel");
         if (!ctx)
-            return draken_error_sentinel("draken_array_contains: missing bind-time item ctx");
+            return draken_error_sentinel("draken_array_compare: missing bind-time item ctx");
         const DrakenVector* parent = args[0];
         const DrakenVector* child  = args[1];
         if (parent->type != DRAKEN_ARRAY)
-            return draken_error_sentinel("draken_array_contains: operand must be ARRAY");
+            return draken_error_sentinel("draken_array_compare: operand must be ARRAY");
 
         const auto* c = static_cast<const in_list_ctx*>(ctx);
         const uint8_t* payload = reinterpret_cast<const uint8_t*>(c) + sizeof(in_list_ctx);
 
+        if (c->kind == 5) return any_element_null_item(parent, c->negate != 0u);
         if (c->kind == 0) {
-            if (c->count == 0u) return contains_never_match(parent);
-            int64_t v;
-            std::memcpy(&v, payload, sizeof(int64_t));
-            switch (child->type) {
-                case DRAKEN_INT8:
-                    return numeric_item_fits<int8_t>(v)
-                        ? contains_numeric_child<int8_t>(parent, child, static_cast<int8_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_INT16:
-                    return numeric_item_fits<int16_t>(v)
-                        ? contains_numeric_child<int16_t>(parent, child, static_cast<int16_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_INT32:
-                case DRAKEN_DATE32:
-                    return numeric_item_fits<int32_t>(v)
-                        ? contains_numeric_child<int32_t>(parent, child, static_cast<int32_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_INT64:
-                case DRAKEN_TIMESTAMP64:
-                case DRAKEN_DECIMAL:
-                    return contains_numeric_child<int64_t>(parent, child, v);
-                case DRAKEN_UINT8:
-                    return numeric_item_fits<uint8_t>(v)
-                        ? contains_numeric_child<uint8_t>(parent, child, static_cast<uint8_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_UINT16:
-                    return numeric_item_fits<uint16_t>(v)
-                        ? contains_numeric_child<uint16_t>(parent, child, static_cast<uint16_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_UINT32:
-                    return numeric_item_fits<uint32_t>(v)
-                        ? contains_numeric_child<uint32_t>(parent, child, static_cast<uint32_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_UINT64:
-                    return numeric_item_fits<uint64_t>(v)
-                        ? contains_numeric_child<uint64_t>(parent, child, static_cast<uint64_t>(v))
-                        : contains_never_match(parent);
-                case DRAKEN_BOOL:
-                    return contains_bool_child(parent, child, v != 0);
-                default:
-                    return draken_error_sentinel_fmt(
-                        "draken_array_contains: integer item but array elements are type %d "
-                        "(supported: int/uint family, BOOL, TIMESTAMP, DATE, DECIMAL)",
-                        (int)child->type);
+            if (c->count == 0u) {
+                if (c->op > 2u)
+                    return draken_error_sentinel(
+                        "draken_array_compare: an item with no exact value cannot be ordered");
+                const auto never = [](uint32_t) { return false; };
+                return any_element_op(parent, child, c, never, never, never);
             }
+            int64_t v;
+            std::memcpy(&v, payload, sizeof(v));
+            return any_int_child(parent, child, c, v);
+        }
+        if (c->kind == 3) {
+            uint64_t v;
+            std::memcpy(&v, payload, sizeof(v));
+            return any_int_child(parent, child, c, v);
         }
         if (c->kind == 2) {
             double v;
-            std::memcpy(&v, payload, sizeof(double));
+            std::memcpy(&v, payload, sizeof(v));
             switch (child->type) {
                 case DRAKEN_FLOAT32:
-                    return contains_numeric_child<float>(parent, child, static_cast<float>(v));
+                    return any_float_element<float>(parent, child, c, static_cast<float>(v));
                 case DRAKEN_FLOAT64:
-                    return contains_numeric_child<double>(parent, child, v);
+                    return any_float_element<double>(parent, child, c, v);
                 default:
                     return draken_error_sentinel_fmt(
-                        "draken_array_contains: float item but array elements are type %d "
+                        "draken_array_compare: float item but array elements are type %d "
                         "(supported: FLOAT32/FLOAT64)", (int)child->type);
             }
         }
+        if (c->kind != 1)
+            return draken_error_sentinel_fmt(
+                "draken_array_compare: unsupported item kind %d", (int)c->kind);
         // kind 1: string item — [u32 len][bytes]. Works for any string-family child.
         if (child->type != DRAKEN_VARCHAR && child->type != DRAKEN_NVARCHAR
                 && child->type != DRAKEN_VARBINARY && child->type != DRAKEN_VARIANT)
             return draken_error_sentinel_fmt(
-                "draken_array_contains: string item but array elements are type %d",
+                "draken_array_compare: string item but array elements are type %d",
                 (int)child->type);
         uint32_t len;
         std::memcpy(&len, payload, 4);
         const uint8_t* bytes = payload + 4u;
         // arena_offset == 0 → str_data(&slot, bytes) returns bytes directly, so the
-        // item bytes double as the "arena" for the scalar slot (same trick the
-        // nanobind build_scalar uses).
-        DrakenStringSlot slot_storage;
-        draken_build_string_slot(&slot_storage, bytes, len, 0);
-        return draken::ops::arr_reduce_string<draken::ops::ArrStrEq, false>(
-            *parent, *child, &slot_storage, bytes);
+        // item bytes double as the "arena" for the scalar slot.
+        DrakenStringSlot item;
+        draken_build_string_slot(&item, bytes, len, 0);
+        const auto* strings = static_cast<const DrakenStringArena*>(child->data);
+        const DrakenStringSlot* slots = strings->slots;
+        const uint8_t* arena = strings->arena;
+        return any_element_op(parent, child, c,
+            [&item, bytes, slots, arena](uint32_t p) {
+                return draken::ops::str_eq_slots(&item, bytes, &slots[p], arena) != 0; },
+            [&item, bytes, slots, arena](uint32_t p) {
+                return str_compare(&item, bytes, &slots[p], arena) < 0; },
+            [&item, bytes, slots, arena](uint32_t p) {
+                return str_compare(&item, bytes, &slots[p], arena) > 0; });
     } catch (const std::exception& e) {
         return draken_error_sentinel(e.what());
     } catch (...) {
-        return draken_error_sentinel("Unknown error in draken_array_contains");
+        return draken_error_sentinel("Unknown error in draken_array_compare");
     }
 }
 

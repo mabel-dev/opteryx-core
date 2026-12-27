@@ -1,4 +1,4 @@
-from libc.stdint cimport uint8_t, uint32_t
+from libc.stdint cimport int64_t, uint8_t, uint32_t
 from draken.core.buffers cimport DrakenType
 from libcpp cimport bool as cbool
 from libcpp.string cimport string
@@ -35,11 +35,21 @@ cdef extern from "avro/avro_reader.hpp" namespace "rugo::avro":
         DrakenType child_type
         uint8_t array_depth
 
+    cdef struct AvroBatchRange:
+        uint32_t rows
+
     cppclass AvroFile:
         AvroFile(const uint8_t* data, size_t size, const vector[string]& columns,
                  cbool all_columns, const string& reader_schema_json) except +
         vector[string] column_names()
         vector[AvroColumnType] column_types()
+        vector[AvroBatchRange] batches() except +
+
+    cppclass AvroWorker "rugo::avro::AvroFile::Worker":
+        AvroWorker(const AvroFile& file) except +
+        AvroBatch decode(const AvroBatchRange& range) except + nogil
+
+    int64_t avro_value_bytes "rugo::avro::value_bytes"(const AvroColumn& c)
 
 
 # The Python edge: kept out of avro_reader.cpp so the reader compiles without Python.h.
@@ -169,3 +179,41 @@ def read_avro_column_types(data, reader_schema=None):
             "array_depth": types[i].array_depth if <int>types[i].type == 80 else None,
         })
     return out
+
+
+def read_avro_sample(data, list columns):
+    """(rows, {column: bytes}): the file's row count, from its block headers, and the value bytes
+    each of the variable-width `columns` holds, from the first batch scaled up to every row (exact
+    for a file of one batch)."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef const uint8_t* ptr = &buf[0] if n > 0 else NULL
+    cdef vector[string] cols
+    cdef string no_schema
+    cdef vector[AvroBatchRange] batches
+    cdef AvroWorker* worker = NULL
+    cdef AvroBatch batch
+    cdef size_t i
+    cdef int64_t size
+    for name in columns:
+        cols.push_back(name.encode("utf-8"))
+    cdef AvroFile* avro_file = new AvroFile(ptr, n, cols, False, no_schema)
+    rows = 0
+    sizes = {}
+    try:
+        batches = avro_file.batches()
+        for i in range(batches.size()):
+            rows += batches[i].rows
+        if rows == 0 or not columns:
+            return rows, sizes
+        worker = new AvroWorker(avro_file[0])
+        with nogil:
+            batch = worker.decode(batches[0])
+        for i in range(batch.columns.size()):
+            size = avro_value_bytes(batch.columns[i])
+            if size >= 0:
+                sizes[columns[i]] = size * rows // batch.rows
+    finally:
+        del worker
+        del avro_file
+    return rows, sizes

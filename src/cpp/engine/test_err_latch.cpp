@@ -70,7 +70,7 @@ struct NSource : Source {
 // Longer than any std::string small-buffer, so every copy of it is a heap block that
 // ASan tracks — an SSO-sized message would sit inside the string object itself.
 static const char* kKernelMsg =
-    "draken_array_contains: integer item but array elements are type 21 "
+    "draken_array_compare: integer item but array elements are type 21 "
     "(supported: int/uint family, BOOL, TIMESTAMP, DATE, DECIMAL)";
 
 // ---- OPERATOR, lender 1: fails through the real set_span_error. -------------------

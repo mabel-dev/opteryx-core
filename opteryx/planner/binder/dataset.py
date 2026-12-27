@@ -67,6 +67,10 @@ from opteryx.connectors.jsonl_io import JSONL_SUPPORTED_TYPES as _JSONL_SUPPORTE
 # decode; taken from the scan's own splitter so the two cannot drift. See the call
 # site in the READ_JSONL branch for why it must be this chunk and not a smaller one.
 from opteryx.connectors.jsonl_io import first_schema_chunk as _first_schema_chunk
+from opteryx.planner.binder.read_sizes import column_bytes
+from opteryx.planner.binder.read_sizes import extension
+from opteryx.planner.binder.read_sizes import text_file_bytes
+from opteryx.planner.binder.read_sizes import unsized
 
 # CSV columns rugo's decoder can currently produce (rugo's sniff_csv_column_types
 # only widens INT64 -> FLOAT64 -> VARCHAR -- no BOOL, unlike JSONL, since CSV has
@@ -274,14 +278,14 @@ def _credentialed_filesystem(credential, protocol: str):
     return credentialed_filesystem(credential, protocol)
 
 
-def _resolve_glob_files(path: str, filesystem) -> list:
-    """Expand a bare dataset function's glob pattern into a sorted list of matched
-    file paths (used by READ_JSONL and READ_PARQUET).
+def _resolve_glob_files(path: str, filesystem) -> dict:
+    """Expand a bare dataset function's glob pattern into {matched file path: size in
+    bytes}, in path order.
 
     Splits ``path`` at the first glob metacharacter into a metacharacter-free
     base directory (everything before the last '/' preceding that
     metacharacter) and lists files under it via the filesystem's
-    ``list_files(base_dir, recursive=True)`` -- the same directory-listing
+    ``list_file_infos(base_dir, recursive=True)`` -- the same directory-listing
     mechanism Parquet's catalog/ad-hoc directory fan-out uses, but implemented
     independently here since a bare dataset function has no connector/manifest
     object of its own yet. Candidates are then filtered with ``fnmatch.fnmatch``
@@ -300,8 +304,8 @@ def _resolve_glob_files(path: str, filesystem) -> list:
     """
     # A filesystem with no listing (http(s): there is no directory to list) cannot
     # expand a glob. Said plainly here, once for every reader, rather than escaping
-    # as an AttributeError on `list_files`.
-    if not hasattr(filesystem, "list_files"):
+    # as an AttributeError on `list_file_infos`.
+    if not hasattr(filesystem, "list_file_infos"):
         from opteryx.exceptions import NotSupportedError
 
         scheme = path.split("://")[0] if "://" in path else "this"
@@ -312,15 +316,15 @@ def _resolve_glob_files(path: str, filesystem) -> list:
     first_meta = min(path.index(ch) for ch in _GLOB_METACHARACTERS if ch in path)
     prefix = path[:first_meta]
     base_dir = prefix.rsplit("/", 1)[0] if "/" in prefix else ""
-    candidates = filesystem.list_files(base_dir, recursive=True)
-    matched = [p for p in candidates if fnmatch.fnmatch(p, path)]
-    return sorted(matched)
+    candidates = filesystem.list_file_infos(base_dir, recursive=True)
+    return dict(sorted((c.path, c.size) for c in candidates if fnmatch.fnmatch(c.path, path)))
 
 
 def _bare_reader_source(function: str, example: str, node, context, options):
     """The front half every bare file-reading function shares (READ_AVRO, READ_ORC): the literal
     path argument, the scheme rules, the filesystem it is read through, and the matched files.
-    Returns (path, files, filesystem, credential).
+    Returns (path, files, sizes, filesystem, credential); `sizes` is a glob's {file: bytes}, as
+    listed, and empty for a path named exactly.
 
     THE RULE (docs/ANONYMOUS_REMOTE_READS_DESIGN.md §0): a bare function NEVER uses the platform's
     credentials. A user-supplied gs:// / s3:// path is read - and, for a glob, LISTED - through the
@@ -377,14 +381,12 @@ def _bare_reader_source(function: str, example: str, node, context, options):
     else:
         filesystem = create_filesystem(protocol)
 
-    if is_glob:
-        files = _resolve_glob_files(path, filesystem)
-        if not files:
-            raise DatasetNotFoundError(connector=function, dataset=path)
-    else:
-        files = [path]
+    sizes = _resolve_glob_files(path, filesystem) if is_glob else {}
+    if is_glob and not sizes:
+        raise DatasetNotFoundError(connector=function, dataset=path)
+    files = list(sizes) if is_glob else [path]
     _check_credential_scope(function, credential, files)
-    return path, files, filesystem, credential
+    return path, files, sizes, filesystem, credential
 
 
 # How each rejected argument shape is named back to the writer. Naming the shape
@@ -881,12 +883,10 @@ def visit_function_dataset(
         # Stage 4: glob support. A non-glob path is just a matched-file list of
         # length 1 -- there is no separate single-file code path, so Stages
         # 1-3's behavior for an exact path cannot diverge from this one.
-        if is_glob:
-            jsonl_files = _resolve_glob_files(path, filesystem)
-            if not jsonl_files:
-                raise DatasetNotFoundError(connector="READ_JSONL", dataset=path)
-        else:
-            jsonl_files = [path]
+        listed = _resolve_glob_files(path, filesystem) if is_glob else {}
+        if is_glob and not listed:
+            raise DatasetNotFoundError(connector="READ_JSONL", dataset=path)
+        jsonl_files = list(listed) if is_glob else [path]
         _check_credential_scope("READ_JSONL", credential, jsonl_files)
 
         # Bind-time schema is resolved from the first matched file that actually
@@ -912,6 +912,7 @@ def visit_function_dataset(
         # the schema coming from a file that has one.
         sample_morsel = None
         schema_source_path = jsonl_files[0]
+        size_samples = {}  # read_sizes.text_file_bytes
 
         # A whole-record read has its schema already: nothing is sampled.
         for candidate_path in jsonl_files if whole_record is None else ():
@@ -958,7 +959,12 @@ def visit_function_dataset(
                 # A compressed file binds off the first chunk of its decompressed
                 # stream — the same chunk the native Source's streaming decompressor
                 # cuts first (see first_schema_chunk).
-                schema_chunk = _first_schema_chunk(file_obj.memoryview, candidate_path)
+                schema_chunk, bytes_in, bytes_out = _first_schema_chunk(
+                    file_obj.memoryview, candidate_path
+                )
+                listed[candidate_path] = len(file_obj.memoryview)
+                if bytes_out:
+                    size_samples.setdefault(extension(candidate_path), (bytes_in, bytes_out))
                 if schema_chunk is None:
                     # Zero-byte file: no chunk at all, so no schema to infer. Handled
                     # as the record-less case below, the same as a file of blank lines.
@@ -1060,6 +1066,10 @@ def visit_function_dataset(
         # reads -- length 1 for a plain (non-glob) path, so JsonlReadNode has a
         # single fan-out loop rather than a separate single-file code path.
         node.jsonl_files = jsonl_files
+        try:
+            node.whole_file_bytes = text_file_bytes(filesystem, jsonl_files, listed, size_samples)
+        except RuntimeError as err:
+            raise DatasetReadError(f"A JSONL file of {md_code(path)} could not be read. {md_cause(err)}") from err
         node.jsonl_physical_columns = physical_names
         # Resolved READ_JSONL options (Stage 3), carried for the physical
         # operator (JsonlReadNode) to pass through to every chunk's decode.
@@ -1091,10 +1101,11 @@ def visit_function_dataset(
             node.connector.credentialed_filesystem = filesystem
     elif node.function == "READ_AVRO":
         from opteryx.connectors.avro_io import header_schema
+        from rugo.rugo_native import read_avro_sample
         from opteryx.exceptions import DatasetReadError
         from opteryx.exceptions import NotSupportedError
 
-        path, avro_files, filesystem, credential = _bare_reader_source(
+        path, avro_files, listed, filesystem, credential = _bare_reader_source(
             "READ_AVRO", "file.avro", node, context, _READ_AVRO_OPTIONS
         )
 
@@ -1107,6 +1118,8 @@ def visit_function_dataset(
         file_obj = filesystem.open_input_file(avro_files[0])
         try:
             reader_schema, columns = header_schema(file_obj.memoryview)
+            first_rows, sampled_sizes = read_avro_sample(file_obj.memoryview, unsized(columns))
+            first_size = len(file_obj.memoryview)
         except RuntimeError as err:
             raise DatasetReadError(
                 f"The Avro file {md_code(avro_files[0])} could not be read. {md_cause(err)}"
@@ -1135,6 +1148,13 @@ def visit_function_dataset(
         node.schema = schema
         node.dataset = path
         node.avro_files = avro_files
+        node.column_bytes = column_bytes(
+            schema_columns,
+            first_rows,
+            sampled_sizes,
+            first_size,
+            sum(listed.values()) or first_size,
+        )
         node.avro_physical_columns = [name for name, _ in columns]
         node.avro_physical_by_identity = {
             schema_column.identity: name
@@ -1150,10 +1170,12 @@ def visit_function_dataset(
     elif node.function == "READ_ORC":
         from opteryx.connectors.orc_io import header_schema
         from opteryx.connectors.orc_io import reader_columns
+        from rugo.rugo_native import read_orc_metadata
+        from rugo.rugo_native import read_orc_sample
         from opteryx.exceptions import DatasetReadError
         from opteryx.exceptions import NotSupportedError
 
-        path, orc_files, filesystem, credential = _bare_reader_source(
+        path, orc_files, listed, filesystem, credential = _bare_reader_source(
             "READ_ORC", "file.orc", node, context, _READ_ORC_OPTIONS
         )
 
@@ -1164,6 +1186,19 @@ def visit_function_dataset(
         file_obj = filesystem.open_input_file(orc_files[0])
         try:
             columns = header_schema(file_obj.memoryview, md_code(orc_files[0]))
+            first_metadata = read_orc_metadata(file_obj.memoryview)
+            value_sizes = {
+                c["name"]: c["value_bytes"]
+                for c in first_metadata["columns"]
+                if c["value_bytes"] is not None
+            }
+            value_sizes.update(
+                read_orc_sample(
+                    file_obj.memoryview,
+                    [name for name in unsized(columns) if name not in value_sizes],
+                )
+            )
+            first_size = len(file_obj.memoryview)
         except RuntimeError as err:
             raise DatasetReadError(
                 f"The ORC file {md_code(orc_files[0])} could not be read. {md_cause(err)}"
@@ -1192,6 +1227,13 @@ def visit_function_dataset(
         node.schema = schema
         node.dataset = path
         node.orc_files = orc_files
+        node.column_bytes = column_bytes(
+            schema_columns,
+            first_metadata["num_rows"],
+            value_sizes,
+            first_size,
+            sum(listed.values()) or first_size,
+        )
         node.orc_physical_columns = [name for name, _ in columns]
         node.orc_physical_by_identity = {
             schema_column.identity: name
@@ -1206,10 +1248,13 @@ def visit_function_dataset(
         from opteryx.connectors.vortex_io import VortexPredicatePushable
         from opteryx.connectors.vortex_io import header_schema
         from opteryx.connectors.vortex_io import read_tail
+        from opteryx.connectors.vortex_io import read_segments
+        from rugo.rugo_native import read_vortex_sample
+        from rugo.rugo_native import vortex_sample_segments
         from opteryx.exceptions import DatasetReadError
         from opteryx.exceptions import NotSupportedError
 
-        path, vortex_files, filesystem, credential = _bare_reader_source(
+        path, vortex_files, _, filesystem, credential = _bare_reader_source(
             "READ_VORTEX", "file.vortex", node, context, _READ_VORTEX_OPTIONS
         )
 
@@ -1220,9 +1265,15 @@ def visit_function_dataset(
         # fixed here: a remote file's tail is read from its end.
         try:
             vortex_file_sizes = [info.size for info in filesystem.get_file_info(vortex_files)]
-            columns = header_schema(
-                read_tail(filesystem, vortex_files[0], vortex_file_sizes[0]),
+            tail = read_tail(filesystem, vortex_files[0], vortex_file_sizes[0])
+            columns = header_schema(tail, vortex_file_sizes[0])
+            sampled_columns = unsized(columns)
+            wanted = vortex_sample_segments(tail, vortex_file_sizes[0], sampled_columns)
+            first_rows, sampled_sizes = read_vortex_sample(
+                tail,
                 vortex_file_sizes[0],
+                read_segments(filesystem, vortex_files[0], wanted),
+                sampled_columns,
             )
         except RuntimeError as err:
             raise DatasetReadError(
@@ -1251,6 +1302,13 @@ def visit_function_dataset(
         node.dataset = path
         node.vortex_files = vortex_files
         node.vortex_file_sizes = vortex_file_sizes
+        node.column_bytes = column_bytes(
+            schema_columns,
+            first_rows,
+            sampled_sizes,
+            vortex_file_sizes[0],
+            sum(vortex_file_sizes),
+        )
         # With `credentials`, the native scan reads each file through a URL signed with this
         # filesystem (VortexReadNode.native_scan_locations); otherwise it re-derives the anonymous
         # one from the path's scheme.
@@ -1261,6 +1319,7 @@ def visit_function_dataset(
         from opteryx.connectors._rugo_schema import rugo_to_relation_schema
         from opteryx.connectors.filesystem_connector import FileSystemTable
         from opteryx.connectors.io_systems import create_filesystem
+        from opteryx.connectors.parquet_io import fetch_column_stats_many
         from opteryx.exceptions import DatasetNotFoundError
         from opteryx.exceptions import DatasetReadError
         from opteryx.exceptions import NotSupportedError
@@ -1416,6 +1475,25 @@ def visit_function_dataset(
             f: (getattr(info, "version", None) or f"s:{info.size or 0}")
             for f, info in zip(parquet_files, file_infos)
         }
+        # Every file's footer, for the meter. The scan reads the same ones and finds them cached.
+        try:
+            footers = fetch_column_stats_many(
+                filesystem,
+                parquet_files,
+                {f: info.size for f, info in zip(parquet_files, file_infos) if info.size},
+            )
+        except RuntimeError as err:
+            raise DatasetReadError(
+                f"A Parquet file of {md_code(path)} could not be read. {md_cause(err)}"
+            ) from err
+        encoded_sizes = dict.fromkeys(physical_names, 0)
+        for _, _, column_stats in footers:
+            column_stats.bind_schema(physical_names)
+            for position, name in enumerate(physical_names):
+                encoded_sizes[name] += column_stats.get_uncompressed_size(position) or 0
+        node.column_bytes = column_bytes(
+            schema_columns, sum(rows for rows, _, _ in footers), encoded_sizes
+        )
         builder = NativeManifestBuilder(
             tuple(column.name for column in schema.columns),
             tuple(column.column_type.physical for column in schema.columns),
@@ -1572,12 +1650,10 @@ def visit_function_dataset(
         # Stage 4-equivalent glob support, mirroring READ_JSONL: a non-glob path
         # is just a matched-file list of length 1, so there is no separate
         # single-file code path.
-        if is_glob:
-            csv_files = _resolve_glob_files(path, filesystem)
-            if not csv_files:
-                raise DatasetNotFoundError(connector="READ_CSV", dataset=path)
-        else:
-            csv_files = [path]
+        listed = _resolve_glob_files(path, filesystem) if is_glob else {}
+        if is_glob and not listed:
+            raise DatasetNotFoundError(connector="READ_CSV", dataset=path)
+        csv_files = list(listed) if is_glob else [path]
         _check_credential_scope("READ_CSV", credential, csv_files)
 
         # Bind-time schema: a real, full rugo.csv.read_csv() pass over the first
@@ -1596,13 +1672,18 @@ def visit_function_dataset(
         # file would give every other matched file the wrong schema.
         sample_morsel = None
         schema_source_path = csv_files[0]
+        size_samples = {}  # read_sizes.text_file_bytes
 
         for candidate_path in csv_files:
             file_obj = filesystem.open_input_file(candidate_path)
             try:
                 candidate_data = file_obj.memoryview
+                listed[candidate_path] = len(candidate_data)
                 if len(candidate_data) == 0:
                     continue
+                _, bytes_in, bytes_out = _first_schema_chunk(candidate_data, candidate_path)
+                if bytes_out:
+                    size_samples.setdefault(extension(candidate_path), (bytes_in, bytes_out))
                 candidate_morsel = read_csv_file(
                     candidate_data,
                     candidate_path,
@@ -1674,6 +1755,10 @@ def visit_function_dataset(
         # jsonl_files/jsonl_physical_columns.
         node.dataset = path
         node.csv_files = csv_files
+        try:
+            node.whole_file_bytes = text_file_bytes(filesystem, csv_files, listed, size_samples)
+        except RuntimeError as err:
+            raise DatasetReadError(f"A CSV file of {md_code(path)} could not be read. {md_cause(err)}") from err
         node.csv_physical_columns = physical_names
         # Resolved READ_CSV options, carried for the physical operator to pass
         # through to every file's decode.

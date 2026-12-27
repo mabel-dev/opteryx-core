@@ -572,9 +572,10 @@ def rewrite_ored_any_eq_to_contains(predicate, telemetry, *, plan_context):
 
     def collect_any_eq(node, grouped):
         if node.node_type == NodeType.COMPARISON_OPERATOR and node.value == "AnyOpEq":
-            # Match only: literal = ANY(identifier)
+            # Match only: literal = ANY(identifier); a NULL item is not a needle
             if (
                 node.left.node_type == NodeType.LITERAL
+                and node.left.value is not None
                 and node.right.node_type == NodeType.IDENTIFIER
             ):
                 col_id = node.right.schema_column.identity
@@ -659,6 +660,7 @@ def rewrite_cnf_any_eq_to_contains(condition, telemetry, *, plan_context):
             branch.node_type == NodeType.COMPARISON_OPERATOR
             and branch.value == "AnyOpEq"
             and branch.left.node_type == NodeType.LITERAL
+            and branch.left.value is not None
             and branch.right.node_type == NodeType.IDENTIFIER
             and branch.right.schema_column is not None
         ):
@@ -2091,7 +2093,8 @@ def _rewrite_predicate(predicate, telemetry: QueryTelemetry, *, plan_context):
             return predicate
 
     if predicate.value == "AnyOpEq":
-        if predicate.right.node_type == NodeType.LITERAL:
+        # An empty array stays `= ANY([])`, which is FALSE; IN has no empty list.
+        if predicate.right.node_type == NodeType.LITERAL and predicate.right.value:
             telemetry.optimization_predicate_rewriter_any_to_inlist += 1
             predicate = predicate.with_fields(value="InList")
 

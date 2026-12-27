@@ -1006,10 +1006,8 @@ _ASSOCIATIVE = frozenset({"AND", "OR", "XOR", "+", "*", "||", "&", "|", "^"})
 # divisor that cannot be zero, a shift count inside 0..63.
 _LITERAL_RIGHT_OPERAND = frozenset({"/", "%", "<<", ">>"})
 
-# Spellings the generator suppresses beneath a NOT (`negated_forms_allowed=False`)
-# — see single_table_known_gaps/negated-array-contains-has-no-kernel. A probe that
-# moves one under a NOT would report that registered defect instead of testing
-# precedence.
+# Spellings the generator suppresses beneath a NOT (`negated_forms_allowed=False`),
+# so a probe that moves one there is not a query it could have generated.
 _NOT_UNDER_NOT = frozenset(
     {
         "IS NOT NULL",
@@ -1025,8 +1023,6 @@ _NOT_UNDER_NOT = frozenset(
         "IS NOT JSON SCALAR",
         "IS NOT JSON ARRAY",
         "IS NOT JSON OBJECT",
-        "@>",
-        "@>>",
     }
 )
 
@@ -1274,10 +1270,6 @@ def _probe_is_generatable(probe: Node) -> bool:
         if isinstance(n, Prefix) and n.op == "NOT":
             for inner in _subtree_nodes(n.operand):
                 if _op_of(inner) in _NOT_UNDER_NOT:
-                    return False
-                if isinstance(inner, Binary) and isinstance(inner.right, Atom) and (
-                    inner.right.text.startswith("ANY(")
-                ):
                     return False
     return True
 
@@ -2239,11 +2231,6 @@ class Generator:
         column = rng.choice(candidates)
         element_ty = ARRAY_ELEMENT_TYPES[column.name]
         probe = self.literal_atom(element_ty)
-        # `NOT (x = ANY(arr))` has no native filter kernel, so an ARRAY
-        # predicate is never generated where a NOT could reach it — see
-        # single_table_known_gaps/negated-array-contains-has-no-kernel.
-        if not negated:
-            return None
         self.tags.add("array_contains")
         if rng.random() < 0.4:
             self.tags.add("array_containment")

@@ -1403,6 +1403,39 @@ VecResult fk_affix(void* ctx, const DrakenVector* const* args, uint32_t nargs,
         return true;
     };
 
+    // A constant case-sensitive prefix of up to 8 bytes is one masked load: a memcmp call
+    // per row was most of the cost of LIKE 'x%'. The load never overruns: an inline slot
+    // has 12 bytes and an arena string is longer than that.
+    const DrakenStringSlot* cp = (!suffix && !ci && n > 0 && draken_is_constant(p) && fk_row_valid(p, 0))
+                                     ? &psa->slots[p->selection[0]] : nullptr;
+    const bool short_prefix = cp != nullptr && str_length(cp) <= sizeof(uint64_t);
+    uint64_t want = 0, mask = 0;
+    const uint32_t plen = short_prefix ? str_length(cp) : 0;
+    if (short_prefix) {
+        std::memcpy(&want, str_data(cp, psa->arena), plen);
+        std::memset(&mask, 0xFF, plen);
+    }
+    auto short_hit = [want, mask, plen, arena = vsa->arena](const DrakenStringSlot* vs) -> bool {
+        uint64_t word;
+        std::memcpy(&word, str_data(vs, arena), sizeof(word));
+        return (str_length(vs) >= plen) & (((word ^ want) & mask) == 0);
+    };
+
+    // Writes one verdict per row for a non-NULL affix. Each result byte is built in a
+    // register and stored once: a read-modify-write of out[] per row chains every row to
+    // the one before it.
+    auto emit = [&](auto verdict) {
+        for (uint32_t base = 0; base < n; base += 8) {
+            const uint32_t end = n - base < 8 ? n : base + 8;
+            unsigned bits = 0;
+            for (uint32_t i = base; i < end; ++i) {
+                if (fk_row_valid(v, i)) bits |= static_cast<unsigned>(verdict(i)) << (i - base);
+                else validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7)));
+            }
+            out[base >> 3] = static_cast<uint8_t>(bits);
+        }
+    };
+
     if (draken_is_compressed(v) && draken_is_constant(p) && fk_row_valid(p, 0)) {
         // Dict/constant haystack, constant affix: one verdict per DISTINCT slot,
         // then scatter — data_length probes instead of length. Same gate and
@@ -1411,15 +1444,14 @@ VecResult fk_affix(void* ctx, const DrakenVector* const* args, uint32_t nargs,
         // which is backwards for a strictly cheaper test.
         const DrakenStringSlot* ps = &psa->slots[p->selection[0]];
         std::vector<uint8_t> uhit(v->data_length > 0 ? v->data_length : 1, 0);
-        for (uint32_t j = 0; j < v->data_length; ++j)
-            uhit[j] = affix_hit(&vsa->slots[j], ps) ? 1 : 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            if (!fk_row_valid(v, i)) {
-                validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7)));
-                continue;
-            }
-            if (uhit[v->selection[i]]) out[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
+        if (short_prefix) {
+            for (uint32_t j = 0; j < v->data_length; ++j) uhit[j] = short_hit(&vsa->slots[j]) ? 1 : 0;
+        } else {
+            for (uint32_t j = 0; j < v->data_length; ++j) uhit[j] = affix_hit(&vsa->slots[j], ps) ? 1 : 0;
         }
+        emit([&](uint32_t i) { return uhit[v->selection[i]] != 0; });
+    } else if (short_prefix) {
+        emit([&](uint32_t i) { return short_hit(&vsa->slots[v->selection[i]]); });
     } else {
         for (uint32_t i = 0; i < n; ++i) {
             if (!fk_row_valid(v, i) || !fk_row_valid(p, i)) {

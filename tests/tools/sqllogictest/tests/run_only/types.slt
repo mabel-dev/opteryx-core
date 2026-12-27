@@ -1038,155 +1038,155 @@ statement ok
 SELECT True = ANY(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' != ANY(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 != ANY(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 != ANY(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 != ANY(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' != ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) != ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True != ANY(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' > ANY(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 > ANY(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 > ANY(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 > ANY(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' > ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) > ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True > ANY(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' >= ANY(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 >= ANY(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 >= ANY(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 >= ANY(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' >= ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) >= ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True >= ANY(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' < ANY(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 < ANY(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 < ANY(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 < ANY(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' < ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) < ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True < ANY(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' <= ANY(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 <= ANY(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 <= ANY(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 <= ANY(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' <= ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) <= ANY(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True <= ANY(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' = ALL(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 = ALL(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 = ALL(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 = ALL(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' = ALL(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) = ALL(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True = ALL(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A
 
 
-statement error NotSupportedError
+statement ok
 SELECT * FROM testdata.astronauts WHERE 'MIT' != ALL(alma_mater)
 
-statement error NotSupportedError
+statement ok
 SELECT 1 != ALL(i) FROM (SELECT ARRAY_AGG(id) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 != ALL(i) FROM (SELECT ARRAY_AGG(mass) AS i FROM $planets GROUP BY gravity) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT 1 != ALL(i) FROM (SELECT ARRAY_AGG(gravity) AS i FROM $planets GROUP BY gravity) AS A
 
 statement error IncompatibleTypesError
 SELECT '1936-03-07' != ALL(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT CAST('1936-03-07' AS DATE) != ALL(i), i FROM (SELECT ARRAY_AGG(birth_date) AS i FROM testdata.astronauts GROUP BY status) AS A
 
-statement error NotSupportedError
+statement ok
 SELECT True != ALL(i) FROM (SELECT ARRAY_AGG(id > 5) AS i FROM $planets GROUP BY gravity) AS A

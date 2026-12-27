@@ -2419,7 +2419,35 @@ static void run_affix(const char* name, const char* affix, const char* affix_upp
     expect_error(call(fn, nullptr, {i, a}));
     expect_error(call(fn, nullptr, {v}));
 }
-void test_draken_starts_with() { run_affix("draken_starts_with", "he", "HE", {1, -1, 0}, {1, 0, 1, 0, 0}); }
+void test_draken_starts_with() {
+    run_affix("draken_starts_with", "he", "HE", {1, -1, 0}, {1, 0, 1, 0, 0});
+    // Prefixes of up to 8 bytes take the masked-load path: cross that edge (0..9 bytes), the
+    // inline/arena edge (12/13 bytes) and the result-byte edge (19 rows), dense and dict.
+    func_fn fn = reg("draken_starts_with");
+    const char* subjects[9] = {"", "C", "CVE-200", "CVE-2009", "CVE-2009-", "CVE-2009-123",
+                               "CVE-2009-1234", "CVE-2019-1234", "XVE-2009-1234"};
+    const uint32_t rows = 19;
+    const char* row_text[rows]; uint32_t codes[rows]; uint8_t valid[rows];
+    for (uint32_t i = 0; i < rows; ++i) { codes[i] = (i * 4) % 9; row_text[i] = subjects[codes[i]]; valid[i] = i % 5 != 3; }
+    for (size_t len = 0; len <= 9; ++len) {
+        const std::string prefix = std::string("CVE-2009-1234").substr(0, len);
+        for (int shape = 0; shape < 4; ++shape) {
+            Pool p;
+            DrakenVector* v = p.s((shape & 1) ? make_string_vec(subjects, 9, codes, rows, 0, DRAKEN_VARCHAR)
+                                              : make_string_dense(row_text, rows, DRAKEN_VARCHAR));
+            const bool nulls = (shape & 2) != 0;
+            if (nulls) set_validity(v, valid, rows);
+            VecResult r = call(fn, nullptr, {v, p.s(make_string_constant(prefix.c_str(), rows, DRAKEN_VARCHAR))});
+            CHECK(!is_error(r)); CHECK(r.length == rows);
+            for (uint32_t i = 0; i < rows; ++i) {
+                const bool null = nulls && !valid[i];
+                CHECK(res_null(r, i) == null);
+                if (!null) CHECK(bool_at(r, i) == (std::string(row_text[i]).compare(0, len, prefix) == 0));
+            }
+            free_res(r);
+        }
+    }
+}
 void test_draken_ends_with()   { run_affix("draken_ends_with", "ld", "LD", {0, -1, 1}, {0, 1, 0, 1, 1}); }
 // Plain substring test; ctx.op_code bit0 = negate, bit1 = case-insensitive.
 void test_draken_contains() {
@@ -2440,10 +2468,10 @@ void test_draken_contains() {
 }
 
 // --- IN list -----------------------------------------------------------------
-// ctx blob: [u32 count][u8 kind][u8 negate][u16 pad][payload].
-static in_list_ctx* in_list_blob(uint8_t kind, uint8_t negate, uint32_t count, const void* payload, size_t bytes) {
+// ctx blob: [u32 count][u8 kind][u8 negate][u8 op][u8 pad][payload].
+static in_list_ctx* in_list_blob(uint8_t kind, uint8_t negate, uint32_t count, const void* payload, size_t bytes, uint8_t op = 0) {
     std::vector<uint8_t> blob(sizeof(in_list_ctx) + bytes, 0u);
-    in_list_ctx h{count, kind, negate, 0};
+    in_list_ctx h{count, kind, negate, op, 0};
     memcpy(blob.data(), &h, sizeof(h));
     memcpy(blob.data() + sizeof(h), payload, bytes);
     in_list_ctx* c = kernel_alloc_in_list_ctx(blob.data(), blob.size());
@@ -3368,7 +3396,7 @@ void test_draken_sort() {
     expect_error(call(fn, nullptr, {a}));           // the child operand is mandatory
     expect_error(call(fn, nullptr, {child, child}));
 }
-// `@>` any / `@>>` all against a bind-time needle set; a NULL array row is FALSE, not NULL.
+// `@>` any / `@>>` all against a bind-time needle set; a NULL array row is NULL.
 void test_draken_array_contains_any() {
     func_fn fn = reg("draken_array_contains_any");
     Pool p;
@@ -3378,8 +3406,8 @@ void test_draken_array_contains_any() {
     in_list_ctx* c = in_list_blob(0, 0, 2, set, sizeof(set));
     const int64_t miss[1] = {100};
     in_list_ctx* m = in_list_blob(0, 0, 1, miss, sizeof(miss));
-    expect_bools(call(fn, c, {a, child}), {1, 0, 1, 0});
-    expect_bools(call(fn, m, {a, child}), {0, 0, 0, 0});
+    expect_bools(call(fn, c, {a, child}), {1, -1, 1, 0});
+    expect_bools(call(fn, m, {a, child}), {0, -1, 0, 0});
     const uint8_t sset[] = {1, 0, 0, 0, 'a'};
     in_list_ctx* s = in_list_blob(1, 0, 1, sset, sizeof(sset));
     expect_error(call(fn, s, {a, child}));          // a string needle set against an integer array
@@ -3397,31 +3425,66 @@ void test_draken_array_contains_all() {
     const int64_t part[2] = {2, 9};
     in_list_ctx* pc = in_list_blob(0, 0, 2, part, sizeof(part));
     in_list_ctx* none = in_list_blob(0, 0, 0, set, 0);
-    expect_bools(call(fn, c, {a, child}), {1, 0, 0, 0});     // needles must all be in the row
-    expect_bools(call(fn, pc, {a, child}), {0, 0, 0, 0});
-    expect_bools(call(fn, none, {a, child}), {1, 0, 1, 1});  // empty set: true for every non-NULL row
+    expect_bools(call(fn, c, {a, child}), {1, -1, 0, 0});    // needles must all be in the row
+    expect_bools(call(fn, pc, {a, child}), {0, -1, 0, 0});
+    expect_bools(call(fn, none, {a, child}), {1, -1, 1, 1}); // empty set: true for every non-NULL row
     expect_error(call(fn, nullptr, {a, child}));
     kernel_free_context(c); kernel_free_context(pc); kernel_free_context(none);
 }
-// item = ANY(arr): three-valued — a NULL row is NULL, an empty row FALSE, NULL elements skipped.
-void test_draken_array_contains() {
-    func_fn fn = reg("draken_array_contains");
+// item <op> ANY/ALL(arr): a NULL row is NULL, NULL elements are skipped, so an empty row
+// is FALSE for ANY and TRUE for ALL (`negate`).
+void test_draken_array_compare() {
+    func_fn fn = reg("draken_array_compare");
     Pool p;
     DrakenVector* child;
-    DrakenVector* a = sample_array(p, &child);
-    const int64_t two[1] = {2}, seven[1] = {7};
-    in_list_ctx* c2 = in_list_blob(0, 0, 1, two, sizeof(two));
-    in_list_ctx* c7 = in_list_blob(0, 0, 1, seven, sizeof(seven));
-    expect_bools(call(fn, c2, {a, child}), {1, -1, 0, 0});
-    expect_bools(call(fn, c7, {a, child}), {0, -1, 0, 0});   // 7 only sits under a NULL element
+    DrakenVector* a = sample_array(p, &child);          // [3,1,2], NULL, [9,NULL], []
+    const auto run = [&](uint8_t kind, uint8_t op, uint8_t negate, const void* item, size_t bytes,
+                         DrakenVector* arr, DrakenVector* elems, std::initializer_list<int> expected) {
+        in_list_ctx* c = in_list_blob(kind, negate, bytes ? 1u : 0u, item, bytes, op);
+        expect_bools(call(fn, c, {arr, elems}), expected);
+        kernel_free_context(c);
+    };
+    const int64_t three = 3, seven = 7;
+    run(0, 1, 0, &three, 8, a, child, {1, -1, 0, 0});   // =  ANY
+    run(0, 1, 0, &seven, 8, a, child, {0, -1, 0, 0});   // 7 only sits under a NULL element
+    run(0, 2, 0, &three, 8, a, child, {1, -1, 1, 0});   // <> ANY
+    run(0, 3, 0, &three, 8, a, child, {0, -1, 1, 0});   // <  ANY
+    run(0, 4, 0, &three, 8, a, child, {1, -1, 0, 0});   // >  ANY
+    run(0, 5, 0, &three, 8, a, child, {1, -1, 1, 0});   // <= ANY
+    run(0, 6, 0, &three, 8, a, child, {1, -1, 0, 0});   // >= ANY
+    run(0, 1, 1, &three, 8, a, child, {0, -1, 1, 1});   // <> ALL
+    run(0, 3, 1, &three, 8, a, child, {1, -1, 0, 1});   // >= ALL
+    run(0, 1, 0, &three, 0, a, child, {0, -1, 0, 0});   // an item no element can equal
+    run(0, 2, 0, &three, 0, a, child, {1, -1, 1, 0});
+    run(5, 1, 0, &three, 0, a, child, {-1, -1, -1, 0}); // NULL item: only the empty row answers
+    run(5, 1, 1, &three, 0, a, child, {-1, -1, -1, 1});
+    const uint64_t huge = 18446744073709551615ull;      // must not read as -1
+    run(3, 4, 0, &huge, 8, a, child, {1, -1, 1, 0});
+    DrakenVector* uc = p.f(dense<uint64_t>({huge, 5}, DRAKEN_UINT64));
+    DrakenVector* ua = p.f(make_array_parent({0, 1, 2}, kIdent, 2));
+    const int64_t minus = -1;
+    run(3, 1, 0, &huge, 8, ua, uc, {1, 0});
+    run(0, 1, 0, &minus, 8, ua, uc, {0, 0});
+    run(0, 3, 0, &minus, 8, ua, uc, {1, 1});
+    // The ruled float order: NaN = NaN, and NaN is above every number.
+    const double nan = static_cast<double>(NAN), one = 1.0;
+    DrakenVector* fc = p.f(dense<double>({nan, 1.0}, DRAKEN_FLOAT64));
+    run(2, 1, 0, &nan, 8, ua, fc, {1, 0});
+    run(2, 3, 0, &one, 8, ua, fc, {1, 0});
     DrakenVector* sc = p.s(strs({"a", "b", "c"}));
     DrakenVector* sa = p.f(make_array_parent({0, 2, 3}, kIdent, 2));
     const uint8_t sb[] = {1, 0, 0, 0, 'b'};
-    in_list_ctx* cb = in_list_blob(1, 0, 1, sb, sizeof(sb));
-    expect_bools(call(fn, cb, {sa, sc}), {1, 0});
+    run(1, 1, 0, sb, sizeof(sb), sa, sc, {1, 0});
+    run(1, 3, 0, sb, sizeof(sb), sa, sc, {0, 1});
+    run(1, 4, 0, sb, sizeof(sb), sa, sc, {1, 0});
+    in_list_ctx* ok = in_list_blob(0, 0, 1, &three, 8, 1);
+    in_list_ctx* no_op = in_list_blob(0, 0, 1, &three, 8);
+    in_list_ctx* unordered = in_list_blob(0, 0, 0, &three, 0, 3);
     expect_error(call(fn, nullptr, {a, child}));
-    expect_error(call(fn, c2, {child, child}));
-    kernel_free_context(c2); kernel_free_context(c7); kernel_free_context(cb);
+    expect_error(call(fn, ok, {child, child}));
+    expect_error(call(fn, no_op, {a, child}));
+    expect_error(call(fn, unordered, {a, child}));
+    kernel_free_context(ok); kernel_free_context(no_op); kernel_free_context(unordered);
 }
 // GREATEST / LEAST over an ARRAY column: NULL elements skipped; a NULL, empty or
 // all-NULL row is NULL. For floats a NaN never wins either reduction.
@@ -3737,7 +3800,9 @@ void test_draken_rlike() {
     using tyran::Tier;
     expect_bools(call(fn, &like, {s, p.s(match_regex("hello.*world", 4, Tier::kLiteralProgram))}), {0, -1, 1, 0});
     expect_bools(call(fn, &like, {s, p.s(match_regex("^[a-h]el+o$", 4, Tier::kTable))}), {1, -1, 0, 0});
-    expect_bools(call(fn, &like, {s, p.s(match_regex("\\bto\\b", 4, Tier::kGeneral))}), {0, -1, 1, 0});
+    expect_bools(call(fn, &like, {s, p.s(match_regex("\\bto\\b", 4, Tier::kTable))}), {0, -1, 1, 0});
+    // The gap needs more states than a table may hold.
+    expect_bools(call(fn, &like, {s, p.s(match_regex("o.{12}d", 4, Tier::kGeneral))}), {0, -1, 1, 0});
     expect_bools(call(fn, &not_like, {s, p.s(match_regex("^[a-h]el+o$", 4, Tier::kTable))}), {0, -1, 1, 1});
     DrakenVector* d = p.s(str_dict("cat", "a dog longer than twelve", DRAKEN_VARCHAR));
     expect_bools(call(fn, &like, {d, p.s(match_regex("d[aeiou]g", 5, Tier::kTable))}), {0, 1, 0, 1, 1});
@@ -4175,7 +4240,7 @@ int main() {
         {"draken_sort", test_draken_sort},
         {"draken_array_contains_any", test_draken_array_contains_any},
         {"draken_array_contains_all", test_draken_array_contains_all},
-        {"draken_array_contains", test_draken_array_contains},
+        {"draken_array_compare", test_draken_array_compare},
         {"draken_greatest", test_draken_greatest},
         {"draken_least", test_draken_least},
         {"draken_split", test_draken_split},

@@ -1189,22 +1189,51 @@ void DecodeColumnFromChunk(DecodedColumn &result,
 
     // ── Page search arming (docs/PARQUET_PAGE_SEARCH_DESIGN.md) ──────────────
     // The caller arms it on one column by passing `search`; it applies to a
-    // scalar byte_array column under a kind 4 (contains) / 5 (not-contains)
-    // conjunct with no empty pattern. Anything else is declined and the column
+    // scalar byte_array column under a string conjunct (kinds 1..5) with no empty
+    // pattern (= '' is a real test, so kind 1 may hold an empty value). Anything
+    // else is declined and the column
     // decodes exactly as it would without it (search->applied stays false).
     // Decided HERE, before the dictionary page loads, because the load below
     // behaves differently with the search armed (see dict_bytes).
-    const bool contains_kind =
-        skip_pred != nullptr && (skip_pred->kind == 4 || skip_pred->kind == 5) &&
+    const bool str_kind =
+        skip_pred != nullptr && skip_pred->kind >= 1 && skip_pred->kind <= 5 &&
         skip_pred->str_vals != nullptr && !skip_pred->str_vals->empty();
-    bool patterns_nonempty = contains_kind;
-    if (contains_kind)
+    bool patterns_nonempty = str_kind;
+    if (str_kind && skip_pred->kind != 1)
       for (const std::string& pat : *skip_pred->str_vals)
         if (pat.empty()) { patterns_nonempty = false; break; }
-    const bool search_str_on =
+    bool search_str_on =
         search != nullptr && patterns_nonempty &&
         result.type == "byte_array" && target_col->max_repetition_level == 0;
-    const bool search_negate = contains_kind && skip_pred->kind == 5;
+    // The string conjunct's verdict on each of the `n` values of a PLAIN byte_array
+    // region (a data page, or the dictionary page): pass[v] = 0 / 1.
+    auto mark_passing = [&](const uint8_t* region, size_t region_len, uint32_t n,
+                            std::vector<uint8_t>& pass) {
+      namespace ps = rugo::page_search;
+      pass.assign(n, 0);
+      if (skip_pred->kind == 1) {
+        ps::mark_values_equal(region, region_len, n, *skip_pred->str_vals, pass.data());
+        return;
+      }
+      for (const std::string& pat : *skip_pred->str_vals) {
+        if (pat.empty()) {   // an empty pattern is in every value
+          std::fill(pass.begin(), pass.end(), uint8_t(1));
+          break;
+        }
+        if (skip_pred->kind == 2) {
+          ps::mark_values_affix<false>(region, region_len, n, pat, pass.data());
+        } else if (skip_pred->kind == 3) {
+          ps::mark_values_affix<true>(region, region_len, n, pat, pass.data());
+        } else {
+          const auto mark = skip_pred->ci ? ps::mark_values_containing<true>
+                                          : ps::mark_values_containing<false>;
+          mark(region, region_len, n, reinterpret_cast<const uint8_t*>(pat.data()),
+               pat.size(), pass.data());
+        }
+      }
+      if (skip_pred->kind == 5)
+        for (uint8_t& p : pass) p ^= 1u;
+    };
     // PageSearchOut::mask_only: string search only. `decided` holds until a page
     // the search cannot decide.
     const bool search_mask_only = search_str_on && search->mask_only;
@@ -1628,13 +1657,12 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     bool float64_dict_mode = (result.type == "float64" && dict_size > 0);
     bool int128_dict_mode = (result.type == "int128" && dict_size > 0);
 
-    // (search_str_on / search_negate are decided above the dictionary load.)
+    // (search_str_on is decided above the dictionary load.)
 
     // Per-dictionary-entry verdict of the pushed conjunct, computed at most once
-    // per chunk. Strings (kinds 4/5): one SIMD search over the dictionary page
+    // per chunk. Strings (kinds 1..5): mark_passing over the dictionary page
     // itself (dict_bytes: the decompressed page, length prefixes intact, in the
-    // arena or in place) instead of a per-entry match; an empty pattern is
-    // contained by every value. Integers (kinds 0/6/7): each entry widened to
+    // arena or in place). Integers (kinds 0/6/7): each entry widened to
     // the column's logical value and tested. Parquet has no narrow or unsigned
     // physical storage — INT8/UINT8/INT16/UINT16/UINT32 all arrive as physical
     // int32 — so an unsigned column must ZERO-extend, exactly as the RLE
@@ -1665,22 +1693,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         }
       } else {
         n = static_cast<uint32_t>(result.string_dict_lens.size());
-        entry_pass.assign(n, 0);
-        bool all_hit = false;
-        for (const std::string& pat : *skip_pred->str_vals)
-          if (pat.empty()) { all_hit = true; break; }
-        if (all_hit) {
-          std::fill(entry_pass.begin(), entry_pass.end(), uint8_t(1));
-        } else {
-          const auto mark = skip_pred->ci ? rugo::page_search::mark_values_containing<true>
-                                          : rugo::page_search::mark_values_containing<false>;
-          for (const std::string& pat : *skip_pred->str_vals)
-            mark(
-                dict_bytes, dict_bytes_len, n,
-                reinterpret_cast<const uint8_t*>(pat.data()), pat.size(), entry_pass.data());
-        }
-        if (search_negate)
-          for (uint32_t k = 0; k < n; ++k) entry_pass[k] ^= 1u;
+        mark_passing(dict_bytes, dict_bytes_len, n, entry_pass);
       }
       for (uint32_t k = 0; k < n; ++k) entry_pass_count += entry_pass[k];
       result.stats.ps_dict_entries += n;
@@ -1769,6 +1782,29 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       compute_entry_pass();
       search_int_on = entry_pass_count < entry_pass.size();
     }
+    // String equality / prefix / suffix (kinds 1..3) over a dictionary: declined, so
+    // the chunk decodes as without the search, unless dropping rows can pay.
+    // Selecting codes costs more than decoding the page whole; what pays is leaving
+    // most of a LARGE dictionary behind (settle_dictionary_bytes compacts it).
+    // Measured 2026-12-27 (Mac): ungated, TPC-H l_shipmode / l_returnflag filters
+    // cost 1.2-1.4x. Under mask_only nothing is decoded, so the search always pays.
+    // The first entries stand for the rest: walking 22M entries to learn that nearly
+    // all pass cost 1.13x on `URL LIKE 'http%'`. 512 rows an entry, not 64: a file
+    // whose modest dictionary spills to PLAIN pages gains on those pages, and 64
+    // declined it (canon ClickBench URL prefix: 0.15x became 0.34x).
+    bool entry_seen_passing = false;   // the sample alone proves some entry passes
+    if (search_str_on && !search_mask_only && skip_pred->kind <= 3 && byte_array_dict_mode) {
+      constexpr uint32_t kSampleEntries = 1024;
+      constexpr uint64_t kMaxRowsPerEntry = 512;
+      const uint32_t n = static_cast<uint32_t>(result.string_dict_lens.size());
+      const uint32_t sampled = std::min(n, kSampleEntries);
+      std::vector<uint8_t> sample;
+      mark_passing(dict_bytes, dict_bytes_len, sampled, sample);
+      const size_t passing = count_set_bytes(sample.data(), sample.size());
+      entry_seen_passing = passing > 0;
+      search_str_on = passing * 2u <= sampled &&
+                      (uint64_t)n * kMaxRowsPerEntry >= (uint64_t)total_needed;
+    }
     const bool search_on = search_str_on || search_int_on;
 
     // ── Phase 2: dictionary-membership / per-value decode-skip ────────────────
@@ -1848,31 +1884,9 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           compute_entry_pass();
           any_match = entry_pass_count > 0;
         }
-      } else if ((kind == 4 || kind == 5) && byte_array_dict_mode && skip_pred->str_vals) {
-        // Contains / not-contains: one SIMD pass over the dictionary page.
-        compute_entry_pass();
-        any_match = entry_pass_count > 0;
-      } else if (kind >= 1 && kind <= 3 && byte_array_dict_mode && skip_pred->str_vals) {
-        // String dictionary: arena bytes addressed by per-entry offset+len.
-        const int32_t dsz = (int32_t)result.string_dict_lens.size();
-        const uint8_t* arena = result.string_dict_arena.data();
-        for (int32_t k = 0; k < dsz && !any_match; ++k) {
-          const uint8_t* s = arena + result.string_dict_offsets[k];
-          const size_t   sl = (size_t)result.string_dict_lens[k];
-          for (const std::string& pat : *skip_pred->str_vals) {
-            const size_t pl = pat.size();
-            const uint8_t* pd = reinterpret_cast<const uint8_t*>(pat.data());
-            bool hit = false;
-            if (kind == 1) {          // membership (=/IN): exact
-              hit = (sl == pl) && (pl == 0 || std::memcmp(s, pd, pl) == 0);
-            } else if (kind == 2) {   // starts-with
-              hit = (sl >= pl) && (pl == 0 || std::memcmp(s, pd, pl) == 0);
-            } else {                  // ends-with (kind 3)
-              hit = (sl >= pl) && (pl == 0 || std::memcmp(s + sl - pl, pd, pl) == 0);
-            }
-            if (hit) { any_match = true; break; }
-          }
-        }
+      } else if (str_kind && byte_array_dict_mode) {
+        if (!entry_seen_passing) compute_entry_pass();
+        any_match = entry_seen_passing || entry_pass_count > 0;
       } else {
         // Predicate kind doesn't match the column's dict shape → can't skip.
         any_match = true;
@@ -2783,19 +2797,18 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           for (int32_t dl : def_levels) pc += (dl == max_def);
         }
         bool evaluated = false;
-        bool whole_by_probe = false;   // integer search: the prefix probe kept the page whole
+        bool whole_by_probe = false;   // the prefix probe kept the page whole
         constexpr uint64_t kSearchKeepWholeDenom = 64;   // a page is kept whole above 1/64 of its rows passing
         if (enc == 0 && search_str_on) {
-          _page_vpass.assign((size_t)pc, 0);
-          const auto mark = skip_pred->ci ? rugo::page_search::mark_values_containing<true>
-                                          : rugo::page_search::mark_values_containing<false>;
-          for (const std::string& pat : *skip_pred->str_vals)
-            mark(
-                data_ptr, data_size, (uint32_t)pc,
-                reinterpret_cast<const uint8_t*>(pat.data()), pat.size(),
-                _page_vpass.data());
-          if (search_negate)
-            for (int32_t v = 0; v < pc; ++v) _page_vpass[v] ^= 1u;
+          // Kinds 1..3: a page most of whose first values pass is kept whole, as
+          // the integer probe below does; the scan's filter decides its rows.
+          constexpr int32_t kProbeStrings = 64;
+          if (!search_mask_only && skip_pred->kind <= 3 && pc > kProbeStrings) {
+            mark_passing(data_ptr, data_size, (uint32_t)kProbeStrings, _page_vpass);
+            whole_by_probe =
+                count_set_bytes(_page_vpass.data(), (size_t)kProbeStrings) * 2 > (size_t)kProbeStrings;
+          }
+          if (!whole_by_probe) mark_passing(data_ptr, data_size, (uint32_t)pc, _page_vpass);
           evaluated = true;
         } else if (enc == 0 && search_int_on) {
           // A PLAIN page in a dictionary-encoded chunk (the writer's dictionary

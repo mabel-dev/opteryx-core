@@ -163,13 +163,14 @@ struct case_ctx {
 /**
  * Context for draken_in_list — bind-time membership set, allocated by copying
  * a Python-built blob whose first bytes ARE this header:
- *   [u32 count][u8 kind][u8 negate][u16 pad][payload...]
+ *   [u32 count][u8 kind][u8 negate][u8 op][u8 pad][payload...]
+ * op: draken_array_compare only — 1 =, 2 <>, 3 <, 4 >, 5 <=, 6 >=; 0 elsewhere.
  * kind 0: count x int64 SORTED ASCENDING (int family raw values; DECIMAL raw
  *         quantized to the column's scale at bind time).
  * kind 1: count x (u32 len + bytes) — UTF-8/ASCII string entries.
  * kind 2: count x float64 (IEEE754 double), any order, NaN allowed — no
  *         sortedness contract: draken_in_list (FLOAT64 operand only) splits
- *         NaN out and sorts its own copy per call; draken_array_contains
+ *         NaN out and sorts its own copy per call; draken_array_compare
  *         (function_array_json.cpp) always packs a single entry. Equality is
  *         total-order (NaN = NaN, -0.0 = 0.0), the engine's float `=`.
  * kind 3: count x uint64 SORTED ASCENDING (UNSIGNED int family raw values).
@@ -185,6 +186,8 @@ struct case_ctx {
  *         bind time. Accepts a DECIMAL128 operand only. The payload is not
  *         16-byte aligned (it follows this 8-byte header), so the kernel copies
  *         it to aligned storage before reading it as __int128.
+ * kind 5: no payload — the NULL item of `NULL <op> ANY(arr)`, read by
+ *         draken_array_compare only.
  * Any other kind is a loud error in draken_in_list.
  * The list never contains NULL (the plan compiler rejects those lists).
  */
@@ -192,7 +195,8 @@ struct in_list_ctx {
     uint32_t count;
     uint8_t  kind;
     uint8_t  negate;
-    uint16_t _pad;
+    uint8_t  op;
+    uint8_t  _pad;
     /* payload bytes follow the struct inline */
 };
 

@@ -1,6 +1,36 @@
 # E40 — 8-byte string prefix
 
-Status: **PROPOSED**, not implemented, no timings taken. Decisions for the architect are in §8.
+Status: **PARKED 2026-12-27**, not implemented. The 4 bytes stay dead. Nearly all of the gain
+comes from comparing short prefixes inline, which needs no slot change (§0).
+
+## 0. Why it is parked
+
+Profiled on 7.3M rows of NVD ids (Apple M5 Pro, Parquet written by rugo, other work running on
+the machine, so times are approximate). Share of CPU spent on the string test:
+
+| Query | CPU share |
+|---|---|
+| `cve_id LIKE 'CVE-200%'` | 42% |
+| `package LIKE 'pip:%'` (generated names) | 38% |
+| `vendor_product LIKE 'google/%'` | 30% |
+| `cve_id = 'CVE-2021-44228'` | 25% |
+
+A standalone loop over the same `cve_id` values then separated the cost of calling `memcmp`
+per row from the cost of reading the arena:
+
+| Test | today | 8 bytes compared inline, read from the arena | E40 |
+|---|---|---|---|
+| `LIKE 'CVE-200%'` | 2.52 ns/row | **0.90** | 0.70 |
+| `= 'CVE-2021-44228'` | 1.37 ns/row | **1.03** | 1.02 |
+
+The call was the cost, not the arena read. `fk_affix` now compares prefixes of up to 8 bytes
+inline. Whole-query CPU, before and after, both copies built the same way and alternated:
+`cve_id LIKE 'CVE-200%'` -21%, `package LIKE 'pip:%'` -15%; `vendor_product LIKE 'google/%'`,
+a 10-byte prefix and `LIKE '%x'` unchanged. The equality compare was left as it is.
+
+Not measured: x86, ranges, and whether E40 would help `ORDER BY`. Reopen if a profile shows
+arena reads, not compare calls, as a large share of a real query. CWE, CAPEC and ATT&CK ids
+fit inline (12 bytes or fewer), so E40 does nothing for them.
 
 ## 1. What changes
 

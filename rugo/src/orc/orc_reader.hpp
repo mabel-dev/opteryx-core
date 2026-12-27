@@ -64,6 +64,7 @@ struct FileColumn {
     bool        nested = false;
     DrakenType  child_type = DRAKEN_INT64;   // ARRAY: the innermost element
     uint8_t     array_depth = 0;             // ARRAY: levels of list nesting (a list of lists of a scalar is 2)
+    int64_t     value_bytes = -1;            // STRING / BINARY: the footer's total value bytes; -1 when not stated
 };
 
 // One conjunct of a WHERE the reader can test against an integer or date column's statistics

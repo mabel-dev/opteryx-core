@@ -107,6 +107,8 @@ cdef extern from "vortex/decode.hpp" namespace "rugo::vortex":
         int element_type
     int vx_column_draken_type "rugo::vortex::column_draken_type"(const VxDType& dtype, string& refusal,
                                                                  VxColumnInfo& info)
+    void vx_column_segments "rugo::vortex::column_segments"(
+        const VxFileTail& tail, size_t field, uint64_t begin, uint64_t end, vector[uint32_t]& out) except +
     AvroColumn vx_decode_column "rugo::vortex::decode_column"(
         const VxFileTail& tail, const vector[const uint8_t*]& segments, size_t field,
         uint64_t begin, uint64_t end) except + nogil
@@ -512,5 +514,73 @@ def read_vortex_zone_key_bounds(data, str column, uint64_t file_size=0, dict seg
                     return None
                 return [(zb.min[z], zb.max[z]) for z in range(zb.has_value.size()) if zb.has_value[z]]
         raise KeyError(f"the Vortex file has no column {column!r}")
+    finally:
+        del tail
+
+
+# Rows a size sample decodes: one chunk as Vortex writers cut them.
+cdef uint64_t _VX_SAMPLE_ROWS = 65536
+
+
+def vortex_sample_segments(data, uint64_t file_size, list columns):
+    """The segments read_vortex_sample reads for `columns` beyond the tail `data`: {segment index:
+    (offset, length)}."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef VxFileTail* tail = new VxFileTail(&buf[0] if n > 0 else NULL, n, file_size)
+    cdef vector[uint32_t] ids
+    cdef size_t i, k
+    out = {}
+    try:
+        for i in range(tail.dtype.names.size()):
+            if tail.dtype.names[i].decode("utf-8") not in columns:
+                continue
+            ids.clear()
+            try:
+                vx_column_segments(tail[0], i, 0, min(tail.row_count(), _VX_SAMPLE_ROWS), ids)
+            except RuntimeError:
+                # A layout this reader refuses fails only a scan that reads the column.
+                continue
+            for k in range(ids.size()):
+                out[ids[k]] = (tail.segments[ids[k]].offset, tail.segments[ids[k]].length)
+        return out
+    finally:
+        del tail
+
+
+def read_vortex_sample(data, uint64_t file_size, dict segments, list columns):
+    """(rows, {column: bytes}): the file's row count and the value bytes each of the variable-width
+    `columns` holds, from its first rows scaled up to every row. `data` is the file's tail and
+    `segments` ({segment index: bytes}) the ones vortex_sample_segments names. A column that does
+    not decode is left out: the scan that reads it says why."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef const uint8_t* ptr = &buf[0] if n > 0 else NULL
+    cdef VxFileTail* tail = new VxFileTail(ptr, n, file_size)
+    cdef vector[const uint8_t*] table
+    cdef AvroColumn col
+    cdef uint64_t rows, sampled
+    cdef int64_t size
+    cdef size_t i
+    sizes = {}
+    try:
+        rows = tail.row_count()
+        sampled = min(rows, _VX_SAMPLE_ROWS)
+        if sampled == 0:
+            return 0, sizes
+        table = _vx_segment_table(tail, ptr, n, file_size, segments)
+        for i in range(tail.dtype.names.size()):
+            name = tail.dtype.names[i].decode("utf-8")
+            if name not in columns:
+                continue
+            try:
+                with nogil:
+                    col = vx_decode_column(tail[0], table, i, 0, sampled)
+            except RuntimeError:
+                continue
+            size = avro_value_bytes(col)
+            if size >= 0:
+                sizes[name] = <object>size * rows // sampled
+        return rows, sizes
     finally:
         del tail

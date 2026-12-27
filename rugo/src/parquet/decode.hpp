@@ -15,7 +15,7 @@
 //     and the data pages are skipped.
 //   * Page search (docs/PARQUET_PAGE_SEARCH_DESIGN.md; the integer form is
 //     docs/PARQUET_RUN_DOMAIN_PREDICATE_DESIGN.md §11), only when the caller
-//     also passes a PageSearchOut: a byte_array column under kind 4/5 is
+//     also passes a PageSearchOut: a byte_array column under kind 1..5 is
 //     evaluated on the raw page bytes; an int32/int64 dictionary-encoded column
 //     under kind 0/6/7 is evaluated once per dictionary entry and then per code
 //     straight off the RLE/bit-packed stream. Only passing rows are emitted.
@@ -44,7 +44,7 @@ struct ValuePredicate {
 
 // Page search result (docs/PARQUET_PAGE_SEARCH_DESIGN.md §3). A caller arms the
 // search on ONE column by passing a non-null PageSearchOut together with a kind
-// 4/5 (byte_array) or kind 0/6/7 (int32/int64) ValuePredicate; the decoder then
+// 1..5 (byte_array) or kind 0/6/7 (int32/int64) ValuePredicate; the decoder then
 // emits only the rows that pass (and that a row_mask, if any, selects) and
 // records them here, so the caller can decode the row group's other columns
 // under the same rows.

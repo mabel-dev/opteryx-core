@@ -274,6 +274,8 @@ class StreamDecoder {
 public:
     virtual ~StreamDecoder() = default;
     virtual size_t read(uint8_t* dst, size_t cap) = 0;
+    // Compressed bytes taken from the input so far.
+    virtual size_t consumed() const = 0;
 };
 
 class ZstdDecoder final : public StreamDecoder {
@@ -305,6 +307,7 @@ public:
         }
         return out.pos;
     }
+    size_t consumed() const override { return in_.pos; }
 
 private:
     ZSTD_inBuffer in_;
@@ -318,6 +321,7 @@ public:
         : src_(src), len_(len), ring_(new uint8_t[kRing]) {
         begin_member();
     }
+    size_t consumed() const override { return pos_; }
 
     size_t read(uint8_t* dst, size_t cap) override {
         size_t written = 0;
@@ -441,6 +445,7 @@ private:
 class Lz4FrameDecoder final : public StreamDecoder {
 public:
     Lz4FrameDecoder(const uint8_t* src, size_t len) : src_(src), len_(len) { next_frame(); }
+    size_t consumed() const override { return pos_; }
 
     size_t read(uint8_t* dst, size_t cap) override {
         size_t written = 0;
@@ -648,13 +653,19 @@ public:
             const size_t got = dec_->read(out.data.get() + out.len, out.cap - out.len);
             if (got == 0) eof_ = true;
             out.len += got;
+            produced_ += got;
         }
     }
+
+    // Compressed bytes read and decompressed bytes they gave, so far.
+    size_t consumed() const { return dec_->consumed(); }
+    size_t produced() const { return produced_; }
 
 private:
     static constexpr size_t kStep = 4u << 20;
     std::unique_ptr<StreamDecoder> dec_;
     ByteBuffer carry_;
+    size_t produced_ = 0;
     bool eof_ = false;
 };
 

@@ -1301,9 +1301,11 @@ class PredicatePushdownStrategy(OptimizationStrategy):
                 # of addresses, so it emits bounded batches and is re-driven). A
                 # child-vector mask is meaningless there because there is no stored
                 # child vector to mask; its elements are generated. Folding is an
-                # UNNEST-over-ARRAY optimization and says so.
+                # UNNEST-over-ARRAY optimization and says so. A VARIANT source is excluded
+                # for the same reason: its items are parsed out of text, not stored.
                 if (
                     node.unnest_function == "UNNEST"
+                    and node.unnest_column.schema_column.category != LogicalCategory.VARIANT
                     and node.unnest_target.schema_column.identity in known_columns
                     and known_columns == {node.unnest_target.schema_column.identity}
                     and predicate.condition is not None

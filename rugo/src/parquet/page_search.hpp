@@ -1,5 +1,7 @@
 #pragma once
-// page_search.hpp — substring search over raw PLAIN byte_array bytes.
+// page_search.hpp — string predicates over raw PLAIN byte_array bytes: a
+// substring search (mark_values_containing) and a per-value test for =/IN, prefix
+// and suffix (mark_values_equal / mark_values_affix).
 //
 // docs/PARQUET_PAGE_SEARCH_DESIGN.md §2. A PLAIN byte_array value region (a
 // data page's value stream, or a PLAIN dictionary page) is one buffer:
@@ -24,6 +26,10 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 namespace rugo { namespace page_search {
 
@@ -109,6 +115,65 @@ inline uint32_t mark_values_containing(const uint8_t* region, size_t region_len,
         }
     }
     return marked;
+}
+
+// Calls test(payload, len) for each of the first n_values values of the PLAIN
+// byte_array region and ORs its verdict into hit[v]. Nothing is copied: the walk
+// reads each length prefix and whatever bytes `test` looks at. A length that runs
+// past the region is a corrupt page and throws, as in mark_values_containing.
+template <typename Test>
+inline void mark_values_where(const uint8_t* region, size_t region_len, uint32_t n_values,
+                              uint8_t* hit, Test&& test) {
+    size_t at = 0;
+    for (uint32_t v = 0; v < n_values; ++v) {
+        if (region_len - at < 4)
+            throw std::runtime_error("PLAIN byte_array page: value " + std::to_string(v) +
+                                     " length prefix runs past the page");
+        uint32_t len;
+        std::memcpy(&len, region + at, 4);
+        at += 4;
+        if (len > region_len - at)
+            throw std::runtime_error("PLAIN byte_array page: value " + std::to_string(v) +
+                                     " length runs past the page");
+        hit[v] |= static_cast<uint8_t>(test(region + at, static_cast<size_t>(len)));
+        at += len;
+    }
+}
+
+// hit[v] |= value v starts (SUFFIX: ends) with `pat`.
+template <bool SUFFIX>
+inline void mark_values_affix(const uint8_t* region, size_t region_len, uint32_t n_values,
+                              const std::string& pat, uint8_t* hit) {
+    const char* p = pat.data();
+    const size_t pl = pat.size();
+    mark_values_where(region, region_len, n_values, hit, [&](const uint8_t* s, size_t len) {
+        return len >= pl && std::memcmp(SUFFIX ? s + (len - pl) : s, p, pl) == 0;
+    });
+}
+
+// hit[v] |= value v equals one of `vals` (=, IN).
+inline void mark_values_equal(const uint8_t* region, size_t region_len, uint32_t n_values,
+                              const std::vector<std::string>& vals, uint8_t* hit) {
+    if (vals.size() == 1) {
+        const char* p = vals[0].data();
+        const size_t pl = vals[0].size();
+        mark_values_where(region, region_len, n_values, hit, [&](const uint8_t* s, size_t len) {
+            return len == pl && std::memcmp(s, p, pl) == 0;
+        });
+        return;
+    }
+    // One bit per length mod 64: most values of a mixed-length column stop here.
+    uint64_t lengths = 0;
+    ankerl::unordered_dense::set<std::string_view> members;
+    members.reserve(vals.size());
+    for (const std::string& s : vals) {
+        lengths |= uint64_t{1} << (s.size() & 63);
+        members.insert(s);
+    }
+    mark_values_where(region, region_len, n_values, hit, [&](const uint8_t* s, size_t len) {
+        return ((lengths >> (len & 63)) & 1u) != 0 &&
+               members.contains(std::string_view(reinterpret_cast<const char*>(s), len));
+    });
 }
 
 }}  // namespace rugo::page_search

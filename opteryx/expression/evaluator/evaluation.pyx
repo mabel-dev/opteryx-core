@@ -916,8 +916,8 @@ cdef int _dv_lazy_region_c(
             # An ARRAY parent is a VIEW, not a copy: its offsets stay put (the elements
             # hang off the column owner and are indexed through them) and only the
             # selection and validity are narrowed. Every array kernel reads the parent
-            # through data[selection[i]] (array_subscript.h, array_membership.h,
-            # array_reductions.h), so the narrowed view is read correctly. A VECTOR_FP16
+            # through data[selection[i]] (array_subscript.h,
+            # function_array_json.cpp), so the narrowed view is read correctly. A VECTOR_FP16
             # (an embedding index) is narrowed the same way: its row width is the
             # dimension, which the vector does not carry, and the cosine kernels read it
             # through data[selection[i]] too. `flags` 0 = "don't know": the selection is

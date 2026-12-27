@@ -154,7 +154,7 @@
             ],
             "note": "Opteryx's own choice, above `::` and `[]`: `payload->>'id'::INTEGER` casts the extracted value, and `a->'b'[1]` indexes the extracted value. Postgres binds `::` tighter and casts the key. A cast on a containment operand regroups too: `a @> ['x']::ARRAY<VARCHAR>` is `(a @> ['x'])::ARRAY<VARCHAR>`."
         },
-        "notes": "`@>>` is ALL, `@>` is ANY."
+        "notes": "`@>>` is ALL, `@>` is ANY. A NULL array gives NULL."
     },
     "Arrow": {
         "ast_symbol": "Arrow",
@@ -393,7 +393,7 @@
             ],
             "note": "Opteryx's own choice, above `::` and `[]`: `payload->>'id'::INTEGER` casts the extracted value, and `a->'b'[1]` indexes the extracted value. Postgres binds `::` tighter and casts the key. A cast on a containment operand regroups too: `a @> ['x']::ARRAY<VARCHAR>` is `(a @> ['x'])::ARRAY<VARCHAR>`."
         },
-        "notes": "`@>` is ANY, `@>>` is ALL - the pair is easy to mix up. `['a','b'] @> ['a','z']` is TRUE because one value matched; the same operands under `@>>` are FALSE."
+        "notes": "`@>` is ANY, `@>>` is ALL - the pair is easy to mix up. `['a','b'] @> ['a','z']` is TRUE because one value matched; the same operands under `@>>` are FALSE. A NULL array gives NULL."
     },
     "AtQuestion": {
         "ast_symbol": "AtQuestion",
@@ -2016,7 +2016,7 @@
             ],
             "note": "`^`, `<<` and `>>` share one tier, between `&` and `|`. MySQL binds `^` above `*` and the shifts above `&`, so `a & b << c` is `(a & b) << c` here and `a & (b << c)` in MySQL. The IPv4 containment operators `<<=` and `>>=` begin with the shift tokens and bind at this tier, not as comparisons."
         },
-        "notes": "Spelling follows PostgreSQL, CockroachDB and DuckDB's inet extension. A NULL address is not contained by any network and yields false. An invalid or prefix-less CIDR raises rather than matching nothing."
+        "notes": "Spelling follows PostgreSQL, CockroachDB and DuckDB's inet extension. A NULL address or network gives NULL. An invalid or prefix-less CIDR raises rather than matching nothing."
     },
     "IPContains": {
         "ast_symbol": "IPContains",

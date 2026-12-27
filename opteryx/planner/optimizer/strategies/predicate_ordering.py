@@ -177,9 +177,10 @@ def rewrite_anded_any_eq_to_contains_all(predicate, telemetry, *, plan_context):
         if node.node_type == NodeType.DNF:
             for param in node.parameters:
                 if param.node_type == NodeType.COMPARISON_OPERATOR and param.value == "AnyOpEq":
-                    # literal = ANY(identifier)
+                    # literal = ANY(identifier); a NULL item is not a needle
                     if (
                         param.left.node_type == NodeType.LITERAL
+                        and param.left.value is not None
                         and param.right.node_type == NodeType.IDENTIFIER
                     ):
                         col_id = param.right.schema_column.identity

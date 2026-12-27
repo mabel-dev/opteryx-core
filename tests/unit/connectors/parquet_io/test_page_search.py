@@ -392,3 +392,119 @@ def test_string_settlement_undecidable_pages_fall_back(negate):
     rows, settled = _settled(tmp, ws, f"SELECT k FROM {{T}} WHERE s {op} '%ab%' ORDER BY k")
     assert [r[0] for r in rows] == _oracle(vals, "ab", negate), op
     assert settled == 0, op
+
+
+# ── =, IN, LIKE 'x%', LIKE '%x' (kinds 1..3) ──────────────────────────────────
+# Tested per value during the length-prefix walk. Same shapes, same oracle rule: the
+# rows a per-value Python test keeps. The column is searched both when it is the
+# whole answer (settled) and when it is read back (compacted dictionary, selected
+# pages), and the unsettled decoder may decline a chunk, so both are run. Two never
+# settle: `s = ''` is planned as a length test, and an IN list holding a NULL is not
+# all strings.
+
+AFFIX_TESTS = [
+    ("eq_empty", "s = ''", lambda v: v == ""),
+    ("eq_short", "s = 'ab'", lambda v: v == "ab"),
+    ("eq_absent", "s = 'zz'", lambda v: v == "zz"),
+    ("in_small", "s IN ('a', '', 'ab ')", lambda v: v in ("a", "", "ab ")),
+    ("in_null", "s IN ('a', NULL)", lambda v: v == "a"),
+    ("in_many", "s IN (" + ", ".join(f"'{a}{b}{c}'" for a in "ab " for b in "ab " for c in "ab ") + ")",
+     lambda v: len(v) == 3),
+    ("prefix_1", "s LIKE 'a%'", lambda v: v.startswith("a")),
+    ("prefix_2", "s LIKE 'ab%'", lambda v: v.startswith("ab")),
+    ("prefix_9", "s LIKE 'abababaab%'", lambda v: v.startswith("abababaab")),
+    ("suffix_1", "s LIKE '%b'", lambda v: v.endswith("b")),
+    ("suffix_3", "s LIKE '% ab'", lambda v: v.endswith(" ab")),
+    ("suffix_absent", "s LIKE '%zz'", lambda v: v.endswith("zz")),
+]
+_affix = pytest.mark.parametrize("where, test", [t[1:] for t in AFFIX_TESTS], ids=[t[0] for t in AFFIX_TESTS])
+
+
+@_affix
+def test_value_search_matches_per_value_oracle(dataset, where, test):
+    shape, tmp, ws, vals = dataset
+    expected = [k for k, v in enumerate(vals) if v is not None and test(v)]
+    rows = _query(tmp, ws, f"SELECT k, s FROM {{T}} WHERE {where} ORDER BY k")
+    assert [r[0] for r in rows] == expected, (shape, where)
+    assert all(r[1] == vals[r[0]] for r in rows), (shape, where)
+    rows, settled = _settled(tmp, ws, f"SELECT k FROM {{T}} WHERE {where} ORDER BY k")
+    assert [r[0] for r in rows] == expected, (shape, where)
+    never = where == "s = ''" or "NULL" in where
+    assert settled == (0 if never else len(expected)), (shape, where, settled)
+
+
+@_affix
+def test_value_search_with_a_second_conjunct(dataset, where, test):
+    """`t` is low-cardinality: its own conjunct is one the unsettled search declines."""
+    shape, tmp, ws, vals = dataset
+    rnd = random.Random(sum(map(ord, shape)) + 1)
+    t_col = [rnd.choice(["x", "y", "z"]) for _ in range(N)]
+    expected = [k for k, v in enumerate(vals) if v is not None and test(v) and t_col[k] == "y"]
+    for clause in (f"{where} AND t = 'y'", f"t = 'y' AND {where}"):
+        rows = _query(tmp, ws, f"SELECT k, t, s FROM {{T}} WHERE {clause} ORDER BY k")
+        assert rows == [(k, "y", vals[k]) for k in expected], (shape, clause)
+
+
+def test_value_search_whole_value_not_just_its_ends():
+    """Equal length and an equal prefix or suffix is not equality, inline (<= 12
+    bytes) or long, and the match is kept beside its near misses."""
+    vals = ["CVE-2021-44228", "CVE-2021-44229", "XVE-2021-44228", "CVE-2021-4422", "CVE-2021-442280"] * 400
+    _WS_COUNTER[0] += 1
+    ws = f"ws_pagesearch_{_WS_COUNTER[0]}"
+    tmp = tempfile.mkdtemp()
+    os.makedirs(os.path.join(tmp, ws, "t"))
+    tbl = pa.table({"k": pa.array(range(len(vals)), type=pa.int64()), "s": pa.array(vals, type=pa.string())})
+    pq.write_table(tbl, os.path.join(tmp, ws, "t", "data.parquet"), use_dictionary=False, data_page_size=2_048)
+    for where, test in [
+        ("s = 'CVE-2021-44228'", lambda v: v == "CVE-2021-44228"),
+        ("s IN ('CVE-2021-44228', 'CVE-2021-4422')", lambda v: v in ("CVE-2021-44228", "CVE-2021-4422")),
+        ("s LIKE 'CVE-2021-44228%'", lambda v: v.startswith("CVE-2021-44228")),
+        ("s LIKE '%VE-2021-44228'", lambda v: v.endswith("VE-2021-44228")),
+    ]:
+        rows, settled = _settled(tmp, ws, f"SELECT k FROM {{T}} WHERE {where} ORDER BY k")
+        assert [r[0] for r in rows] == [k for k, v in enumerate(vals) if test(v)], where
+        assert settled == len(rows), where
+
+
+def test_string_settlement_yields_to_a_join_key_filter():
+    """A join's runtime key filter needs the rows a settled result does not carry, so
+    with one armed the scan takes the ordinary prefilter, and the filter still runs."""
+    _WS_COUNTER[0] += 1
+    ws = f"ws_pagesearch_{_WS_COUNTER[0]}"
+    tmp = tempfile.mkdtemp()
+    flags = [("R", "N", "A")[k % 3] for k in range(200_000)]
+    tables = {
+        "f": pa.table({"k": pa.array([k % 5_000 for k in range(200_000)], type=pa.int64()),
+                       "flag": pa.array(flags, type=pa.string())}),
+        "d": pa.table({"k": pa.array(range(0, 5_000, 50), type=pa.int64())}),
+    }
+    for name, tbl in tables.items():
+        os.makedirs(os.path.join(tmp, ws, name))
+        pq.write_table(tbl, os.path.join(tmp, ws, name, "data.parquet"))
+    cwd = os.getcwd()
+    os.chdir(tmp)
+    try:
+        opteryx.register_workspace(ws, DiskConnector)
+        session = opteryx.session()
+        sql = f"SELECT COUNT(*) FROM {ws}.f AS f WHERE f.flag = 'R' AND f.k IN (SELECT k FROM {ws}.d)"
+        got = [r for m in session.execute_to_morsels(sql) for r in m.column(m.column_names[0]).to_pylist()]
+        diags = session.telemetry["io_scan_diagnostics"]
+    finally:
+        os.chdir(cwd)
+    assert got == [sum(1 for k, f in enumerate(flags) if f == "R" and (k % 5_000) % 50 == 0)]
+    assert sum(d["key_filter_rows_in"] for d in diags) > 0, diags
+    assert sum(d["settled_rows"] for d in diags) == 0, diags
+
+
+@pytest.mark.parametrize("where, test", [
+    ("= 'a\u00e9'", lambda v: v == "a\u00e9"),
+    ("IN ('\u00c9', 'a\u00e9', 'B')", lambda v: v in ("\u00c9", "a\u00e9", "B")),
+    ("LIKE '\u00e9a%'", lambda v: v.startswith("\u00e9a")),
+    ("LIKE '%\u00c9'", lambda v: v.endswith("\u00c9")),
+], ids=["eq", "in", "prefix", "suffix"])
+def test_value_search_nvarchar_path(nv_dataset, where, test):
+    """Exact on bytes for NVARCHAR too: no fold is involved in any of the four."""
+    tmp, ws, vals = nv_dataset
+    rows, searched = _searched(tmp, ws, f"SELECT CAST(data->>'k' AS INTEGER) AS k FROM {{T}} WHERE data->>'s' {where} ORDER BY k")
+    assert [r[0] for r in rows] == [k for k, v in enumerate(vals) if test(v)], where
+    assert searched, where

@@ -1195,7 +1195,7 @@ class _Compiler:
         # absent. _native_scan_plan -> _arm_scan_prefilter.
         self._range_settle_cols: dict = {}
         # String settlement: per native scan identity, the one column whose
-        # contains / not-contains conjunct IS the whole pushed predicate, else absent.
+        # string conjunct IS the whole pushed predicate, else absent.
         self._string_settle_cols: dict = {}
         # Per native scan identity, {column identity: the name rugo reads it by} for the
         # VARIANT paths pushed into it (`->>` and `::INT64`). _native_scan_plan ->
@@ -1678,11 +1678,15 @@ class _Compiler:
     # would hoist that literal into a column and destroy the bind-time
     # membership-blob lowering it is supposed to feed.
     #
-    #   AnyOpEq            `item = ANY(arr)` — array on the RIGHT.
+    #   AnyOp* / AllOp*    `item <op> ANY(arr)` — array on the RIGHT.
     #   AtArrow            `arr @> (…)`  contains-any; array on the LEFT.
     #   ArrayContainsAll   `arr @>> (…)` contains-all; array on the LEFT.
     _ARRAY_CONSUMING_COMPARISONS = {
-        "AnyOpEq": "right",
+        **{
+            f"{quantifier}{comparison}": "right"
+            for quantifier in ("AnyOp", "AllOp")
+            for comparison in ("Eq", "NotEq", "Lt", "LtEq", "Gt", "GtEq")
+        },
         "AtArrow": "left",
         "ArrayContainsAll": "left",
     }
@@ -4665,15 +4669,22 @@ class _Compiler:
                 settle_cols = range_conjuncts_exact([t for ts in per_node for t in ts])
                 if settle_cols:
                     self._range_settle_cols[scan.identity] = settle_cols
-            # String settlement's proof: ONE pushed node, a contains / not-contains
-            # the page search decides exactly — case-sensitive bytes, or the ASCII
-            # fold where that is the kernel's own (VARCHAR / VARBINARY, not NVARCHAR).
+            # String settlement's proof: ONE pushed node the page search decides
+            # exactly — case-sensitive bytes, or the ASCII fold where that is the
+            # kernel's own (VARCHAR / VARBINARY, not NVARCHAR). An IN list settles
+            # only when every member is a string: the search holds nothing else.
             if len(predicates) == 1 and len(per_node[0]) == 1:
                 col, op, needle = per_node[0][0]
-                if needle and (op in ("InStr", "NotInStr") or (
-                        op in ("IInStr", "NotIInStr")
-                        and _physical_type(next(sc for sc in read_scs if sc.name == col)).name
-                        in ("VARCHAR", "VARBINARY"))):
+                if op in ("Eq", "InList"):
+                    members = needle if op == "InList" else [needle]
+                    settles = bool(members) and all(type(m) in (str, bytes) for m in members)
+                else:
+                    settles = bool(needle) and (
+                        op in ("InStr", "NotInStr", "_STARTS_WITH", "_ENDS_WITH")
+                        or (op in ("IInStr", "NotIInStr")
+                            and _physical_type(next(sc for sc in read_scs if sc.name == col)).name
+                            in ("VARCHAR", "VARBINARY")))
+                if settles:
                     self._string_settle_cols[scan.identity] = {col}
         # LC_DATE (3, native_parquet_scan_source.hpp) only re-TAGS the stored int32
         # day count as DATE32 - the value is the footer's. Every other retag moves
@@ -5538,8 +5549,8 @@ class _Compiler:
         self.nplan.set_native_scan_admission(p, handle.address(), handle)
 
     def _compile_join(self, nid, node):
-        """Hash joins via the generalized native join (serialized multi-column keys
-        of any supported type; INNER / LEFT OUTER / FULL OUTER / SEMI / null-aware
+        """Hash joins via the generalized native join (keys of any supported type,
+        matched on a 64-bit or 128-bit key id, see _key_id_wide; INNER / LEFT OUTER / FULL OUTER / SEMI / null-aware
         ANTI modes). The PROBE side is always the streamed side; for LEFT OUTER the
         plan's preserved (left) leg maps to the probe so unmatched rows emit with
         NULL build payload. FULL OUTER = LEFT OUTER probing (with build-side match
@@ -6655,7 +6666,12 @@ class _Compiler:
         target_identity = step.unnest_target.schema_column.identity
 
         if step.unnest_function == "CIDR_UNNEST":
-            return self._compile_cidr_unnest(in_edges, node, source, target_identity)
+            return self._compile_resumable_unnest(
+                in_edges, node, source, target_identity, self.nplan.add_cidr_unnest)
+        if source.schema_column is not None and (
+                _physical_type(source.schema_column) == DrakenType.VARIANT):
+            return self._compile_resumable_unnest(
+                in_edges, node, source, target_identity, self.nplan.add_variant_unnest)
 
         if source.node_type == NodeType.LITERAL:
             return self._compile_unnest_literal(in_edges, node, source, target_identity)
@@ -6794,46 +6810,50 @@ class _Compiler:
         self.nplan.add_select(p, keep, narrowed)
         return narrowed
 
-    def _compile_cidr_unnest(self, in_edges, node, source, target_identity):
-        """CROSS JOIN CIDR_UNNEST: expand text CIDR blocks into one IPV4 row each.
+    def _compile_resumable_unnest(self, in_edges, node, source, target_identity, add_operator):
+        """CROSS JOIN CIDR_UNNEST (text CIDR blocks into one IPV4 row each) and CROSS JOIN
+        UNNEST over a VARIANT (a JSON list into one VARIANT row per item). Both expand one
+        input row in bounded batches; ``add_operator`` is the NativePlan method that adds
+        the one in hand.
 
         There is deliberately NO literal variant to mirror _compile_unnest_literal.
-        A literal CIDR is projected as a constant column and expanded through the
-        same streaming operator, because the plan-time route is wrong twice: it
-        would need an arbitrary size limit (a literal /0 is 4.3 billion addresses
+        A literal source is projected as a constant column and expanded through the
+        same streaming operator, because the plan-time route is wrong twice for a CIDR:
+        it would need an arbitrary size limit (a literal /0 is 4.3 billion addresses
         materialized during compilation), and vector_from_sequence cannot attach
         the IPV4 descriptor — so the column would DECLARE IPV4 while carrying a
         bare integer vector, render as numbers, and be refused by CIDR_AGG.
         """
         source_sc = source.schema_column
         if source_sc is None:
-            _unsupported("a CROSS JOIN CIDR_UNNEST source without a bound identity")
+            _unsupported(f"a CROSS JOIN {node.step.unnest_function} source without a bound identity")
 
         (p, layout) = self._compile_only_child(in_edges, "UnnestJoinNode", node)
-        cidr_identity = source_sc.identity
-        if cidr_identity not in layout:
+        source_identity = source_sc.identity
+        if source_identity not in layout:
             # Literal or computed source: nothing projected it, and the operator
             # addresses its source by COLUMN INDEX. Project it first — the same
             # hoist the array form does one branch down.
             layout = self._add_computed(p, [source], layout)
-            if cidr_identity not in layout:
-                _unsupported("a CROSS JOIN CIDR_UNNEST source the engine could not resolve here")
+            if source_identity not in layout:
+                _unsupported(f"a CROSS JOIN {node.step.unnest_function} source the engine "
+                             "could not resolve here")
 
         # Same fan-out prune as the array form — and CIDR_UNNEST is the extreme of
         # the shape, expanding one row to a whole subnet.
-        layout = self._narrow_unnest_input(p, layout, node, keep_identities=(cidr_identity,))
-        cidr_idx = layout.index(cidr_identity)
+        layout = self._narrow_unnest_input(p, layout, node, keep_identities=(source_identity,))
+        source_idx = layout.index(source_identity)
 
         # Same liveness rule as the array form: drop the consumed source only when
         # projection_pushdown proves nothing above reads it. Absent set == unknown,
         # so keep it — never lose a column to an assumption.
         needed = node.pre_update_columns
-        drop_source = bool(needed) and cidr_identity not in needed
+        drop_source = bool(needed) and source_identity not in needed
 
-        self.nplan.add_cidr_unnest(p, cidr_idx, target_identity, drop_source)
+        add_operator(p, source_idx, target_identity, drop_source)
         new_layout = list(layout)
         if drop_source:
-            new_layout[cidr_idx] = target_identity
+            new_layout[source_idx] = target_identity
         else:
             new_layout.append(target_identity)
         return p, new_layout

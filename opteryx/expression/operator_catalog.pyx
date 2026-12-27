@@ -1197,7 +1197,8 @@ OPERATOR_DEFINITIONS = {
         see_also=("ArrayContainsAll", "InList"),
         notes=(
             "`@>` is ANY, `@>>` is ALL - the pair is easy to mix up. `['a','b'] @> ['a','z']` "
-            "is TRUE because one value matched; the same operands under `@>>` are FALSE."
+            "is TRUE because one value matched; the same operands under `@>>` are FALSE. "
+            "A NULL array gives NULL."
         ),
     ),
     "ArrayContainsAll": OperatorDefinition(
@@ -1226,7 +1227,7 @@ OPERATOR_DEFINITIONS = {
             ),
         ),
         see_also=("AtArrow", "InList"),
-        notes="`@>>` is ALL, `@>` is ANY.",
+        notes="`@>>` is ALL, `@>` is ANY. A NULL array gives NULL.",
     ),
     "IPContainedBy": OperatorDefinition(
         summary="IPv4 CIDR containment operator.",
@@ -1262,7 +1263,7 @@ OPERATOR_DEFINITIONS = {
         see_also=("IPContains",),
         notes=(
             "Spelling follows PostgreSQL, CockroachDB and DuckDB's inet extension. "
-            "A NULL address is not contained by any network and yields false. An "
+            "A NULL address or network gives NULL. An "
             "invalid or prefix-less CIDR raises rather than matching nothing."
         ),
     ),

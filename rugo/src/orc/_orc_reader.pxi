@@ -28,6 +28,7 @@ cdef extern from "orc/orc_reader.hpp" namespace "rugo::orc":
         cbool nested
         DrakenType child_type
         uint8_t array_depth
+        int64_t value_bytes
 
     # except + : every malformed file, refused construct, or unmatched column throws
     # std::runtime_error -> RuntimeError.
@@ -43,6 +44,10 @@ cdef extern from "orc/orc_reader.hpp" namespace "rugo::orc":
         void bind_all() except +
         AvroBatch decode_stripe(size_t stripe) except + nogil
 
+    cdef cppclass OrcStripeCursor "rugo::orc::StripeCursor":
+        OrcStripeCursor(const OrcFile& file, size_t stripe) except + nogil
+        AvroBatch next(uint32_t n) except + nogil
+
 
 def read_orc_metadata(data):
     """
@@ -53,7 +58,8 @@ def read_orc_metadata(data):
     'iceberg_id' (the `iceberg.id` attribute, or None), 'readable', 'refusal' (why not),
     'type' (a DrakenType ordinal), 'precision', 'scale', 'nested' (a STRUCT / LIST / MAP),
     'child_type' (an ARRAY's innermost element, a DrakenType ordinal; else None), 'array_depth'
-    (an ARRAY's levels of nesting; else None).
+    (an ARRAY's levels of nesting; else None), 'value_bytes' (a string or binary column's
+    total value bytes, as the footer states them; else None).
     """
     cdef const uint8_t[::1] buf = data
     cdef size_t n = buf.shape[0]
@@ -77,6 +83,7 @@ def read_orc_metadata(data):
                 "nested": bool(col.nested),
                 "child_type": <int>col.child_type if col.type == DRAKEN_ARRAY else None,
                 "array_depth": col.array_depth if col.type == DRAKEN_ARRAY else None,
+                "value_bytes": col.value_bytes if col.value_bytes >= 0 else None,
             })
         return {
             "num_rows": orc_file.num_rows(),
@@ -174,5 +181,60 @@ def read_orc(data, columns=None, reader=None, match_by_id=False):
             batch_rows.append(batch.rows)
             num_rows += batch.rows
         return {"column_names": names, "batches": batches, "batch_rows": batch_rows, "num_rows": num_rows}
+    finally:
+        del orc_file
+
+
+def read_orc_sample(data, list columns):
+    """{column: bytes}: the value bytes each of the variable-width `columns` holds, from the first
+    rows of the first stripe that has any, scaled up to every row. A nested column is decoded whole
+    for that stripe. A column that does not decode is left out: the scan that reads it says why."""
+    cdef const uint8_t[::1] buf = data
+    cdef size_t n = buf.shape[0]
+    cdef OrcFile* orc_file = new OrcFile(&buf[0] if n > 0 else NULL, n)
+    cdef OrcStripeCursor* cursor = NULL
+    cdef vector[OrcReaderColumn] reader
+    cdef vector[string] decode
+    cdef OrcReaderColumn rc
+    cdef AvroBatch batch
+    cdef size_t stripe = 0
+    cdef size_t i
+    cdef uint32_t sampled
+    cdef int64_t size
+    sizes = {}
+    try:
+        while stripe < orc_file.stripe_count() and orc_file.stripe_rows(stripe) == 0:
+            stripe += 1
+        if stripe == orc_file.stripe_count():
+            return sizes
+        sampled = min(orc_file.stripe_rows(stripe), 65536)
+        for i in range(orc_file.file_columns().size()):
+            rc.name = orc_file.file_columns()[i].name
+            name = rc.name.decode("utf-8")
+            if name not in columns:
+                continue
+            rc.field_id = -1
+            rc.type = orc_file.file_columns()[i].type
+            rc.precision = orc_file.file_columns()[i].precision
+            rc.scale = orc_file.file_columns()[i].scale
+            rc.child_type = orc_file.file_columns()[i].child_type
+            rc.array_depth = orc_file.file_columns()[i].array_depth
+            rc.nullable = True
+            reader.assign(1, rc)
+            decode.assign(1, rc.name)
+            try:
+                orc_file.bind(reader, decode, False)
+                with nogil:
+                    cursor = new OrcStripeCursor(orc_file[0], stripe)
+                    batch = cursor.next(sampled)
+            except RuntimeError:
+                continue
+            finally:
+                del cursor
+                cursor = NULL
+            size = avro_value_bytes(batch.columns[0])
+            if size >= 0:
+                sizes[name] = <object>size * orc_file.num_rows() // sampled
+        return sizes
     finally:
         del orc_file

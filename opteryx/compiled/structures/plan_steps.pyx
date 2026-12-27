@@ -6081,6 +6081,7 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef tuple _vortex_file_sizes
     cdef tuple _vortex_files
     cdef tuple _column_aliases
+    cdef dict _column_bytes
     cdef object _connector
     cdef object _csv_fail_on_error
     cdef tuple _csv_files
@@ -6111,13 +6112,14 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef tuple _topn_boundary_key
     cdef str _unnest_target
     cdef tuple _values
+    cdef object _whole_file_bytes
 
     cdef void _sync_row(self) except *:
         PlanStep._sync_row(self)
         _row_str(self._relation, self._row.relation)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, vortex_credentialed_filesystem=None, vortex_file_sizes=None, vortex_files=None, column_aliases=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, vortex_credentialed_filesystem=None, vortex_file_sizes=None, vortex_files=None, column_aliases=None, column_bytes=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None, whole_file_bytes=None):
         self.node_type = _step_types().FunctionDataset
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -6136,6 +6138,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self.vortex_file_sizes = vortex_file_sizes
         self.vortex_files = vortex_files
         self.column_aliases = column_aliases
+        self.column_bytes = column_bytes
         self.connector = connector
         self.csv_fail_on_error = csv_fail_on_error
         self.csv_files = csv_files
@@ -6166,6 +6169,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self.topn_boundary_key = topn_boundary_key
         self.unnest_target = unnest_target
         self.values = values
+        self.whole_file_bytes = whole_file_bytes
 
     @property
     def alias(self):
@@ -6310,6 +6314,27 @@ cdef class FunctionDatasetStep(PlanStep):
     def column_aliases(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._column_aliases = value
+
+    @property
+    def column_bytes(self):
+        """{column name: dense logical bytes} a columnar READ_* holds (data_processed.py)."""
+        return self._column_bytes
+
+    @column_bytes.setter
+    def column_bytes(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._column_bytes = value
+
+    @property
+    def whole_file_bytes(self):
+        """The uncompressed bytes of every file a text READ_* reads (data_processed.py)."""
+        return self._whole_file_bytes
+
+    @whole_file_bytes.setter
+    def whole_file_bytes(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        _require_optional_int("FunctionDatasetStep.whole_file_bytes", value)
+        self._whole_file_bytes = value
 
     @property
     def connector(self):
@@ -6632,6 +6657,7 @@ cdef class FunctionDatasetStep(PlanStep):
         out["vortex_file_sizes"] = self._vortex_file_sizes
         out["vortex_files"] = self._vortex_files
         out["column_aliases"] = self._column_aliases
+        out["column_bytes"] = self._column_bytes
         out["connector"] = self._connector
         out["csv_fail_on_error"] = self._csv_fail_on_error
         out["csv_files"] = self._csv_files
@@ -6662,6 +6688,7 @@ cdef class FunctionDatasetStep(PlanStep):
         out["series_column"] = self._series_column
         out["unnest_target"] = self._unnest_target
         out["values"] = self._values
+        out["whole_file_bytes"] = self._whole_file_bytes
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -6690,6 +6717,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._vortex_file_sizes = _copy_field(self._vortex_file_sizes, memo)
         new._vortex_files = _copy_field(self._vortex_files, memo)
         new._column_aliases = _copy_field(self._column_aliases, memo)
+        new._column_bytes = _copy_field(self._column_bytes, memo)
         new._connector = _copy_field(self._connector, memo)
         new._csv_fail_on_error = _copy_field(self._csv_fail_on_error, memo)
         new._csv_files = _copy_field(self._csv_files, memo)
@@ -6720,6 +6748,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._series_column = _copy_field(self._series_column, memo)
         new._unnest_target = _copy_field(self._unnest_target, memo)
         new._values = _copy_field(self._values, memo)
+        new._whole_file_bytes = _copy_field(self._whole_file_bytes, memo)
         new._sync_row()
         return new
 
@@ -6743,6 +6772,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._vortex_file_sizes = self._vortex_file_sizes
         new._vortex_files = self._vortex_files
         new._column_aliases = self._column_aliases
+        new._column_bytes = self._column_bytes
         new._connector = self._connector
         new._csv_fail_on_error = self._csv_fail_on_error
         new._csv_files = self._csv_files
@@ -6773,6 +6803,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._series_column = self._series_column
         new._unnest_target = self._unnest_target
         new._values = self._values
+        new._whole_file_bytes = self._whole_file_bytes
         new._row[0] = self._row[0]
         return new
 
@@ -11965,6 +11996,7 @@ cpdef frozenset steps_with(str field):
             "collection_name": frozenset({T.CloneCollection, T.CreateCollection}),
             "collection_names": frozenset({T.DropCollection}),
             "column_aliases": frozenset({T.FunctionDataset}),
+            "column_bytes": frozenset({T.FunctionDataset}),
             "column_if_exists": frozenset({T.DropColumn}),
             "column_mapping": frozenset({T.Insert}),
             "column_name": frozenset({T.CreateEmbeddingIndex, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.DropColumn, T.RenameColumn}),
@@ -12170,6 +12202,7 @@ cpdef frozenset steps_with(str field):
             "using_merged": frozenset({T.Join}),
             "value": frozenset({T.Set}),
             "values": frozenset({T.FunctionDataset}),
+            "whole_file_bytes": frozenset({T.FunctionDataset}),
             "values_feeder": frozenset({T.Insert}),
             "variable": frozenset({T.Set}),
             "variables": frozenset({T.Set}),

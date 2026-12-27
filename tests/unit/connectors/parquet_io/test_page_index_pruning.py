@@ -177,8 +177,9 @@ def test_string_equality_and_starts_with():
         exp = _expected(pc.field("s") == "k07")
         assert _survivors(out["x"], keep) == exp["x"].to_pylist()
         assert diag["page_index_pages_pruned"] > 0
-        # The string column stays dictionary-shaped under the pruning mask.
-        assert shapes["s"] <= {"dict"}, shapes
+        # The string column stays compressed under the pruning mask: a dictionary, or
+        # one constant where the page search left only the matching entry.
+        assert shapes["s"] <= {"dict", "constant"}, shapes
 
         out, _, diag = _scan(path, ["x", "s"], [("s", "_STARTS_WITH", b"k3")])
         keep = [v.startswith("k3") for v in out["s"]]
@@ -428,7 +429,7 @@ def test_rugo_dict_chunk_splits_into_pages():
     exp = _expected(pc.field("s") == "k07")
     assert _survivors(out["x"], keep) == exp["x"].to_pylist()
     assert diag["page_index_pages_pruned"] > 0
-    assert shapes["s"] <= {"dict"}, shapes
+    assert shapes["s"] <= {"dict", "constant"}, shapes   # constant: only the matching entry left
 
 
 def test_rugo_page_index_needs_page_splitting():

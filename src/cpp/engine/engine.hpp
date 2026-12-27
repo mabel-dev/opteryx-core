@@ -49,6 +49,7 @@
 #include "native_unnest.hpp"        // UnnestOperator — CROSS JOIN UNNEST
 #include "native_window_frame.hpp"  // FramedWindowSink — SUM/COUNT/AVG/MIN/MAX OVER (... ROWS/RANGE ...)
 #include "native_cidr_unnest.hpp"   // CidrUnnestOperator — CROSS JOIN CIDR_UNNEST
+#include "native_variant_unnest.hpp"  // VariantUnnestOperator — CROSS JOIN UNNEST over a JSON list
 #include "native_grouping_expand.hpp"  // GroupingExpandOperator — GROUP BY ROLLUP
 #include "pipeline_buffers.hpp"     // MorselBuffer, BufferSource
 #include "native_range_source.hpp"  // RangeSource — GENERATE_SERIES over integers
@@ -1714,6 +1715,12 @@ public:
                          bool drop_source) {
         add_op_(p, std::make_unique<CidrUnnestOperator>(cidr_idx, std::move(target_name),
                                                         drop_source));
+    }
+    // CROSS JOIN UNNEST over a VARIANT holding a JSON list. Resumable, like CIDR_UNNEST.
+    void add_variant_unnest(size_t p, uint32_t source_idx, std::string target_name,
+                            bool drop_source) {
+        add_op_(p, std::make_unique<VariantUnnestOperator>(source_idx, std::move(target_name),
+                                                           drop_source));
     }
     void add_unnest_literal(size_t p, MorselPtr lit, std::string target_name) {
         add_op_(p, std::make_unique<UnnestLiteralOperator>(std::move(lit),

@@ -181,6 +181,56 @@ int main() {
             ++cases;
         }
     }
+    // --- =, IN, prefix and suffix over the same regions vs a per-value oracle ---
+    {
+        namespace ps = rugo::page_search;
+        const std::vector<std::string> pats = {"a", "ab", " b", "aba", std::string(13, 'a'), "ab ab ab "};
+        std::vector<std::string> many;   // more than one member: the set path
+        for (char a : alphabet) for (char b : alphabet) many.push_back({a, b});
+        many.push_back("");
+        for (int rep = 0; rep < 60; ++rep) {
+            const uint32_t nvals = 1 + rng() % 400;
+            std::vector<uint8_t> region;
+            std::vector<std::string> vals;
+            for (uint32_t v = 0; v < nvals; ++v) {
+                std::string s;
+                if (rng() % 4 == 0) s = pats[rng() % pats.size()];
+                else for (size_t i = 0, n = vlens[rng() % vlens.size()]; i < n; ++i) s.push_back(alphabet[rng() % alphabet.size()]);
+                const uint32_t len = static_cast<uint32_t>(s.size());
+                const uint8_t* lp = reinterpret_cast<const uint8_t*>(&len);
+                region.insert(region.end(), lp, lp + 4);
+                region.insert(region.end(), s.begin(), s.end());
+                vals.push_back(std::move(s));
+            }
+            region.shrink_to_fit();   // so ASan sees any read past the page
+            for (const std::string& pat : pats) {
+                std::vector<uint8_t> pre(nvals, 0), suf(nvals, 0), eq(nvals, 0);
+                ps::mark_values_affix<false>(region.data(), region.size(), nvals, pat, pre.data());
+                ps::mark_values_affix<true>(region.data(), region.size(), nvals, pat, suf.data());
+                ps::mark_values_equal(region.data(), region.size(), nvals, {pat}, eq.data());
+                for (uint32_t v = 0; v < nvals; ++v) {
+                    CHECK(pre[v] == vals[v].starts_with(pat), "prefix value %u pat='%s'", v, pat.c_str());
+                    CHECK(suf[v] == vals[v].ends_with(pat), "suffix value %u pat='%s'", v, pat.c_str());
+                    CHECK(eq[v] == (vals[v] == pat), "equal value %u pat='%s'", v, pat.c_str());
+                }
+                cases += 3;
+            }
+            std::vector<uint8_t> in(nvals, 0);
+            ps::mark_values_equal(region.data(), region.size(), nvals, many, in.data());
+            for (uint32_t v = 0; v < nvals; ++v)
+                CHECK(in[v] == (vals[v].size() == 2 || vals[v].empty()), "in value %u", v);
+            // One value more than the page holds, and a page cut mid-value: both throw.
+            in.push_back(0);
+            for (const size_t cut : {size_t{0}, size_t{1}}) {
+                bool refused = false;
+                try {
+                    ps::mark_values_equal(region.data(), region.size() - cut, nvals + (cut == 0), {"a"}, in.data());
+                } catch (const std::runtime_error&) { refused = true; }
+                CHECK(refused, "corrupt page accepted (cut %zu)", cut);
+            }
+            cases += 3;
+        }
+    }
     // --- CI page search vs a per-value folded oracle --------------------------
     // Mixed case, the non-folding neighbours, and lengths whose prefix byte is a
     // letter of EITHER case (65 'A', 66 'B', 97 'a', 98 'b') or a neighbour (64

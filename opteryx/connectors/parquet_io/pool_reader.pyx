@@ -2545,7 +2545,7 @@ def _flatten_value_predicates(predicates):
     ASCII-lowercased by `predicates._try_extract_str_func`). One predicate per column for strings (first wins) — a single
     conjunct is sound for skipping. `str_preds` keeps the order the conjuncts were
     pushed in, and the page search picks its column in that order (first
-    registered kind 4/5 column wins, then the integer columns).
+    registered string column wins, then the integer columns).
 
     Every int needle leaves here already in the probe's int64 slot (`_needle_slot`)
     — the two callers below push straight into a `vector[int64_t]` and must not be
@@ -3887,11 +3887,11 @@ cdef class NativeScanPlan:
 
     def set_string_settle(self):
         """Arm string settlement (ParquetIOPipeline::set_string_settle): the
-        prefilter's predicate is EXACTLY one contains / not-contains conjunct over
-        one predicate column nothing downstream reads — the caller
+        prefilter's predicate is EXACTLY one string conjunct (=, IN, or a LIKE the
+        page search answers) over one predicate column nothing downstream reads — the caller
         (compiler._arm_scan_prefilter) proved both. The page search then decides
         that column's rows without materialising it or re-running the predicate.
-        Raises if the pipeline does not hold a searched kind 4/5 conjunct for it."""
+        Raises if the pipeline does not hold a searched string conjunct for it."""
         if self.pipeline_ptr == NULL:
             return
         self.pipeline_ptr.set_string_settle()

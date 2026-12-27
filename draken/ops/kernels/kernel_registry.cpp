@@ -168,7 +168,7 @@ VecResult draken_least(void* ctx, const DrakenVector* const* args, uint32_t narg
 VecResult draken_split(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_generate_series(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_generate_series_timestamp(void* ctx, const DrakenVector* const* args, uint32_t nargs);
-VecResult draken_array_contains(void* ctx, const DrakenVector* const* args, uint32_t nargs);
+VecResult draken_array_compare(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 // Phase 9a-fn: DATEDIFF/TIMEDIFF/FORMAT_TIMESTAMP/UNIXTIME/TIME_BUCKET (function_temporal.cpp)
 VecResult draken_datediff(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_timediff(void* ctx, const DrakenVector* const* args, uint32_t nargs);
@@ -665,7 +665,7 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_sort", (kernel_fn_t)&draken_sort},
     {"draken_array_contains_any", (kernel_fn_t)&draken_array_contains_any},
     {"draken_array_contains_all", (kernel_fn_t)&draken_array_contains_all},
-    {"draken_array_contains", (kernel_fn_t)&draken_array_contains},
+    {"draken_array_compare", (kernel_fn_t)&draken_array_compare},
     {"draken_greatest", (kernel_fn_t)&draken_greatest},
     {"draken_least", (kernel_fn_t)&draken_least},
     {"draken_split", (kernel_fn_t)&draken_split},

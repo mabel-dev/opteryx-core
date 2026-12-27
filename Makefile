@@ -234,6 +234,7 @@ q:
 	@$(MAKE) --no-print-directory carchar-set-test
 	@$(MAKE) --no-print-directory key-id128-test
 	@$(MAKE) --no-print-directory pipeline-latch-test
+	@$(MAKE) --no-print-directory join-row-limit-test
 
 ft: ## Run the fork statement execution tests (CLONE/RESYNC/DETACH) — release floor, not make q
 	$(call print_blue,"Running fork statement execution tests...")
@@ -355,7 +356,7 @@ NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-te
 	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
 	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test string-intern-table-test \
-	compression-thread-exit-test mabel-zstd-test
+	compression-thread-exit-test mabel-zstd-test join-row-limit-test kernel-parity
 
 nt: ## Run every native C++ test binary (runs them all; fails if any failed)
 	@status=0; failed=''; \
@@ -589,6 +590,7 @@ simd-find-test: ## Build and run the substring-search (simd_find.h) + parquet pa
 	@mkdir -p $(NATIVE_TEST_DIR)
 	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -I$(CURDIR)/draken/simd -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/third_party/utf8h \
+	    -I$(CURDIR)/third_party/ankerl \
 	    $(CURDIR)/draken/simd/simd_find_test.cpp \
 	    -o $(NATIVE_TEST_DIR)/simd_find_test
 	@$(NATIVE_TEST_DIR)/simd_find_test
@@ -639,6 +641,23 @@ carchar-set-test: ## Build and run the CarcharSet batched-probe (mark_new) oracl
 	    $(CURDIR)/draken/core/mem_account.cpp \
 	    -o $(NATIVE_TEST_DIR)/test_carchar_set_batch
 	@$(NATIVE_TEST_DIR)/test_carchar_set_batch
+
+join-row-limit-test: ## Build and run the join build row-id limit test (forged row counts) under ASan/UBSan
+	$(call print_blue,"Building and running join row limit test...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+	    $(KEY_ID128_ARCH) $(DRAKEN_KERNEL_INCLUDES) -I$(CURDIR)/src/cpp/engine -I$(CURDIR)/opteryx/operators/aggregate \
+	    -I$(CURDIR)/third_party/bshoshany -I$(CURDIR)/third_party/mabel/carchar -I$(CURDIR)/third_party/mabel/medius \
+	    -I$(CURDIR)/third_party/mabel/parvi -I$(CURDIR)/skene/include -I$(CURDIR)/skene/src \
+	    -I$(shell $(PYTHON) -c "import sysconfig; print(sysconfig.get_paths()['include'])") \
+	    $(CURDIR)/src/cpp/engine/test_join_row_limit.cpp \
+	    $(CURDIR)/draken/core/vector_alloc.cpp \
+	    $(CURDIR)/draken/core/trace_bridge.cpp \
+	    $(CURDIR)/draken/core/mem_account.cpp \
+	    $(CURDIR)/draken/core/slab_pool.cpp \
+	    -o $(NATIVE_TEST_DIR)/test_join_row_limit
+	@$(NATIVE_TEST_DIR)/test_join_row_limit
+	$(call print_green,"✓ Join row limit test passed")
 
 gb-block-store-test: ## Build and run the GROUP BY block store tests (pool, segmented arrays, arena) under ASan
 	$(call print_blue,"Building and running GROUP BY block store tests...")

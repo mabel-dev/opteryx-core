@@ -97,6 +97,24 @@ private:
     void release_all() noexcept;
 };
 
+// The bytes of a variable-width column's values, each row's counted in full however the column is
+// encoded; an array's are its innermost elements'. -1 for any other column.
+inline int64_t value_bytes(const AvroColumn& c) {
+    const auto valid = [](const uint8_t* mask, size_t i) { return mask == nullptr || ((mask[i >> 3] >> (i & 7)) & 1); };
+    if (c.kind == OutKind::Array) {
+        if (c.child_col) return value_bytes(*c.child_col);
+        if (c.slots == nullptr) return static_cast<int64_t>(draken_type_fixed_itemsize(c.child_type) * c.child_length);
+    }
+    if (c.slots == nullptr) return -1;
+    const bool array = c.kind == OutKind::Array;
+    const size_t n = array ? c.child_length : c.length;
+    const uint8_t* mask = array ? c.child_validity : c.validity;
+    int64_t total = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (valid(mask, i)) total += c.slots[!array && c.codes != nullptr ? c.codes[i] : i].inl.length;
+    return total;
+}
+
 struct AvroBatch {
     uint32_t                rows = 0;
     std::vector<AvroColumn> columns;

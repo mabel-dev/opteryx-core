@@ -252,11 +252,8 @@ EXPRESSION_DEFINITIONS: dict[str, dict[str, Any]] = {
         "implementation": f"{_BUILDERS_MODULE}.in_unnest",
         "lowering": "AnyOpEq (negated: AllOpNotEq)",
         "node_type": "COMPARISON_OPERATOR",
-        "notes": (
-            "The positive form runs. The NEGATED form lowers to AllOpNotEq, which has no "
-            "kernel, so `NOT IN UNNEST(...)` fails at execution - see the ALL entry."
-        ),
-        "status": "partial",
+        "notes": "The value must be a literal when the array is a column - see the ANY entry.",
+        "status": "active",
         "summary": "Array-element membership test.",
         "syntax_forms": ["expr IN UNNEST(array)", "expr NOT IN UNNEST(array)"],
     },
@@ -404,12 +401,12 @@ EXPRESSION_DEFINITIONS: dict[str, dict[str, Any]] = {
             "The PATTERN forms run natively (draken_like_any): `LIKE ALL` requires every "
             "pattern to match, and `NOT LIKE ALL` requires none of them to - the latter "
             "is the De Morgan dual of `LIKE ANY`, NOT the negation of `LIKE ALL`. The "
-            "COMPARISON forms plan but do not run: the ordering comparisons are rejected "
-            "as unknown operators, and AllOpEq/AllOpNotEq are rejected as outside the "
-            "c-native predicate set. `NOT IN UNNEST(...)` lowers here and inherits that "
-            "gap. The patterns must be bracketed."
+            "patterns must be bracketed literals. The COMPARISON forms compare a literal "
+            "with an array column (draken_array_compare); over a literal array only "
+            "`<> ALL` runs. NULL elements are skipped, a NULL array is NULL and an empty "
+            "array is TRUE."
         ),
-        "status": "partial",
+        "status": "active",
         "summary": "Universally-quantified comparison.",
         "syntax_forms": [
             "expr = ALL(array)",
@@ -430,7 +427,10 @@ EXPRESSION_DEFINITIONS: dict[str, dict[str, Any]] = {
         "node_type": "COMPARISON_OPERATOR",
         "notes": (
             "The pattern operators take the quantifier too - `name LIKE ANY ('a%', 'b%')` "
-            "builds AnyOpLike. The patterns must be bracketed. `NOT LIKE ANY` and `NOT "
+            "builds AnyOpLike. The patterns must be bracketed literals. The COMPARISON "
+            "forms compare a literal with an array column (draken_array_compare); over a "
+            "literal array only `= ANY` runs. NULL elements are skipped, a NULL array is "
+            "NULL and an empty array is FALSE. `NOT LIKE ANY` and `NOT "
             "ILIKE ANY` are REFUSED: they decompose to `NOT(a AND b)`, which is true "
             "unless every pattern matches, and that is almost never what is meant. Write "
             "`NOT LIKE ALL (patterns)` for rows matching none of the patterns, or "

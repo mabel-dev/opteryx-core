@@ -139,7 +139,7 @@ Armed from the same planner extraction as the dictionary skip (`predicates.py`).
 | `col LIKE '%x%'` (InStr, case-sensitive) | **yes** | kind 4 today |
 | several kind-4 needles on one column (LIKE ANY) | yes | one SIMD pass per needle, ORed; fused multi-needle is follow-on work |
 | `col NOT LIKE '%x%'` | D3 | a verified hit drops the row; zero hits keeps every non-null row (still copies nothing for an unprojected column) |
-| `'x%'` / `'%x'` (kinds 2/3) | D4 | not a buffer-wide search. It is a per-value `memcmp` during the prefix walk, with no copy and no slot. Same seam. |
+| `=`, `IN`, `'x%'`, `'%x'` (kinds 1/2/3) | **built 2026-12-27, §11** | not a buffer-wide search. It is a per-value `memcmp` during the prefix walk, with no copy and no slot. Same seam. |
 | ILIKE / case-insensitive | no | case folding, and the open utf8h gaps |
 | `'%a%b%'`, `_` | no | decided by pass 1 as today |
 
@@ -281,3 +281,43 @@ Counted in locals and flushed once per chunk, never with a per-row atomic:
 - Skipping **decompression** of a zero-hit page. That needs page-level statistics or a bloom filter that can answer "contains", and parquet has neither.
 - Fetching other columns only after the mask is known (D-6 of the selective-decode design).
 - Fused multi-needle search, and case-insensitive search.
+
+## 11. `=`, `IN`, `LIKE 'x%'`, `LIKE '%x'` (built 2026-12-27)
+
+The follow-on D4 left open, plus equality. Case-sensitive only. `<>`, `NOT IN`, `NOT LIKE 'x%'`
+and `ILIKE 'x%'` are not included. `= ''` was already planned as a length test and is unchanged.
+
+**Test.** One comparison per value while walking the length prefixes (`mark_values_equal`,
+`mark_values_affix`). `IN` rejects on length first, then looks the bytes up in a set. The same
+code tests dictionary entries and PLAIN values, and replaces the old per-entry matcher.
+
+**Settlement.** When the filter is the whole predicate and nothing else reads the column, the
+column is never built. An `IN` list settles only when every member is a string.
+
+**Join key filters win over string settlement.** A settled result cannot carry a key mask, so
+before this change a settled scan dropped its joins' key filters. That was tolerable for `%x%`;
+it is not for `=`, which is common in join queries.
+
+**Where the search declines.** When the column is also read back, picking rows out of a
+dictionary-encoded page costs more than decoding it whole: ungated, TPC-H filters on
+`l_returnflag` and `l_shipmode` used 1.2-1.4x the CPU. So the chunk decodes as before unless:
+
+- at most half of the first 1,024 dictionary entries pass, and
+- there is at least one entry per 512 rows.
+
+A PLAIN page most of whose first 64 values pass is also kept whole. Under settlement none of
+this applies.
+
+**Measured** on this Mac, 100M-row ClickBench and TPC-H SF10, CPU against the previous build:
+
+| Query | rugo file | DuckDB's reference file |
+|---|---|---|
+| `COUNT(*)` with `URL = …` | 0.40x | 0.28x |
+| `COUNT(*)` with `URL LIKE 'x%'` | 0.53-0.59x | 0.28x |
+| `COUNT(*)` with `URL LIKE '%x'` | 0.53x | 0.28x |
+| `MAX(URL)`, few rows match | 0.41x | 0.13x |
+| `MAX(URL)`, nearly all match | 0.99x | 1.00x |
+| `COUNT(*)`, 201-value `IN` | 0.14x | not run |
+
+Whole suites, with identical results on all 148 queries: TPC-H 0.99x, SSB 1.01x, JOB 0.99x
+(wall 0.97x). Not measured on x86.

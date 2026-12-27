@@ -5,8 +5,7 @@ Redundant parentheses must not change how a predicate is planned.
 planner used to build one NESTED wrapper per pair, and boolean simplification's NOT
 rules look through exactly one, so `NOT ((x = ANY(arr)))` skipped the inversion
 that `NOT (x = ANY(arr))` takes. The two then planned differently: at the time,
-one answered and the other was refused (see the ALLOPNOTEQ register entry in
-tests/fuzzing/single_table_known_gaps.py). The multiset TLP oracle surfaced it.
+one answered and the other was refused. The multiset TLP oracle surfaced it.
 """
 
 import os
@@ -25,7 +24,7 @@ def _outcome(where: str):
     """The sorted rows, or the exception class and message — whichever happened.
 
     Comparing outcomes rather than asserting an answer keeps the test about
-    parenthesisation: it stays valid when ALLOPNOTEQ gains a kernel.
+    parenthesisation: it does not depend on which predicates have a kernel.
     """
     sql = f"SELECT row_id FROM {TABLE} WHERE {where}"
     try:
