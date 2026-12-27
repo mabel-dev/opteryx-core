@@ -571,9 +571,9 @@ def _scalar_mask(vec, op, value):
 def _membership_mask(vec, values, negate: bool):
     """DRAKEN_BOOL mask for `in` / `not in`: an OR of exact equality masks.
 
-    Draken exposes a single-pass `Vector.in_list()`, and it is NOT used here.
-    Its own binding says why: CarcharSet stores 64-bit hashes with no key
-    verification, so a collision can admit a row that is not in the list. Stage
+    Draken exposes a single-pass `Vector.in_list()`, and it is NOT used here: it
+    probes 64-bit hashes with no key verification, so it rejects string columns.
+    Stage
     2 is this facade's EXACT stage — the stage row-group pruning is allowed to
     be sloppy precisely because this one is not — so it is built from the same
     verified compare kernel the scalar operators use. Every surviving row really

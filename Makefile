@@ -952,8 +952,8 @@ json-validate-bench: ## Build + run the draken `IS [NOT] JSON` kernel microbench
 # mirror dir, one sub-directory per table in both):
 #
 #  - mirror_rugo  — (architect, 2026-10-18). Each table streamed
-#    through rugo's parquet writer at its defaults, spelled out so a writer
-#    default change cannot silently change the corpus: zstd, 65,536-row row
+#    through rugo's parquet writer with every setting spelled out so a writer
+#    default change cannot silently change the corpus: zstd, storage profile, 65,536-row row
 #    groups, column-major blocks of 4, files closed at 4 GiB. STREAMING repack (--file-bytes), not the per-file
 #    rewrite: that one decodes a whole source file in memory and ran a 15 GB
 #    box out of memory on H2O medium. Measured on the x86 box 2026-10-18,
@@ -963,20 +963,20 @@ json-validate-bench: ## Build + run the draken `IS [NOT] JSON` kernel microbench
 #    (v1 = DECIMAL dictionary encoding, commit 1fdadfc4; v2 = 16-byte string
 #    bounds, NDV without blooms, file-level `rugo.ndv.<column>`, encoding_stats
 #    and size_statistics, 2026-10-23; v3 = file-level `rugo.mcv.<column>` most
-#    frequent values, 2026-11-07), so a mirror written by an older writer
+#    frequent values, 2026-11-07; v4 = storage profile, 2026-12-27), so a mirror written by an older writer
 #    regenerates instead of being benchmarked.
 #
 # It gates on a completion stamp outside the mirror, not on the directory: an
 # interrupted build leaves a partial tree that `test -d` would accept, silently
 # benchmarking a fraction of the dataset.
 define mirror_rugo
-	@test -f $(2).rugo-v3 || { \
+	@test -f $(2).rugo-v4 || { \
 		rm -rf $(2) && \
 		for t in $$(cd $(1) && ls -d */ | tr -d /); do \
 			$(PYTHON) dev/rewrite_parquet_layout.py $(1)/$$t $(2)/$$t \
-				--rows 65536 --block 4 --compression zstd --file-bytes 4294967296 || exit 1; \
+				--rows 65536 --block 4 --compression zstd --profile storage --file-bytes 4294967296 || exit 1; \
 		done && \
-		touch $(2).rugo-v3; \
+		touch $(2).rugo-v4; \
 	}
 endef
 
@@ -1427,7 +1427,7 @@ jsonbench-10-jsonl: ## Run JSONBench 10m vs DuckDB over the decompressed .jsonl 
 jsonbench-10-variant: ## Run JSONBench 10m over one shredded Parquet VARIANT column (the legal form), interleaved with DuckDB and answer-checked (loads testdata/_downloads/jsonbench/variant/10shards on first run)
 	@# Stamped, not `test -d`: load.py rebuilds the directory from scratch, so an
 	@# interrupted load leaves a partial one. Bump the stamp when load.py changes.
-	@test -f testdata/_downloads/jsonbench/variant/10shards.sorted-v1 || { $(PYTHON) tests/performance/jsonbench/variant/load.py --size 10 && touch testdata/_downloads/jsonbench/variant/10shards.sorted-v1; }
+	@test -f testdata/_downloads/jsonbench/variant/10shards.sorted-v2 || { $(PYTHON) tests/performance/jsonbench/variant/load.py --size 10 && touch testdata/_downloads/jsonbench/variant/10shards.sorted-v2; }
 	@clear || true
 	@$(PYTHON) tests/performance/jsonbench/variant/runner.py --size 10
 

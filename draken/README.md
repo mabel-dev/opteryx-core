@@ -163,7 +163,7 @@ a.bool_all()   # bool | None  (AND reduction)
 v.compare_scalar(scalar, op)     # → Vector[BOOL]
 v.compare_vector(other, op)      # → Vector[BOOL]
 v.between(low, high, inclusive)  # → Vector[BOOL]
-v.in_list(values: list)          # → Vector[BOOL]
+v.in_list(values: list)          # → Vector[BOOL]; not string vectors
 ```
 
 ### Arithmetic

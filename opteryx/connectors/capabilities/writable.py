@@ -996,8 +996,7 @@ class Writable:
         """Whether `relation_name` names a task.
 
         Defaults to False so a store that has no concept of tasks answers the
-        question rather than raising: `EXECUTE` asks this of whatever connector
-        the name resolves to, and "not a task here" is a complete answer.
+        question rather than raising: "not a task here" is a complete answer.
         """
         return False
 
@@ -1166,7 +1165,7 @@ class Writable:
             ValueError: If the relation is not a task, or is one with no
                 recorded statement.
         """
-        raise NotImplementedError(f"{self.__class__.__name__} does not support **EXECUTE**")
+        raise ValueError(f"{relation_name} is not a task")
 
     def task_writes(self, relation_name: str) -> List[str]:
         """The relations a task's statement writes, as recorded at registration.

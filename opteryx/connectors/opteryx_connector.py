@@ -3085,6 +3085,10 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
 
+        # A catalog without the task API has no tasks - see `is_task`.
+        if getattr(catalog, "get_task", None) is None:
+            raise ValueError(f"{relation_name} is not a task")
+
         from opteryx_catalog.exceptions import TaskError
         from opteryx_catalog.exceptions import TaskNotFound
 

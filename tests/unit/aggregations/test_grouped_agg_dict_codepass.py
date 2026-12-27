@@ -178,5 +178,37 @@ def test_codepass_sum_overflow_fails_loud():
             os.chdir(cwd)
 
 
+def test_string_extremes_over_the_keys_own_codes():
+    """MIN/MAX of the column the key is derived from folds once per dictionary code.
+
+    Several codes share a group (many pages per host), `s` mixes values either side of
+    the 12-byte inline limit, and `o` is a control with codes of its own.
+    """
+    sql_template = """SELECT CASE WHEN g % 11 = 0 THEN 'h' || CAST(g % 3 AS VARCHAR) || '/'
+     ELSE 'h' || CAST(g % 7 AS VARCHAR) || '/a-long-page-name-' || CAST((g * 69069) % 500 AS VARCHAR) END AS s,
+     'other-' || CAST((g * 637) % 90 AS VARCHAR) AS o FROM generate_series({lo}, {hi}) AS g"""
+    files, rows = 2, 60_000
+    want = {}
+    for g in range(1, files * rows + 1):
+        s = f"h{g % 3}/" if g % 11 == 0 else f"h{g % 7}/a-long-page-name-{(g * 69069) % 500}"
+        want.setdefault(s.split("/")[0], []).append((s, f"other-{(g * 637) % 90}"))
+    want = {
+        k: (len(v), min(s for s, _ in v), max(s for s, _ in v), min(o for _, o in v), max(o for _, o in v))
+        for k, v in want.items()
+    }
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chdir(tmp)
+        try:
+            ws = _workspace(tmp, sql_template, files, rows)
+            key = "REGEXP_REPLACE(s, b'^([^/]+)/.*$', r'\\1')"
+            got, _ = _query(
+                f"SELECT {key}, COUNT(*), MIN(s), MAX(s), MIN(o), MAX(o) FROM {ws}.t GROUP BY {key}"
+            )
+        finally:
+            os.chdir(cwd)
+    _assert_rows(got, want)
+
+
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])

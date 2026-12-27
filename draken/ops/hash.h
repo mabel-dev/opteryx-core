@@ -43,7 +43,7 @@
 #include "ops/string_hash.h"        // hash_string
 #include "ops/string_compare.h"     // str_compare_scalar, str_compare_vector
 #include "ops/string_gather.h"      // str_take, str_materialize, str_dictionary_encode
-#include "ops/string_predicates.h"  // str_in_list
+#include "ops/string_predicates.h"  // str_between
 #include "ops/interval_ops.h"       // D.12 — DRAKEN_INTERVAL kernels
 #include "ops/uuid_ops.h"           // DRAKEN_UUID kernels (docs/UUID_TYPE_DESIGN.md)
 #include "ops/int_bitwise.h"        // E.2 — AND/OR/XOR/NOT/SHL/SHR across int8/16/32/64
@@ -660,8 +660,6 @@ struct OpsTable {
         entries[DRAKEN_VARCHAR].slice              = draken::ops::str_slice;
         entries[DRAKEN_VARCHAR].materialize        = draken::ops::str_materialize;
         entries[DRAKEN_VARCHAR].dictionary_encode            = draken::ops::str_dictionary_encode;
-        // D.4 — VARCHAR: in_list (hash-only; §1 exception same as str eq/hash)
-        entries[DRAKEN_VARCHAR].in_list            = draken::ops::str_in_list;
         // D.x — VARCHAR: between (lexicographic; slot+arena bounds)
         entries[DRAKEN_VARCHAR].str_between        = draken::ops::str_between;
         entries[DRAKEN_VARCHAR].ordinalize         = draken::ops::ordinalize_string;
@@ -674,7 +672,6 @@ struct OpsTable {
         entries[DRAKEN_NVARCHAR].slice              = draken::ops::str_slice;
         entries[DRAKEN_NVARCHAR].materialize        = draken::ops::str_materialize;
         entries[DRAKEN_NVARCHAR].dictionary_encode            = draken::ops::str_dictionary_encode;
-        entries[DRAKEN_NVARCHAR].in_list            = draken::ops::str_in_list;
         entries[DRAKEN_NVARCHAR].str_between        = draken::ops::str_between;
         entries[DRAKEN_NVARCHAR].ordinalize         = draken::ops::ordinalize_string;
 
@@ -686,7 +683,6 @@ struct OpsTable {
         entries[DRAKEN_VARBINARY].slice              = draken::ops::str_slice;
         entries[DRAKEN_VARBINARY].materialize        = draken::ops::str_materialize;
         entries[DRAKEN_VARBINARY].dictionary_encode            = draken::ops::str_dictionary_encode;
-        entries[DRAKEN_VARBINARY].in_list            = draken::ops::str_in_list;
         entries[DRAKEN_VARBINARY].ordinalize         = draken::ops::ordinalize_string;
 
         // VARIANT — German-string storage (JSON text); shares the string kernels so
@@ -698,7 +694,6 @@ struct OpsTable {
         entries[DRAKEN_VARIANT].slice              = draken::ops::str_slice;
         entries[DRAKEN_VARIANT].materialize        = draken::ops::str_materialize;
         entries[DRAKEN_VARIANT].dictionary_encode            = draken::ops::str_dictionary_encode;
-        entries[DRAKEN_VARIANT].in_list            = draken::ops::str_in_list;
         entries[DRAKEN_VARIANT].ordinalize         = draken::ops::ordinalize_string;
 
         // E.2 — INT8 bitwise

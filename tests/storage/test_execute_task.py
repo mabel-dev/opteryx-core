@@ -171,6 +171,47 @@ def test_execute_on_a_non_task_is_refused(tmp_path):
         list(owner.execute_to_morsels("EXECUTE ws.src"))
 
 
+class _TaskCatalog:
+    def __init__(self):
+        self.reads = 0
+
+    def get_workspace_properties(self):
+        return {"owner": "olive"}
+
+    def get_task(self, identifier):
+        self.reads += 1
+        return {"sql": "SELECT 1 AS one"}
+
+
+class _TasklessCatalog:
+    def get_workspace_properties(self):
+        return {"owner": "olive"}
+
+
+def test_execute_reads_the_task_record_once():
+    """Each `get_task` is two catalog round trips on the way to every task run."""
+    from opteryx.connectors.opteryx_connector import OpteryxConnector
+
+    catalog = _TaskCatalog()
+    register_workspace("taskcat", OpteryxConnector, catalog=catalog)
+    owner = opteryx.session(user="olive", access_policies=_OWNER_POLICY)
+
+    rows = _morsels_to_rows(owner.execute_to_morsels("EXECUTE taskcat.ops.one"))
+
+    assert rows == [{"one": 1}]
+    assert catalog.reads == 1
+
+
+def test_execute_on_a_catalog_without_tasks_is_refused():
+    from opteryx.connectors.opteryx_connector import OpteryxConnector
+
+    register_workspace("notaskcat", OpteryxConnector, catalog=_TasklessCatalog())
+    owner = opteryx.session(user="olive", access_policies=_OWNER_POLICY)
+
+    with pytest.raises(UnsupportedSyntaxError, match="is not a task"):
+        list(owner.execute_to_morsels("EXECUTE notaskcat.ops.one"))
+
+
 def test_missing_argument_is_named(tmp_path):
     """A placeholder with no argument must name the parameter, not fail vaguely."""
     _setup_workspace(tmp_path)

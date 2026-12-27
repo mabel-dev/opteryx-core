@@ -84,7 +84,7 @@ def load(sources: list[str], out_dir: str) -> tuple[float, int, int]:
 
         with open(out_path, "wb") as handle:
             row_groups = write_parquet_stream(
-                counted(opteryx.session().execute_to_morsels(sql)), handle.write, compression="zstd"
+                counted(opteryx.session().execute_to_morsels(sql)), handle.write, compression="zstd", profile="storage"
             )
         total_rows += rows
         print(

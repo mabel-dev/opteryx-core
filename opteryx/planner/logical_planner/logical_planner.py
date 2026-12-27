@@ -6256,11 +6256,12 @@ def plan_execute(statement, *, plan_context, **kwargs):
         arguments[argument_name] = _execute_argument_value(argument["expr"], argument_name)
 
     connector = connector_factory(relation_name, telemetry=None)
-    if not isinstance(connector, Writable) or not connector.is_task(relation_name):
+    if not isinstance(connector, Writable):
         raise UnsupportedSyntaxError(
             f"{relation_name} is not a task; **EXECUTE** only runs tasks."
         )
 
+    # No `is_task` first: it reads the same catalog record this does.
     try:
         task_sql = connector.task_definition(relation_name)
     except ValueError as exc:

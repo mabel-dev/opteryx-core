@@ -7847,6 +7847,11 @@ NB_MODULE(draken_native, m) {
                 if (v.vec.type == DRAKEN_VECTOR_FP16)
                     throw std::invalid_argument(
                         "in_list: not supported for VECTOR_FP16 (use usearch for similarity)");
+                // The set holds 64-bit hashes, which cannot identify a string.
+                if (v.vec.type == DRAKEN_VARCHAR || v.vec.type == DRAKEN_NVARCHAR
+                        || v.vec.type == DRAKEN_VARBINARY || v.vec.type == DRAKEN_VARIANT)
+                    throw std::invalid_argument(
+                        "in_list: not supported for string vectors (OR together compare_scalar equality masks)");
                 // Build the hash set at the Python edge.  Hash path depends on type.
                 const size_t n = static_cast<size_t>(values.size());
                 opteryx::carchar::CarcharSet set(n > 0 ? n : 16u);
@@ -7919,36 +7924,7 @@ NB_MODULE(draken_native, m) {
                     }
                     { nb::gil_scoped_release _gil; return vecresult_to_owner(draken_in_list(v.vec, set)); }
                 }
-                if (v.vec.type == DRAKEN_VARCHAR || v.vec.type == DRAKEN_NVARCHAR
-                        || v.vec.type == DRAKEN_VARBINARY) {
-                    // Hash-only membership via CarcharSet; same str_hash_seed →
-                    // simd_hash_i64 path as str_in_list and hash_string.  Any
-                    // deviation here causes present values to miss. Values must be
-                    // bytes (str encoded at binder; CLAUDE.md §1). Hashing runs
-                    // GIL-held, so no off-GIL borrowed-buffer concern here.
-                    for (size_t k = 0; k < n; ++k) {
-                        PyObject* pybytes = values[static_cast<Py_ssize_t>(k)].ptr();
-                        if (!PyBytes_Check(pybytes))
-                            throw std::invalid_argument(
-                                "in_list: string vector requires bytes values");
-                        char* bptr = nullptr;
-                        Py_ssize_t slen = 0;
-                        if (PyBytes_AsStringAndSize(pybytes, &bptr, &slen) < 0)
-                            throw nb::python_error();
-                        const uint8_t* ubytes = reinterpret_cast<const uint8_t*>(bptr);
-                        const uint32_t ulen   = slot_length(slen, "in_list");
-                        DrakenStringSlot slot;
-                        if (ulen <= STR_INLINE_MAX) {
-                            str_init_inline(&slot, ubytes, ulen);
-                        } else {
-                            str_init_extern(&slot, ubytes, ulen, 0u);
-                        }
-                        uint64_t seed = draken::ops::str_hash_seed(&slot, ubytes);
-                        uint64_t h;
-                        simd_hash_i64(&seed, &h, 1u);
-                        set.insert_or_ignore(h);
-                    }
-                } else if (is_float_type(v.vec.type)) {
+                if (is_float_type(v.vec.type)) {
                     // FLOAT32/64: canonicalize → fp_bits64 → simd_hash_i64.
                     // Same hash path as float_hash kernel: NaN and -0.0 canonical bits.
                     // FLOAT32 uses fp_bits64(float) → 32-bit bits zero-extended to 64.
@@ -7994,7 +7970,7 @@ NB_MODULE(draken_native, m) {
             nb::arg("values"),
             "Set membership: returns True for rows whose hash is found in values.\n"
             "Hash-only probe (§1 exception — no key verify; accepted at our volumes).\n"
-            "STRING: each value is str; INT64: each value is int.\n"
+            "INT64: each value is int. String vectors are not supported.\n"
             "Null input row → null output row. Returns a DRAKEN_BOOL vector.")
         // ----------------------------------------------------------------
         // D.13 — array per-row accessors.

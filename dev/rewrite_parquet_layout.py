@@ -1,7 +1,7 @@
 """Rewrite a directory of parquet files with rugo's writer at a chosen layout.
 
     python dev/rewrite_parquet_layout.py SRC_DIR DST_DIR --rows 65536 --block 4 \
-        [--procs 4] [--no-dictionary] [--compression zstd|none] [--limit N]
+        [--procs 4] [--no-dictionary] [--compression zstd|none] [--profile fast|storage] [--limit N]
 
 Every file is read whole (rugo), then written with write_parquet(
 max_rows_per_row_group=rows, row_groups_per_block=block) and the writer's
@@ -106,7 +106,7 @@ def _verify_sorted(sources, outputs):
 
 def one(job):
     (src, dst, rows, block, dictionary, compression, retype, narrow_bytes, narrow_run_blocks,
-     narrow_budget) = job
+     narrow_budget, profile) = job
     import rugo.parquet as rp
     from draken.morsels.morsel import Morsel
 
@@ -116,7 +116,7 @@ def one(job):
         with rp.read_parquet(src) as it:
             morsels = list(it)
     m = Morsel.combine(morsels) if len(morsels) > 1 else morsels[0]
-    data = rp.write_parquet(m, compression=compression, max_rows_per_row_group=rows,
+    data = rp.write_parquet(m, compression=compression, profile=profile, max_rows_per_row_group=rows,
                             row_groups_per_block=block, dictionary=dictionary,
                             narrow_chunk_bytes=narrow_bytes, narrow_run_blocks=narrow_run_blocks,
                             narrow_held_budget_bytes=narrow_budget)
@@ -142,7 +142,7 @@ def _numeric_order(paths):
 
 
 def repack(src_dir, dst_dir, rows, block, dictionary, file_bytes, compression="zstd",
-           retype=False, narrow_bytes=0, narrow_run_blocks=0, narrow_budget=0):
+           retype=False, narrow_bytes=0, narrow_run_blocks=0, narrow_budget=0, profile="fast"):
     """Stream every source file, in numeric order, into files closed at the first
     BLOCK boundary at or past `file_bytes` - never mid-block, so every file but
     the last holds whole column-major blocks."""
@@ -175,7 +175,7 @@ def repack(src_dir, dst_dir, rows, block, dictionary, file_bytes, compression="z
         state["bytes"] = 0
         state["rgs"] = 0
         state["writer"] = rp.open_parquet_writer(sink, compression=compression, dictionary=dictionary,
-                                                 row_groups_per_block=block,
+                                                 row_groups_per_block=block, profile=profile,
                                                  narrow_chunk_bytes=narrow_bytes,
                                                  narrow_run_blocks=narrow_run_blocks,
                                                  narrow_held_budget_bytes=narrow_budget)
@@ -252,6 +252,8 @@ def main():
     ap.add_argument("--no-dictionary", action="store_true")
     ap.add_argument("--compression", choices=("zstd", "none"), default="zstd",
                     help="page codec (rugo writes zstd or none; default zstd)")
+    ap.add_argument("--profile", choices=("fast", "storage"), default="fast",
+                    help="the writer's compression effort (default fast)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--file-bytes", type=int, default=0)
     ap.add_argument("--retype-clickbench", action="store_true",
@@ -272,7 +274,7 @@ def main():
             ap.error(f"{args.dst} is not empty - a repack never writes over a corpus")
         repack(args.src, args.dst, args.rows, args.block, not args.no_dictionary,
                args.file_bytes, args.compression, args.retype_clickbench,
-               args.narrow_bytes, args.narrow_run_blocks, args.narrow_budget)
+               args.narrow_bytes, args.narrow_run_blocks, args.narrow_budget, args.profile)
         return
     jobs = []
     for root, _dirs, files in os.walk(args.src):
@@ -287,7 +289,7 @@ def main():
                 continue
             jobs.append((os.path.join(root, f), dst, args.rows, args.block,
                          not args.no_dictionary, args.compression, args.retype_clickbench,
-                         args.narrow_bytes, args.narrow_run_blocks, args.narrow_budget))
+                         args.narrow_bytes, args.narrow_run_blocks, args.narrow_budget, args.profile))
     if args.limit:
         import re
 

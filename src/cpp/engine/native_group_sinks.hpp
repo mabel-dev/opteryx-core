@@ -5720,6 +5720,7 @@ struct GroupByLocalT : LocalSinkState {
     // DISTINCT operand: the shapes the dict code pass and the direct array cover.
     bool row_kinds_only = false;
     bool codepass_on = true;          // OPTERYX_GB_CODEPASS (read per query)
+    std::vector<uint8_t> str_fold;    // per spec: this morsel folds it once per code
     // DIRECT-ARRAY state (see GBDirectArray notes above gb_da_key_pass). Groups are
     // slots: `da` holds grows (always — it is the occupancy) and one lane set per
     // spec, indexed by slot id. Never indexed, never hashed; spilled into `parts`.
@@ -7754,7 +7755,9 @@ struct GroupBySink : GroupBySinkBase {
             const char* v = getenv("OPTERYX_GB_DICT");
             return !(v != nullptr && v[0] == '0' && v[1] == '\0');
         }();
-        static const uint32_t kGBDictMaxDistinct = 1u << 14;  // 16,384
+        // 32,768 for string keys, 16,384 for integer keys: past 16,384 a string key gained
+        // 5-8% and an integer key, cheap to probe per row, lost 6-7% (Mac, 2026-12-27).
+        static constexpr uint32_t kGBDictMaxDistinct = kWide ? 1u << 15 : 1u << 14;
         static const uint32_t kGBDictMinRatio = 2;            // distinct*2 <= rows
 
         // The dict path itself is kind-agnostic (probe once per distinct value). What
@@ -7839,7 +7842,22 @@ struct GroupBySink : GroupBySinkBase {
             // COUNT(*) through the codes: count each code once per morsel, then add the
             // count to its group once (pass C below) instead of one table add per row.
             // Four interleaved lanes so a run of one code does not serialise on one counter.
-            const bool use_cnt = gb_rows_only || (l.has_rows && l.row_kinds_only && l.codepass_on);
+            // A string MIN/MAX whose operand carries the key's own codes: one code is one
+            // value in one group, so pass C folds it once per code, not once per row.
+            l.str_fold.assign(nspecs, 0);
+            bool any_fold = false;
+            for (size_t s = 0; s < nspecs; ++s) {
+                if (l.kinds[s] != GBKind::MinMaxStr) continue;
+                const DrakenVector& ov = in->columns[static_cast<size_t>(specs[s].col_idx)].view;
+                if (ov.validity != nullptr
+                        || (ov.selection != skh.codes
+                            && std::memcmp(ov.selection, skh.codes, size_t(rows) * sizeof(uint32_t)) != 0))
+                    continue;
+                l.str_fold[s] = 1;
+                any_fold = true;
+            }
+            const bool use_cnt = any_fold || gb_rows_only
+                                 || (l.has_rows && l.row_kinds_only && l.codepass_on);
             if (use_cnt) {
                 l.dict_cnt.assign(static_cast<size_t>(D) * 4, 0);
                 uint32_t* h0 = l.dict_cnt.data();
@@ -8235,6 +8253,27 @@ struct GroupBySink : GroupBySinkBase {
                             l.mk_ent[i], l.cd_vhash[i],
                             agg2_read_raw_at(vtype, vdata, vsel, i, is_f));
                     }
+                }
+                continue;
+            }
+
+            if (dict_path && l.str_fold[s]) {
+                const DrakenStringArena* sa = string_arena_of(v);
+                const bool want_max = specs[s].fn == AggFn::Max;
+                const uint32_t D = static_cast<uint32_t>(l.dict_rep.size());
+                for (uint32_t d = 0; d < D; ++d) {
+                    const uint32_t c = l.dict_cnt[d];
+                    if (c == 0) continue;
+                    GBLanes& L = *lp[l.dict_part[d]];
+                    const uint32_t e = l.dict_gid[d];
+                    const uint8_t* p = str_data(&sa->slots[d], sa->arena);
+                    const uint32_t len = str_length(&sa->slots[d]);
+                    GBStrExt& cur = L.sext[e];
+                    if (L.valid[e] == 0
+                            || (want_max ? gbs_cmp(p, p, len, cur) > 0
+                                         : gbs_cmp(p, p, len, cur) < 0))
+                        gbs_set(cur, gb_sbytes(L), p, len);
+                    L.valid[e] += c;
                 }
                 continue;
             }

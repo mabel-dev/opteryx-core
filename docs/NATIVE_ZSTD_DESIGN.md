@@ -748,6 +748,28 @@ pages over 256 KB, and nothing else. Whole files in that profile: about -0.6% si
 ClickBench, -0.9% and -2.7% on lineitem [E, summed from the parts]. Files without large text pages, and
 every file in the default profile, come out as before.
 
+### Benchmark files rewritten in the storage profile, 2026-12-27 [M]
+
+**Provisional: another agent was benchmarking on the same Mac that afternoon, so these timings may be wrong.
+Sizes are not affected.**
+
+The local benchmark files copied row group for row group with today's writer, in the default and the
+storage profile. All values match the originals. M5, today's decoder, 6 interleaved rounds, a new
+process each round, files in the page cache. Medians of the paired differences in elapsed time.
+
+| Suite | Default, today's writer, vs current files | Storage vs default | Storage vs current files |
+|---|---|---|---|
+| TPC-H SF10 | -1.3% (6/6 faster) | -0.4% (4/6) | -2.0% (6/6) |
+| ClickBench, 40 of 43 queries | -2.1% (4/6) | -1.5% (6/6) | -3.7% (6/6) |
+
+- **Size, storage vs default:** ClickBench -5.1%, TPC-H -3.4%.
+- **Much of the gain over the current files is the newer writer,** which stores some number columns
+  delta-packed where they were plain. It is not zstd.
+- **ClickBench leaves out Q32, Q33 and Q34:** the same files took 0.2 s to 1.3 s from round to round, which
+  hides everything else. With them the total shows no difference. Cause not looked into.
+- Long-string scans gain most from storage: Q20 about 175 ms against 193, Q22 190 against 203.
+- Remote reads, repeat runs and Axion were not timed. Scripts: `scratch/zstd_fast/core39/mirrors/`.
+
 ## 10. Decisions
 
 | | Decision | Ruling |

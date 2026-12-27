@@ -187,7 +187,7 @@ value. Two cases:
 | DISTINCT, UNNEST distinct | `CarcharSet` (`third_party/mabel/carchar`, Mabel-owned) | `uint64_t` keys, `kNoHash = 0` | a 128-bit key variant |
 | hash index, join index | `carchar_index.hpp`, `carchar_join_index.hpp` | `uint64_t` | 128 |
 | UNION visited set | `src/cpp/engine/engine.hpp:272` | one 64-bit row hash | 128 |
-| string IN (subquery / hash set) | `draken/ops/string_predicates.h` | 64-bit hash-only membership | 128 |
+| string IN (hash set) | `draken/ops/string_predicates.h` | 64-bit hash-only membership | deleted 2026-12-27 (no production caller) |
 | E37 carried seed | `VectorOwner::keyhash_buf`, `rugo/src/parquet/io_pipeline.hpp` | `uint64_t` seed per value | deleted 2026-12-17 (§9.D) |
 | spill | `spill_store.hpp`, wherever hashes are spilled | 8 B | 16 B (phase 0 confirms which paths spill hashes) |
 

@@ -407,8 +407,8 @@ def test_in_predicate_null_semantics():
 
 def test_in_predicate_membership_is_verified_not_hashed():
     """Stage 2 is the EXACT stage, so membership must not rest on a hash-only
-    probe: Vector.in_list() is a CarcharSet lookup with no key verification and
-    is deliberately not used here. Every surviving row really equals a member."""
+    probe: Vector.in_list() is a CarcharSet lookup with no key verification,
+    rejects string columns, and is deliberately not used here. Every surviving row really equals a member."""
     import draken.draken_native as dn
     from draken.morsels.morsel import Morsel
     from draken.vectors.vector import Vector

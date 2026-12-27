@@ -13,8 +13,8 @@ but everything up to the final grouping loop stays on native vectors:
      `opteryx/compiled/nanobind/vector_json.cpp`) — one C++ pass over the
      whole column per morsel, no per-row Python `json.loads()`.
   2. Row filtering (`operation = 'create'`, `collection IN (...)`) is done
-     with `Vector.in_list` / `BoolVector.and_vector` — native, no Python
-     per-row branching.
+     with scalar-equality masks combined by `BoolVector.and_vector` /
+     `or_vector` — native, no Python per-row branching.
   3. `Morsel.filter_mask(mask)` applies that filter across every column at
      once (did/time_us/collection), fully in C++ (gathers surviving rows by
      the mask bitmap; no Python index list, no per-row loop).
@@ -50,6 +50,10 @@ from opteryx.compiled.nanobind import vectors as _vectors  # noqa: E402
 
 _CREATE_COMMIT_PREDICATES = [("kind", "==", "commit")]
 _FEED_COLLECTIONS = [b"app.bsky.feed.post", b"app.bsky.feed.repost", b"app.bsky.feed.like"]
+
+
+def _equals(vec: Vector, value: bytes):
+    return vec._compare_scalar(value, 0)  # 0 = eq
 
 
 def _scan(paths: Iterable[str], columns: list[str], predicates=None) -> Iterator[Morsel]:
@@ -149,7 +153,7 @@ def q2_creates_by_collection(paths: Iterable[str]) -> list[tuple[str, int, int]]
         commit_col = morsel.column("commit")
         native = _extract_native(commit_col, ("operation", "collection"))
         if native is not None:
-            mask = native["operation"].in_list([b"create"])
+            mask = _equals(native["operation"], b"create")
             morsel.append_vector("collection", native["collection"])
             filtered = morsel.filter_mask(mask)
             collections = filtered.column("collection")
@@ -181,7 +185,8 @@ def q3_hourly_activity(paths: Iterable[str]) -> list[tuple[str, int, int]]:
         commit_col = morsel.column("commit")
         native = _extract_native(commit_col, ("operation", "collection"))
         if native is not None:
-            mask = native["operation"].in_list([b"create"]).and_vector(native["collection"].in_list(_FEED_COLLECTIONS))
+            post, repost, like = (_equals(native["collection"], c) for c in _FEED_COLLECTIONS)
+            mask = _equals(native["operation"], b"create").and_vector(post.or_vector(repost).or_vector(like))
             morsel.append_vector("collection", native["collection"])
             filtered = morsel.filter_mask(mask)
             collections = filtered.column("collection")
@@ -215,8 +220,8 @@ def q4_first_post(paths: Iterable[str]) -> list[tuple[str, int]]:
         commit_col = morsel.column("commit")
         native = _extract_native(commit_col, ("operation", "collection"))
         if native is not None:
-            mask = native["operation"].in_list([b"create"]).and_vector(
-                native["collection"].in_list([b"app.bsky.feed.post"])
+            mask = _equals(native["operation"], b"create").and_vector(
+                _equals(native["collection"], b"app.bsky.feed.post")
             )
             filtered = morsel.filter_mask(mask)
             dids = filtered.column("did")
@@ -247,8 +252,8 @@ def q5_activity_span(paths: Iterable[str]) -> list[tuple[str, float]]:
         commit_col = morsel.column("commit")
         native = _extract_native(commit_col, ("operation", "collection"))
         if native is not None:
-            mask = native["operation"].in_list([b"create"]).and_vector(
-                native["collection"].in_list([b"app.bsky.feed.post"])
+            mask = _equals(native["operation"], b"create").and_vector(
+                _equals(native["collection"], b"app.bsky.feed.post")
             )
             filtered = morsel.filter_mask(mask)
             dids = filtered.column("did")
