@@ -416,9 +416,19 @@ size_t read_huffman_table(const uint8_t* src, size_t size, Workspace& ws) {
         if (symbols == 0) return 0;
     }
 
-    if (*std::max_element(weights, weights + symbols) > kMaxHuffmanLog) return 0;
-    uint32_t count[kMaxHuffmanLog + 1] = {};
-    for (size_t i = 0; i < symbols; ++i) ++count[weights[i]];
+    uint8_t most = 0;
+    for (size_t i = 0; i < symbols; ++i) most = std::max(most, weights[i]);
+    if (most > kMaxHuffmanLog) return 0;
+    // Counted and then sorted a quarter of the symbols beside the next, because neighbours often have
+    // the same weight and would wait for each other's count. The last quarter also has the odd ones.
+    const size_t part = symbols / 4;
+    uint32_t counts[4][kMaxHuffmanLog + 1] = {};
+    for (size_t i = 0; i < part; ++i) {
+        for (size_t q = 0; q < 4; ++q) ++counts[q][weights[q * part + i]];
+    }
+    for (size_t i = 4 * part; i < symbols; ++i) ++counts[3][weights[i]];
+    uint32_t count[kMaxHuffmanLog + 1];
+    for (uint32_t w = 0; w <= kMaxHuffmanLog; ++w) count[w] = counts[0][w] + counts[1][w] + counts[2][w] + counts[3][w];
     // Weight w > 0 takes 2^(w-1) cells. The last symbol's is left out: it fills the table up to
     // the next power of two, and so must be a power of two itself.
     uint32_t total = 0;
@@ -433,22 +443,25 @@ size_t read_huffman_table(const uint8_t* src, size_t size, Workspace& ws) {
     const uint32_t last = static_cast<uint32_t>(std::bit_width(rest));
     weights[symbols] = static_cast<uint8_t>(last);
     ++count[last];
+    ++counts[3][last];
     if (count[1] < 2) return 0;  // the longest codes always come in pairs
 
-    // Cells go to the lowest weight first, and within a weight to the lowest symbol.
-    uint32_t next[kMaxHuffmanLog + 1];
+    // Cells go to the lowest weight first, and within a weight to the lowest symbol. Unused symbols,
+    // of weight 0, go after all others.
+    uint32_t next[4][kMaxHuffmanLog + 1];
     uint32_t place = 0;
-    for (uint32_t w = 1; w <= kMaxHuffmanLog; ++w) {
-        next[w] = place;
-        place += count[w];
+    for (uint32_t k = 1; k <= kMaxHuffmanLog + 1; ++k) {
+        const uint32_t w = k % (kMaxHuffmanLog + 1);
+        for (size_t q = 0; q < 4; ++q) {
+            next[q][w] = place;
+            place += counts[q][w];
+        }
     }
-    next[0] = 256;  // for unused symbols, and never read
-    uint8_t sorted[257];
-    for (size_t i = 0; i <= symbols; ++i) {
-        const uint32_t w = weights[i];
-        sorted[next[w]] = static_cast<uint8_t>(i);
-        next[w] += w != 0;
+    uint8_t sorted[256];
+    for (size_t i = 0; i < part; ++i) {
+        for (size_t q = 0; q < 4; ++q) sorted[next[q][weights[q * part + i]]++] = static_cast<uint8_t>(q * part + i);
     }
+    for (size_t i = 4 * part; i <= symbols; ++i) sorted[next[3][weights[i]]++] = static_cast<uint8_t>(i);
     // In steps of 4 cells. What a symbol with fewer writes too much, the next one overwrites.
     uint16_t* cell = ws.huffman;
     const uint8_t* next_symbol = sorted;

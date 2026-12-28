@@ -1782,6 +1782,10 @@ class Generator:
             return "'" + self.rng.choice(param.domain) + "'"
         if param.minimum is not None or param.maximum is not None:
             return self._bounded_literal(function, param, ty)
+        # LPAD/RPAD's width: an unbounded one pads every row to ~1 MB, and the run is
+        # killed for memory (RPAD("txt", 303541, 'e') over `wide`).
+        if ty is Ty.INTEGER and function in _SMALL_INTEGER_ARGUMENT_FUNCTIONS:
+            return str(self.rng.randint(0, 12))
         if function == "FORMAT_TIMESTAMP":
             # A strftime pattern is not a closed set, so there is no domain to
             # record; these are three patterns worth exercising.

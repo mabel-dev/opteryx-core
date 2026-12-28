@@ -791,6 +791,60 @@ process each round, files in the page cache. Medians of the paired differences i
 - Long-string scans gain most from storage: Q20 about 175 ms against 193, Q22 190 against 203.
 - Remote reads, repeat runs and Axion were not timed. Scripts: `scratch/zstd_fast/core39/mirrors/`.
 
+### Barely compressible literals stored raw, 2026-12-28 [M] (in the encoder, approved that day)
+
+A block's literals are now Huffman-coded only if that takes them to 7.5 bits each or fewer, table included.
+zstd asks for a saving of 1/64; ours asks for 1/16. One line in `third_party/zstd/compress/zstd_compress_literals.cpp`.
+It applies to everything that encoder writes, and only to new files.
+
+The two gate sets recompressed on the M5 with our encoder, both ways (`scratch/zstd_fast/core43/enc.cpp`).
+Decode is the tree's decoder, one thread, best of 5 interleaved rounds. All output was checked.
+
+| Level | ClickBench: size / decode | lineitem: size / decode |
+|---|---|---|
+| 4 (default profile) | +0.17% / -2.3% | +0.20% / -5.1% |
+| 7, minimum match 6, on every page | +0.22% / -2.7% | +0.09% / -2.9% |
+
+- Writing is no slower (one pass: 0.5% to 3% faster).
+- **Why 7.5.** On a 4-vCPU n4a that reads 415 to 760 MB/s, with decoding on 4 cores at the M5's speed, a pass over
+  the ClickBench set gains 2 to 3 ms net at 7.5 bits. At 7 bits it is between 1 ms gained and 14 ms lost [E].
+  At 7 bits decode is 8.6% faster and files 1.55% larger, so 7 wins only where reading is not the limit.
+- Not measured: Axion, x86, libzstd as the reader, whole queries.
+
+### Building Huffman tables faster, 2026-12-28 [M] (in the tree, sha256 `c11774a573f8`)
+
+On the M5 a table took 1,250 ns on ClickBench: 670 to count and sort the symbols, 370 to read their weights,
+120 to fill the cells, 95 for the weights' own FSE table. Neighbouring symbols often have the same weight, so
+each waited for the last one's count. Four quarters of the symbols are now counted and sorted side by side,
+which takes 220 ns. Whole decodes against the version before, best of 8 interleaved rounds:
+
+| ClickBench parquet | lineitem | ORC | JSONL | Iceberg | Other TPC-H |
+|---|---|---|---|---|---|
+| -1.8% | -0.3% | -0.8% | -2.1% | -2.0% | -0.5% |
+
+- Files already written gain too. 13 lines more, no more memory.
+- Reading eight weights per load gained about 0.2% more for 22 lines. Dropped.
+- **Not done:** timing on the i5 and Axion, and fuzzing. Script: `scratch/zstd_fast/core43/mk_tab.py`, argument `sort`.
+
+### Huffman, one or two symbols per lookup by block, 2026-12-28 [M] (not in the tree, undecided)
+
+M5, every four-stream Huffman block timed by each method (`scratch/zstd_fast/core43/`). Share of decode time:
+
+| Set | Streams | Tables | Best method for every block | The rule below, whole decodes |
+|---|---|---|---|---|
+| clickbench_rugo | 16.0% | 4.7% | -1.6% | -0.8% |
+| tpch_lineitem | 8.5% | 1.0% | -0.5% | -0.1% |
+| clickbench_orc | 25.1% | 3.1% | -5.1% | -4.3% |
+| clickbench_jsonl | 13.7% | 6.5% | -1.3% | +0.2%, noise |
+| clickbench_iceberg | 17.2% | 4.7% | -1.5% | -0.5% |
+| tpch_other | 7.8% | 1.0% | -1.5% | -1.2% |
+
+- **Rule:** two symbols for 4,000 literals or more that average under 7.25 bits, from a 12-bit table (16 KB).
+  110 lines. The average alone is not enough: small blocks don't repay the table.
+- More symbols per refill for narrow tables gains 0.2% or less on every set. Dropped.
+- Not done: timing on the i5 and Axion, damaged input, fuzzing. These sets predate the 7.5-bit cutoff.
+- What is left to try: `scratch/zstd_fast/HUFFMAN_LIST.md`.
+
 ## 10. Decisions
 
 | | Decision | Ruling |

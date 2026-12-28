@@ -1638,7 +1638,9 @@ class PredicatePushdownStrategy(OptimizationStrategy):
                     # direction only (left -> right), and `from_join_on` so it applies
                     # as a pre-filter on the right leg and never above the join, where
                     # `NULL op literal` would turn LEFT OUTER into INNER.
-                    if node.on:
+                    # Never for NOT IN: the pre-filter drops the right leg's NULL keys,
+                    # and one NULL there means the join returns nothing.
+                    if node.on and node.type != "left anti null-aware":
                         equi_pairs = _get_equi_join_pairs(node.on)
                         if equi_pairs:
                             existing_keys = set()

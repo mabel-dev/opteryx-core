@@ -1,3 +1,3 @@
 """tyran version — single source of truth, read by tyran/setup.py."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"

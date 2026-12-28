@@ -1777,7 +1777,7 @@ void libzstd_cases() {
             die("libzstd's compressor no longer produces a mode this test relies on it for");
         }
     }
-    const Bytes skew = skewed_bytes(6000, 89, 220);
+    const Bytes skew = skewed_bytes(6000, 89, 160);
     expect_good("FSE-coded weights", zcompress(skew), skew, {"weights.fse", "lit.huf.4s"});
 }
 

@@ -184,7 +184,9 @@ size_t ZSTD_compressLiterals (
         }
     }
 
-    {   size_t const minGain = ZSTD_minGain(srcSize, strategy);
+    /* opteryx: literals must shrink by 1/16, to 7.5 bits each, where zstd asks for 1/64: a smaller gain
+     * costs more time to decode than to read. Measured in docs/NATIVE_ZSTD_DESIGN.md. */
+    {   size_t const minGain = (srcSize >> 4) + 2;
         if ((cLitSize==0) || (cLitSize >= srcSize - minGain) || ERR_isError(cLitSize)) {
             ZSTD_memcpy(nextHuf, prevHuf, sizeof(*prevHuf));
             return ZSTD_noCompressLiterals(dst, dstCapacity, src, srcSize);
