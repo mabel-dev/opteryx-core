@@ -27,7 +27,10 @@
 #endif
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <sstream>
+#include <string>
 
 namespace opteryx_platform {
 
@@ -194,6 +197,125 @@ int get_cpu_count() noexcept {
     return 0;
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// CPU cache topology.
+//
+// Reported for cpu0 and taken to describe every core: the sizes we care about
+// (the ones a worker's working set has to fit in) are uniform across cores, and a
+// heterogeneous core would make "the" L2 a question this table cannot answer.
+// ---------------------------------------------------------------------------
+namespace {
+
+#if defined(__linux__)
+// "32K" / "8192K" / "8M" as sysfs spells a cache size. Returns 0 on anything else.
+uint64_t parse_cache_size(const std::string& text) {
+    if (text.empty()) return 0;
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text.c_str(), &end, 10);
+    if (end == text.c_str() || value == 0) return 0;
+    uint64_t bytes = value;
+    if (*end == 'K') bytes *= 1024ULL;
+    else if (*end == 'M') bytes *= 1024ULL * 1024ULL;
+    else if (*end == 'G') bytes *= 1024ULL * 1024ULL * 1024ULL;
+    else if (*end != '\0') return 0;
+    return bytes;
+}
+
+// "0-5,12-17" -> how many CPUs that names.
+int count_cpu_list(const std::string& text) {
+    int count = 0;
+    std::stringstream stream(text);
+    std::string part;
+    while (std::getline(stream, part, ',')) {
+        const auto dash = part.find('-');
+        if (dash == std::string::npos) {
+            count += 1;
+        } else {
+            const int from = std::atoi(part.c_str());
+            const int to = std::atoi(part.c_str() + dash + 1);
+            if (to >= from) count += to - from + 1;
+        }
+    }
+    return count;
+}
+
+struct CpuCache {
+    uint64_t l1d = 0, l1i = 0, l2 = 0;
+    int l2_shared = 0;
+};
+
+CpuCache read_linux_cache() {
+    CpuCache cache;
+    for (int index = 0; index < 8; ++index) {
+        const std::string dir = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(index);
+        std::ifstream level_file(dir + "/level");
+        std::ifstream type_file(dir + "/type");
+        std::ifstream size_file(dir + "/size");
+        if (!level_file || !type_file || !size_file) break;
+        int level = 0;
+        std::string type, size;
+        level_file >> level;
+        std::getline(type_file, type);
+        std::getline(size_file, size);
+        const uint64_t bytes = parse_cache_size(size);
+        if (level == 1 && type == "Data") cache.l1d = bytes;
+        else if (level == 1 && type == "Instruction") cache.l1i = bytes;
+        else if (level == 2 && (type == "Unified" || type == "Data")) {
+            cache.l2 = bytes;
+            std::ifstream shared(dir + "/shared_cpu_list");
+            std::string list;
+            if (shared && std::getline(shared, list)) cache.l2_shared = count_cpu_list(list);
+        }
+    }
+    return cache;
+}
+#endif
+
+#if defined(__APPLE__)
+uint64_t sysctl_u64(const char* name) {
+    uint64_t value = 0;
+    size_t size = sizeof(value);
+    if (sysctlbyname(name, &value, &size, nullptr, 0) != 0) return 0;
+    return value;
+}
+#endif
+
+struct CacheProbe {
+    uint64_t l1d, l1i, l2;
+    int l2_shared;
+};
+
+const CacheProbe& probe_cache() {
+    static const CacheProbe probed = [] {
+        CacheProbe probe{};
+#if defined(__linux__)
+        const CpuCache cache = read_linux_cache();
+        probe = {cache.l1d, cache.l1i, cache.l2, cache.l2_shared};
+#elif defined(__APPLE__)
+        probe.l1d = sysctl_u64("hw.l1dcachesize");
+        probe.l1i = sysctl_u64("hw.l1icachesize");
+        probe.l2 = sysctl_u64("hw.l2cachesize");
+        // hw.cacheconfig is uint64_t[10]: [0] counts all logical CPUs, and [level] is how
+        // many share that cache level. [2] is the L2.
+        uint64_t sharing[10] = {};
+        size_t size = sizeof(sharing);
+        if (sysctlbyname("hw.cacheconfig", sharing, &size, nullptr, 0) == 0
+                && size >= 3 * sizeof(uint64_t) && sharing[2] <= 65536) {
+            probe.l2_shared = static_cast<int>(sharing[2]);
+        }
+#endif
+        return probe;
+    }();
+    return probed;
+}
+
+}  // namespace
+
+uint64_t get_l1d_cache_bytes() noexcept { return probe_cache().l1d; }
+uint64_t get_l1i_cache_bytes() noexcept { return probe_cache().l1i; }
+uint64_t get_l2_cache_bytes() noexcept { return probe_cache().l2; }
+int get_l2_shared_cpus() noexcept { return probe_cache().l2_shared; }
 
 int is_macos() noexcept {
 #if defined(__APPLE__)

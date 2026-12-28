@@ -701,6 +701,22 @@ def _table_name(branch):
     return ".".join(part["Identifier"]["value"] for part in branch["relation"][key]["name"])
 
 
+def _strip_on_nesting(node):
+    """`_strip_outer_nesting` for a JOIN's ON, whose conjuncts are each a condition of
+    their own: `(a = b) AND (c = d)` is `a = b AND c = d`. An OR below an AND keeps its
+    parentheses, which its rendering needs.
+    """
+    node = _strip_outer_nesting(node)
+    if node.node_type == NodeType.AND:
+        left = _strip_on_nesting(node.left)
+        if left.node_type != NodeType.OR:
+            node.left = left
+        right = _strip_on_nesting(node.right)
+        if right.node_type != NodeType.OR:
+            node.right = right
+    return node
+
+
 def _strip_outer_nesting(node):
     """Drop redundant `NESTED` wrappers from the OUTERMOST node of a clause expression.
 
@@ -3619,7 +3635,7 @@ def process_join_tree(join: dict, *, plan_context) -> PlanStep:
         join_operator = next(iter(join_operator))
         join_condition = next(iter(join["join_operator"][join_operator]))
         if join_condition == "On":
-            join_on = _strip_outer_nesting(
+            join_on = _strip_on_nesting(
                 logical_planner_builders.build(
                     join["join_operator"][join_operator][join_condition],
                     plan_context=plan_context,
@@ -3689,7 +3705,7 @@ def process_join_tree(join: dict, *, plan_context) -> PlanStep:
         )
         constraint = asof_payload.get("constraint", "None")
         if isinstance(constraint, dict) and "On" in constraint:
-            join_step.on = _strip_outer_nesting(
+            join_step.on = _strip_on_nesting(
                 logical_planner_builders.build(constraint["On"], plan_context=plan_context)
             )
         elif isinstance(constraint, dict) and "Using" in constraint:

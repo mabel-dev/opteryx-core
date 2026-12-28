@@ -1858,7 +1858,8 @@ struct SortedGroupProbeOperator : Join2ProbeOperator<K> {
     using Join2ProbeOperator<K>::Join2ProbeOperator;
 
     // Sort every equi group's row list by asof key, once, before the first probe; rows
-    // equal on it by stored position, where the build has one (asof_tie_idx).
+    // equal on it by stored position, where the build has one (asof_tie_idx), else by
+    // arrival (the row id), which is the order of a build that arrives sorted.
     // Runs under the build's once_flag: exactly one thread mutates; the rest wait.
     // Materialize, once, a hash → build-rows-sorted-by-asof-key view. CarcharJoinIndex
     // stores each key's rows unsorted; the bisect below needs them ordered.
@@ -1873,7 +1874,8 @@ struct SortedGroupProbeOperator : Join2ProbeOperator<K> {
                 const AsofKeyKind kind = g->asof_kind;
                 std::sort(rows.begin(), rows.end(), [&](int64_t a, int64_t b) {
                     const int c = asof_key_cmp(kind, build_key(*g, a), build_key(*g, b));
-                    if (c != 0 || g->asof_tie.empty()) return c < 0;
+                    if (c != 0) return c < 0;
+                    if (g->asof_tie.empty()) return a < b;
                     return g->asof_tie[static_cast<size_t>(a)] < g->asof_tie[static_cast<size_t>(b)];
                 });
                 g->asof_index.insert_new(kv.first,

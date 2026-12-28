@@ -557,6 +557,10 @@ def array(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
     from opteryx.types import logical_type as _lt
 
     value_nodes = [build(elem, plan_context=plan_context) for elem in branch["elem"]]
+    if any(v.node_type != NodeType.LITERAL for v in value_nodes):
+        raise UnsupportedSyntaxError(
+            "**ARRAY** elements must be literal values; columns and expressions are not supported."
+        )
     value_list = [v.value for v in value_nodes]
     element_ct_set = {v.type for v in value_nodes}
     if len(element_ct_set) > 1:

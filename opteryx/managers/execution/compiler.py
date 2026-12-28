@@ -1208,6 +1208,10 @@ class _Compiler:
         # Projection nid -> the identity it also passes up: the stored row position an
         # ASOF build orders its ties by (_compile_asof_build).
         self._stored_position_through: dict = {}
+        # scan identity -> (files, first position of each, the position column's
+        # identity) for a scan asked for its rows' stored position by
+        # _compile_asof_build. _native_scan_plan, _compile_scan.
+        self._stored_positions: dict = {}
         # Schema evolution for a scan admitted natively: the projected columns each
         # file lacks and every projected column's declared type, for the Source to
         # fill the absent ones with NULL. _native_scan_plan -> _compile_scan.
@@ -2057,6 +2061,7 @@ class _Compiler:
                            int(getattr(lg, "dimension", 0) or 0))
             if ct is not None:
                 self._types[identity] = ct.physical
+                self._cts[identity] = ct
             self.nplan.add_expr_project(
                 p, bc, layout, identity, logical,
                 preserve_shape=(ct is None or ct.physical != DrakenType.ARRAY))
@@ -4536,17 +4541,21 @@ class _Compiler:
         # Row identity is not read from the file: the Source appends it after the read
         # set (set_native_scan_row_identity), so it leaves the columns rugo decodes.
         identity_scs = []
-        if scan.step.node_type == LogicalPlanStepType.Scan and scan.step.row_identity_files is not None:
+        is_table = scan.step.node_type == LogicalPlanStepType.Scan
+        _files, _bases, position = self._stored_positions.get(scan.identity, (None, None, None))
+        if position is not None or (is_table and scan.step.row_identity_files is not None):
             from opteryx.constants.row_identity import ROW_ID
             from opteryx.constants.row_identity import ROW_IDENTITY_FILE
             from opteryx.constants.row_identity import ROW_IDENTITY_ORDINAL
 
             # kind: 0 $file, 1 $ordinal, 2 $row_id (set_native_scan_row_identity).
             identity_kind = {ROW_IDENTITY_FILE: 0, ROW_IDENTITY_ORDINAL: 1, ROW_ID: 2}
-            identity_scs = [sc for sc in read_scs if sc.name in identity_kind]
+            # Only a table reserves these names: READ_PARQUET's files may hold a `$file`.
+            identity_scs = [sc for sc in read_scs if sc.name in identity_kind
+                            and (is_table or sc.identity == position)]
             if identity_scs:
-                read_scs = [sc for sc in read_scs if sc.name not in identity_kind]
                 identity_ids = {sc.identity for sc in identity_scs}
+                read_scs = [sc for sc in read_scs if sc.identity not in identity_ids]
                 if predicates and any(
                     ident.schema_column is not None and ident.schema_column.identity in identity_ids
                     for pred in predicates
@@ -5367,7 +5376,7 @@ class _Compiler:
         _scan_has_deletes = _scan_manifest is not None and _scan_manifest.has_deletes()
         # Row identity runs single-pass (constants/row_identity.py): the two-pass latmat
         # Source renumbers rows between its passes.
-        _row_identity = (
+        _row_identity = scan.identity in self._stored_positions or (
             scan.step.node_type == LogicalPlanStepType.Scan
             and (scan.step.emit_row_identity or _reads_row_id(scan))
         )
@@ -5445,13 +5454,15 @@ class _Compiler:
                 # `$file` is a file's index in the target's UNPRUNED list - the one the
                 # write sink maps it back through - never its position in this scan's
                 # (possibly pruned) manifest.
-                target_files = scan.step.row_identity_files
+                if scan.identity in self._stored_positions:
+                    target_files, bases, _position = self._stored_positions[scan.identity]
+                else:
+                    target_files, bases = scan.step.row_identity_files, scan.step.row_id_bases
                 if target_files is None:
                     raise InvalidInternalStateError(
                         f"the row-identity scan of {scan.relation} carries no target file list")
                 index_of = {path: i for i, path in enumerate(target_files)}
                 scanned = manifest.get_file_paths()
-                bases = scan.step.row_id_bases
                 if any(kind == 2 for _sc, kind in row_identity) and bases is None:
                     raise UnsupportedSyntaxError(
                         f"`$row_id` cannot be read from {scan.relation}: its manifest does "
@@ -6894,11 +6905,13 @@ class _Compiler:
         """Compile an ASOF's build leg: ``(pipeline, layout, position)``.
 
         Of the build rows tied on the match column the last in STORED order wins (ruled
-        2026-12-22). When the leg is a stored parquet table, read through nothing but
-        filters and projections, its scan is asked for each row's `$row_id` and
-        ``position`` is that column's identity in ``layout``; it belongs to the join, not
-        to the leg's output. Any other leg (a join, an aggregate, a sort...) has no stored
-        order: ``position`` is None and which tied row wins is arbitrary."""
+        2026-12-22). When the leg is a stored parquet table or READ_PARQUET (its files in
+        path order), read through nothing but filters and projections, its scan is asked
+        for each row's `$row_id` and ``position`` is that column's identity in ``layout``;
+        it belongs to the join, not to the leg's output. For any other leg ``position`` is
+        None and the last tied row to ARRIVE wins: the last in order for an ORDER BY,
+        whose rows arrive sorted; unspecified for a join, an aggregate, a UNION, a CTE used
+        more than once or another file format, whose rows arrive in no fixed order."""
         projections = []
         at = nid
         while self.plan[at].kind in ("FilterNode", "ProjectionNode"):
@@ -6906,8 +6919,7 @@ class _Compiler:
                 projections.append(at)
             ((at, _target, _role),) = self.plan.ingoing_edges(at)
         scan = self.plan[at]
-        if (scan.kind != "ParquetReadNode" or scan.step.node_type != LogicalPlanStepType.Scan
-                or scan.manifest is None):
+        if scan.kind != "ParquetReadNode" or scan.manifest is None:
             return *self.compile_node(nid), None
 
         from opteryx.constants.row_identity import ROW_ID
@@ -6915,18 +6927,23 @@ class _Compiler:
         from opteryx.types.logical_type import ColumnType
 
         step = scan.step
-        if step.row_identity_files is None:
-            step.row_identity_files = tuple(scan.manifest.get_file_paths())
-        if step.row_id_bases is None and not _reads_row_id(scan):
+        files = bases = None
+        if step.node_type == LogicalPlanStepType.Scan:
+            files, bases = step.row_identity_files, step.row_id_bases
+        if files is None:
+            files = tuple(scan.manifest.get_file_paths())
+        if bases is None and not (
+                step.node_type == LogicalPlanStepType.Scan and _reads_row_id(scan)):
             # Only the ORDER is read, so a file whose row count is unknown needs no exact
             # base: each file starts past any row the one before it could hold.
-            step.row_id_bases = tuple(i << 40 for i in range(len(step.row_identity_files)))
+            bases = tuple(i << 40 for i in range(len(files)))
         position = self.plan_context.columns.relation_column(
             step.alias, ROW_ID, column_type=ColumnType(physical=DrakenType.INT64),
             nullable=False, origin=[step.alias])
         scan.columns = list(scan.columns) + [
             LogicalColumn(node_type=NodeType.IDENTIFIER, source_column=ROW_ID,
                           schema_column=position, arena=self.plan_context.expressions)]
+        self._stored_positions[scan.identity] = (files, bases, position.identity)
         self._stored_position_through.update((p, position.identity) for p in projections)
         pipeline, layout = self.compile_node(nid)
         # The plan is left as it was found.
@@ -8473,12 +8490,14 @@ def compile_to_native(plan, pool=None, warnings=None, write_spec=None):
 
     final_types = []
     final_logical = []
+    final_elements = []
     for col in exit_node.columns:
         ct = col.schema_column.column_type
         pt = ct.physical if ct is not None else None
         final_types.append(pt.value if pt is not None else DrakenType.VARCHAR.value)
         final_logical.append(_logical_tuple(ct))
-    nplan.set_final_schema(final_names, final_types, final_logical)
+        final_elements.append(_element_chain(ct))
+    nplan.set_final_schema(final_names, final_types, final_logical, final_elements)
 
     if write_spec is None:
         out_q = PyMorselQueue(_QUEUE_DEPTH)
@@ -8524,6 +8543,7 @@ def compile_materialized_to_native(morsels, columns, write_spec):
         names,
         [column_type.physical.value for _, column_type in columns],
         [_logical_tuple(column_type) for _, column_type in columns],
+        [_element_chain(column_type) for _, column_type in columns],
     )
     out_q = PyChunkQueue(_QUEUE_DEPTH)
     nplan.set_parquet_sink(

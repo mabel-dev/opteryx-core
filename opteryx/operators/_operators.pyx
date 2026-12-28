@@ -931,7 +931,8 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
         void set_final_schema(cppvector[string] names, cppvector[DrakenType] types,
                               cppvector[int] lt_kind, cppvector[int] lt_unit,
                               cppvector[int] lt_precision, cppvector[int] lt_scale,
-                              cppvector[int] lt_dimension)
+                              cppvector[int] lt_dimension,
+                              cppvector[cppvector[int]] elem_chain)
         void run(int dop, void* pool, ErrCtx& err)
 
 
@@ -4221,10 +4222,12 @@ cdef class NativePlan:
                                        frame_end_kind, frame_end_offset,
                                        buf, emit is not None, _emit_cols_from_list(emit))
 
-    def set_final_schema(self, list names, list types, list logical=None):
+    def set_final_schema(self, list names, list types, list logical, list elem_chains):
         """``names`` = final display names; ``types`` = DrakenType ints (physical);
         ``logical`` = per-column (kind, unit, precision, scale, dimension) int tuples
-        or None (same shape as ``add_expr_project``'s ``logical``) — used for the
+        or None (same shape as ``add_expr_project``'s ``logical``); ``elem_chains`` =
+        per-column flat ARRAY element chain (see ``engine.hpp::decode_elem_chain``),
+        empty for every other column — used for the
         courtesy empty-result morsel when a query yields zero rows. A TIMESTAMP64 /
         DECIMAL / DECIMAL128 column with no entry here would build that empty column
         with no logical-type descriptor, which draken treats as a hard error the
@@ -4232,19 +4235,25 @@ cdef class NativePlan:
         cdef cppvector[string] nms
         cdef cppvector[DrakenType] ts
         cdef cppvector[int] lk, lu, lp, lsc, ld
+        cdef cppvector[cppvector[int]] c_elem
+        cdef cppvector[int] c_one
         cdef int i
         for n in names:
             nms.push_back(<string>(n if isinstance(n, bytes) else (<str>n).encode("utf-8")))
         for t in types:
             ts.push_back(<DrakenType><int>t)
         for i in range(len(types)):
-            entry = logical[i] if logical is not None and i < len(logical) else None
+            entry = logical[i]
             if entry is None:
                 lk.push_back(0); lu.push_back(0); lp.push_back(0); lsc.push_back(0); ld.push_back(0)
             else:
                 lk.push_back(<int>entry[0]); lu.push_back(<int>entry[1])
                 lp.push_back(<int>entry[2]); lsc.push_back(<int>entry[3]); ld.push_back(<int>entry[4])
-        self._e.set_final_schema(nms, ts, lk, lu, lp, lsc, ld)
+            c_one.clear()
+            for value in elem_chains[i]:
+                c_one.push_back(<int>value)
+            c_elem.push_back(c_one)
+        self._e.set_final_schema(nms, ts, lk, lu, lp, lsc, ld, c_elem)
 
 
 cdef cppvector[SortKeySpec] _sort_spec_from_list(list spec) except *:

@@ -55,6 +55,20 @@ uint64_t get_page_size_bytes() noexcept;
 // else sysconf(_SC_NPROCESSORS_ONLN) on macOS/Linux
 int get_cpu_count() noexcept;
 
+// CPU cache topology of cpu0, as the kernel reports it. Every one returns 0 when the
+// figure cannot be read (a sandbox that hides sysfs, an unknown level) — 0 is "don't
+// know", never a real size, and callers surface it as such.
+// On Linux: /sys/devices/system/cpu/cpu0/cache, which carries both the size and how
+// many CPUs share the level.
+// On macOS: sysctl hw.l1dcachesize / hw.l1icachesize / hw.l2cachesize, with the L2's
+// sharing read from hw.cacheconfig.
+uint64_t get_l1d_cache_bytes() noexcept;
+uint64_t get_l1i_cache_bytes() noexcept;
+uint64_t get_l2_cache_bytes() noexcept;
+// How many logical CPUs share the L2 described above. 1 means private to the core;
+// more means a cluster/socket cache. 0 means the sharing could not be determined.
+int get_l2_shared_cpus() noexcept;
+
 // Check if running on macOS
 int is_macos() noexcept;
 

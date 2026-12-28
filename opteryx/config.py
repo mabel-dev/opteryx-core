@@ -228,6 +228,8 @@ SORT_RUN_BYTES: int = int(get("SORT_RUN_BYTES", 1024 * 1024 * 1024))
 """Input bytes an ORDER BY sorts in memory before writing a sorted run to spill and
 starting the next (docs/SORT_SPILL_DESIGN.md; ruled 2026-11-01). Counted as the sort
 receives its input, so ~1 GiB of dictionary-shaped strings is several GiB once sorted.
+Also what the merge may hold open: runs whose row groups together exceed it are merged
+in more than one pass, each an extra read and write of the runs it combines.
 A sort that reaches it with spill unconfigured (KVSTORE_LOCATION) fails loud."""
 
 GROUPBY_SPILL_BYTES: Optional[int] = (

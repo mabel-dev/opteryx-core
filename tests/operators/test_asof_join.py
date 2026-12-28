@@ -166,6 +166,51 @@ def test_asof_using_is_refused():
         row_count(sql)
 
 
+EVENTS = "(SELECT * FROM (VALUES (3,'A',1),(5,'B',2),(1,'B',1)) AS t(ts, sym, g)) AS e"
+PRICES = "(SELECT * FROM (VALUES (1,'A',10,1),(4,'B',20,1),(2,'A',30,2),(2,'B',40,2)) AS t(pt, sym, price, g)) AS p"
+
+
+def _priced(on):
+    rows = _collect(f"SELECT e.ts, p.price FROM {EVENTS} ASOF JOIN {PRICES} "
+                    f"MATCH_CONDITION(e.ts >= p.pt) ON {on}")
+    return {r[b"ts"]: r[b"price"] for r in rows}
+
+
+@pytest.mark.parametrize("on, expected", [
+    ("e.sym = p.sym", {1: None, 3: 30, 5: 20}),
+    ("(p.sym = e.sym)", {1: None, 3: 30, 5: 20}),
+    ("e.sym = p.sym AND e.g = p.g", {1: None, 3: 10, 5: 40}),
+    ("(e.sym = p.sym) AND (e.g = p.g)", {1: None, 3: 10, 5: 40}),
+    ("e.sym = p.sym AND e.g = p.g AND e.g = p.g", {1: None, 3: 10, 5: 40}),
+])
+def test_asof_on_equalities(on, expected):
+    assert _priced(on) == expected
+
+
+@pytest.mark.parametrize("on", [
+    "e.sym > p.sym",
+    "e.sym <> p.sym",
+    "e.sym = p.sym AND e.ts > p.price",
+    "e.sym = p.sym OR e.ts = 1",
+    "(e.sym = p.sym AND e.g = p.g) OR e.ts = 1",
+    "NOT (e.sym = p.sym)",
+    "e.g = e.ts",
+    "e.ts = 3",
+    "p.price > 10",
+    "(e.sym = p.sym) AND (p.price > 10)",
+    "e.sym = p.sym AND p.price > 10",
+    "e.sym = p.sym AND p.price IS NOT NULL",
+    "TRUE",
+])
+def test_asof_on_refuses_anything_but_equalities(on):
+    # Only equalities become keys, and nothing else reads ASOF's ON: the rest was
+    # dropped without an error, or filtered away left rows ASOF keeps (CORE-104).
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    with pytest.raises(UnsupportedSyntaxError, match="only takes equalities"):
+        _priced(on)
+
+
 def test_asof_on_partition_row_count():
     # Partition by planetId so each satellite only matches quotes from same planet.
     # Self-join testdata.satellites using planetId, ASOF on id.

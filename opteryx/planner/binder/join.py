@@ -164,6 +164,14 @@ def visit_join(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                 raise UnsupportedSyntaxError(
                     "ASOF **JOIN** partition keys must be columns, not expressions."
                 )
+            # n conjuncts hang off n - 1 ANDs; each has to have become a key, because
+            # nothing else reads them.
+            conjuncts = len(get_all_nodes_of_type(node.on, (NodeType.AND,))) + 1
+            if conjuncts != len(node.left_columns):
+                raise UnsupportedSyntaxError(
+                    "**ASOF JOIN** only takes equalities between a column from each relation in "
+                    "**ON**, joined with **AND**. To filter a relation, do it in a subquery."
+                )
             node.columns = (*node.columns, *get_all_nodes_of_type(node.on, (NodeType.IDENTIFIER,)))
 
         node.schemas = context.schemas

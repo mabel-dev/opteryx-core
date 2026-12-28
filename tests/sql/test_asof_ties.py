@@ -4,6 +4,10 @@ Of the right-hand rows tied on an ASOF's match column, the LAST in stored order 
 
 Row groups reach the join in whatever order they finish decoding, so without the stored
 position the winner changed from run to run. Hence many row groups, and repeated runs.
+
+READ_PARQUET's stored order is its files in path order. An ORDER BY's is the order it
+asks for. A join, an aggregate, a UNION, a CTE used more than once and other file formats
+have none: which tied row wins there is unspecified, so nothing here asserts it.
 """
 
 import os
@@ -65,6 +69,48 @@ def test_through_filters_and_projections(legs, right, winner):
     a, b = legs
     assert _always(f"SELECT b.v FROM {a} ASOF JOIN ({right.format(b=b)}) AS b "
                    "MATCH_CONDITION (a.k >= b.k)") == [(winner,)]
+
+
+@pytest.fixture(scope="module")
+def mixed(tmp_path_factory):
+    """Ties spread through the build among other match values and groups: rows all equal on
+    the match column come out of an unstable sort in order by luck."""
+    root = tmp_path_factory.mktemp("asof_mixed")
+    for f in range(FILES):
+        v = range(f * ROWS, (f + 1) * ROWS)
+        pq.write_table(pa.table({"k": [x * 7919 % 11 for x in v], "g": [x % 3 for x in v], "v": v,
+                                 "$file": [-x for x in v]}),
+                       root / f"p{f:02}.parquet", row_group_size=50)
+    ties = [v for v in range(LAST + 1) if v * 7919 % 11 == 5 and v % 3 == 1]
+    return f"READ_PARQUET('{root}/*.parquet')", ties
+
+
+def _mixed_winner(right, columns="b.v"):
+    return _always(f"SELECT {columns} FROM (SELECT 5 AS k, 1 AS g FROM $no_table) AS a ASOF JOIN {right} AS b "
+                   "MATCH_CONDITION (a.k >= b.k) ON a.g = b.g")
+
+
+def test_read_parquet_ties_follow_the_file_order(mixed):
+    files, ties = mixed
+    assert _mixed_winner(files) == [(ties[-1],)]
+    assert _mixed_winner(f"(SELECT k, g, v FROM {files} AS q WHERE v < 1234)") == [
+        (max(v for v in ties if v < 1234),)]
+
+
+def test_read_parquet_keeps_a_column_named_like_a_row_address(mixed):
+    files, ties = mixed
+    assert _mixed_winner(files, 'b.v, b."$file" AS f') == [(ties[-1], -ties[-1])]
+
+
+@pytest.mark.parametrize("order,tail,winner", [
+    ("v", "", lambda ties: ties[-1]),
+    ("v DESC", "", lambda ties: ties[0]),
+    ("v DESC", " LIMIT 1000", lambda ties: min(v for v in ties if v > LAST - 1000)),
+])
+def test_a_sorted_right_side_keeps_its_order(mixed, order, tail, winner):
+    files, ties = mixed
+    assert _mixed_winner(f"(SELECT k, g, v FROM {files} AS q ORDER BY {order}{tail})") == [
+        (winner(ties),)]
 
 
 def test_within_the_equality_key(legs):

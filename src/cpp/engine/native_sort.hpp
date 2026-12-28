@@ -96,13 +96,21 @@ inline void sort_and_emit(const std::vector<MorselPtr>& ms,
 // Every worker appends to ONE pile, under the lock, so the pile's bytes are the
 // sink's bytes: a per-worker share would spill a run of a quarter of the budget.
 // One lock per morsel is the same granularity as the byte charge.
+// One sorted run on disk, and its largest row group in memory: what the merge pays to
+// hold it open is two of those (the one it reads and the one decoding behind it).
+struct SortRun {
+    std::unique_ptr<MorselBuffer> buf;
+    size_t block_bytes = 0;
+    size_t merge_bytes() const { return 2 * block_bytes; }
+};
+
 struct SortGlobal : GlobalSinkState {
     std::mutex mtx;
     std::condition_variable cv;
     std::vector<MorselPtr> morsels;
     size_t pile_bytes = 0;
     bool run_active = false;                        // one run sorts at a time
-    std::vector<std::unique_ptr<MorselBuffer>> runs;
+    std::vector<SortRun> runs;                      // in arrival order: the merge's tie-break
     std::string err;                                // latched once; ErrCtx points here
 };
 
@@ -122,10 +130,19 @@ struct EmitSubset {
 
 // External sort (docs/SORT_SPILL_DESIGN.md §3; architect ruling 2026-11-01): input
 // accumulates to `run_bytes`, is sorted in memory, and is written out as a RUN of
-// kSortRunRowGroupRows-row row groups through a spill-configured MorselBuffer; finalize
-// merges the runs, one row group per run resident at a time. Input that never reaches
-// the budget takes exactly the in-memory path.
+// row groups through a spill-configured MorselBuffer; finalize merges the runs, two row
+// groups per run resident at a time. Input that never reaches the budget takes exactly
+// the in-memory path.
+//
+// Everything the merge holds is bounded in BYTES. A row group is kSortRunRowGroupRows
+// rows or about kSortRunRowGroupBytes, whichever is smaller, and the runs merged at once
+// are those whose row groups fit `run_bytes`; more runs than that merge in passes
+// (cap_fan_in_). With rows alone the row's width set the memory: 24 runs of 2.9 KB rows
+// held ~9 GB, and killed a 14.5 GiB node (OPTIMIZE ... FINAL, 2026-12-28).
 inline constexpr size_t kSortRunRowGroupRows = 65536;
+inline constexpr size_t kSortRunRowGroupBytes = 16u << 20;
+// The merge's output chunks, one per worker in flight.
+inline constexpr size_t kSortMergeChunkBytes = 32u << 20;
 
 struct SortSink : Sink, EmitSubset {
     std::vector<SortKeySpec> spec;
@@ -189,54 +206,10 @@ struct SortSink : Sink, EmitSubset {
             pile.swap(g.morsels);
             if (!write_run_(g, pile, dop, err)) return;
         }
-        // Each run's NEXT row group decodes in the background while the merge
-        // consumes the current one: read-back otherwise serializes on this thread.
-        using Fetched = std::pair<bool, MorselPtr>;
-        auto fetch = [](MorselBuffer* run, size_t rg) {
-            return std::async(std::launch::async, [run, rg]() {
-                MorselPtr m;
-                const bool ok = run->get(rg, m);
-                return Fetched(ok, std::move(m));
-            });
-        };
-        std::vector<size_t> next_rg(g.runs.size(), 0);
-        std::vector<std::future<Fetched>> ahead(g.runs.size());
-        auto next = [&](size_t r, MorselPtr& block) -> int {
-            MorselBuffer& run = *g.runs[r];
-            const size_t count = run.claim_count();
-            if (next_rg[r] >= count) return 0;
-            if (!ahead[r].valid()) ahead[r] = fetch(&run, next_rg[r]);
-            Fetched got = ahead[r].get();
-            if (++next_rg[r] < count) ahead[r] = fetch(&run, next_rg[r]);
-            if (!got.first) {
-                fail_(g, err, run.error());
-                return -1;
-            }
-            block = std::move(got.second);
-            return 1;
-        };
-        std::vector<MorselBuffer::SpillUnit> units(dop < 1 ? 1 : dop);
-        std::vector<std::string> unit_err(units.size());
-        auto stage = [&](MorselPtr&& m, unsigned slot) {
-            std::vector<MorselPtr> one{std::move(m)};
-            units[slot] = MorselBuffer::SpillUnit();
-            unit_err[slot].clear();
-            if (!out->encode_unit(one, units[slot], unit_err[slot]) && unit_err[slot].empty())
-                unit_err[slot] = "spill encode failed";
-        };
-        auto emit = [&](unsigned slot) -> bool {
-            if (!unit_err[slot].empty()) {
-                fail_(g, err, unit_err[slot]);
-                return false;
-            }
-            if (out->add_unit(std::move(units[slot]))) return true;
-            fail_(g, err, out->error());
-            return false;
-        };
-        merge_sorted_runs(g.runs.size(), spec, chunk_rows, dop, emit_ptr(), next, stage,
-                          emit, err);
-        for (auto& f : ahead) if (f.valid()) f.wait();
-        for (auto& run : g.runs) run->release();
+        if (!cap_fan_in_(g, dop, err)) return;
+        merge_runs_(g, 0, g.runs.size(), chunk_rows, kSortMergeChunkBytes, dop, emit_ptr(), out,
+                    nullptr, err);
+        for (SortRun& run : g.runs) run.buf->release();
     }
 
   private:
@@ -245,6 +218,128 @@ struct SortSink : Sink, EmitSubset {
         if (g.err.empty()) g.err = msg;
         err.code = 1;
         err.msg = g.err.c_str();
+    }
+
+    // Encodes a wave's chunks to `to` on the team threads that gathered them, and adds
+    // them in order: the stage/emit pair draken's sort_morsels_streamed and
+    // merge_sorted_runs hand chunks to. `block_bytes`: the largest chunk written.
+    struct UnitWriter {
+        SortGlobal& g;
+        ErrCtx& err;
+        MorselBuffer* to;
+        std::vector<MorselBuffer::SpillUnit> units;
+        std::vector<std::string> unit_err;
+        std::vector<size_t> unit_bytes;
+        size_t block_bytes = 0;
+
+        UnitWriter(SortGlobal& global, ErrCtx& e, MorselBuffer* target, unsigned nthreads)
+            : g(global), err(e), to(target), units(nthreads < 1 ? 1 : nthreads),
+              unit_err(units.size()), unit_bytes(units.size(), 0) {}
+
+        void stage(MorselPtr&& m, unsigned slot) {
+            unit_bytes[slot] = cxx_morsel_nbytes(m.get());
+            std::vector<MorselPtr> one{std::move(m)};
+            units[slot] = MorselBuffer::SpillUnit();
+            unit_err[slot].clear();
+            if (!to->encode_unit(one, units[slot], unit_err[slot]) && unit_err[slot].empty())
+                unit_err[slot] = "spill encode failed";
+        }
+        bool emit(unsigned slot) {
+            if (!unit_err[slot].empty()) {
+                fail_(g, err, unit_err[slot]);
+                return false;
+            }
+            block_bytes = std::max(block_bytes, unit_bytes[slot]);
+            if (to->add_unit(std::move(units[slot]))) return true;
+            fail_(g, err, to->error());
+            return false;
+        }
+    };
+
+    std::unique_ptr<MorselBuffer> new_run_() const {
+        auto run = std::make_unique<MorselBuffer>();
+        run->configure(spill_env);
+        run->set_label("Sort run");
+        return run;
+    }
+
+    // Merge runs [first, first + count) into `to`. Each run's NEXT row group decodes in
+    // the background while the merge consumes the current one: read-back otherwise
+    // serializes on this thread.
+    bool merge_runs_(SortGlobal& g, size_t first, size_t count, size_t rows, size_t bytes,
+                     unsigned dop, const std::vector<uint32_t>* emit, MorselBuffer* to,
+                     size_t* block_bytes, ErrCtx& err) {
+        using Fetched = std::pair<bool, MorselPtr>;
+        auto fetch = [](MorselBuffer* run, size_t rg) {
+            return std::async(std::launch::async, [run, rg]() {
+                MorselPtr m;
+                const bool ok = run->get(rg, m);
+                return Fetched(ok, std::move(m));
+            });
+        };
+        std::vector<size_t> next_rg(count, 0);
+        std::vector<std::future<Fetched>> ahead(count);
+        auto next = [&](size_t r, MorselPtr& block) -> int {
+            MorselBuffer& run = *g.runs[first + r].buf;
+            const size_t claims = run.claim_count();
+            if (next_rg[r] >= claims) return 0;
+            if (!ahead[r].valid()) ahead[r] = fetch(&run, next_rg[r]);
+            Fetched got = ahead[r].get();
+            if (++next_rg[r] < claims) ahead[r] = fetch(&run, next_rg[r]);
+            if (!got.first) {
+                fail_(g, err, run.error());
+                return -1;
+            }
+            block = std::move(got.second);
+            return 1;
+        };
+        UnitWriter w(g, err, to, dop);
+        const bool ok = merge_sorted_runs(
+            count, spec, rows, bytes, dop, emit, next,
+            [&w](MorselPtr&& m, unsigned slot) { w.stage(std::move(m), slot); },
+            [&w](unsigned slot) { return w.emit(slot); }, err);
+        for (auto& f : ahead) if (f.valid()) f.wait();
+        if (block_bytes != nullptr) *block_bytes = w.block_bytes;
+        return ok;
+    }
+
+    // Merge neighbouring runs into one until what is left fits `run_bytes` open at once.
+    // Neighbours only, and the result takes their place, so ties still resolve in arrival
+    // order. A group stops as soon as enough runs are gone: rewriting more is wasted
+    // disk. Sweeps left to right, so no run is rewritten twice before every run has been
+    // once. Two runs always merge, whatever their rows weigh.
+    bool cap_fan_in_(SortGlobal& g, unsigned dop, ErrCtx& err) {
+        size_t open = 0;
+        for (const SortRun& run : g.runs) open += run.merge_bytes();
+        size_t at = 0;
+        while (open > run_bytes && g.runs.size() > 2) {
+            if (at + 1 >= g.runs.size()) at = 0;
+            size_t count = 0, held = 0, widest = 0;
+            while (at + count < g.runs.size()) {
+                const size_t add = g.runs[at + count].merge_bytes();
+                if (count >= 2 && (held + add > run_bytes || open - held + widest <= run_bytes))
+                    break;
+                held += add;
+                widest = std::max(widest, add);
+                ++count;
+            }
+            SortRun merged;
+            merged.buf = new_run_();
+            if (!merge_runs_(g, at, count, kSortRunRowGroupRows, kSortRunRowGroupBytes, dop,
+                             nullptr, merged.buf.get(), &merged.block_bytes, err))
+                return false;
+            if (!merged.buf->seal()) {
+                fail_(g, err, merged.buf->error());
+                return false;
+            }
+            for (size_t r = at; r < at + count; ++r) g.runs[r].buf->release();
+            open = open - held + merged.merge_bytes();
+            g.runs[at] = std::move(merged);
+            g.runs.erase(g.runs.begin() + static_cast<std::ptrdiff_t>(at + 1),
+                         g.runs.begin() + static_cast<std::ptrdiff_t>(at + count));
+            ++at;
+        }
+        return true;
     }
 
     // Sort `pile` and write it as one run. Fails loud when spill is not configured:
@@ -258,38 +353,20 @@ struct SortSink : Sink, EmitSubset {
                       "local directory (file:// or a bare path)");
             return false;
         }
-        auto run = std::make_unique<MorselBuffer>();
-        run->configure(spill_env);
-        run->set_label("Sort run");
-        MorselBuffer* r = run.get();
-        // Each 64k-row chunk is encoded to its own unit on the team thread that
-        // gathered it, then added to the run in order.
-        std::vector<MorselBuffer::SpillUnit> units(nthreads < 1 ? 1 : nthreads);
-        std::vector<std::string> unit_err(units.size());
-        auto stage = [&](MorselPtr&& m, unsigned slot) {
-            std::vector<MorselPtr> one{std::move(m)};
-            units[slot] = MorselBuffer::SpillUnit();
-            unit_err[slot].clear();
-            if (!r->encode_unit(one, units[slot], unit_err[slot]) && unit_err[slot].empty())
-                unit_err[slot] = "spill encode failed";
-        };
-        auto emit = [&](unsigned slot) -> bool {
-            if (!unit_err[slot].empty()) {
-                fail_(g, err, unit_err[slot]);
-                return false;
-            }
-            if (r->add_unit(std::move(units[slot]))) return true;
-            fail_(g, err, r->error());
-            return false;
-        };
-        if (!sort_morsels_streamed(pile, spec, kSortRunRowGroupRows, nthreads, stage, emit,
-                                   err))
+        SortRun run;
+        run.buf = new_run_();
+        UnitWriter w(g, err, run.buf.get(), nthreads);
+        if (!sort_morsels_streamed(
+                pile, spec, kSortRunRowGroupRows, kSortRunRowGroupBytes, nthreads,
+                [&w](MorselPtr&& m, unsigned slot) { w.stage(std::move(m), slot); },
+                [&w](unsigned slot) { return w.emit(slot); }, err))
             return false;
         pile.clear();
-        if (!r->seal()) {
-            fail_(g, err, r->error());
+        if (!run.buf->seal()) {
+            fail_(g, err, run.buf->error());
             return false;
         }
+        run.block_bytes = w.block_bytes;
         std::lock_guard<std::mutex> lk(g.mtx);
         g.runs.push_back(std::move(run));
         return true;

@@ -91,7 +91,8 @@ struct NativeSortedMergeSource : Source {
         }
         for (auto& f : g->files) std::sort(f.rgs.begin(), f.rgs.end());
         g->merger = std::make_unique<SortedRunMerger<SortedMergeNext>>(
-            g->files.size(), spec, kSortRunRowGroupRows, nullptr, SortedMergeNext{this}, true);
+            g->files.size(), spec, kSortRunRowGroupRows, SIZE_MAX, nullptr, SortedMergeNext{this},
+            true);
         g_ = g.get();
         return g;
     }

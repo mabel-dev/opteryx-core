@@ -437,7 +437,9 @@ static inline VecResult str_slice(const DrakenVector& v, uint32_t start, uint32_
         // ── Dict-preserving path ──────────────────────────────────────────
         StrBlock sb = sg_alloc_str_block(k > 0u ? k : 1u, sa->arena_used);
         SgOwned<void> bg(sb.block);
-        std::memcpy(sb.slots, src_s, (k > 0u ? k : 1u) * sizeof(DrakenStringSlot));
+        // k == 0: a zero-row source may have no slots; the spare slot is an empty string.
+        if (k > 0u) std::memcpy(sb.slots, src_s, k * sizeof(DrakenStringSlot));
+        else        std::memset(sb.slots, 0, sizeof(DrakenStringSlot));
         if (sa->arena_used > 0u && sb.arena_bytes != nullptr)
             std::memcpy(sb.arena_bytes, sa->arena, sa->arena_used);
 
@@ -619,7 +621,9 @@ static inline VecResult str_take(const DrakenVector& v,
         // ── Dict-preserving path ─────────────────────────────────────────
         StrBlock sb = sg_alloc_str_block(k > 0u ? k : 1u, sa->arena_used);
         SgOwned<void> bg(sb.block);
-        std::memcpy(sb.slots, src_s, (k > 0u ? k : 1u) * sizeof(DrakenStringSlot));
+        // k == 0: a zero-row source may have no slots; the spare slot is an empty string.
+        if (k > 0u) std::memcpy(sb.slots, src_s, k * sizeof(DrakenStringSlot));
+        else        std::memset(sb.slots, 0, sizeof(DrakenStringSlot));
         if (sa->arena_used > 0u && sb.arena_bytes != nullptr)
             std::memcpy(sb.arena_bytes, sa->arena, sa->arena_used);
 

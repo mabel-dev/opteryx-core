@@ -930,6 +930,46 @@ private:
         return stat_detail::compare_int_double(b.i, a.d) == 0;
     }
 
+    // The columns a conjunct is never true for when they are NULL.
+    void collect_null_rejected(ExprId id, std::vector<Slot>& sink) const {
+        if (id == kNoExpr) return;
+        const ExprRow& r = expr(id);
+        if (r.kind == nk().and_) {
+            collect_null_rejected(r.left, sink);
+            collect_null_rejected(r.right, sink);
+        } else if (r.kind == nk().unary) {
+            if (r.value == "IsNotNull") sink.push_back(identifier_key(r.centre));
+        } else if (r.kind == nk().between) {
+            sink.push_back(identifier_key(r.left));
+        } else if (r.kind == nk().comparison) {
+            static const std::unordered_set<std::string> kStrict{"Eq", "NotEq", "Lt", "LtEq", "Gt", "GtEq"};
+            if (kStrict.count(r.value) != 0) {
+                sink.push_back(identifier_key(r.left));
+                sink.push_back(identifier_key(r.right));
+            } else if (r.value == "InList") {
+                sink.push_back(identifier_key(r.left));
+            }
+        }
+    }
+
+    // A filter that removes a column's NULLs makes its stored NULL share stale.
+    // Cleared, not zeroed: an outer join above can add NULLs back and does not
+    // adjust the share, so a 0 would price `IS NULL` over it at no rows.
+    Cols clear_rejected_nulls(Cols cols, ExprId condition) const {
+        std::vector<Slot> keys;
+        collect_null_rejected(condition, keys);
+        for (Slot key : keys) {
+            if (key == kNoSlot) continue;
+            const ColumnStats* col = refresh_detail::find(cols, key);
+            if (col == nullptr || !col->has_null_fraction || col->null_fraction == 0.0) continue;
+            auto updated = refresh_detail::copy_of(*col);
+            updated->has_null_fraction = false;
+            updated->null_fraction = 0.0;
+            refresh_detail::put(cols, key, std::move(updated));
+        }
+        return cols;
+    }
+
     Cols narrow_filter_columns(const Cols& cols, ExprId condition, bool& changed) const {
         if (condition == kNoExpr) return cols;
         Constraints constraints;
@@ -1034,7 +1074,7 @@ private:
             const double s = selectivity_of(conj, *base);
             selectivity *= s;
             note_predicate(nid, true, relation, conj, s, *base);
-            narrowed = narrow_filter_columns(narrowed, conj, changed);
+            narrowed = clear_rejected_nulls(narrow_filter_columns(narrowed, conj, changed), conj);
         }
         int64_t new_rows = base->row_count();
         if (selectivity != 1.0) {
@@ -1124,7 +1164,7 @@ private:
             const double s = selectivity_of(conj, *base);
             selectivity *= s;
             note_predicate(nid, false, std::string(), conj, s, *base);
-            narrowed = narrow_filter_columns(narrowed, conj, changed);
+            narrowed = clear_rejected_nulls(narrow_filter_columns(narrowed, conj, changed), conj);
         }
         if (!applied_any) return base;
         if (selectivity == 1.0 && !changed) return refresh_detail::as_estimate(base);

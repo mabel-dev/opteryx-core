@@ -59,12 +59,13 @@ def _spill_unconfigured():
         config.KVSTORE_LOCATION = saved
 
 
-def _run_in_subprocess(body: str, spill_root: str) -> str:
-    """Run `body` in a fresh interpreter with KVSTORE_LOCATION set pre-import."""
+def _run_in_subprocess(body: str, spill_root: str, **env: str) -> str:
+    """Run `body` in a fresh interpreter with KVSTORE_LOCATION (and `env`) set pre-import."""
     script = textwrap.dedent(
         f"""
         import os, sys
         os.environ["KVSTORE_LOCATION"] = {spill_root!r}
+        os.environ.update({env!r})
         sys.path.insert(1, {REPO!r})
         import opteryx
 
@@ -252,6 +253,54 @@ def test_external_sort_runs_match_the_in_memory_sort():
         assert leftovers == [], leftovers
 
 
+def test_external_sort_of_wide_rows_is_bounded_in_bytes():
+    """The merge's memory follows the budget, not the row width. Row groups and output
+    chunks sized in ROWS alone made 24 runs of 2.9 KB rows hold ~9 GB and killed a
+    14.5 GiB node (OPTIMIZE ... FINAL, 2026-12-28). 200k rows of ~3 KB: no output chunk
+    may hold the ~400 MB that 131,072 of them take, and the runs, too many for the
+    budget to hold open at once, are merged in more than one pass."""
+    with tempfile.TemporaryDirectory() as root:
+        out = _run_in_subprocess(
+            """
+            from opteryx import config
+
+            config.SORT_RUN_BYTES = 50 * 1024 * 1024
+            n = 200000
+            pad = "x" * 3000
+            # One morsel per range, each past the budget. Two workers, so a run takes in
+            # two ranges at most: five runs or more, whatever the host.
+            source = " UNION ALL ".join(
+                f"SELECT s FROM generate_series({lo + 1}, {lo + 20000}) AS s" for lo in range(0, n, 20000)
+            )
+            sql = (f"SELECT k, s, '{pad}' || CAST(s AS VARCHAR) AS w FROM "
+                   f"(SELECT s, (s * 7919) % 200003 AS k FROM ({source}) AS g) AS t ORDER BY k")
+            session = opteryx.session()
+            rows, widest, prev, right = 0, 0, -1, True
+            for m in session.execute_to_morsels(sql):
+                widest = max(widest, m.nbytes)
+                for i in range(m.num_rows):
+                    k, s, w = m[i]
+                    right = right and k > prev and k == (s * 7919) % 200003 and w == pad + str(s)
+                    prev = k
+                rows += m.num_rows
+            print("rows", rows)
+            print("right", right)
+            print("widest", widest)
+            print("rows_spilled", spill_of(session)["rows_spilled"])
+            """,
+            root,
+            MAX_EXECUTION_WORKERS="2",
+        )
+        got = dict(line.split(" ", 1) for line in out.strip().splitlines() if " " in line)
+        assert got["rows"] == "200000", out
+        assert got["right"] == "True", out
+        assert int(got["widest"]) < 64 * 1024 * 1024, out
+        # Runs and the output are each spilled once; past that is an extra merge pass.
+        assert int(got["rows_spilled"]) > 400_000, out
+        leftovers = [f for _, _, files in os.walk(root) for f in files]
+        assert leftovers == [], leftovers
+
+
 def test_external_sort_without_spill_fails_loud():
     """A sort past SORT_RUN_BYTES with no spill root raises, naming the budget —
     never holding on past it, which is the OOM the budget exists to stop."""
@@ -394,6 +443,7 @@ if __name__ == "__main__":
     test_startup_sweep_collects_dead_owners()
     test_unconfigured_is_the_pre_spill_engine()
     test_external_sort_runs_match_the_in_memory_sort()
+    test_external_sort_of_wide_rows_is_bounded_in_bytes()
     test_external_sort_without_spill_fails_loud()
     test_spilled_group_by_matches_the_in_memory_group_by()
     test_group_by_past_budget_without_spill_fails_loud()

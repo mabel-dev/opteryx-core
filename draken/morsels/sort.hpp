@@ -2432,30 +2432,85 @@ inline bool sort_morsels(const std::vector<MorselPtr>& ms,
 // thread for every staged slot, in sorted order, and returns false to stop, having
 // reported whatever the stage recorded.
 
+// Bytes row `r` of a column takes once gathered (dense). A dict-shaped source holds a
+// repeated value once and a gathered chunk holds it per row, so the source's own size
+// says nothing about the chunk's.
+inline size_t gathered_cell_bytes(const DrakenVector& v, const VectorOwner* own, uint32_t r) {
+    if (draken_type_is_string_storage(v.type)) {
+        size_t bytes = sizeof(DrakenStringSlot);
+        if (sort_row_valid(v, r)) {
+            const uint32_t len = str_length(&string_arena_of(v)->slots[v.selection[r]]);
+            if (len > STR_INLINE_MAX) bytes += len;
+        }
+        return bytes;
+    }
+    if (v.type == DRAKEN_BOOL) return 1;
+    if (v.type == DRAKEN_ARRAY) {
+        size_t bytes = sizeof(int32_t);
+        if (own == nullptr || !own->child_owner || !sort_row_valid(v, r)) return bytes;
+        const VectorOwner& child = *own->child_owner;
+        const int32_t* off = static_cast<const int32_t*>(v.data);
+        const uint32_t phys = v.selection[r];
+        for (int32_t j = off[phys]; j < off[phys + 1]; ++j)
+            bytes += gathered_cell_bytes(child.vec, &child, static_cast<uint32_t>(j));
+        return bytes;
+    }
+    return gather_elem_size(v.type, own != nullptr ? own->logical_type : nullptr);
+}
+
+inline size_t gathered_row_bytes(const CxxMorsel& m, uint32_t r) {
+    size_t bytes = 0;
+    for (const CxxColumn& c : m.columns) bytes += gathered_cell_bytes(c.view, c.own.get(), r);
+    return bytes;
+}
+
+// Mean gathered width of `rows` rows, from up to kRowWidthSamples of them evenly spaced.
+// `width(i)` is row i's. Never 0, so a byte bound can divide by it.
+inline constexpr size_t kRowWidthSamples = 512;
+template <class Width>
+inline size_t mean_row_bytes(size_t rows, Width width) {
+    const size_t step = rows <= kRowWidthSamples ? 1 : rows / kRowWidthSamples;
+    size_t bytes = 0, seen = 0;
+    for (size_t i = 0; i < rows; i += step, ++seen) bytes += width(i);
+    return seen == 0 || bytes < seen ? 1 : bytes / seen;
+}
+
 // sort_morsels, but each chunk is staged and emitted as soon as its wave is gathered,
 // instead of every chunk being held until the end — so a run's dense output is never
 // resident whole. Every column is emitted: a run carries its keys into the merge.
+// A chunk holds up to `chunk_rows` rows, fewer when that many would gather to more than
+// about `chunk_bytes`: a row count alone lets the row's width set the memory.
 template <class Stage, class Emit>
 inline bool sort_morsels_streamed(const std::vector<MorselPtr>& ms,
                                   const std::vector<SortKeySpec>& spec, size_t chunk_rows,
-                                  unsigned nthreads, Stage stage, Emit emit, ErrCtx& err) {
+                                  size_t chunk_bytes, unsigned nthreads, Stage stage, Emit emit,
+                                  ErrCtx& err) {
     SortedRows s;
     if (!sort_rows(ms, spec, SIZE_MAX, nthreads, s, err)) return false;
     if (s.src.empty()) return true;
     const std::vector<std::string>& names = s.src.front()->names;
     const size_t sorted_out_idx = sorted_output_index(spec, nullptr);
-    const size_t nchunks = (s.total + chunk_rows - 1) / chunk_rows;
     unsigned nt = sort_team_width(s.total, nthreads);
-    if (nt > nchunks) nt = static_cast<unsigned>(nchunks);
+    if (nt < 1) nt = 1;
     std::vector<ErrCtx> wave_err(nt);
-    for (size_t first = 0; first < nchunks; first += nt) {
-        const unsigned width = static_cast<unsigned>(std::min<size_t>(nt, nchunks - first));
+    std::vector<std::pair<size_t, size_t>> wave;   // (first row, rows) per slot
+    for (size_t at = 0; at < s.total;) {
+        wave.clear();
+        while (wave.size() < nt && at < s.total) {
+            size_t rows = std::min(chunk_rows, s.total - at);
+            const size_t row_bytes = mean_row_bytes(rows, [&](size_t i) {
+                const uint32_t g = s.perm[at + i];
+                return gathered_row_bytes(*s.src[s.row_m[g]], s.row_r[g]);
+            });
+            rows = std::min(rows, std::max<size_t>(1, chunk_bytes / row_bytes));
+            wave.emplace_back(at, rows);
+            at += rows;
+        }
+        const unsigned width = static_cast<unsigned>(wave.size());
         sort_team_run(width, [&](unsigned t) {
-            const size_t start = (first + t) * chunk_rows;
-            const size_t count = std::min(chunk_rows, s.total - start);
             wave_err[t] = ErrCtx();
-            MorselPtr chunk = gather_rows(s.src, s.perm, start, count, s.row_m, s.row_r,
-                                          names, wave_err[t]);
+            MorselPtr chunk = gather_rows(s.src, s.perm, wave[t].first, wave[t].second,
+                                          s.row_m, s.row_r, names, wave_err[t]);
             if (wave_err[t].code != 0) return;
             stamp_sorted_chunk(*chunk, sorted_out_idx, spec[0].ascending);
             stage(std::move(chunk), t);
@@ -2477,7 +2532,8 @@ inline bool sort_morsels_streamed(const std::vector<MorselPtr>& ms,
 // plan_next only decides WHICH rows make the next chunk; gather — the cost — builds it,
 // and distinct plans may be gathered concurrently. Resident: each run's current block
 // and key lanes, plus the blocks the plans not yet gathered read — never a run's whole
-// contents.
+// contents. A chunk ends at `chunk_rows` rows or about `chunk_bytes` gathered bytes,
+// whichever comes first (SIZE_MAX: rows only).
 //
 // `verify_order`: the runs are an input's CLAIM to be sorted (a file's sorting_columns,
 // which nothing verifies at write), not sorted by construction. Every block is checked
@@ -2496,8 +2552,10 @@ class SortedRunMerger {
     };
 
     SortedRunMerger(size_t nruns, const std::vector<SortKeySpec>& spec, size_t chunk_rows,
-                    const std::vector<uint32_t>* emit_cols, Next next, bool verify_order)
-        : spec_(spec), chunk_rows_(chunk_rows), emit_cols_(emit_cols), next_(std::move(next)),
+                    size_t chunk_bytes, const std::vector<uint32_t>* emit_cols, Next next,
+                    bool verify_order)
+        : spec_(spec), chunk_rows_(chunk_rows), chunk_bytes_(chunk_bytes),
+          emit_cols_(emit_cols), next_(std::move(next)),
           verify_(verify_order), cur_(nruns), order_(chunk_rows),
           sorted_out_idx_(sorted_output_index(spec, emit_cols)) {
         for (size_t i = 0; i < chunk_rows; ++i) order_[i] = static_cast<uint32_t>(i);
@@ -2520,12 +2578,14 @@ class SortedRunMerger {
         plan.row_m.reserve(chunk_rows_);
         plan.row_r.reserve(chunk_rows_);
         const After after{&cur_};
-        while (!heap_.empty() && plan.row_m.size() < chunk_rows_) {
+        size_t bytes = 0;
+        while (!heap_.empty() && plan.row_m.size() < chunk_rows_ && bytes < chunk_bytes_) {
             std::pop_heap(heap_.begin(), heap_.end(), after);
             const uint32_t r = heap_.back();
             Cursor& c = cur_[r];
             plan.row_m.push_back(c.slot);
             plan.row_r.push_back(c.row);
+            bytes += c.row_bytes;
             if (++c.row == c.rows) {
                 bool got;
                 if (!load_(r, got, err)) return false;
@@ -2565,6 +2625,7 @@ class SortedRunMerger {
         MorselPtr block;
         std::vector<SortKeyColumn> keys;
         uint32_t row = 0, rows = 0, slot = 0;   // slot: the block's index in `live_`
+        size_t row_bytes = 0;                   // mean gathered; 0 when chunks have no byte bound
     };
     // Heap order: x's current row sorts AFTER y's (std heaps keep the "largest" on top).
     struct After {
@@ -2597,6 +2658,10 @@ class SortedRunMerger {
             c.block = std::move(b);
             c.row = 0;
             c.rows = rows;
+            if (chunk_bytes_ != SIZE_MAX)
+                c.row_bytes = mean_row_bytes(rows, [&](size_t i) {
+                    return gathered_row_bytes(*c.block, static_cast<uint32_t>(i));
+                });
             c.slot = static_cast<uint32_t>(live_.size());
             live_.push_back(c.block);
             got = true;
@@ -2621,6 +2686,7 @@ class SortedRunMerger {
 
     const std::vector<SortKeySpec>& spec_;
     const size_t chunk_rows_;
+    const size_t chunk_bytes_;
     const std::vector<uint32_t>* emit_cols_;
     Next next_;
     const bool verify_;
@@ -2634,16 +2700,16 @@ class SortedRunMerger {
     uint32_t bad_row_ = UINT32_MAX;
 };
 
-// merge_sorted_runs into chunks of `chunk_rows`, handed to `emit` in order: the
-// gathers run on a team of `nthreads`, a wave of chunks at a time. The runs are
+// merge_sorted_runs into chunks of `chunk_rows` rows or about `chunk_bytes`, whichever
+// comes first, handed to `emit` in order: the gathers run on a team of `nthreads`, a wave of chunks at a time. The runs are
 // sorted by construction (the external sort's own spill runs), so not verified.
 template <class Next, class Stage, class Emit>
 inline bool merge_sorted_runs(size_t nruns, const std::vector<SortKeySpec>& spec,
-                              size_t chunk_rows, unsigned nthreads,
+                              size_t chunk_rows, size_t chunk_bytes, unsigned nthreads,
                               const std::vector<uint32_t>* emit_cols,
                               Next next, Stage stage, Emit emit, ErrCtx& err) {
     using Merger = SortedRunMerger<Next>;
-    Merger merger(nruns, spec, chunk_rows, emit_cols, std::move(next), false);
+    Merger merger(nruns, spec, chunk_rows, chunk_bytes, emit_cols, std::move(next), false);
     if (!merger.start(err)) return false;
     const unsigned width = nthreads < 1 ? 1u : nthreads;
     std::vector<typename Merger::Plan> wave;

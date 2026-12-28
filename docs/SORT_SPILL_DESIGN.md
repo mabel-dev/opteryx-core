@@ -24,6 +24,17 @@ a wave at a time, and each run's next row group decodes in the background. Spill
 are skene `as_is` + lz4. Measured on the pypi pass (Mac, 4 workers): 4.6 s and 4.2 GB
 peak, against 2.2 s and 14 GB in memory.
 
+**Merge memory bounded in bytes (2026-12-28).** `OPTIMIZE TABLE … FINAL` over 9.0M rows of
+~2.9 KB (24 GiB, 24 runs) OOM-killed a 14.5 GiB node: row groups and output chunks were
+sized in rows alone, so the row's width set the merge's memory. A run's row group is now
+65,536 rows or ~16 MB, whichever is smaller, an output chunk 131,072 rows or ~32 MB
+(widths sampled from the rows themselves), and the runs open at once are those whose row
+groups, two each, fit `SORT_RUN_BYTES`; past that, neighbouring runs merge in passes
+(§3.3's fan-out cap, `SortSink::cap_fan_in_`). Synthetic table of that shape (Mac,
+4 workers): live memory in the merge 10.1 → 1.05 GB, charged peak 11.5–13.5 → 8.0 GB,
+86 → 67 s. The 8 GB that remains is the phase before it: the scan's read-ahead of
+wide row groups plus the two input piles. Not addressed.
+
 Every section marked **[D-n]** below is a decision the architect owns; §12 collects them.
 
 Scope: the **SORT** breaker only (`SortSink` in

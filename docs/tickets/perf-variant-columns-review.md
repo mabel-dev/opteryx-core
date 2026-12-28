@@ -490,6 +490,53 @@ in the order I would try them:
 JSONBench does not score load time. INSERT, CTAS and OPTIMIZE on VARIANT tables pay this
 for every row.
 
+### Load profile 2026-12-28 [measured]
+
+One JSONBench shard (1,000,000 records, 0.48 GB) through `tests/performance/jsonbench/variant/load.py`
+into a scratch directory: 1.4 s, 16 row groups, 92.8 MB. One warm-up, then one run under
+samply at 1 ms (Mac, mains, load average under 2). Opteryx 26.12.4096. On-CPU time summed over
+all threads: 5,776 ms.
+
+| Area | CPU ms | Share |
+|---|---|---|
+| VARIANT encode (`rugo::variant::`) | 1,861 | 32% |
+| zstd | 1,616 | 28% |
+| other column writing (dictionaries, hashing, bloom) | 654 | 11% |
+| waits, Python, start-up | 609 | 11% |
+| JSONL read | 579 | 10% |
+| sort and its keys | 420 | 7% |
+
+Inside the encode, by source line of `variant_encode.hpp`:
+
+| Line | What | CPU ms |
+|---|---|---|
+| `:607` | `lower_bound` of each member's key over the pair's field names (string compares) | 338 |
+| `:605`, `:634` | `found` and `residual` allocated, zero-filled and freed for every object, in both walks | 400 |
+| `:486` | the yyjson parse of each row | 186 |
+| `:204-205` | `sorted_members`: fill and `stable_sort` | 170 |
+| `:612` | filling `found` / `residual` | 90 |
+| `:539-543` | `null_at`, the placeholder for a missing leaf | 63 |
+| `:561` | `typed` | 56 |
+
+What this changes in R4 above:
+
+- **The cost R4 led with is small.** The placeholder writes are 63 ms of 1,861 (3%), and
+  `VariantColumn::append` (the per-row `StrSlice` and validity loop) does not appear in the top
+  22 lines. The O(rows x leaves) scratch is real memory traffic but not where the CPU goes.
+- **The per-object work in `Shredder::pair` is.** About 1,000 of the 1,861 ms is the name
+  lookup, the two per-object vectors and the member sort, each paid twice because every row is
+  walked twice (collect, then write). R4's items "reuse `residual` / `found`" and "one walk for
+  a row with no residual" are the ones the profile supports; the all-null leaf fast path and
+  keeping scratch across row groups are not.
+- **The write phase uses about 4 of 18 cores.** Encode and zstd each ran for about 0.87 s of
+  wall time at an average of 2 cores, and that phase is most of the 1.4 s. The row groups are
+  written one after another.
+- **zstd is the second cost,** almost all of it the match finder at the `storage` profile's
+  level. That is a size-for-time setting, not a defect.
+
+Not measured: whether any of this differs on the worker fleet's 4 cores, and the file-size
+effect of a lower zstd level.
+
 ---
 
 ## R5 — compaction round-trips every row through JSON text
@@ -626,6 +673,37 @@ Low priority unless a hot customer table is string-form.
   the kernel, though the JSONL reader already has a one-level text walk with dictionary
   interning. Matters only if the stateless JSONBench entry reads through `as_variant` —
   I did not check which form it uses.
+
+---
+
+## JSONL engine read: the column pass is not the cost (2026-12-28) [measured]
+
+Question: is the JSONL reader's second pass (building vectors from the span map,
+`parse_all_columns`) worth restructuring, given the October note that it does not scale?
+
+One samply profile, M-series Mac on mains, `KVSTORE_LOCATION=` blank. 40 runs in one
+process of `SELECT COUNT(did), COUNT(kind), MAX(time_us), COUNT(commit) FROM READ_JSONL(...)`
+over 1M records, 344 MB (a 32-byte string, a 2-byte string, an integer and a ~230-byte
+object read as VARIANT). Wall 61–64 ms a run after the first; 32.3 s on-CPU in all.
+
+| Where | on-CPU | share |
+|---|---|---|
+| Pass 1: structural index + record walk + span map (`build_columns`) | 26.7 s | 82.7% |
+| Pass 2: vectors from the map (`parse_all_columns`, `build_column`) | 2.2 s | 7.0% |
+| Decode outside both (chunk cut, munmap, queue waits) | 0.9 s | 2.6% |
+| Waits, Python, start-up | 2.5 s | 7.6% |
+
+Inside pass 1: `build_columns` own code 10.2 s, structural index 5.3 s, `memchr` 2.0 s,
+`memcmp` (key match) 2.5 s, `walk_window` 2.7 s, `bank_record` 1.2 s, `valid_scalar` 1.1 s.
+Inside pass 2: the VARIANT/string byte copy is 0.4 s of `memmove`.
+
+Conclusion: in the engine the column pass is 7% of the read, so removing it entirely
+(borrowing the source bytes, building in-window, folding the string sweeps) is bounded at
+7%. None of those is built. The October scaling note was about the standalone reader on
+one buffer, where pass 2 runs its own thread pool; the engine runs it serially per chunk.
+
+Not measured: a wide projection (tens of columns), where pass 2's share would be larger;
+the fleet's 4 cores.
 
 ---
 

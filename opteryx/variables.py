@@ -53,6 +53,10 @@ from opteryx.__version__ import __build__
 from opteryx.__version__ import __version__
 from opteryx.compiled.platform import cgroup_memory_limit_bytes
 from opteryx.compiled.platform import cpu_count as _cpu_count
+from opteryx.compiled.platform import l1d_cache_bytes as _l1d_cache_bytes
+from opteryx.compiled.platform import l1i_cache_bytes as _l1i_cache_bytes
+from opteryx.compiled.platform import l2_cache_bytes as _l2_cache_bytes
+from opteryx.compiled.platform import l2_shared_cpus as _l2_shared_cpus
 from opteryx.compiled.platform import physical_memory_total_bytes
 from opteryx.compiled.simd_probe import cpu_architecture
 from opteryx.compiled.agg_budgets import array_agg_budget_bytes as _array_agg_budget_bytes
@@ -536,6 +540,17 @@ SYSTEM_VARIABLES_DEFAULTS: Dict[str, VariableSchema] = {
     # above: this is the host's count, not the cgroup's CPU quota, so it is not
     # the parallelism budget. `max_execution_workers` is that.
     "cpu_count": (INT64, _cpu_count(), VariableOwner.SERVER, Visibility.RESTRICTED),
+    # Cache topology of one core, so a working set can be sized against the cache it
+    # actually has to fit in. `cpu_l2_cache_bytes` is NOT per core on its own: read it
+    # with `cpu_l2_shared_cpus` — 1 means private to the core, more means a cluster or
+    # socket cache shared by that many logical CPUs (Apple's L2 is per performance
+    # cluster, not per core). None where the probe cannot read the figure (a sandbox
+    # that hides sysfs), never a fabricated 0. RESTRICTED like the host facts above:
+    # this describes the deployment.
+    "cpu_l1d_cache_bytes": (INT64, _l1d_cache_bytes() or None, VariableOwner.SERVER, Visibility.RESTRICTED),
+    "cpu_l1i_cache_bytes": (INT64, _l1i_cache_bytes() or None, VariableOwner.SERVER, Visibility.RESTRICTED),
+    "cpu_l2_cache_bytes": (INT64, _l2_cache_bytes() or None, VariableOwner.SERVER, Visibility.RESTRICTED),
+    "cpu_l2_shared_cpus": (INT64, _l2_shared_cpus() or None, VariableOwner.SERVER, Visibility.RESTRICTED),
     # The buffering ("holistic") aggregates' memory ceilings. These are here to be
     # COMMUNICATED, not changed: MEDIAN/PERCENTILE_CONT and ARRAY_AGG retain every input value
     # until finalize, and each fails loud on its own global byte budget. Without a

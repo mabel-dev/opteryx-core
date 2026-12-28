@@ -31,6 +31,10 @@ cdef extern from "platform.h" namespace "opteryx_platform":
     uint64_t get_cgroup_memory_limit_bytes() noexcept
     uint64_t get_page_size_bytes() noexcept
     int get_cpu_count() noexcept
+    uint64_t get_l1d_cache_bytes() noexcept
+    uint64_t get_l1i_cache_bytes() noexcept
+    uint64_t get_l2_cache_bytes() noexcept
+    int get_l2_shared_cpus() noexcept
     int is_macos() noexcept
     int is_linux() noexcept
     double get_memory_utilization() noexcept
@@ -53,4 +57,24 @@ def cgroup_memory_limit_bytes() -> int:
 def cpu_count() -> int:
     """Number of hardware threads (logical CPUs)."""
     return int(get_cpu_count())
+
+
+def l1d_cache_bytes() -> int:
+    """L1 data cache of one core, in bytes; 0 when undetectable."""
+    return int(get_l1d_cache_bytes())
+
+
+def l1i_cache_bytes() -> int:
+    """L1 instruction cache of one core, in bytes; 0 when undetectable."""
+    return int(get_l1i_cache_bytes())
+
+
+def l2_cache_bytes() -> int:
+    """L2 cache size in bytes; 0 when undetectable. See l2_shared_cpus for whether it is per core."""
+    return int(get_l2_cache_bytes())
+
+
+def l2_shared_cpus() -> int:
+    """Logical CPUs sharing the L2; 1 is private to the core, 0 when undetectable."""
+    return int(get_l2_shared_cpus())
 

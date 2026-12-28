@@ -601,8 +601,14 @@ class Shredder {
         if (p.kind == ShredType::Object && yyjson_is_obj(v)) {
             // The shredded fields go to their pairs; what is left is the residual object.
             const std::vector<RowEncoder::Member>& m = row_.sorted_members(v, 0);
-            std::vector<uint32_t> residual;
-            std::vector<yyjson_val*> found(p.names.size(), nullptr);
+            // Scratch kept per nesting level: allocating the two for every object was a fifth
+            // of the encode (profile 2026-12-28). A deque, so a deeper level's first use does
+            // not move the ones the calls above it still hold.
+            while (scratch_.size() <= static_cast<size_t>(level)) scratch_.emplace_back();
+            std::vector<uint32_t>& residual = scratch_[static_cast<size_t>(level)].residual;
+            std::vector<yyjson_val*>& found = scratch_[static_cast<size_t>(level)].found;
+            residual.clear();
+            found.assign(p.names.size(), nullptr);
             for (uint32_t i = 0; i < m.size(); ++i) {
                 const auto at = std::lower_bound(p.names.begin(), p.names.end(), m[i].key,
                     [](const std::string& name, const RowEncoder::Key& k) {
@@ -651,6 +657,11 @@ class Shredder {
     std::vector<Pair> pairs_;
     int root_ = 0;
     RowEncoder row_;
+    struct ObjectScratch {
+        std::vector<uint32_t> residual;      // the members of an object that are not shredded
+        std::vector<yyjson_val*> found;      // per shredded field, its value in the object
+    };
+    std::deque<ObjectScratch> scratch_;      // indexed by pair()'s level
 };
 
 }  // namespace variant

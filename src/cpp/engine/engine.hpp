@@ -340,6 +340,7 @@ public:
     bool final_schema_set = false;
     std::vector<DrakenType>  final_types;
     std::vector<const LogicalType*> final_logical;  // parallel to final_types; nullptr = none
+    std::vector<std::vector<EmptyColElem>> final_element;  // parallel; empty = not an ARRAY
 
     // Plan-node identity currently being lowered. The compiler sets this once per plan
     // node (set_current_identity) before that node's builder calls; every operator/sink/
@@ -2013,9 +2014,11 @@ public:
     void set_final_schema(std::vector<std::string> names, std::vector<DrakenType> types,
                           std::vector<int> lt_kind, std::vector<int> lt_unit,
                           std::vector<int> lt_precision, std::vector<int> lt_scale,
-                          std::vector<int> lt_dimension) {
+                          std::vector<int> lt_dimension,
+                          std::vector<std::vector<int>> elem_chain) {
         final_names = std::move(names);
         final_types = std::move(types);
+        final_element = decode_elem_chains(elem_chain, final_types.size());
         final_schema_set = true;
         final_logical = intern_logical_vec(lt_kind, lt_unit, lt_precision, lt_scale,
                                            lt_dimension);
@@ -2408,7 +2411,7 @@ public:
                 m->columns.reserve(final_types.size());
                 for (size_t i = 0; i < final_types.size(); ++i) {
                     const LogicalType* lt = i < final_logical.size() ? final_logical[i] : nullptr;
-                    m->columns.push_back(make_empty_col(final_types[i], lt));
+                    m->columns.push_back(make_empty_col(final_types[i], lt, final_element[i]));
                 }
                 m->names = final_names;
                 out_q->put(m);
