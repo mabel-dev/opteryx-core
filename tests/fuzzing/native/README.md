@@ -54,7 +54,7 @@ things are failures:
 
 * a crash
 * a hang
-* an ASan or UBSan report
+* an ASan or UBSan report (`-fno-sanitize-recover=all`: the first one ends the run)
 
 This is why the code under test is *compiled* by this Makefile with the
 sanitizer flags rather than linked from `skene/build/libskene.a` or the rugo
@@ -126,9 +126,6 @@ Two harnesses, with different oracles.
   oracle is the sanitizer. `tyran.Regex(blob)` takes any bytes, and `program.h`
   promises that a blob that decodes never makes the matcher bounds-check, so a
   blob `decode` accepts must run clean on any subject.
-
-Both are built with `-fno-sanitize-recover=all`: UBSan otherwise prints and
-carries on, and the run must stop at the first report.
 
 Byte-mutating a regex rarely yields one that parses, so tyran has a third
 build: `tyran_gen_main.cpp`, a `main()` that writes patterns from a grammar of

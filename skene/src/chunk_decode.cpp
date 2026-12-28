@@ -772,6 +772,10 @@ Status build_column(const ChunkNode& parsed,
                     bool length_only, CxxColumn* out) {
     const ChunkHead& head = parsed.head;
     const char* name = parsed.name.c_str();
+    // Before the cast: a number outside the enum's range is not a DrakenType at all.
+    if (head.type > static_cast<uint32_t>(DRAKEN_UUID))   // the last tag
+        return fail(Code::kUnsupportedType,
+                    "column '%s': unknown physical type %u", name, head.type);
     const DrakenType type = static_cast<DrakenType>(head.type);
 
     // Enforced, not assumed. NVARCHAR's LENGTH is a codepoint count that scans

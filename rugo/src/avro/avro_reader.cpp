@@ -1360,9 +1360,8 @@ private:
                     const Op* item = op + 1;
                     const Op* item_end = item + op->sub;
                     for (;;) {
-                        int64_t n = read_long(c);
+                        const int64_t n = read_item_count(c);
                         if (n == 0) break;
-                        if (n < 0) { n = -n; read_long(c); }  // the byte size; items are read anyway
                         if (static_cast<uint64_t>(child.n) + static_cast<uint64_t>(n) > INT32_MAX)
                             fail("column '" + p_.cols[op->col].name + "': a batch holds more than 2^31 array elements");
                         const uint32_t to = child.n + static_cast<uint32_t>(n);
@@ -1573,9 +1572,8 @@ private:
                     put(is_map ? '{' : '[');
                     bool first = true;
                     for (;;) {
-                        int64_t n = read_long(c);
+                        const int64_t n = read_item_count(c);
                         if (n == 0) break;
-                        if (n < 0) { n = -n; read_long(c); }  // the byte size; items are rendered anyway
                         for (int64_t i = 0; i < n; ++i) {
                             if (!first) put(',');
                             first = false;

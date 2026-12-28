@@ -80,12 +80,8 @@ Header read_header(const uint8_t* data, size_t size) {
     bool have_schema = false;
     std::string codec = "null";
     for (;;) {
-        int64_t count = read_long(c);
+        const int64_t count = read_item_count(c);
         if (count == 0) break;
-        if (count < 0) {
-            count = -count;
-            read_long(c);  // the block's byte size; not needed
-        }
         for (int64_t i = 0; i < count; ++i) {
             std::string k = read_string(c);
             std::string v = read_string(c);
@@ -206,7 +202,9 @@ void unsnappy(const uint8_t* src, size_t n, draken::AppendBuffer<uint8_t>& out) 
         corrupt("snappy: the compressed block is corrupt");
     out.clear();
     out.resize_uninit(len);
-    if (!snappy::RawUncompress(reinterpret_cast<const char*>(src), body, reinterpret_cast<char*>(out.data())))
+    uint8_t none;  // an empty buffer is null, and snappy does arithmetic on its output pointer
+    uint8_t* dst = len == 0 ? &none : out.data();
+    if (!snappy::RawUncompress(reinterpret_cast<const char*>(src), body, reinterpret_cast<char*>(dst)))
         corrupt("snappy: the compressed block is corrupt");
     const uint8_t* t = src + body;
     const uint32_t want = (uint32_t(t[0]) << 24) | (uint32_t(t[1]) << 16) | (uint32_t(t[2]) << 8) | t[3];

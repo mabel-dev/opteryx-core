@@ -3,9 +3,7 @@
 //
 // Two references per case: the values the stream generator wrote (ground truth,
 // every bit width), and DecodeRLEBitPackedIndicesNoPrefix into int32 followed by
-// the old per-row narrow store (the two-pass path, bit widths <= 31 — at 32 its
-// RLE mask `(1U << bit_width) - 1` is an undefined shift, a pre-existing defect
-// reported separately). Every case must give byte-identical packed codes, the
+// the old per-row narrow store (the two-pass path). Every case must give byte-identical packed codes, the
 // same max code, and the same success/failure verdict.
 //
 // Coverage: bit widths 0..32, code widths 1/2/4, streams mixing RLE and
@@ -132,7 +130,6 @@ void compare_case(const std::vector<uint8_t>& stream, int32_t n, int bit_width, 
     }
   }
 
-  if (bit_width > 31) return;
   draken::AppendBuffer<int32_t> idx;
   const int32_t ref_rc = DecodeRLEBitPackedIndicesNoPrefix(stream.data(), stream.size(), n,
                                                            bit_width, idx);

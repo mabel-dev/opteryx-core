@@ -422,7 +422,17 @@ std::string DeltaPageTooShort(int32_t decoded, int32_t values) {
 // ---------------------------------------------------------------------------
 // Pre-Scan Helper (Tier 3A)
 // ---------------------------------------------------------------------------
-// Walk through all pages and collect metadata without decoding.
+// A page's value count sizes buffers before its bytes are decoded, so it must fit in
+// what the column chunk has left. Shared by both page walks.
+static void CheckPageValueCount(int32_t page_values, int32_t collected, int32_t needed) {
+  if (page_values > needed - collected)
+    throw std::runtime_error(
+        "a data page declares " + std::to_string(page_values) + " values but the column chunk has " +
+        std::to_string(needed - collected) + " left (the file is corrupt)");
+}
+
+// Walk through all pages and collect metadata without decoding, stopping like the
+// sequential walk once the chunk's `needed` values are found.
 // Returns total number of values across all data pages. Applies the shared
 // per-page checks (values region, value encoding) up front and throws with the
 // same reason the sequential walk would report.
@@ -433,11 +443,12 @@ int32_t PreScanPages(
     int32_t codec,
     const std::string& physical_type,
     const std::string& col_name,
+    int32_t needed,
     std::vector<PageTask>& pages_out)
 {
   int32_t total_values = 0;
 
-  while (cursor < chunk_limit) {
+  while (cursor < chunk_limit && total_values < needed) {
     // Parse page header
     TInput header_in{cursor, chunk_limit};
     PageHeader page_header = ParsePageHeader(header_in);
@@ -464,6 +475,7 @@ int32_t PreScanPages(
 
     int32_t page_values = page_header.num_values;
     if (page_values <= 0) break;
+    CheckPageValueCount(page_values, total_values, needed);
 
     // Locate compressed payload
     const uint8_t* compressed_data = cursor + header_size;
@@ -1378,7 +1390,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           int32_t safe_count = std::min(dict_size, (int32_t)((dict_end - dict_data_ptr) / 4));
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
           result.dict_int32_values.resize_uninit(safe_count);
-          std::memcpy(result.dict_int32_values.data(), dict_data_ptr, safe_count * sizeof(int32_t));
+          if (safe_count > 0) std::memcpy(result.dict_int32_values.data(), dict_data_ptr, safe_count * sizeof(int32_t));
           dict_data_ptr += safe_count * 4;
 #else
           result.dict_int32_values.reserve(dict_size);
@@ -1422,7 +1434,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           int32_t safe_count = std::min(dict_size, (int32_t)((dict_end - dict_data_ptr) / 8));
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
           result.dict_int64_values.resize_uninit(safe_count);
-          std::memcpy(result.dict_int64_values.data(), dict_data_ptr, safe_count * sizeof(int64_t));
+          if (safe_count > 0) std::memcpy(result.dict_int64_values.data(), dict_data_ptr, safe_count * sizeof(int64_t));
           dict_data_ptr += safe_count * 8;
 #else
           result.dict_int64_values.reserve(dict_size);
@@ -1477,7 +1489,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           int32_t safe_count = std::min(dict_size, (int32_t)((dict_end - dict_data_ptr) / 4));
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
           result.dict_float32_values.resize_uninit(safe_count);
-          std::memcpy(result.dict_float32_values.data(), dict_data_ptr, safe_count * sizeof(float));
+          if (safe_count > 0) std::memcpy(result.dict_float32_values.data(), dict_data_ptr, safe_count * sizeof(float));
           dict_data_ptr += safe_count * 4;
 #else
           result.dict_float32_values.reserve(dict_size);
@@ -1490,7 +1502,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           int32_t safe_count = std::min(dict_size, (int32_t)((dict_end - dict_data_ptr) / 8));
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
           result.dict_float64_values.resize_uninit(safe_count);
-          std::memcpy(result.dict_float64_values.data(), dict_data_ptr, safe_count * sizeof(double));
+          if (safe_count > 0) std::memcpy(result.dict_float64_values.data(), dict_data_ptr, safe_count * sizeof(double));
           dict_data_ptr += safe_count * 8;
 #else
           result.dict_float64_values.reserve(dict_size);
@@ -2124,7 +2136,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         const int32_t prescan_total = PreScanPages(cursor, chunk_limit,
                                                    target_col->codec,
                                                    target_col->physical_type,
-                                                   target_col->name, page_tasks);
+                                                   target_col->name, total_needed, page_tasks);
         RUGO_TEL_ACCUM(result.stats.prescan_ns, _ps_t0);
 
         if (page_tasks.size() > 2 && prescan_total > 0) {
@@ -2422,6 +2434,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
 
       int32_t page_values = page_header.num_values;
       if (page_values <= 0) break;  // Corrupt or empty page
+      CheckPageValueCount(page_values, total_collected, total_needed);
 
       // A surviving data page must start exactly where the OffsetIndex says
       // this page index starts; anything else means the plan and the bytes
@@ -3059,9 +3072,15 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       if (page_uses_dictionary) {
         // On-disk layout: 1 byte bit_width, then RLE/bit-packed indices with no
         // length prefix.  Read bit_width and decode directly — no synthetic copy.
-        int bit_width = (int)data_ptr[0];
-        data_ptr++;
-        data_size--;
+        // A page with no present values may hold no code stream at all.
+        int bit_width = 0;
+        if (data_size > 0) {
+          bit_width = (int)data_ptr[0];
+          data_ptr++;
+          data_size--;
+        } else if (present_count > 0) {
+          return FailDecode(result, "dictionary-encoded page has no code stream");
+        }
 
         RUGO_TEL_START(_vx_t0);
 

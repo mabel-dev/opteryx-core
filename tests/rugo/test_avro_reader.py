@@ -618,6 +618,12 @@ def test_refuses_a_block_with_more_records_than_bytes():
     _refuses(_container(schema, _zz(7), 2**32 - 1), r"declares 4294967295 records but holds 1 bytes")
 
 
+def test_refuses_the_one_item_count_with_no_positive():
+    # -2^63 stayed negative when negated, so its items were skipped without an error.
+    schema = b'{"type":"record","name":"r","fields":[{"name":"c","type":{"type":"array","items":"long"}}]}'
+    _refuses(_container(schema, _zz(-(2**63)) + _zz(0) + _zz(0), 1), r"item count is out of range")
+
+
 def test_records_of_no_bytes_still_read():
     schema = b'{"type":"record","name":"r","fields":[{"name":"c","type":{"type":"record","name":"e","fields":[]}}]}'
     assert len(_rugo_rows(_container(schema, b"", 3))[1]["c"]) == 3

@@ -62,7 +62,7 @@ inline uint64_t ReadVarint(TInput &in) {
   int shift = 14;
   int count = 0;
   while (true) {
-    if (__builtin_expect(count++ > 8, 0))
+    if (__builtin_expect(count++ > 7, 0))
       throw std::runtime_error("Varint too long");
     b = in.readByte();
     result |= (uint64_t)(b & 0x7F) << shift;

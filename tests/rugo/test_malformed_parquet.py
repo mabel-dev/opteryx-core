@@ -62,9 +62,9 @@ def _snappy(raw, declared=None):
     return bytes(out)
 
 
-def _written(dictionary, compression="none"):
+def _written(dictionary, compression="none", values=VALUES, dtype=DrakenType.INT64):
     """(footer, [[page header, body], ...]) of a one-column, one-row-group file."""
-    morsel = Morsel.from_vectors(["x"], [vector_from_sequence(VALUES, DrakenType.INT64)])
+    morsel = Morsel.from_vectors(["x"], [vector_from_sequence(values, dtype)])
     buf = rp.write_parquet(morsel, compression=compression, dictionary=dictionary, bloom_filters=False)
     length = int.from_bytes(buf[-8:-4], "little")
     footer = deserialize(_T.FileMetaData(), buf[-8 - length : -8], _F)
@@ -211,6 +211,44 @@ def test_footer_list_longer_than_the_footer_is_refused():
     footer, pages = _written(False)
     with pytest.raises(RuntimeError, match="declares more elements than the bytes left"):
         _read(_assemble(footer, pages, footer_bytes=lambda _: b"\x49\xfc" + _varint((1 << 32) - 1) + b"\x00"))
+
+
+def test_dictionary_page_with_no_code_stream_is_refused():
+    # The code width was read from the byte after the page.
+    footer, pages = _written(True)
+    levels = 4 + int.from_bytes(pages[1][1][:4], "little")
+    pages[1][1] = pages[1][1][:levels]
+    with pytest.raises(RuntimeError, match="has no code stream"):
+        _read(_assemble(footer, pages))
+
+
+@pytest.mark.parametrize(
+    "values, dtype, third",
+    [([None if i % 10 == 9 else i % 7 for i in range(100)], DrakenType.INT64, 3),
+     ([str(i % 7) for i in range(100)], DrakenType.VARCHAR, "3")],
+)
+def test_dictionary_codes_32_bits_wide_read_their_entry(values, dtype, third):
+    # The mask for a repeated code was 1 << 32, undefined: every row read as entry 0.
+    footer, pages = _written(True, values=values, dtype=dtype)
+    levels = 4 + int.from_bytes(pages[1][1][:4], "little")
+    present = sum(v is not None for v in values)
+    pages[1][1] = pages[1][1][:levels] + b"\x20" + _varint(present << 1) + (3).to_bytes(4, "little")
+    assert _read(_assemble(footer, pages)) == [None if v is None else third for v in values]
+
+
+def test_page_with_more_values_than_its_column_is_refused():
+    # The count sized the buffers: a 500-byte file of 40 rows took 14 GB.
+    footer, pages = _written(True)
+    pages[1][0].data_page_header.num_values = 101
+    with pytest.raises(RuntimeError, match="declares 101 values but the column chunk has 100 left"):
+        _read(_assemble(footer, pages))
+
+
+def test_varint_of_eleven_bytes_is_refused():
+    # The eleventh byte was shifted by 70, which is undefined for a 64-bit value.
+    footer, pages = _written(False)
+    with pytest.raises(RuntimeError, match="Varint too long"):
+        _read(_assemble(footer, pages, footer_bytes=lambda _: b"\x49\xfc" + b"\x80" * 10 + b"\x00\x00"))
 
 
 def test_negative_dictionary_page_size_is_refused():

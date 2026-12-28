@@ -233,11 +233,11 @@ def _corrupt(values, pattern, at, value, **kw):
             "too few for 40 values of 13 bytes",
         ),
         (
-            # Booleans: num_values 40 -> 60 at the same page size.
+            # Booleans: num_values 40 -> 60 at the same page size, in the page and the footer.
             _corrupt(
                 pa.array([True] * 40), b"\x2c\x15\x50\x15\x00", 2, 0x78,
                 use_dictionary=False, column_encoding={"x": "PLAIN"}, write_statistics=False,
-            ),
+            ).replace(b"\x15\x00\x16\x50\x16", b"\x15\x00\x16\x78\x16"),
             "PLAIN boolean page is too short|definition levels",
         ),
     ],

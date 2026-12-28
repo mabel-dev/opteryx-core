@@ -70,6 +70,16 @@ inline uint64_t read_length(Cursor& c) {
     return static_cast<uint64_t>(n);
 }
 
+// An array or map block's item count, 0 at the end of the list. A negative count is
+// |n| items with the block's byte size after it, which is read past.
+inline int64_t read_item_count(Cursor& c) {
+    const int64_t n = read_long(c);
+    if (n >= 0) return n;
+    if (n == INT64_MIN) throw std::runtime_error("Avro: an array or map block's item count is out of range");
+    read_long(c);
+    return -n;
+}
+
 inline float read_float(Cursor& c) {
     need(c, 4);
     float f;

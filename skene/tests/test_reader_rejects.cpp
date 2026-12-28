@@ -404,6 +404,26 @@ static void test_section_slice_must_lie_inside_the_directory() {
     }
 }
 
+// ─── Physical type ──────────────────────────────────────────────────────────
+
+// Cast to DrakenType unchecked, a number past the enum's range is undefined.
+static void test_rejects_an_unknown_physical_type() {
+    auto bytes = good_file();
+    FileFooterHeader footer;
+    size_t at = 0;
+    CHECK(file_footer_header(bytes, &footer) && row_group_table_at(bytes, &at));
+    at += static_cast<size_t>(footer.row_group_count) * sizeof(RowGroupEntry);
+    SchemaEntryHead entry;
+    std::memcpy(&entry, bytes.data() + at, sizeof(entry));
+    CHECK(entry.type == static_cast<uint32_t>(DRAKEN_INT64));
+    entry.type = 9217u;
+    std::memcpy(bytes.data() + at, &entry, sizeof(entry));
+    repair_checksums(&bytes);
+    Status st = expect_rejected(bytes, "an unknown physical type");
+    CHECK(st.code() == Code::kUnsupportedType);
+    check_message_mentions(st, "unknown physical type 9217", "unknown physical type");
+}
+
 // ─── Encodings ──────────────────────────────────────────────────────────────
 
 // Text with real redundancy, so the writer's compression gate actually fires
@@ -617,6 +637,7 @@ static void repair_checksums(std::vector<uint8_t>* bytes) {
 }
 
 int main() {
+    test_rejects_an_unknown_physical_type();
     test_rejects_foreign_and_empty();
     test_version_mismatch_names_both_versions_and_the_way_out();
     test_head_and_tail_must_agree();

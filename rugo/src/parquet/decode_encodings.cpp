@@ -459,7 +459,7 @@ int32_t DecodeRLEBitPackedIndices(const uint8_t *data, size_t data_size,
 
       for (int i = 0; i < bytes_needed && ptr < end; i++)
         value |= ((uint32_t)(*ptr++)) << (i * 8);
-      value &= (1U << bit_width) - 1;
+      if (bit_width < 32) value &= (1U << bit_width) - 1;
 
       // Bulk fill: resize+fill_n avoids per-element push_back overhead.
       const int32_t to_fill = std::min(count, num_values - decoded);
@@ -519,7 +519,7 @@ int32_t DecodeRLEBitPackedIndicesWithConsumption(const uint8_t *data, size_t dat
 
       for (int i = 0; i < bytes_needed && ptr < end; i++)
         value |= ((uint32_t)(*ptr++)) << (i * 8);
-      value &= (1U << bit_width) - 1;
+      if (bit_width < 32) value &= (1U << bit_width) - 1;
 
       const int32_t to_fill = std::min(count, num_values - decoded);
       const size_t  old_sz  = indices.size();
@@ -610,7 +610,7 @@ int32_t DecodeRLEBitPackedIndicesNoPrefix(const uint8_t *data, size_t data_size,
       uint32_t value       = 0;
       for (int i = 0; i < bytes_needed && ptr < end; i++)
         value |= ((uint32_t)(*ptr++)) << (i * 8);
-      value &= (1U << bit_width) - 1;
+      if (bit_width < 32) value &= (1U << bit_width) - 1;
 
       const int32_t to_fill = std::min(count, num_values - decoded);
       const size_t  old_sz  = indices.size();
@@ -1202,7 +1202,7 @@ int32_t DecodeRLEBitPackedIndicesToRuns(const uint8_t *data, size_t data_size,
       uint32_t value       = 0;
       for (int i = 0; i < bytes_needed && ptr < end; i++)
         value |= ((uint32_t)(*ptr++)) << (i * 8);
-      value &= (1U << bit_width) - 1;
+      if (bit_width < 32) value &= (1U << bit_width) - 1;
 
       // A zero-length RLE run consumes no values but would still open a run,
       // so a stream of them could advance the cursor past the pre-sized arrays.

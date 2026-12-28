@@ -35,7 +35,9 @@ CC       := clang
 endif
 CXXSTD   ?= -std=c++20
 OPT      ?= -O1
-SAN      ?= -fsanitize=address,undefined -fno-omit-frame-pointer
+# UBSan reports and carries on by default; -fno-sanitize-recover ends the run at the
+# first report, so one is a failure.
+SAN      ?= -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 # -w because the code under test is not this harness's to warn about; the
 # harness sources themselves are small enough to keep clean by inspection.
 BASE     := $(CXXSTD) $(OPT) -g $(SAN) -w
@@ -185,8 +187,6 @@ TYRAN_SRCS := $(ROOT)/tyran/src/program.cpp $(ROOT)/tyran/src/matcher.cpp $(ROOT
               $(addprefix $(RE2_DIR)/re2/,$(addsuffix .cc,bitstate compile dfa nfa onepass parse \
                 perl_groups prog re2 regexp simplify stringpiece tostring unicode_casefold unicode_groups)) \
               $(RE2_DIR)/util/rune.cc $(RE2_DIR)/util/strutil.cc
-# UBSan reports and carries on by default; a tyran run must stop at the first.
-TYRAN_SAN  := -fno-sanitize-recover=all
 TYRAN_DEPS := $(TYRAN_SRCS) $(wildcard $(ROOT)/tyran/include/tyran/*.h)
 TYRAN_SECONDS ?= 60
 TYRAN_JOBS    ?= 4
@@ -199,7 +199,7 @@ TYRAN_LIMIT   := $(if $(TYRAN_RUNS),--runs $(TYRAN_RUNS))
 # this target's only, its libzstd being compiled into it alone. No compressor, and
 # no assembly: the flags leave nothing for huf_decompress_amd64.S to do.
 MZSTD_DIR  := $(ROOT)/third_party/mabel/zstd
-MZSTD_INC  := -fno-sanitize-recover=all -DHUF_FORCE_DECOMPRESS_X1 -DHUF_DISABLE_FAST_DECODE -DZSTD_DISABLE_ASM=1 \
+MZSTD_INC  := -DHUF_FORCE_DECOMPRESS_X1 -DHUF_DISABLE_FAST_DECODE -DZSTD_DISABLE_ASM=1 \
               -I$(MZSTD_DIR) -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common
 MZSTD_SRCS := $(MZSTD_DIR)/mabel_zstd.cpp \
               $(wildcard $(ZSTD_DIR)/common/*.cpp) \
@@ -260,10 +260,10 @@ $(BUILD)/avro_replay: fuzz_avro.cpp replay_main.cpp $(AVRO_DEPS) | $(BUILD)
 	$(CXX) $(BASE) $(AVRO_INC) fuzz_avro.cpp replay_main.cpp $(AVRO_SRCS) $(BUILD)/avro_c/*.o -o $@
 
 $(BUILD)/tyran_replay: fuzz_tyran.cpp replay_main.cpp $(TYRAN_DEPS) | $(BUILD)
-	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) fuzz_tyran.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
+	$(CXX) $(BASE) $(TYRAN_INC) fuzz_tyran.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
 
 $(BUILD)/tyran_blob_replay: fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_DEPS) | $(BUILD)
-	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
+	$(CXX) $(BASE) $(TYRAN_INC) fuzz_tyran_blob.cpp replay_main.cpp $(TYRAN_SRCS) -o $@
 
 $(BUILD)/zstd_replay: fuzz_zstd.cpp replay_main.cpp $(MZSTD_DEPS) | $(BUILD)
 	$(CXX) $(BASE) $(MZSTD_INC) fuzz_zstd.cpp replay_main.cpp $(MZSTD_SRCS) -o $@
@@ -317,10 +317,10 @@ $(BUILD)/avro_fuzz: fuzz_avro.cpp $(AVRO_DEPS) | $(BUILD)
 	$(CXX) $(BASE) -fsanitize=fuzzer $(AVRO_INC) $< $(AVRO_SRCS) $(BUILD)/avro_c/*.o -o $@
 
 $(BUILD)/tyran_fuzz: fuzz_tyran.cpp $(TYRAN_DEPS) | $(BUILD)
-	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_SAN) $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
+	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
 
 $(BUILD)/tyran_blob_fuzz: fuzz_tyran_blob.cpp $(TYRAN_DEPS) | $(BUILD)
-	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_SAN) $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
+	$(CXX) $(BASE) -fsanitize=fuzzer $(TYRAN_INC) $< $(TYRAN_SRCS) -o $@
 
 $(BUILD)/zstd_fuzz: fuzz_zstd.cpp $(MZSTD_DEPS) | $(BUILD)
 	$(CXX) $(BASE) -fsanitize=fuzzer $(MZSTD_INC) $< $(MZSTD_SRCS) -o $@
@@ -351,10 +351,10 @@ run: fuzz corpus-dirs
 # that is set; a failing input lands in
 # corpus/<target>/crash-<seed>-<n>, where `make replay` picks it up.
 $(BUILD)/tyran_gen: tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_DEPS) | $(BUILD)
-	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_SRCS) -o $@
+	$(CXX) $(BASE) $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_SRCS) -o $@
 
 $(BUILD)/tyran_blob_gen: tyran_gen_main.cpp fuzz_tyran_blob.cpp $(TYRAN_DEPS) | $(BUILD)
-	$(CXX) $(BASE) $(TYRAN_SAN) -DTYRAN_GEN_BLOB $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran_blob.cpp $(TYRAN_SRCS) -o $@
+	$(CXX) $(BASE) -DTYRAN_GEN_BLOB $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran_blob.cpp $(TYRAN_SRCS) -o $@
 
 tyran-search: $(BUILD)/tyran_gen $(BUILD)/tyran_blob_gen
 	@mkdir -p $(CORPUS)/tyran $(CORPUS)/tyran_blob

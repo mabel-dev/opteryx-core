@@ -227,6 +227,8 @@ void DecompressIntoRaw(
     CompressionCodec codec,
     uint8_t* out)
 {
+    uint8_t none;  // an empty page's buffer is null, and the codecs do arithmetic on `out`
+    if (uncompressed_size == 0) out = &none;
     switch (codec) {
         case CompressionCodec::UNCOMPRESSED:
             if (compressed_size != uncompressed_size) {
