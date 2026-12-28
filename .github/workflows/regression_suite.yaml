@@ -296,6 +296,10 @@ jobs:
           DATA_CATALOG_CONNECTION: '${{ secrets.DATA_CATALOG_CONNECTION }}'
           DATA_CATALOG_STORAGE: '${{ secrets.DATA_CATALOG_STORAGE }}'
           VALKEY_CONNECTION: '${{ secrets.VALKEY_CONNECTION }}'
+          # tests/integration/test_read_jsonl_s3_live.py; the key can only list and read that bucket.
+          S3_LIVE_BUCKET: '${{ secrets.S3_LIVE_BUCKET }}'
+          S3_LIVE_ACCESS_KEY_ID: '${{ secrets.S3_LIVE_ACCESS_KEY_ID }}'
+          S3_LIVE_SECRET_ACCESS_KEY: '${{ secrets.S3_LIVE_SECRET_ACCESS_KEY }}'
 
   # opteryx-iceberg (its own repo, because it depends on pyiceberg) is how a
   # workspace reads external Iceberg tables through this engine. Its whole

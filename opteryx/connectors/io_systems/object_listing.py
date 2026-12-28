@@ -65,12 +65,17 @@ def anonymous_listing_limit() -> int:
     return value
 
 
-def _failed(base_dir: str, err: HttpStatusError, anonymous: bool) -> DatasetReadError:
+def _failed(
+    base_dir: str, err: HttpStatusError, anonymous: bool, refusal=None
+) -> DatasetReadError:
     if anonymous and err.status in (401, 403):
         return DatasetReadError(
             f"Unable to list {md_code(base_dir)}: the bucket does not allow anonymous listing "
             f"(HTTP {err.status}). Name the file exactly instead."
         )
+    reason = refusal(err.status) if refusal else None
+    if reason:
+        return DatasetReadError(f"Unable to list {md_code(base_dir)}: {reason}")
     return DatasetReadError(f"Unable to list {md_code(base_dir)} - {err}")
 
 
@@ -155,11 +160,13 @@ def list_s3_objects(
     recursive: bool = True,
     anonymous: bool = False,
     limit=None,
+    refusal=None,
 ) -> list:
     """The objects under `base_dir` (``<bucket>/<prefix>``, with or without ``s3://``), via
     ListObjectsV2. `page_url(bucket, query)` builds each page's URL - presigned for the
     credentialed filesystem, plain for the anonymous one - and `get(url, headers)` fetches
-    it. Paginates; a listing over `limit` objects raises."""
+    it. Paginates; a listing over `limit` objects raises. `refusal(status)` may put a refused
+    request into the caller's own terms, or return None."""
     # nosec B405 - no defusedxml: the engine has zero dependencies. The stdlib expat enforces
     # entity amplification limits, and ElementTree never resolves external entities or fetches
     # DTDs. The document is the reply to a request this module addressed to an object store.
@@ -187,7 +194,7 @@ def list_s3_objects(
         try:
             raw = get(page_url(bucket, query), {})
         except HttpStatusError as err:
-            raise _failed(base_dir, err, anonymous) from err
+            raise _failed(base_dir, err, anonymous, refusal) from err
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to list {md_code(base_dir)} - {err}") from err
 

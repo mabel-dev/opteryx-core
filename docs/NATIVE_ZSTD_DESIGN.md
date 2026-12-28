@@ -1,6 +1,6 @@
 # Our own zstd: design and plan
 
-Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). The parquet reader uses it. A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz is due by 06:30 on 28 Dec. Next: the gate decision (CORE-34). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
+Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). The parquet reader uses it. A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz on the i5 found no fault either, but does not cover its ARM-only parts. Gate RULED 2026-12-28: keep (CORE-34). The Axion check of the build in main (CORE-41) is skipped by the same ruling, so its Axion figures stay those timed with the option on the command line. Next: move ORC, Avro, skene, puffin and `.zst` over and take libzstd's decoder out of the native builds (CORE-36, CORE-37). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
 
 Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
 
@@ -634,6 +634,9 @@ is worked out before the bits arrive. Total decode time on the M5, median of 7 i
 - **x86 does not decide this** (Justin, 27 Dec): odata is expected to leave x86 once a low cost barrier,
   about £10 a month, is crossed. So one loop for every CPU, chosen on Axion.
 - **Fuzz:** 5,055,030 inputs; four workers of five stopped early on the libzstd fault above, nothing else.
+- **Overnight fuzz of the loop in main, i5, 28 Dec:** 171,814,235 inputs over 9.5 hours (sha256 `bb0169c49be3`),
+  five workers, all ran to the end with nothing found. The i5 is x86, so the parts compiled only for
+  ARM were not fuzzed. Logs: `scratch/zstd_fast/core42/night/`.
 - **Two blocks decoded at once** was dropped: its best case beat this candidate only on ORC, by 3%.
 
 ### Axion, 2026-12-27 [M]

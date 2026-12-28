@@ -321,6 +321,42 @@ def test_http_errors_never_quote_a_query_string():
     assert "/bucket/key.parquet?<redacted>" in message
 
 
+@pytest.mark.parametrize(
+    "status, expected",
+    [(301, "the bucket is not in region 'eu-west-2'"), (403, "S3 refused the access key in secret")],
+)
+def test_an_s3_refusal_names_the_secret_and_the_cause(status, expected):
+    from opteryx.compiled.http_client import HttpStatusError
+    from opteryx.connectors.io_systems.credentialed_filesystem import CredentialedS3FileSystem
+    from opteryx.exceptions import DatasetReadError
+
+    class _Client:
+        def get(self, url, headers=None):
+            raise HttpStatusError(f"HTTP {status}", status)
+
+        head = get
+
+    store = CredentialedS3FileSystem(
+        ObjectStoreCredential(
+            kind="aws_access_key",
+            reference="analytics.reader",
+            secret={
+                "access_key_id": AWS_EXAMPLE_KEY_ID,
+                "secret_access_key": CANARY,
+                "region": "eu-west-2",
+            },
+            admits=lambda path: True,
+        )
+    )
+    store.http_client = _Client()
+    for read in (store.list_file_infos, store.open_input_file, store.get_file_info):
+        with pytest.raises(DatasetReadError) as raised:
+            read("s3://acme/x/a.csv")
+        message = str(raised.value)
+        assert expected in message and "analytics.reader" in message
+        assert CANARY not in message and AWS_EXAMPLE_KEY_ID not in message and "X-Amz-" not in message
+
+
 def test_s3_file_errors_never_quote_a_query_string():
     from opteryx.connectors.io_systems.s3_filesystem import S3File
     from opteryx.exceptions import DatasetReadError

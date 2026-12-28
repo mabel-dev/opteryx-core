@@ -194,6 +194,21 @@ class CredentialedS3FileSystem(_ScopeGuard, OpteryxS3FileSystem):
             credentials=_FixedAwsCredentials(access_key, secret_key, secret.get("session_token")),
         )
 
+    def _refusal(self, status: int):
+        reference = self._credential.reference
+        # S3 answers 301 only when the bucket is in another region.
+        if status == 301:
+            return (
+                f"the bucket is not in region '{self.region}', which is the region used for "
+                f"secret {reference}. Set the secret's REGION to the bucket's own region."
+            )
+        if status == 403:
+            return (
+                f"S3 refused the access key in secret {reference} (HTTP 403). Either the key is "
+                "wrong or inactive, or it is not allowed to list or read this path."
+            )
+        return None
+
 
 def credentialed_filesystem(credential, protocol: str):
     """The filesystem for one credentialed READ_* over `protocol`."""

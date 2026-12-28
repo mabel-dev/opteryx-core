@@ -583,13 +583,20 @@ class S3File:
 
     __slots__ = ("_data",)
 
-    def __init__(self, url: str, http_client):
+    def __init__(self, url: str, http_client, refusal=None):
+        from opteryx.compiled.http_client import HttpStatusError
+
+        # The query string is NOT quoted in an error: this is a presigned URL, and
+        # its signature, key id and any session token live there.
+        object_url = url.split("?", 1)[0]
         try:
             self._data = http_client.get(url, headers={"Accept-Encoding": "identity"})
+        except HttpStatusError as err:
+            reason = refusal(err.status) if refusal else None
+            raise DatasetReadError(
+                f"Unable to read {md_code(object_url)}{f': {reason}' if reason else f'. {md_cause(err)}'}"
+            ) from err
         except RuntimeError as err:
-            # The query string is NOT quoted: this is a presigned URL, and its
-            # signature, key id and any session token live there.
-            object_url = url.split("?", 1)[0]
             raise DatasetReadError(f"Unable to read {md_code(object_url)}. {md_cause(err)}") from err
 
     @property
@@ -646,6 +653,10 @@ class OpteryxS3FileSystem:
         # call's CURLM event loop and sets the connection cache size, matching
         # the GCS and HTTP filesystems so a wide projection is never queued.
         self.http_client = HttpClient(max_connections=128)
+
+    def _refusal(self, status: int) -> Optional[str]:
+        """Why S3 refused a request, when this filesystem can say more than the status."""
+        return None
 
     # ── URL construction ────────────────────────────────────────────────────
 
@@ -798,6 +809,7 @@ class OpteryxS3FileSystem:
             lambda bucket, query: self.presign(bucket, "", query=query),
             base_dir,
             recursive,
+            refusal=self._refusal,
         )
 
     def get_file_info(self, paths: Union[str, List[str]]):
@@ -823,8 +835,9 @@ class OpteryxS3FileSystem:
                 headers = self.http_client.head(self._object_url(paths[0], method="HEAD"))
             except HttpStatusError as err:
                 if err.status != 404:
+                    reason = self._refusal(err.status)
                     raise DatasetReadError(
-                        f"Unable to stat {md_code(paths[0])}. {md_cause(err)}"
+                        f"Unable to stat {md_code(paths[0])}{f': {reason}' if reason else f'. {md_cause(err)}'}"
                     ) from err
                 info = FileInfo(path=paths[0], type=FileType.NotFound)
                 return info if single_path else [info]
@@ -906,7 +919,7 @@ class OpteryxS3FileSystem:
                 "Column projection and filtering are not supported for S3 open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        return S3File(self._object_url(path), self.http_client)
+        return S3File(self._object_url(path), self.http_client, self._refusal)
 
     def open_input_file(self, path: str, columns=None, filters=None):
         """Open an S3 object for random access reading."""
@@ -915,4 +928,4 @@ class OpteryxS3FileSystem:
                 "Column projection and filtering are not supported for S3 open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        return S3File(self._object_url(path), self.http_client)
+        return S3File(self._object_url(path), self.http_client, self._refusal)

@@ -22,14 +22,15 @@ Its seeds come from `dev/generate_zstd_fuzz_corpus.py`.
 ```
 make replay     # build the replay drivers, run the corpus     (works everywhere)
 make fuzz       # build the libFuzzer targets
-make run        # fuzz each target for FUZZ_SECONDS (default 60)
+make run        # fuzz each target for FUZZ_SECONDS (default 60), or FUZZ_RUNS inputs
 make clean
 ```
 
 `make replay` is the one to run locally and on every CI push: it is
 deterministic, takes seconds, and re-checks every corpus input — including any
 input a fuzzing run has previously crashed on — under ASan and UBSan. `make run`
-searches for *new* inputs and belongs on the nightly schedule.
+searches for *new* inputs: weekly for every target (`fuzzer.yaml`), and nightly for
+10,000 inputs each of tyran and zstd (`native_coverage.yaml`).
 
 ### Two builds, one harness
 

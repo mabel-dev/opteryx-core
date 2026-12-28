@@ -3,7 +3,8 @@
 #
 #   make replay     build the replay drivers and run the corpus (works everywhere)
 #   make fuzz       build the libFuzzer targets
-#   make run        build and fuzz for FUZZ_SECONDS each (default 60)
+#   make run        build and fuzz for FUZZ_SECONDS each (default 60), or for
+#                   FUZZ_RUNS inputs each when that is set
 #   make clean
 #
 # Plain make, matching skene/Makefile: cmake is not reliably present on the dev
@@ -45,6 +46,8 @@ endif
 BUILD    := build
 CORPUS   := corpus
 FUZZ_SECONDS ?= 60
+FUZZ_RUNS    ?=
+FUZZ_LIMIT   := $(if $(FUZZ_RUNS),-runs=$(FUZZ_RUNS),-max_total_time=$(FUZZ_SECONDS))
 
 # --- shared include roots -----------------------------------------------------
 DRAKEN_INC := -I$(ROOT)/draken -I$(ROOT)/draken/core -I$(ROOT)/draken/simd \
@@ -337,9 +340,9 @@ fuzz: check-fuzzer $(FUZZ_BINS)
 run: fuzz corpus-dirs
 	@fail=0; \
 	for t in $(TARGETS); do \
-	  echo "== fuzzing $$t for $(FUZZ_SECONDS)s"; \
+	  echo "== fuzzing $$t ($(FUZZ_LIMIT))"; \
 	  $(BUILD)/$${t}_fuzz $(CORPUS)/$$t \
-	    -max_total_time=$(FUZZ_SECONDS) -print_final_stats=1 \
+	    $(FUZZ_LIMIT) -print_final_stats=1 \
 	    -artifact_prefix=$(CORPUS)/$$t/ || fail=1; \
 	done; \
 	if [ $$fail -ne 0 ]; then echo "FUZZING FOUND A CRASH — see corpus/ for the input"; exit 1; fi

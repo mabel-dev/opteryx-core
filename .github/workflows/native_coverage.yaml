@@ -12,6 +12,34 @@ on:
   workflow_dispatch:
 
 jobs:
+  # A short nightly search of the regex engine and the zstd decoder; the long
+  # search of every target is weekly (fuzzer.yaml). Here because this is the
+  # nightly workflow. Needs only clang.
+  fuzz_regex_zstd:
+    name: "Fuzz regex and zstd (10k rounds)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Fuzz tyran and zstd
+        run: make fuzz-native-run
+        env:
+          TARGETS: tyran tyran_blob zstd
+          FUZZ_RUNS: 10000
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fuzz-crashes-nightly
+          path: tests/fuzzing/native/corpus/
+          retention-days: 30
+
   native_coverage:
     name: "Native coverage (aarch64)"
     runs-on: ubuntu-24.04-arm
