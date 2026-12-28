@@ -4,7 +4,8 @@
 #include <cstring>
 
 #include "lz4.h"
-#include "zstd.h"
+#include "zstd.h"                // compression only
+#include "zstd/mabel_zstd.hpp"  // third_party/mabel/zstd
 
 namespace skene {
 namespace {
@@ -364,13 +365,15 @@ bool zstd_encode(const void* plain, size_t plain_bytes, int level,
 
 Status zstd_decode(const uint8_t* stored, uint64_t stored_bytes,
                    uint64_t plain_bytes, uint8_t* out) {
-    const size_t produced =
-        ZSTD_decompress(out, static_cast<size_t>(plain_bytes), stored,
-                        static_cast<size_t>(stored_bytes));
-    if (ZSTD_isError(produced)) {
+    size_t produced = 0;
+    const mabel::zstd::Status status = mabel::zstd::decompress(
+        stored, static_cast<size_t>(stored_bytes), out,
+        static_cast<size_t>(plain_bytes), &produced,
+        mabel::zstd::thread_workspace());
+    if (status != mabel::zstd::Status::kOk) {
         char message[192];
         std::snprintf(message, sizeof(message), "zstd section failed to decode: %s",
-                      ZSTD_getErrorName(produced));
+                      mabel::zstd::status_text(status));
         return fail(Code::kMalformed, message);
     }
     // A frame that decodes to a different size than the directory declares is a

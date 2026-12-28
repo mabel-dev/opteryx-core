@@ -155,14 +155,22 @@ struct ListHeader {
   uint32_t size;
 };
 
+// Every container element takes at least one byte, so a count past the bytes left
+// is corrupt. Checked here because callers reserve() and loop from it.
+inline uint32_t CheckedCount(const TInput &in, uint64_t size) {
+  if (__builtin_expect(size > (uint64_t)(in.end - in.p), 0))
+    throw std::runtime_error("Thrift: a list or map declares more elements than the bytes left (corrupt metadata)");
+  return (uint32_t)size;
+}
+
 inline ListHeader ReadListHeader(TInput &in) {
   uint8_t first = in.readByte();
-  uint32_t size  = first >> 4;
+  uint64_t size  = first >> 4;
   uint8_t  elem_type = first & 0x0F;
   if (__builtin_expect(size == 15, 0)) {
-    size = (uint32_t)ReadVarint(in);
+    size = ReadVarint(in);
   }
-  return {elem_type, size};
+  return {elem_type, CheckedCount(in, size)};
 }
 
 // Parquet metadata nests a handful of levels; a hostile footer can nest
@@ -227,7 +235,7 @@ inline void SkipField(TInput &in, uint8_t type, int depth = 0) {
     if (size == 0)
       return;
     if (size == 15)
-      size = (uint32_t)ReadVarint(in);
+      size = CheckedCount(in, ReadVarint(in));
     uint8_t types    = in.readByte();
     uint8_t key_type = types >> 4;
     uint8_t val_type = types & 0x0F;

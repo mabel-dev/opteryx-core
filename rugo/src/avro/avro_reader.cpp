@@ -1737,6 +1737,15 @@ private:
     }
 };
 
+// Whether every value of this type takes at least one byte. Ends: the schema parser
+// refuses recursive types.
+bool takes_bytes(const Node* t) {
+    if (t->kind == Kind::Null) return false;
+    if (t->kind == Kind::Fixed) return t->fixed_size > 0;
+    if (t->kind != Kind::Record) return true;
+    return std::any_of(t->fields.begin(), t->fields.end(), [](const Field& f) { return takes_bytes(f.type); });
+}
+
 void parse_columns(const std::vector<std::string>& columns, Req& root, Program& p) {
     for (size_t i = 0; i < columns.size(); ++i) {
         const std::string& path = columns[i];
@@ -1781,6 +1790,7 @@ struct AvroFile::Impl {
     Program prog;
     bool count_only = false;   // no columns: rows come from the block headers alone
     bool has_reader = false;   // `reader` holds a reader schema
+    bool records_take_bytes = false;   // takes_bytes(writer.root())
     // split(): the two-pass programs - pass 1's columns, then every other column.
     std::unique_ptr<Program> prog1;
     std::unique_ptr<Program> prog2;
@@ -1831,6 +1841,7 @@ AvroFile::AvroFile(const uint8_t* data, size_t size, const std::vector<std::stri
     m.writer = Schema::parse(m.header.schema_json.data(), m.header.schema_json.size());
     if (!reader_schema_json.empty()) m.reader = Schema::parse(reader_schema_json.data(), reader_schema_json.size());
     m.has_reader = !reader_schema_json.empty();
+    m.records_take_bytes = takes_bytes(m.writer.root());
     const Node* r = reader_schema_json.empty() ? m.writer.root() : m.reader.root();
 
     m.names = columns;
@@ -1929,6 +1940,17 @@ struct AvroFile::Worker::Impl {
             dec2 = std::make_unique<Decoder>(*f.prog2);
         }
     }
+
+    // A block's payload, its record count checked against the bytes that must hold the
+    // records. Callers size nothing by the batch's rows before its first payload(): only a
+    // batch of one block can exceed kBatchRows, so that check bounds every allocation.
+    std::pair<const uint8_t*, size_t> payload(const Block& b) {
+        const auto out = codec.payload(b, file.header.codec);
+        if (file.records_take_bytes && static_cast<uint64_t>(b.count) > out.second)
+            fail("a block declares " + std::to_string(b.count) + " records but holds " +
+                 std::to_string(out.second) + " bytes (the file is corrupt)");
+        return out;
+    }
 };
 
 AvroFile::Worker::Worker(const AvroFile& file) : impl_(std::make_unique<Impl>(*file.impl_)) {}
@@ -1941,10 +1963,10 @@ AvroBatch AvroFile::Worker::decode(const AvroBatchRange& range) {
         b.rows = range.rows;
         return b;
     }
-    w.dec.begin_batch(range.rows);
     for (uint32_t i = range.first_block; i < range.first_block + range.block_count; ++i) {
         const Block& b = w.file.blocks[i];
-        const auto payload = w.codec.payload(b, w.file.header.codec);
+        const auto payload = w.payload(b);
+        if (i == range.first_block) w.dec.begin_batch(range.rows);
         w.dec.block(payload.first, payload.second, static_cast<uint32_t>(b.count));
     }
     return w.dec.finish();
@@ -1953,16 +1975,18 @@ AvroBatch AvroFile::Worker::decode(const AvroBatchRange& range) {
 AvroBatch AvroFile::Worker::decode_pass1(const AvroBatchRange& range) {
     Impl& w = *impl_;
     if (!w.dec1) fail("decode_pass1() needs a split() file");
-    w.dec1->begin_batch(range.rows);
     w.last = range;
-    w.block_of.resize(range.rows);
-    w.offset.resize(range.rows);
     uint32_t at = 0;
     for (uint32_t k = 0; k < range.block_count; ++k) {
         const uint32_t bi = range.first_block + k;
         const Block& b = w.file.blocks[bi];
         const uint32_t count = static_cast<uint32_t>(b.count);
-        const auto payload = w.codec.payload(b, w.file.header.codec);
+        const auto payload = w.payload(b);
+        if (k == 0) {
+            w.dec1->begin_batch(range.rows);
+            w.block_of.resize(range.rows);
+            w.offset.resize(range.rows);
+        }
         w.dec1->block(payload.first, payload.second, count, w.offset.data() + at);
         std::fill(w.block_of.begin() + at, w.block_of.begin() + at + count, bi);
         at += count;

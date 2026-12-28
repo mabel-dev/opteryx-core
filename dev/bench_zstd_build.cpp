@@ -1,5 +1,8 @@
 // dev/bench_zstd_build.cpp — is the vendored zstd decompressing at full speed?
 //
+// Historical: native builds have decoded with third_party/mabel/zstd since 2026-12-27, and
+// libzstd's decoder remains only in rugo's WebAssembly build. This still times libzstd.
+//
 // ARCH-AWARE PLAN (docs/ARCH_AWARE_PERFORMANCE_TEST_PLAN.md §9): zstd decompress is
 // 18.7% of ClickBench CPU and 37% of TPC-H SF10 parquet CPU on the i5. Before
 // questioning the codec, check the build: compile this once against the vendored
@@ -8,7 +11,7 @@
 //
 // The corpus is any file; it is cut into `frame` byte chunks (default 1 MiB, about
 // a parquet page), each compressed at `level`, and every frame is decompressed with
-// one reused DCtx (as rugo/src/parquet/compression.cpp does). Min of N passes.
+// one reused DCtx. Min of N passes.
 //
 //   vendored (x86, production flags):
 //     g++ -O3 -std=c++20 -march=haswell -mtune=generic -DZSTD_STATIC_LINKING_ONLY \

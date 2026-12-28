@@ -1212,8 +1212,36 @@ Status output_bound(const uint8_t* src, size_t src_size, size_t* bound) noexcept
     return Status::kOk;
 }
 
+Status frame_info(const uint8_t* src, size_t src_size, FrameInfo* info) noexcept {
+    *info = {};
+    if (src_size >= 8 && (load_le(src, 4) & ~uint64_t{15}) == kSkippableMagic) {
+        const size_t size = load_le(src + 4, 4);
+        if (size > src_size - 8) return Status::kTruncated;
+        *info = {8 + size, true, 0};
+        return Status::kOk;
+    }
+    Input in{src, src_size};
+    FrameHeader header;
+    bool found;
+    Status status = open_frame(in, header, &found);
+    if (status != Status::kOk) return status;
+    if (!found) return Status::kTruncated;
+    uint64_t sum;
+    status = sum_blocks(in, header.block_max, UINT64_MAX, &sum);
+    if (status != Status::kOk) return status;
+    if (header.checksum) {
+        if (in.left < 4) return Status::kTruncated;
+        in.skip(4);
+    }
+    info->stored = src_size - in.left;
+    info->declares_size = header.content_size != kUnknownSize;
+    info->content_size = info->declares_size ? header.content_size : 0;
+    return Status::kOk;
+}
+
 struct StreamReader::State {
     Input in;
+    size_t src_size;
     Status status = Status::kOk;
     Frame frame;
     Workspace workspace;
@@ -1226,7 +1254,7 @@ struct StreamReader::State {
     size_t begin = 0;
     size_t end = 0;
 
-    State(const uint8_t* src, size_t src_size) : in{src, src_size} { frame.done = true; }
+    State(const uint8_t* src, size_t size) : in{src, size}, src_size(size) { frame.done = true; }
 
     Status start_frame() {
         if (frame.header.window > kMaxStreamWindow) return Status::kWindowTooLarge;
@@ -1254,17 +1282,26 @@ struct StreamReader::State {
         return Status::kOk;
     }
 
-    // Decodes one more block, all output before it having been read. *finished at the end of src.
-    Status advance(bool* finished) {
-        *finished = false;
-        if (frame.done) {
-            bool found;
-            Status opened = open_frame(in, frame.header, &found);
-            if (opened == Status::kOk && found) opened = start_frame();
-            if (opened != Status::kOk) return opened;
-            *finished = !found;
-            if (!found) return Status::kOk;
-        }
+    // Moves on to the next frame, all output before it having been read. *finished at the end of src.
+    Status next_frame(bool* finished) {
+        bool found;
+        Status opened = open_frame(in, frame.header, &found);
+        if (opened == Status::kOk && found) opened = start_frame();
+        *finished = opened == Status::kOk && !found;
+        return opened;
+    }
+
+    // How far back a match in the frame's next block may reach.
+    size_t reach() const { return static_cast<size_t>(std::min(frame.header.window, frame.produced)); }
+
+    // Takes the history from the caller's output, which ends at `output_end`, into the buffer.
+    void keep_history(const uint8_t* output_end) {
+        begin = end = reach();
+        copy_bytes(buffer.get(), output_end - end, end);
+    }
+
+    // Decodes the frame's next block into the buffer, all output before it having been read.
+    Status advance() {
         const size_t window = static_cast<size_t>(frame.header.window);
         if (capacity - end < frame.header.block_max && end > window) {
             std::memmove(buffer.get(), buffer.get() + end - window, window);
@@ -1288,19 +1325,46 @@ Status StreamReader::read(uint8_t* dst, size_t capacity, size_t* produced) {
     State& s = *state_;
     *produced = 0;
     size_t done = 0;
+    size_t latest = 0;    // how many bytes before dst + done are this frame's latest output
+    bool direct = false;  // the frame's latest block went straight to dst, so the buffer is behind
     while (s.status == Status::kOk) {
-        const size_t n = std::min(capacity - done, s.end - s.begin);
-        copy_bytes(dst + done, s.buffer.get() + s.begin, n);
-        s.begin += n;
-        done += n;
+        if (!direct) {
+            const size_t n = std::min(capacity - done, s.end - s.begin);
+            copy_bytes(dst + done, s.buffer.get() + s.begin, n);
+            s.begin += n;
+            done += n;
+            latest += n;
+        }
         bool finished = false;
-        if (done < capacity) s.status = s.advance(&finished);
-        if (s.status == Status::kOk && (done == capacity || finished)) {
+        if (done < capacity && s.frame.done) {
+            s.status = s.next_frame(&finished);
+            latest = 0;
+            direct = false;
+            if (s.status != Status::kOk) break;
+        }
+        if (done == capacity || finished) {
+            if (direct) s.keep_history(dst + done);
             *produced = done;
             return Status::kOk;
+        }
+        // Once dst holds all that a match can reach, decoding there saves copying through the buffer.
+        if (latest >= s.reach() && capacity - done >= s.frame.header.block_max) {
+            size_t size;
+            s.status = decode_block(s.in, s.frame, s.workspace, dst + done, dst + done - s.reach(), capacity - done,
+                                    &size);
+            if (s.status != Status::kOk) break;
+            done += size;
+            latest += size;
+            direct = true;
+        } else {
+            if (direct) s.keep_history(dst + done);
+            direct = false;
+            s.status = s.advance();
         }
     }
     return s.status;
 }
+
+size_t StreamReader::consumed() const noexcept { return state_->src_size - state_->in.left; }
 
 }  // namespace mabel::zstd

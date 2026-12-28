@@ -45,6 +45,7 @@ INCLUDES := -Iinclude \
             -I$(DRAKEN_ROOT)/draken \
             -I$(DRAKEN_ROOT)/draken/core \
             -I$(DRAKEN_ROOT)/draken/simd \
+            -I$(DRAKEN_ROOT)/third_party/mabel \
             -I$(DRAKEN_ROOT)/third_party/mabel/carchar \
             -I$(DRAKEN_ROOT)/third_party/cyan4973 \
             -I$(DRAKEN_ROOT)/third_party/ankerl
@@ -81,7 +82,7 @@ LIB_SRCS := $(patsubst %,src/%.cpp,$(SKENE_SRC_NAMES)) \
 LIB_OBJS := $(patsubst %,$(BUILD)/%.o,$(SKENE_SRC_NAMES)) \
             $(patsubst %,$(BUILD)/draken_%.o,$(DRAKEN_SIMD_NAMES)) \
             $(BUILD)/draken_vector_alloc.o $(BUILD)/draken_mem_account.o \
-            $(BUILD)/draken_slab_pool.o $(BUILD)/lz4.o
+            $(BUILD)/draken_slab_pool.o $(BUILD)/lz4.o $(BUILD)/mabel_zstd.o
 
 TEST_SRCS := $(wildcard tests/test_*.cpp)
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD)/%,$(TEST_SRCS))
@@ -97,18 +98,13 @@ TEST_BINS := $(patsubst tests/%.cpp,$(BUILD)/%,$(TEST_SRCS))
 # here so the production-realistic comparison (job results are zstd Parquet
 # today) can be measured rather than guessed at.
 # ---------------------------------------------------------------------------
-# zstd is vendored in opteryx-core and compiled into libskene: per-section
-# compression is part of the format now, not a benchmark-only extra.
+# zstd is vendored in opteryx-core and its compressor compiled into libskene:
+# per-section compression is part of the format now, not a benchmark-only extra.
+# Sections are decoded by our own decoder, third_party/mabel/zstd.
 ZSTD_DIR   := $(DRAKEN_ROOT)/third_party/zstd
 ZSTD_SRCS  := $(wildcard $(ZSTD_DIR)/common/*.cpp) \
-              $(wildcard $(ZSTD_DIR)/compress/*.cpp) \
-              $(wildcard $(ZSTD_DIR)/decompress/*.cpp)
+              $(wildcard $(ZSTD_DIR)/compress/*.cpp)
 ZSTD_OBJS  := $(patsubst $(ZSTD_DIR)/%.cpp,$(BUILD)/zstd/%.o,$(ZSTD_SRCS))
-# zstd's huf_decompress.cpp references BMI2 asm-loop symbols on x86-64
-# (defined in huf_decompress_amd64.S); build_common.py does the same.
-ifneq (,$(filter x86_64 amd64,$(shell uname -m)))
-ZSTD_OBJS  += $(BUILD)/zstd/decompress/huf_decompress_amd64.o
-endif
 
 BENCH_INCLUDES := $(INCLUDES) \
                   -I$(DRAKEN_ROOT)/rugo/src \
@@ -163,6 +159,9 @@ $(BUILD)/draken_slab_pool.o: $(DRAKEN_ROOT)/draken/core/slab_pool.cpp | $(BUILD)
 # as the zstd rule below.
 $(BUILD)/lz4.o: $(DRAKEN_ROOT)/third_party/lz4/lz4.c | $(BUILD)
 	$(CC) $(OPT) -I$(DRAKEN_ROOT)/third_party/lz4 -w -c $< -o $@
+
+$(BUILD)/mabel_zstd.o: $(DRAKEN_ROOT)/third_party/mabel/zstd/mabel_zstd.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD)/libskene.a: $(LIB_OBJS) $(ZSTD_OBJS)
 	@rm -f $@
@@ -291,10 +290,6 @@ prune: check-draken $(BUILD)/libskene.a
 $(BUILD)/zstd/%.o: $(ZSTD_DIR)/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXSTD) $(OPT) -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common -w -c $< -o $@
-
-$(BUILD)/zstd/%.o: $(ZSTD_DIR)/%.S
-	@mkdir -p $(dir $@)
-	$(CXX) $(OPT) -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common -c $< -o $@
 
 # The library must never see a rugo header. This is the rule, checked rather
 # than trusted, because a stray include would be invisible until the standalone

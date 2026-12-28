@@ -33,7 +33,6 @@ from build_common import (
     get_lz4_vendor_sources,
     get_parquet_vendor_sources,
     get_zstd_compress_sources,
-    get_zstd_vendor_sources,
     include_dirs,
     is_mac,
     is_win,
@@ -1032,9 +1031,9 @@ extensions = [
             "skene/src/chunk_decode.cpp",
             "skene/src/footer_common.cpp",
             "skene/src/encoding.cpp",
+            "third_party/mabel/zstd/mabel_zstd.cpp",
             "skene/src/bloom.cpp",
         ]
-        + get_zstd_vendor_sources()
         + get_zstd_compress_sources()
         + get_lz4_vendor_sources(),
         include_dirs=include_dirs
@@ -1043,7 +1042,6 @@ extensions = [
             "skene/src",
             "third_party/zstd",
             "third_party/zstd/common",
-            "third_party/zstd/decompress",
             "third_party/zstd/compress",
             "third_party/lz4",
         ],
@@ -1057,6 +1055,7 @@ extensions = [
             "src/cpp/planner/native_manifest.hpp",
             "src/cpp/planner/manifest_decode.hpp",
             "src/cpp/planner/manifest_footer.hpp",
+            "third_party/mabel/zstd/mabel_zstd.hpp",
             "src/cpp/planner/manifest_sketch.hpp",
             "src/cpp/planner/manifest_estimates.hpp",
             "src/cpp/planner/bound_interval.hpp",
@@ -1132,6 +1131,7 @@ extensions = [
             "skene/src/sketch.cpp",
             "skene/src/staging.cpp",
             "skene/src/encoding.cpp",
+            "third_party/mabel/zstd/mabel_zstd.cpp",  # skene, ORC, Avro and .zst decode
             "skene/src/statistics.cpp",
             "skene/src/value_order.cpp",
             "skene/src/bloom.cpp",
@@ -1217,16 +1217,12 @@ extensions = [
         ]
         # skene's kZstd section codec, both halves. Same argument as lz4.c above,
         # and it is NOT optional: skene/src/encoding.cpp calls ZSTD_compress /
-        # ZSTD_compressBound / ZSTD_decompress / ZSTD_isError / ZSTD_getErrorName
-        # unguarded. Leaving them undefined made this .so depend on some OTHER
-        # extension being dlopen'd RTLD_GLOBAL first, and pool_reader.so — the only
-        # candidate loaded on the import path — carries the DECOMPRESS set only
-        # (get_parquet_vendor_sources). The compress symbols therefore resolved
-        # nowhere and Linux failed the whole `import opteryx.operators` with
-        # "undefined symbol: ZSTD_compressBound"; macOS hid it because
+        # ZSTD_compressBound / ZSTD_isError unguarded (the decode half is
+        # third_party/mabel/zstd, listed above). Left undefined, the compress
+        # symbols resolve nowhere and Linux failed the whole `import opteryx.operators` with
+        # "undefined symbol: ZSTD_compressBound"; macOS hides it because
         # -undefined dynamic_lookup defers the binding. skene_native and
         # rugo_native already compile both halves in for exactly this reason.
-        + get_zstd_vendor_sources()
         + get_zstd_compress_sources(),
         include_dirs=include_dirs
         + [
@@ -1235,7 +1231,6 @@ extensions = [
             "skene/src",       # skene's internal headers (reader_v3.h, encoding.h, ...)
             "third_party/zstd",          # skene's per-section codecs
             "third_party/zstd/common",
-            "third_party/zstd/decompress",
             "third_party/zstd/compress",
             "third_party/lz4",           # lz4.h
             "rugo/src",                  # declared_type.hpp / predicate_literal.hpp (JSONL core)
@@ -1288,6 +1283,7 @@ extensions = [
             "third_party/mabel/carchar/carchar_common.hpp",
             "third_party/mabel/carchar/carchar_simd.hpp",
             "rugo/src/compression/stream_decompress.hpp",
+            "third_party/mabel/zstd/mabel_zstd.hpp",
             "rugo/src/orc/orc_rle.hpp",
             "rugo/src/_scan_common.hpp",
             "rugo/src/vortex/flatbuf.hpp",
@@ -1680,9 +1676,6 @@ extensions.append(
                 "src/cpp",
                 "rugo/src/parquet",
                 "third_party/snappy",
-                "third_party/zstd",
-                "third_party/zstd/common",
-                "third_party/zstd/decompress",
                 "third_party/lz4",              # lz4.h
                 "third_party/libdeflate",       # libdeflate.h (parquet GZIP codec)
                 "third_party/bshoshany",

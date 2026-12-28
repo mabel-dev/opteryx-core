@@ -25,13 +25,12 @@ using rugo::compression::read_le32;
 // The content size the frame declares. Puffin requires one in both codecs.
 uint64_t declared_size(const uint8_t* p, size_t n, Codec codec) {
     if (codec == Codec::ZSTD) {
-        const size_t frame = ZSTD_findFrameCompressedSize(p, n);
-        if (ZSTD_isError(frame)) fail(std::string("zstd: ") + ZSTD_getErrorName(frame));
-        if (frame != n) fail("zstd data is not a single frame");
-        const unsigned long long size = ZSTD_getFrameContentSize(p, n);
-        if (size == ZSTD_CONTENTSIZE_ERROR) fail("not a zstd frame");
-        if (size == ZSTD_CONTENTSIZE_UNKNOWN) fail("the zstd frame does not declare its content size");
-        return size;
+        mabel::zstd::FrameInfo frame;
+        const mabel::zstd::Status status = mabel::zstd::frame_info(p, n, &frame);
+        if (status != mabel::zstd::Status::kOk) fail(std::string("zstd: ") + mabel::zstd::status_text(status));
+        if (frame.stored != n) fail("zstd data is not a single frame");
+        if (!frame.declares_size) fail("the zstd frame does not declare its content size");
+        return frame.content_size;
     }
     if (n < 14 || read_le32(p) != 0x184D2204u) fail("not an lz4 frame");
     if (!((p[4] >> 3) & 1)) fail("the lz4 frame does not declare its content size");

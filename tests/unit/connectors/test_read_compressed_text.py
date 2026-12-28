@@ -268,6 +268,14 @@ def test_corrupt_zstd_fails(tmp_path):
         _rows(f"SELECT COUNT(*) FROM READ_JSONL('{path}')")
 
 
+def test_truncated_zstd_fails(tmp_path):
+    packed = zstd.compress(_jsonl_text().encode())
+    for kept in (len(packed) - 1, len(packed) // 2, 5):
+        path = _write(tmp_path / "cut.jsonl.zst", packed[:kept])
+        with pytest.raises(DatasetReadError, match=r"cut\.jsonl\.zst.*zstd: the compressed data is truncated"):
+            _rows(f"SELECT COUNT(*) FROM READ_JSONL('{path}')")
+
+
 @pytest.mark.parametrize(
     "suffix, pack, codec",
     [("bz2", bz2.compress, "bzip2"), ("xz", lzma.compress, "xz")],

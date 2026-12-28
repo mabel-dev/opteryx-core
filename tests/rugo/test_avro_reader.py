@@ -30,6 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 import fastavro  # noqa: E402
+import zstandard  # noqa: E402
 from avro.datafile import DataFileReader  # noqa: E402
 from avro.io import DatumReader  # noqa: E402
 
@@ -550,6 +551,42 @@ def test_bzip2_refuses_bad_magic():
     _refuses(_bzip2_container(b"XYZh9" + bz2.compress(_BZIP2_RAW)[5:]), r"bzip2: the block is not a bzip2 stream \(bad magic\)")
 
 
+def _zstd_container(body, count=10):
+    schema = b'{"type":"record","name":"r","fields":[{"name":"c","type":"long"}]}'
+    meta = (_zz(2) + _zz(11) + b"avro.schema" + _zz(len(schema)) + schema
+            + _zz(10) + b"avro.codec" + _zz(9) + b"zstandard" + _zz(0))
+    sync = b"Q" * 16
+    return b"Obj\x01" + meta + sync + _zz(count) + _zz(len(body)) + body + sync
+
+
+def _zstd_frame(raw, **options):
+    return zstandard.ZstdCompressor(**options).compress(raw)
+
+
+def test_zstandard_frames_with_and_without_a_declared_size():
+    raw = _zz(0) * 200_000   # far more than one 128 KB block
+    for options in ({}, {"write_content_size": False}, {"write_checksum": True}):
+        assert _rugo_rows(_zstd_container(_zstd_frame(raw, **options), 200_000))[1]["c"] == [0] * 200_000
+    two = _zstd_frame(raw[:70_000]) + _zstd_frame(raw[70_000:], write_content_size=False)
+    assert _rugo_rows(_zstd_container(two, 200_000))[1]["c"] == [0] * 200_000
+
+
+def test_zstandard_refuses_truncated_block():
+    for options in ({}, {"write_content_size": False}, {"write_checksum": True}):
+        body = _zstd_frame(b"".join(_zz(i) for i in range(500)), **options)
+        for kept in range(len(body)):
+            _refuses(_zstd_container(body[:kept], 500), r"zstandard: the compressed block is truncated")
+
+
+def test_zstandard_refuses_corrupt_block():
+    raw = b"".join(_zz(i) for i in range(500))
+    body = bytearray(_zstd_frame(raw, write_checksum=True))
+    body[-1] ^= 0xFF
+    _refuses(_zstd_container(bytes(body), 500), r"zstandard: the data does not match its checksum")
+    _refuses(_zstd_container(b"XYZW" + _zstd_frame(raw)[4:], 500), r"zstandard: the data is corrupt")
+    _refuses(_zstd_container(_zstd_frame(raw) + b"XYZW", 500), r"zstandard: the data is corrupt")
+
+
 def test_deflate_block_needing_output_growth():
     # A block that inflates far beyond 4x its compressed size: the first output buffer
     # is too small, so the decoder must grow it and inflate the block again.
@@ -573,6 +610,17 @@ def test_refuses_corrupt_deflate_stream():
 def _refuses(data, match, columns=None):
     with pytest.raises(RuntimeError, match=match):
         read_avro(data, columns)
+
+
+def test_refuses_a_block_with_more_records_than_bytes():
+    # The count sized every column's buffers before the block was looked at.
+    schema = b'{"type":"record","name":"r","fields":[{"name":"c","type":"long"}]}'
+    _refuses(_container(schema, _zz(7), 2**32 - 1), r"declares 4294967295 records but holds 1 bytes")
+
+
+def test_records_of_no_bytes_still_read():
+    schema = b'{"type":"record","name":"r","fields":[{"name":"c","type":{"type":"record","name":"e","fields":[]}}]}'
+    assert len(_rugo_rows(_container(schema, b"", 3))[1]["c"]) == 3
 
 
 def test_refuses_general_union():

@@ -26,10 +26,19 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Fuzz tyran and zstd
+      # The grammar-driven search, not libFuzzer: 10k inputs take it about a minute,
+      # and libFuzzer, at 3 to 10 regexes a second, most of an hour.
+      - name: Fuzz the regex engine
+        run: make -C tests/fuzzing/native tyran-search
+        env:
+          TYRAN_RUNS: 10000
+          TYRAN_JOBS: 1
+
+      - name: Fuzz the zstd decoder
+        if: ${{ !cancelled() }}
         run: make fuzz-native-run
         env:
-          TARGETS: tyran tyran_blob zstd
+          TARGETS: zstd
           FUZZ_RUNS: 10000
 
       - name: Upload crashing inputs

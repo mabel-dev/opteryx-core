@@ -11,7 +11,13 @@
 #include "compression/stream_decompress.hpp"  // crc32_update
 #include "libdeflate.h"
 #include "snappy.h"
+
+// Our own zstd decoder is 64-bit only, so the WebAssembly build alone keeps libzstd.
+#if defined(__wasm__)
 #include "zstd.h"
+#else
+#include "zstd/mabel_zstd.hpp"  // third_party/mabel/zstd
+#endif
 
 namespace rugo::avro {
 
@@ -154,6 +160,7 @@ void inflate_raw(libdeflate_decompressor* d, const uint8_t* src, size_t n,
     }
 }
 
+#if defined(__wasm__)
 void unzstd(const uint8_t* src, size_t n, draken::AppendBuffer<uint8_t>& out) {
     std::unique_ptr<ZSTD_DCtx, size_t (*)(ZSTD_DCtx*)> dctx(ZSTD_createDCtx(), ZSTD_freeDCtx);
     if (!dctx) throw std::bad_alloc();
@@ -174,6 +181,22 @@ void unzstd(const uint8_t* src, size_t n, draken::AppendBuffer<uint8_t>& out) {
         if (ob.pos == ob.size) out.reserve(out.capacity() * 2);
     }
 }
+#else
+void unzstd(const uint8_t* src, size_t n, draken::AppendBuffer<uint8_t>& out) {
+    // To the decoder no input is no frames, not an error.
+    if (n == 0) corrupt("zstandard: the compressed block is truncated");
+    out.clear();
+    size_t bound = 0, produced = 0;
+    mabel::zstd::Status status = mabel::zstd::output_bound(src, n, &bound);
+    if (status == mabel::zstd::Status::kOk) {
+        out.reserve(bound ? bound : 1);
+        status = mabel::zstd::decompress(src, n, out.data(), bound, &produced, mabel::zstd::thread_workspace());
+    }
+    if (status == mabel::zstd::Status::kTruncated) corrupt("zstandard: the compressed block is truncated");
+    if (status != mabel::zstd::Status::kOk) corrupt(std::string("zstandard: ") + mabel::zstd::status_text(status));
+    out.resize_uninit(produced);
+}
+#endif
 
 void unsnappy(const uint8_t* src, size_t n, draken::AppendBuffer<uint8_t>& out) {
     if (n < 4) corrupt("snappy: the block is shorter than its CRC trailer");

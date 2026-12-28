@@ -140,9 +140,11 @@ def test_malformed_blobs():
         ("lz4", zstd, "not an lz4 frame"),
         ("lz4", b"", "not an lz4 frame"),
         ("zstd", zstd_frame(plain, write_content_size=False), "does not declare its content size"),
-        ("zstd", zstd[:-1], "zstd"),
+        ("zstd", zstd[:-1], "zstd: the data is cut short"),
+        ("zstd", b"XYZW" + zstd[4:], "zstd: the data is corrupt"),
+        ("zstd", zstd + b"x", "not a single frame"),
         ("zstd", zstd + zstd, "not a single frame"),
-        ("zstd", b"", "zstd"),
+        ("zstd", b"", "zstd: the data is cut short"),
         ("gzip", b"abc", "codec 'gzip' is not supported"),
     ]:
         with pytest.raises(RuntimeError, match=reason):

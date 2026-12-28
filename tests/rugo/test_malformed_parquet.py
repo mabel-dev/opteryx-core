@@ -205,6 +205,14 @@ def test_deeply_nested_footer_is_refused_not_a_stack_overflow():
         _read(_assemble(footer, pages, footer_bytes=nest))
 
 
+def test_footer_list_longer_than_the_footer_is_refused():
+    # The row-group count sized a reserve(): a 105-byte file asked for 240 GB.
+    # A footer holding only field 4 (row_groups), a list of 2^32 - 1 structs.
+    footer, pages = _written(False)
+    with pytest.raises(RuntimeError, match="declares more elements than the bytes left"):
+        _read(_assemble(footer, pages, footer_bytes=lambda _: b"\x49\xfc" + _varint((1 << 32) - 1) + b"\x00"))
+
+
 def test_negative_dictionary_page_size_is_refused():
     # Skipping the dictionary page by a negative size stalled or rewound the cursor.
     footer, pages = _written(True)

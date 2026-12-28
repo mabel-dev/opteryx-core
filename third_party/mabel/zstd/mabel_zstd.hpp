@@ -44,6 +44,14 @@ Status decompress(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_
 // every frame declares its size. The caller decides how much of a hostile claim to allocate.
 Status output_bound(const uint8_t* src, size_t src_size, size_t* bound) noexcept;
 
+// The first frame in src, which may be a skippable one (content of 0), from its headers alone.
+struct FrameInfo {
+    size_t stored;          // the bytes of src it takes up
+    bool declares_size;
+    uint64_t content_size;  // 0 unless declares_size
+};
+Status frame_info(const uint8_t* src, size_t src_size, FrameInfo* info) noexcept;
+
 // Decodes the same input in pieces, in memory bounded by the frame's window. src must outlive it.
 class StreamReader {
 public:
@@ -56,6 +64,9 @@ public:
     // error is final: every later call returns it again. Allocating the window may throw
     // std::bad_alloc.
     Status read(uint8_t* dst, size_t capacity, size_t* produced);
+
+    // Bytes of src taken so far.
+    size_t consumed() const noexcept;
 
 private:
     struct State;

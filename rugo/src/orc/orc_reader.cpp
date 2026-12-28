@@ -24,7 +24,13 @@
 #include "orc_rle.hpp"
 #include "orc_timestamp.hpp"
 #include "snappy.h"
+
+// Our own zstd decoder is 64-bit only, so the WebAssembly build alone keeps libzstd.
+#if defined(__wasm__)
 #include "zstd.h"
+#else
+#include "zstd/mabel_zstd.hpp"  // third_party/mabel/zstd
+#endif
 
 namespace rugo::orc {
 
@@ -112,9 +118,16 @@ size_t inflate_chunk(Compression c, const uint8_t* src, size_t n, size_t limit, 
             break;
         }
         case Compression::Zstd: {
+#if defined(__wasm__)
             const size_t got = ZSTD_decompress(dst, limit, src, n);
             if (ZSTD_isError(got)) fail(std::string("a zstd chunk is corrupt: ") + ZSTD_getErrorName(got));
             produced = got;
+#else
+            const mabel::zstd::Status status =
+                mabel::zstd::decompress(src, n, dst, limit, &produced, mabel::zstd::thread_workspace());
+            if (status != mabel::zstd::Status::kOk)
+                fail(std::string("a zstd chunk is corrupt: ") + mabel::zstd::status_text(status));
+#endif
             break;
         }
         default:

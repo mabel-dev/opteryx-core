@@ -5,9 +5,10 @@
 // (dictionary page + data page, already dict/RLE/bitpack encoded). Each column
 // chunk is one compression unit, matching what the writer actually does.
 //
-// Both arms are measured with the SAME calls production uses:
+// Compression is measured with the call production uses:
 //   compress   -> ZSTD_compress            (_parquet_writer.hpp::zstd_compress_block)
-//   decompress -> ZSTD_decompressDCtx      (compression.cpp, reused thread DCtx)
+//   decompress -> ZSTD_decompressDCtx      (libzstd; NOT what production runs, which is
+//                                           mabel::zstd::decompress, compression.cpp)
 //
 // Levels are run INTERLEAVED (L_a, L_b, L_a, L_b, ...) within each round so a
 // thermal ramp hits both arms equally; medians/bests are reported alongside

@@ -9,11 +9,12 @@
 // -DTYRAN_GEN_BLOB against fuzz_tyran_blob.cpp it compiles a pattern, mutates the
 // program blob, and runs that.
 //
-//   tyran_gen <seed> <seconds> <crash-dir> [--emit N]
+//   tyran_gen <seed> <seconds> <crash-dir> [--runs N | --emit N]
 //
 // A failing input (disagreement, sanitizer report, crash, or an input that runs
 // past the alarm) is written to <crash-dir>/crash-<seed>-<n> before the process
-// dies, so `make replay` re-runs it. --emit writes N generated inputs to
+// dies, so `make replay` re-runs it. --runs runs N inputs, however long they take,
+// instead of stopping after <seconds>. --emit writes N generated inputs to
 // <crash-dir> instead of running them: corpus seeds for libFuzzer.
 
 #include <algorithm>
@@ -277,7 +278,7 @@ std::string make_input() {
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::fprintf(stderr, "usage: %s <seed> <seconds> <crash-dir> [--emit N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <seed> <seconds> <crash-dir> [--runs N | --emit N]\n", argv[0]);
         return 2;
     }
     const uint64_t seed = std::strtoull(argv[1], nullptr, 10);
@@ -295,6 +296,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    const unsigned long long limit =
+        argc == 6 && std::strcmp(argv[4], "--runs") == 0 ? std::strtoull(argv[5], nullptr, 10) : 0;
     __sanitizer_set_death_callback(dump);
     signal(SIGABRT, on_signal);
     signal(SIGSEGV, on_signal);
@@ -303,7 +306,7 @@ int main(int argc, char** argv) {
 
     const time_t end = time(nullptr) + static_cast<time_t>(seconds);
     unsigned long long runs = 0;
-    while (time(nullptr) < end) {
+    while (limit ? runs < limit : time(nullptr) < end) {
         current = make_input();
         std::snprintf(crash_path, sizeof crash_path, "%s/crash-%llu-%llu", dir, (unsigned long long)seed, runs);
         alarm(60);

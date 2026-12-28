@@ -108,9 +108,6 @@ class build_ext(build_ext_orig):
         self.__dict__["_build_temp_base"] = value
 
     def build_extensions(self):
-        if self.compiler and ".S" not in self.compiler.src_extensions:
-            self.compiler.src_extensions.append(".S")
-
         # Pre-compile yyjson.c as C code before C++ extensions need it
         import shutil
         import subprocess
@@ -565,26 +562,27 @@ COMMON_SIMD_SOURCES = [
 ]
 
 
-def get_zstd_vendor_sources():
-    """Return the vendored zstd sources so other extensions can link to the same files.
+# The part of libzstd its compressor and its decompressor both need.
+_ZSTD_COMMON_SOURCES = [
+    "third_party/zstd/common/entropy_common.cpp",
+    "third_party/zstd/common/fse_decompress.cpp",
+    "third_party/zstd/common/zstd_common.cpp",
+    "third_party/zstd/common/zstd_xxhash.cpp",
+    "third_party/zstd/common/error_private.cpp",
+]
 
-    Canonical single copy lives under ``third_party/zstd`` (shared by both wheels)."""
-    ZSTD = "third_party/zstd"
-    sources = [
-        f"{ZSTD}/common/entropy_common.cpp",
-        f"{ZSTD}/common/fse_decompress.cpp",
-        f"{ZSTD}/common/zstd_common.cpp",
-        f"{ZSTD}/common/zstd_xxhash.cpp",
-        f"{ZSTD}/common/error_private.cpp",
-        f"{ZSTD}/decompress/zstd_decompress.cpp",
-        f"{ZSTD}/decompress/zstd_decompress_block.cpp",
-        f"{ZSTD}/decompress/huf_decompress.cpp",
-        f"{ZSTD}/decompress/zstd_ddict.cpp",
+
+def get_wasm_zstd_decompress_sources():
+    """libzstd's decompressor, for rugo's WebAssembly build (rugo/wasm/build.sh) ONLY.
+
+    Native extensions decode with third_party/mabel/zstd, which is 64-bit only, and must
+    not link this (tests/rugo/test_no_libzstd_decoder.py)."""
+    return _ZSTD_COMMON_SOURCES + [
+        "third_party/zstd/decompress/zstd_decompress.cpp",
+        "third_party/zstd/decompress/zstd_decompress_block.cpp",
+        "third_party/zstd/decompress/huf_decompress.cpp",
+        "third_party/zstd/decompress/zstd_ddict.cpp",
     ]
-    machine = detect_architecture()
-    if machine in ("x86_64", "amd64"):
-        sources.append(f"{ZSTD}/decompress/huf_decompress_amd64.S")
-    return sources
 
 
 def get_text_writer_cast_sources():
@@ -603,7 +601,8 @@ def get_text_writer_cast_sources():
 def get_zstd_compress_sources():
     """Return the vendored zstd COMPRESSION sources (single-threaded; no zstdmt,
     so no pool/threading deps). Compiled as C++ — byte-identical to upstream
-    zstd 1.5.7 lib/compress/*.c, renamed .cpp like the decompress set.
+    zstd 1.5.7 lib/compress/*.c, renamed .cpp like the decompress set. Includes
+    the common files it needs.
 
     Canonical single copy lives under ``third_party/zstd`` (shared by both wheels)."""
     ZSTD = "third_party/zstd"
@@ -624,7 +623,7 @@ def get_zstd_compress_sources():
         # it unconditionally, so it is not optional for a compress-capable build.
         "zstd_preSplit",
     ]
-    return [f"{ZSTD}/compress/{n}.cpp" for n in names]
+    return _ZSTD_COMMON_SOURCES + [f"{ZSTD}/compress/{n}.cpp" for n in names]
 
 
 def get_lz4_vendor_sources():
@@ -633,10 +632,10 @@ def get_lz4_vendor_sources():
 
 
 def get_parquet_vendor_sources():
-    """Return the snappy, zstd and mabel zstd sources to build into a parquet extension.
+    """Return the snappy and mabel zstd sources to build into a parquet extension.
 
-    We only compile the decompression bits (zstd) and minimal snappy sources we
-    need for decompression. The vendor code is included inside the project, so
+    We only compile the minimal snappy sources we need for decompression. The
+    vendor code is included inside the project, so
     building them into the extension avoids linking to system libraries and
     avoids runtime missing symbol errors.
     """
@@ -650,8 +649,6 @@ def get_parquet_vendor_sources():
     ]
     vendor_sources.extend(snappy_sources)
 
-    # Zstd decompression sources
-    vendor_sources.extend(get_zstd_vendor_sources())
     # Our own zstd decoder, which compression.cpp calls for parquet pages.
     vendor_sources.append("third_party/mabel/zstd/mabel_zstd.cpp")
     return vendor_sources
@@ -1013,7 +1010,6 @@ def draken_rugo_extensions(parquet_created_by):
                     "third_party/snappy",
                     "third_party/zstd",
                     "third_party/zstd/common",
-                    "third_party/zstd/decompress",
                     "third_party/zstd/compress",
                     "third_party/lz4",              # lz4.h
                     "third_party/miniz",            # miniz_tinfl.h (JSONL / CSV gzip stream decoder)
@@ -1138,6 +1134,7 @@ def skene_extensions():
                     "skene/src/value_order.cpp",
                     "skene/src/statistics.cpp",
                     "skene/src/encoding.cpp",
+                    "third_party/mabel/zstd/mabel_zstd.cpp",  # decodes kZstd sections
                     "skene/src/bloom.cpp",
                     "skene/src/file_io.cpp",
                     # One vector_alloc copy per extension — deliberate (globals are
@@ -1155,7 +1152,6 @@ def skene_extensions():
                     "draken/simd/simd_env.cpp",
                     "draken/simd/cpu_features.cpp",
                 ]
-                + get_zstd_vendor_sources()
                 + get_zstd_compress_sources()
                 # lz4.c stays .c while the vendored zstd sources are .cpp;
                 # setuptools picks the compiler per extension by suffix, so this
@@ -1171,7 +1167,6 @@ def skene_extensions():
                     "skene/src",
                     "third_party/zstd",
                     "third_party/zstd/common",
-                    "third_party/zstd/decompress",
                     "third_party/zstd/compress",
                     "third_party/lz4",              # lz4.h
                 ]
@@ -1203,6 +1198,7 @@ def skene_extensions():
                 "draken/core/string_slot.h",
                 "draken/logical_type.h",
                 "draken/morsels/cxx_morsel.h",
+                "third_party/mabel/zstd/mabel_zstd.hpp",
             ],
             define_macros=[
                 ("HAVE_ZSTD", "1"),

@@ -440,6 +440,23 @@ class TestCorruption:
             with pytest.raises(RuntimeError):
                 _read(data[:cut])
 
+    def test_damaged_zstd_chunk(self):
+        # Binary has no min/max, so "abcdef" is first met in the column's own data.
+        data = _write(pa.table({"s": [b"abcdef" * 20] * 5000}), compression="zstd")
+        frame = data.rindex(b"\x28\xb5\x2f\xfd", 0, data.index(b"abcdef"))
+        descriptor = data[frame + 4]
+        size_bytes = (1 if descriptor & 0x20 else 0, 2, 4, 8)[descriptor >> 6]
+        block = frame + 5 + (0 if descriptor & 0x20 else 1) + size_bytes
+        # Without its last-block mark the frame wants a block that is not there.
+        cut_short = bytearray(data)
+        cut_short[block] &= 0xFE
+        with pytest.raises(RuntimeError, match="a zstd chunk is corrupt: the data is cut short"):
+            _read(bytes(cut_short))
+        reserved = bytearray(data)
+        reserved[block] |= 0x06   # block type 3
+        with pytest.raises(RuntimeError, match="a zstd chunk is corrupt: the data is corrupt"):
+            _read(bytes(reserved))
+
     def test_flipped_bytes_either_raise_or_read_without_crashing(self):
         data = bytearray(self._data())
         rng = random.Random(3)

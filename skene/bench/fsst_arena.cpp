@@ -33,6 +33,7 @@
 
 #include "fsst.h"
 #include "zstd.h"
+#include "zstd/mabel_zstd.hpp"
 
 using namespace skene;
 using Clock = std::chrono::steady_clock;
@@ -208,9 +209,11 @@ bool measure_column(const std::string& file, const std::string& name,
     started = Clock::now();
     // Whole frame, because that is the only way zstd can be read: there is no
     // per-string decode to compare against.
-    const size_t zgot = ZSTD_decompress(zout.data(), zout.size(), zbuf.data(), zproduced);
+    size_t zgot = 0;
+    const mabel::zstd::Status zstatus = mabel::zstd::decompress(
+        zbuf.data(), zproduced, zout.data(), zout.size(), &zgot, mabel::zstd::thread_workspace());
     const double zstd_decompress_ms = ms_since(started);
-    if (ZSTD_isError(zgot) || zgot != flat.size()) {
+    if (zstatus != mabel::zstd::Status::kOk || zgot != flat.size()) {
         std::fprintf(stderr, "%s: column '%s': zstd round trip failed\n",
                      file.c_str(), name.c_str());
         return false;

@@ -56,25 +56,19 @@ DRAKEN_INC := -I$(ROOT)/draken -I$(ROOT)/draken/core -I$(ROOT)/draken/simd \
 
 # --- skene --------------------------------------------------------------------
 # zstd is compiled in because per-section compression is part of the format, so
-# a decompressor fed a hostile section is in scope.
-#
-# huf_decompress.cpp references BMI2 fast-path symbols
-# (HUF_decompress4X1/4X2_usingDTable_internal_fast_asm_loop) that are defined
-# in huf_decompress_amd64.S, not in any .cpp — the *.cpp wildcard alone links
-# on arm64 (the asm is dead code there) but leaves those symbols undefined on
-# x86-64. skene/Makefile hits the same trap; see its ZSTD_OBJS comment.
+# a decompressor fed a hostile section is in scope. As in the engine, our own
+# decoder reads (MABEL_ZSTD) and libzstd only compresses (ZSTD_SRCS).
 ZSTD_DIR  := $(ROOT)/third_party/zstd
 ZSTD_SRCS := $(wildcard $(ZSTD_DIR)/common/*.cpp) \
-             $(wildcard $(ZSTD_DIR)/compress/*.cpp) \
-             $(wildcard $(ZSTD_DIR)/decompress/*.cpp) \
-             $(ZSTD_DIR)/decompress/huf_decompress_amd64.S
+             $(wildcard $(ZSTD_DIR)/compress/*.cpp)
+MABEL_ZSTD := $(ROOT)/third_party/mabel/zstd/mabel_zstd.cpp
 
 # skene's LZ4 codec (skene/src/encoding.cpp) needs the vendored implementation;
 # without -I/lz4.c this only fails at link time, since Ubuntu CI runners have
 # liblz4-dev's header on the system include path already.
 LZ4_DIR   := $(ROOT)/third_party/lz4
 
-SKENE_INC  := -I$(ROOT)/skene/include -I$(ROOT)/skene/src -I$(ZSTD_DIR) \
+SKENE_INC  := -I$(ROOT)/skene/include -I$(ROOT)/skene/src -I$(ZSTD_DIR) -I$(ROOT)/third_party/mabel \
               -I$(LZ4_DIR) $(DRAKEN_INC)
 # The file sketch hashes with draken's Vector.hash() family
 # (src/sketch.cpp -> draken/ops/hash.h -> simd_hash_i64), and simd_hash.cpp
@@ -87,7 +81,7 @@ SKENE_SRCS := $(wildcard $(ROOT)/skene/src/*.cpp) \
               $(ROOT)/draken/simd/simd_env.cpp \
               $(ROOT)/draken/simd/cpu_features.cpp \
               $(LZ4_DIR)/lz4.c \
-              $(ZSTD_SRCS)
+              $(MABEL_ZSTD) $(ZSTD_SRCS)
 # skene_native.cpp is the Cython shim and needs Python; the format code does not.
 SKENE_SRCS := $(filter-out %/skene_native.cpp,$(SKENE_SRCS))
 # Let the mutator past the integrity layer. Every mutation of a real .skene file
@@ -120,8 +114,7 @@ PARQUET_SRCS := $(filter-out %_test.cpp %/_parquet_column_wrap.cpp,$(wildcard $(
                 $(ROOT)/draken/core/slab_pool.cpp \
                 $(ROOT)/draken/core/chunk_cache.cpp \
                 $(ROOT)/draken/core/trace_bridge.cpp \
-                $(ROOT)/third_party/mabel/zstd/mabel_zstd.cpp \
-                $(ZSTD_SRCS)
+                $(MABEL_ZSTD) $(ZSTD_SRCS)
 # C sources: libdeflate for the GZIP codec (compression.cpp), mabel base64 for the
 # STRUCT/MAP JSON-text renderer (nested_json.cpp; its float text is header-only
 # dragonbox), yyjson for its JSON path reads (draken/ops/json_extract.h).
@@ -170,7 +163,7 @@ AVRO_SRCS := $(ROOT)/rugo/src/avro/avro_schema.cpp \
              $(ROOT)/third_party/snappy/snappy-sinksource.cc \
              $(ROOT)/third_party/snappy/snappy-stubs-internal.cc \
              $(ROOT)/third_party/miniz/miniz_tinfl.cpp \
-             $(ZSTD_SRCS)
+             $(MABEL_ZSTD) $(ZSTD_SRCS)
 # C sources: compiled as C (clang++ would compile a .c as C++, which these are not).
 AVRO_CSRCS := $(ROOT)/third_party/yyjson/src/yyjson.c \
               $(ROOT)/third_party/libdeflate/lib/deflate_decompress.c \
@@ -197,6 +190,8 @@ TYRAN_SAN  := -fno-sanitize-recover=all
 TYRAN_DEPS := $(TYRAN_SRCS) $(wildcard $(ROOT)/tyran/include/tyran/*.h)
 TYRAN_SECONDS ?= 60
 TYRAN_JOBS    ?= 4
+TYRAN_RUNS    ?=
+TYRAN_LIMIT   := $(if $(TYRAN_RUNS),--runs $(TYRAN_RUNS))
 
 # --- mabel zstd ---------------------------------------------------------------
 # DIFFERENTIAL against libzstd. The HUF_ flags make libzstd require every Huffman
@@ -229,7 +224,7 @@ PARQUET_DEPS := $(PARQUET_SRCS) $(PARQUET_CSRCS) $(wildcard $(ROOT)/rugo/src/par
 JSONL_DEPS   := $(JSONL_SRCS) $(wildcard $(ROOT)/rugo/src/jsonl/core/*.hpp)
 CSV_DEPS     := $(CSV_SRCS) $(wildcard $(ROOT)/rugo/src/csv/core/*.hpp)
 MZSTD_DEPS   := $(MZSTD_SRCS) $(MZSTD_DIR)/mabel_zstd.hpp
-AVRO_DEPS    := $(filter-out %.S,$(AVRO_SRCS)) $(AVRO_CSRCS) $(wildcard $(ROOT)/rugo/src/avro/*.hpp)
+AVRO_DEPS    := $(AVRO_SRCS) $(AVRO_CSRCS) $(wildcard $(ROOT)/rugo/src/avro/*.hpp)
 
 .PHONY: all replay fuzz run clean check-fuzzer corpus-dirs tyran-search
 
@@ -352,7 +347,8 @@ run: fuzz corpus-dirs
 # ---------------------------------------------------------------------------
 # Byte mutation rarely makes a regex that parses, so tyran_gen_main.cpp writes
 # patterns from a grammar instead and runs them through the same harnesses.
-# TYRAN_JOBS of each harness for TYRAN_SECONDS; a failing input lands in
+# TYRAN_JOBS of each harness for TYRAN_SECONDS, or for TYRAN_RUNS inputs each when
+# that is set; a failing input lands in
 # corpus/<target>/crash-<seed>-<n>, where `make replay` picks it up.
 $(BUILD)/tyran_gen: tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_DEPS) | $(BUILD)
 	$(CXX) $(BASE) $(TYRAN_SAN) $(TYRAN_INC) tyran_gen_main.cpp fuzz_tyran.cpp $(TYRAN_SRCS) -o $@
@@ -364,8 +360,8 @@ tyran-search: $(BUILD)/tyran_gen $(BUILD)/tyran_blob_gen
 	@mkdir -p $(CORPUS)/tyran $(CORPUS)/tyran_blob
 	@fail=0; pids=""; base=$$(date +%s); \
 	for j in $$(seq 1 $(TYRAN_JOBS)); do \
-	  $(BUILD)/tyran_gen $$((base + j)) $(TYRAN_SECONDS) $(CORPUS)/tyran & pids="$$pids $$!"; \
-	  $(BUILD)/tyran_blob_gen $$((base + j)) $(TYRAN_SECONDS) $(CORPUS)/tyran_blob & pids="$$pids $$!"; \
+	  $(BUILD)/tyran_gen $$((base + j)) $(TYRAN_SECONDS) $(CORPUS)/tyran $(TYRAN_LIMIT) & pids="$$pids $$!"; \
+	  $(BUILD)/tyran_blob_gen $$((base + j)) $(TYRAN_SECONDS) $(CORPUS)/tyran_blob $(TYRAN_LIMIT) & pids="$$pids $$!"; \
 	done; \
 	for p in $$pids; do wait $$p || fail=1; done; \
 	if [ $$fail -ne 0 ]; then echo "TYRAN SEARCH FOUND A FAILURE: see corpus/tyran*/crash-*"; exit 1; fi

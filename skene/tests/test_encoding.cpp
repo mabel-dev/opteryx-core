@@ -477,6 +477,28 @@ static void test_zstd_round_trips_and_declines() {
                            std::to_string(refused.size()));
 }
 
+static void test_zstd_rejects_corrupt_bodies() {
+    const auto plain = redundant_bytes(50000);
+    std::vector<uint8_t> packed;
+    CHECK(zstd_encode(plain.data(), plain.size(), 3, &packed));
+    std::vector<uint8_t> back(plain.size() + 1024, 0);
+
+    // Cut at every length, including to nothing.
+    for (size_t kept = 0; kept < packed.size(); ++kept)
+        CHECK(!zstd_decode(packed.data(), kept, plain.size(), back.data()).is_ok());
+
+    // A declared size the body does not reach, and one it runs past.
+    CHECK(!zstd_decode(packed.data(), packed.size(), plain.size() + 1024,
+                       back.data()).is_ok());
+    CHECK(!zstd_decode(packed.data(), packed.size(), plain.size() / 2,
+                       back.data()).is_ok());
+
+    // Bytes that are not a frame at all.
+    const auto rubbish = incompressible_bytes(packed.size());
+    CHECK(!zstd_decode(rubbish.data(), rubbish.size(), plain.size(),
+                       back.data()).is_ok());
+}
+
 int main() {
     test_bits_required();
     test_bitpack_widths();
@@ -495,5 +517,6 @@ int main() {
     test_lz4_declines_when_not_smaller();
     test_lz4_rejects_corrupt_bodies();
     test_zstd_round_trips_and_declines();
+    test_zstd_rejects_corrupt_bodies();
     return skene_test::summary("test_encoding");
 }

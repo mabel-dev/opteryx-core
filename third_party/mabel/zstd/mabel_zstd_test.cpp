@@ -706,11 +706,17 @@ Result stream_decode(const Bytes& src, size_t capacity) {
         }
         r.out.insert(r.out.end(), dst.get(), dst.get() + produced);
         if (produced < capacity) break;
+        if (reader.consumed() > src.size()) {
+            fail("StreamReader consumed %zu of %zu", reader.consumed(), src.size());
+            return r;
+        }
         if (r.out.size() > (64u << 20) || calls > (64u << 20)) {
             fail("StreamReader does not end");
             return r;
         }
     }
+    if (r.status == Status::kOk && reader.consumed() != src.size())
+        fail("StreamReader consumed %zu of %zu at the end", reader.consumed(), src.size());
     for (int again = 0; again < 3; ++again) {
         size_t produced = ~size_t{0};
         const Status s = reader.read(dst.get(), capacity, &produced);
@@ -724,6 +730,22 @@ struct Bound {
     Status status;
     size_t value;
 };
+
+// frame_info against libzstd, for any input.
+void check_frame_info(const Bytes& src) {
+    std::unique_ptr<uint8_t[]> in(new uint8_t[src.size()]);
+    if (!src.empty()) std::memcpy(in.get(), src.data(), src.size());
+    mz::FrameInfo info{};
+    const Status s = mz::frame_info(in.get(), src.size(), &info);
+    const size_t stored = ZSTD_findFrameCompressedSize(in.get(), src.size());
+    const unsigned long long size = ZSTD_getFrameContentSize(in.get(), src.size());
+    if (s != Status::kOk) return;  // what is refused is checked by name in test_frame_info
+    if (ZSTD_isError(stored)) return fail("frame_info accepted what libzstd refuses; input %s", hex(src).c_str());
+    if (info.stored != stored) fail("frame_info: stored %zu, libzstd %zu", info.stored, stored);
+    if (info.declares_size != (size != ZSTD_CONTENTSIZE_UNKNOWN)) fail("frame_info: declares_size is wrong");
+    if (info.content_size != (info.declares_size ? size : 0)) fail("frame_info: content_size is wrong");
+}
+
 Bound bound_of(const Bytes& src) {
     std::unique_ptr<uint8_t[]> in(new uint8_t[src.size()]);
     if (!src.empty()) std::memcpy(in.get(), src.data(), src.size());
@@ -775,13 +797,15 @@ void expect_good(const std::string& name, const Bytes& src, const Bytes& want,
         const Result r = decode(src, 0, kGuard, true);
         if (r.status != Status::kOutputTooSmall) fail("decompress(null dst, limit 0): %s", name_of(r.status));
     }
+    check_frame_info(src);
     const Bound b = bound_of(src);
     if (b.status != Status::kOk) fail("output_bound: %s", name_of(b.status));
     else if (b.value < n) fail("output_bound %zu is below the %zu bytes produced", b.value, n);
     else if (seen.all_declare_size && b.value != n) fail("output_bound %zu, but sizes are declared: %zu", b.value, n);
 
     if (!stream) return;
-    for (const size_t capacity : {size_t{1}, size_t{7}, size_t{4096}, size_t{1} << 20}) {
+    // 200000 holds one full block but not two, so blocks go straight to dst and through the window by turns.
+    for (const size_t capacity : {size_t{1}, size_t{7}, size_t{4096}, size_t{200000}, size_t{1} << 20}) {
         if ((capacity == 1 && n > 5000) || (capacity == 7 && n > 70000)) continue;
         const Result r = stream_decode(src, capacity);
         if (!same(r, want))
@@ -1863,6 +1887,40 @@ void window_cases() {
     }
 }
 
+void frame_info_cases() {
+    const Bytes data(300000, 'a');
+    for (const bool sized : {true, false}) {
+        current_case = sized ? "frame_info, declared size" : "frame_info, no declared size";
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, sized);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
+        Bytes f(ZSTD_compressBound(data.size()));
+        f.resize(ZSTD_compress2(cctx, f.data(), f.size(), data.data(), data.size()));
+        ZSTD_freeCCtx(cctx);
+        for (const Bytes& src : {f, cat({f, f}), cat({f, Bytes{'x'}})}) {
+            mz::FrameInfo info{};
+            const Status s = mz::frame_info(src.data(), src.size(), &info);
+            if (s != Status::kOk || info.stored != f.size() || info.declares_size != sized ||
+                info.content_size != (sized ? data.size() : 0))
+                fail("%s, stored %zu of %zu", name_of(s), info.stored, f.size());
+        }
+        for (size_t kept = 0; kept < f.size(); ++kept) {
+            const Bytes cut(f.begin(), f.begin() + kept);
+            mz::FrameInfo info{};
+            const Status s = mz::frame_info(cut.data(), cut.size(), &info);
+            if (s != Status::kTruncated) fail("cut to %zu: %s, wanted kTruncated", kept, name_of(s));
+        }
+    }
+    current_case = "frame_info, skippable and foreign";
+    const Bytes skippable = {0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 'a', 'b', 'c'};
+    mz::FrameInfo info{};
+    if (mz::frame_info(skippable.data(), skippable.size(), &info) != Status::kOk || info.stored != 11 ||
+        !info.declares_size || info.content_size != 0)
+        fail("skippable frame: stored %zu", info.stored);
+    if (mz::frame_info(skippable.data(), skippable.size() - 1, &info) != Status::kTruncated) fail("cut skippable frame");
+    if (mz::frame_info(data.data(), data.size(), &info) != Status::kCorrupt) fail("not a frame");
+}
+
 // ------------------------------------------------------------------------- damage
 
 struct Sample {
@@ -2098,6 +2156,7 @@ int main() {
     huffman_edge_cases();
     libzstd_cases();
     window_cases();
+    frame_info_cases();
     const std::vector<Sample> set = damage_set();
     truncation_cases(set);
     bit_flip_cases(set);

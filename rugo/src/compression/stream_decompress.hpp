@@ -9,7 +9,7 @@
 // Codecs:
 //   gzip  (.gz)          — miniz tinfl raw inflate; multi-member streams; CRC32 and
 //                          ISIZE verified per member.
-//   zstd  (.zst / .zstd) — ZSTD_decompressStream; multi-frame and skippable frames;
+//   zstd  (.zst / .zstd) — mabel::zstd::StreamReader; multi-frame and skippable frames;
 //                          the frame's content checksum (when present) is verified.
 //   lz4   (.lz4)         — the LZ4 FRAME format (what the lz4 CLI writes); linked and
 //                          independent blocks; content checksum (XXH32) verified.
@@ -36,9 +36,15 @@
 #include <stdexcept>
 #include <string>
 
-#include "zstd.h"
 #include "miniz_tinfl.h"
 #include "lz4.h"
+
+// Our own zstd decoder is 64-bit only, so the WebAssembly build alone keeps libzstd.
+#if defined(__wasm__)
+#include "zstd.h"
+#else
+#include "zstd/mabel_zstd.hpp"  // third_party/mabel/zstd
+#endif
 
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
@@ -278,6 +284,7 @@ public:
     virtual size_t consumed() const = 0;
 };
 
+#if defined(__wasm__)
 class ZstdDecoder final : public StreamDecoder {
 public:
     ZstdDecoder(const uint8_t* src, size_t len) : in_{src, len, 0} {
@@ -314,6 +321,26 @@ private:
     ZSTD_DCtx* dctx_ = nullptr;
     size_t last_ = 0;   // 0 = at a frame boundary
 };
+#else
+class ZstdDecoder final : public StreamDecoder {
+public:
+    ZstdDecoder(const uint8_t* src, size_t len) : reader_(src, len) {}
+
+    size_t read(uint8_t* dst, size_t cap) override {
+        size_t produced = 0;
+        const mabel::zstd::Status status = reader_.read(dst, cap, &produced);
+        if (status == mabel::zstd::Status::kTruncated)
+            throw std::runtime_error("zstd: the compressed data is truncated");
+        if (status != mabel::zstd::Status::kOk)
+            throw std::runtime_error(std::string("zstd: ") + mabel::zstd::status_text(status));
+        return produced;
+    }
+    size_t consumed() const override { return reader_.consumed(); }
+
+private:
+    mabel::zstd::StreamReader reader_;
+};
+#endif
 
 class GzipDecoder final : public StreamDecoder {
 public:

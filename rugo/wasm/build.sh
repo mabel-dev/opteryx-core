@@ -25,7 +25,7 @@ for c in $R/third_party/libdeflate/lib/{deflate_decompress,gzip_decompress,crc32
          $R/third_party/mabel/base64/{_base64,_base64_dispatch,_base64_neon,_base64_avx2}.c; do
   emcc "${C[@]}" -c "$c" -o build/$(basename "$c" .c).o
 done
-ZSTD=$(cd $R && python3 -c "import build_common as b; print(' '.join(s for s in b.get_zstd_vendor_sources() if s.endswith('.cpp')))")
+ZSTD=$(cd $R && python3 -c "import build_common as b; print(' '.join(b.get_wasm_zstd_decompress_sources()))")
 CODECS=($R/rugo/src/parquet/compression.cpp $R/third_party/snappy/{snappy,snappy-sinksource,snappy-stubs-internal}.cc
         $(for s in $ZSTD; do echo $R/$s; done) build/*.o)
 

@@ -30,7 +30,8 @@ make clean
 deterministic, takes seconds, and re-checks every corpus input — including any
 input a fuzzing run has previously crashed on — under ASan and UBSan. `make run`
 searches for *new* inputs: weekly for every target (`fuzzer.yaml`), and nightly for
-10,000 inputs each of tyran and zstd (`native_coverage.yaml`).
+10,000 inputs each of the two tyran harnesses (`tyran-search`) and zstd
+(`native_coverage.yaml`).
 
 ### Two builds, one harness
 
@@ -138,6 +139,7 @@ needs no libFuzzer, so it searches on the Mac:
 
 ```
 make tyran-search TYRAN_SECONDS=600 TYRAN_JOBS=4
+make tyran-search TYRAN_RUNS=10000 TYRAN_JOBS=1    # by count, not time
 ```
 
 A failing input is written to `corpus/tyran*/crash-<seed>-<n>` before the

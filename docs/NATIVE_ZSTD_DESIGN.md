@@ -1,6 +1,6 @@
 # Our own zstd: design and plan
 
-Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). The parquet reader uses it. A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz on the i5 found no fault either, but does not cover its ARM-only parts. Gate RULED 2026-12-28: keep (CORE-34). The Axion check of the build in main (CORE-41) is skipped by the same ruling, so its Axion figures stay those timed with the option on the command line. Next: move ORC, Avro, skene, puffin and `.zst` over and take libzstd's decoder out of the native builds (CORE-36, CORE-37). D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
+Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). Every native reader uses it since 2026-12-28, and only the WebAssembly build links libzstd's decoder (CORE-36, CORE-37; §9, Phase 3). A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz on the i5 found no fault either, but does not cover its ARM-only parts. Gate RULED 2026-12-28: keep (CORE-34). The Axion check of the build in main (CORE-41) is skipped by the same ruling, so its Axion figures stay those timed with the option on the command line. D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
 
 Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
 
@@ -36,9 +36,11 @@ Size, arm64 object text [M]: the decode side is 85 KB, linked into 5 extensions;
 compress side is 406 KB, linked into 4. That is about 2 MB before linking, 1.6 MB of it
 encoder. Vendored source is about 35k lines, including headers and the README.
 
-## 3. What we use today
+## 3. What we used before the switch
 
 ### Decode [C]
+
+The libzstd calls each reader made; all but the WebAssembly build now call `mabel::zstd` (§9, Phase 3).
 
 | Caller | Call | Output size | Needs |
 |---|---|---|---|
@@ -49,7 +51,7 @@ encoder. Vendored source is about 35k lines, including headers and the README.
 | `.zst` JSONL/CSV, `rugo/src/compression/stream_decompress.hpp` | `ZSTD_decompressStream` | unknown | bounded memory, many frames, checksum |
 
 `ZSTD_decompress` allocates and frees a context on every call (`ZSTD_HEAPMODE` is 1),
-so ORC and skene pay that per chunk or section today. The new interface removes it.
+so ORC and skene paid that per chunk or section. The new interface removes it.
 
 ### Encode [C]
 
@@ -163,7 +165,8 @@ Header plus one `.cpp`, C++20, no Python, no dependency on draken or rugo. It li
 in `third_party/mabel/zstd`, namespace `mabel::zstd` (§10, D2).
 
 The contract is the header itself, `third_party/mabel/zstd/mabel_zstd.hpp`: `decompress`,
-`output_bound`, `StreamReader`, and a `Workspace` per thread.
+`output_bound`, `frame_info` (for Puffin's one-frame and declared-size checks), `StreamReader`, and a
+`Workspace` per thread.
 
 Why this shape:
 
@@ -517,6 +520,21 @@ i5 figures are padded against padded. lineitem varied by 3.7% between rounds the
   workspace.
 - *Done when* `make q`, `make slt`, `make ci` and `make check-symbols` pass, along with
   the draken, skene and rugo suites, and ClickBench and TPC-H confirm the Phase 2 result.
+
+**Phase 3 result, 2026-12-28.**
+- skene, ORC, Avro, Puffin and `.zst` text decode with `mabel::zstd`. Each has tests on corrupt and
+  truncated input. rugo's WebAssembly build keeps libzstd, behind `#if defined(__wasm__)`.
+- Native builds link libzstd's compressor and `common` files only. `tests/rugo/test_no_libzstd_decoder.py`
+  looks for its decode names in every built extension; it was seen to fail on extensions that still held them.
+  `make check-symbols` was not used: `nm -u` on macOS prints no `U` column, so it can't fail there.
+- **Streaming is no longer slower [M].** M5, one 128 MB jsonbench `.zst` file (482 MB of text), reads of
+  132 MB, best of 14 passes: 156.6 ms before, 138.9 ms after, libzstd 143 ms. The cost was copying: all
+  output went through the window buffer, and part of it moved again when the window slid. `StreamReader` now
+  decodes straight into the caller's buffer once that holds everything a match can reach.
+  Not timed on the i5 or Axion, nor through a query. Not fuzzed for long since the change; the corpus replays clean.
+- **One input libzstd took is now refused:** a `.zst` frame with a window over 128 MB that declares its size
+  and fits the caller's buffer in one read. libzstd skipped its window limit there. D4's limit has no exception.
+- Avro has no window limit now, as it decodes in one piece; libzstd refused a window over 128 MB.
 
 **Phase 4: encoder.** Needs its own go-ahead after Phase 3. If it passes §8, the vendored
 encoder is deleted. The decoder source stays (D5).
