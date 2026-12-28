@@ -302,4 +302,10 @@ class CachingFileIO:
     def list_files(self, prefix: str) -> list:
         return self._inner.list_files(prefix)
 
+    def list_files_or_raise(self, prefix: str) -> list:
+        # `list_files` answers a failed listing with an empty list. DROP WORKSPACE
+        # needs to tell that apart from an empty location, so the error must
+        # reach it.
+        return self._inner.list_files_or_raise(prefix)
+
     ls = list_files

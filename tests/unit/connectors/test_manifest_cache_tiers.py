@@ -70,6 +70,9 @@ class FakeFileIO:
     def list_files(self, prefix):
         return [prefix]
 
+    def list_files_or_raise(self, prefix):
+        return ["raising", prefix]
+
 
 class FakeKVStore:
     """Minimal BaseKeyValueStore-shaped store, with a switch to make it fail."""
@@ -221,8 +224,21 @@ def test_non_manifest_operations_delegate_untouched(tmp_path):
     assert caching.delete_many(["x"]) == {"delete_many": ["x"]}
     assert caching.exists("x") is True
     assert caching.list_files("p") == ["p"]
+    assert caching.list_files_or_raise("p") == ["raising", "p"]
     assert caching.ls("p") == ["p"]
     assert caching.copy("a", "b") == ("copy", "a", "b")
+
+
+def test_a_failed_listing_reaches_the_caller(tmp_path):
+    # DROP WORKSPACE relies on this to avoid reporting success over files it
+    # could not list.
+    class Failing(FakeFileIO):
+        def list_files_or_raise(self, prefix):
+            raise OSError("storage down")
+
+    disk = ManifestDiskCache(directory=str(tmp_path), max_bytes=10_000)
+    with pytest.raises(OSError, match="storage down"):
+        CachingFileIO(Failing(), [disk]).list_files_or_raise("p")
 
 
 def test_copy_does_not_touch_the_cache_even_for_a_manifest_uri(tmp_path):
