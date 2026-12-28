@@ -144,6 +144,50 @@
         "default": null,
         "default_source": "host"
     },
+    "cpu_l1d_cache_bytes": {
+        "name": "cpu_l1d_cache_bytes",
+        "type": "INT64",
+        "owner": "SERVER",
+        "visibility": "RESTRICTED",
+        "settable": false,
+        "requires_entitlement": null,
+        "set_by": "not settable via SQL",
+        "default": 65536,
+        "default_source": "literal"
+    },
+    "cpu_l1i_cache_bytes": {
+        "name": "cpu_l1i_cache_bytes",
+        "type": "INT64",
+        "owner": "SERVER",
+        "visibility": "RESTRICTED",
+        "settable": false,
+        "requires_entitlement": null,
+        "set_by": "not settable via SQL",
+        "default": 131072,
+        "default_source": "literal"
+    },
+    "cpu_l2_cache_bytes": {
+        "name": "cpu_l2_cache_bytes",
+        "type": "INT64",
+        "owner": "SERVER",
+        "visibility": "RESTRICTED",
+        "settable": false,
+        "requires_entitlement": null,
+        "set_by": "not settable via SQL",
+        "default": 8388608,
+        "default_source": "literal"
+    },
+    "cpu_l2_shared_cpus": {
+        "name": "cpu_l2_shared_cpus",
+        "type": "INT64",
+        "owner": "SERVER",
+        "visibility": "RESTRICTED",
+        "settable": false,
+        "requires_entitlement": null,
+        "set_by": "not settable via SQL",
+        "default": 6,
+        "default_source": "literal"
+    },
     "default_storage_engine": {
         "name": "default_storage_engine",
         "type": "VARCHAR",
