@@ -20,8 +20,12 @@ Coverage (per 04_testing.md §1):
     compare_scalar: literal determinism (long literal eq stored twin)
 """
 
+from datetime import date
+from itertools import permutations
+
 import pytest
 
+import draken
 import draken.draken_native as dn
 from draken.draken_native import DrakenType
 
@@ -359,6 +363,34 @@ class TestCmpVecBasic:
     def test_length_mismatch_raises(self):
         with pytest.raises(Exception):
             cmp_v(["a", "b"], ["a"], EQ)
+
+
+class TestCmpVecMixedTypes:
+    """The kernel reads both buffers as the left type: a mix must raise, not read
+    ints as string slots (which segfaulted)."""
+
+    VECTORS = {
+        "string": lambda: make(["a", "b"]),
+        "int": lambda: draken.vector_from_sequence([1, 2], dtype="INT64"),
+        "float": lambda: draken.vector_from_sequence([1.0, 2.0], dtype="FLOAT64"),
+        "bool": lambda: draken.vector_from_sequence([True, False], dtype="BOOL"),
+        "date": lambda: dn.vector_date32_from_sequence([date(2024, 1, 1), date(2025, 1, 1)]),
+    }
+
+    @pytest.mark.parametrize("left, right", list(permutations(VECTORS, 2)))
+    def test_raises(self, left, right):
+        a, b = self.VECTORS[left](), self.VECTORS[right]()
+        if {left, right} == {"int", "float"}:  # promoted, not mixed
+            assert a.compare_vector(b, EQ).to_pylist() == [True, True]
+            return
+        for op in (EQ, NE, GT, GE, LT, LE):
+            with pytest.raises(ValueError, match="draken_compare_vector"):
+                a.compare_vector(b, op)
+
+    def test_string_family_still_compares(self):
+        binary = draken.vector_from_sequence([b"a", b"c"], dtype="VARBINARY")
+        assert make(["a", "b"]).compare_vector(binary, LT).to_pylist() == [False, True]
+        assert binary.compare_vector(make(["a", "b"]), GT).to_pylist() == [False, True]
 
 
 class TestCmpVecLong:

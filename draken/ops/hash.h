@@ -1112,6 +1112,14 @@ static inline VecResult draken_compare_vector(
     const unsigned idx = static_cast<unsigned>(a.type);
     if (idx >= OpsTable::kSize || g_ops_table().entries[idx].compare_vector == nullptr)
         throw std::invalid_argument("draken_compare_vector: unsupported type");
+    // The kernel is chosen by a.type and reads both buffers through it, so b must share
+    // the storage: same type, or both stored as string slots.
+    const auto is_string = [](DrakenType t) {
+        return t == DRAKEN_VARCHAR || t == DRAKEN_NVARCHAR || t == DRAKEN_VARBINARY ||
+               t == DRAKEN_VARIANT;
+    };
+    if (a.type != b.type && !(is_string(a.type) && is_string(b.type)))
+        throw std::invalid_argument("draken_compare_vector: operand types must match");
     return g_ops_table().entries[idx].compare_vector(a, b, op);
 }
 

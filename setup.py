@@ -121,6 +121,10 @@ def build_vendored_libcurl(build_subdir="curl", cppflags=""):
         "--without-ngtcp2",
         "--without-quiche",
         "--without-zlib",
+        # configure links any libzstd or brotli it finds unless told not to; libzstd's
+        # decoder must not be in our extensions (tests/rugo/test_no_libzstd_decoder.py).
+        "--without-zstd",
+        "--without-brotli",
         "--without-libpsl",
         "--without-libidn2",
         "--disable-ftp",

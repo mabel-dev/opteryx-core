@@ -535,6 +535,9 @@ i5 figures are padded against padded. lineitem varied by 3.7% between rounds the
 - **One input libzstd took is now refused:** a `.zst` frame with a window over 128 MB that declares its size
   and fits the caller's buffer in one read. libzstd skipped its window limit there. D4's limit has no exception.
 - Avro has no window limit now, as it decodes in one piece; libzstd refused a window over 128 MB.
+- **Linux build checked, i5, 28 Dec** (g++ 12.2, x86, decoder sha256 `c11774a573f8`): it builds, every extension
+  loads with all symbols resolved at once, and no libzstd decode symbol is left. The skene, zstd and rugo tests
+  that can run there pass; the others need Python packages that box lacks. The Avro fuzz corpus replays clean.
 
 **Phase 4: encoder.** Needs its own go-ahead after Phase 3. If it passes §8, the vendored
 encoder is deleted. The decoder source stays (D5).
@@ -824,9 +827,11 @@ which takes 220 ns. Whole decodes against the version before, best of 8 interlea
 
 - Files already written gain too. 13 lines more, no more memory.
 - Reading eight weights per load gained about 0.2% more for 22 lines. Dropped.
-- **Not done:** timing on the i5 and Axion, and fuzzing. Script: `scratch/zstd_fast/core43/mk_tab.py`, argument `sort`.
+- **i5, padded branches:** 0.0% to 0.5% faster, no set slower.
+- **Fuzz, i5, one hour:** 15,955,850 inputs, five workers, nothing found.
+- **Not done:** Axion. Script: `scratch/zstd_fast/core43/mk_tab.py`, argument `sort`.
 
-### Huffman, one or two symbols per lookup by block, 2026-12-28 [M] (not in the tree, undecided)
+### Huffman, one or two symbols per lookup by block, 2026-12-28 [M] (dropped)
 
 M5, every four-stream Huffman block timed by each method (`scratch/zstd_fast/core43/`). Share of decode time:
 
@@ -842,8 +847,17 @@ M5, every four-stream Huffman block timed by each method (`scratch/zstd_fast/cor
 - **Rule:** two symbols for 4,000 literals or more that average under 7.25 bits, from a 12-bit table (16 KB).
   110 lines. The average alone is not enough: small blocks don't repay the table.
 - More symbols per refill for narrow tables gains 0.2% or less on every set. Dropped.
-- Not done: timing on the i5 and Axion, damaged input, fuzzing. These sets predate the 7.5-bit cutoff.
+- **Dropped: slower on the i5** (padded branches, against the tree with the faster table build): ClickBench parquet
+  +2.7%, lineitem +0.9%, ORC +2.2%, JSONL +3.7%, Iceberg +2.4%, other TPC-H +0.1%. Why was not looked into.
+- Not measured: Axion.
 - What is left to try: `scratch/zstd_fast/HUFFMAN_LIST.md`.
+
+### Building FSE tables faster, 2026-12-28 [M] (dropped)
+
+- Building them is 5% to 6% of a decode on the M5. Two changes were tried: filling the four quarters of a table side by
+  side, and dealing the symbols out from a list.
+- **M5, both:** ClickBench parquet 0.0%, lineitem -0.8%, ORC +0.7%, JSONL +1.7%. The list alone: +0.5% to +1.3%.
+- **Not measured:** Axion, where it takes about 2.6 ns a cell against 1.5 on the M5.
 
 ## 10. Decisions
 
