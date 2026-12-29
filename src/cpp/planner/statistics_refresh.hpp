@@ -67,7 +67,7 @@ inline constexpr int64_t kUnknownRowCount = 1000000;
 struct StepKinds {
     int32_t scan = 0, filter = 0, join = 0, aggregate_and_group = 0, aggregate = 0, limit = 0;
     int32_t heap_sort = 0, distinct = 0, project = 0, union_ = 0, intersect = 0, except_ = 0;
-    int32_t materialized_cte_ref = 0, order = 0;
+    int32_t materialized_cte_ref = 0, order = 0, function_dataset = 0;
 };
 
 // One predicate's estimate, for telemetry (the condition's text is rendered by
@@ -560,8 +560,11 @@ inline RelationStatsPtr compute_scan_base(const SelectivityInputs& in, const Ste
 }
 
 // compute_scan_base, memoized in the query's store: the base depends only on
-// the manifest, the schemas and the consulted columns.
-inline RelationStatsPtr scan_base_statistics(const SelectivityInputs& in, StatsStore& store, const StepRow& r) {
+// the manifest, the schemas and the consulted columns. `also_read`: column keys
+// the scan reads without the query naming them (the VARIANT column a pushed
+// path is read from), consulted with the rest.
+inline RelationStatsPtr scan_base_statistics(const SelectivityInputs& in, StatsStore& store, const StepRow& r,
+                                             const std::vector<Slot>& also_read = {}) {
     ScanBaseKey key;
     if (r.manifest != nullptr) {
         key.manifest = r.manifest->identity();
@@ -572,6 +575,11 @@ inline RelationStatsPtr scan_base_statistics(const SelectivityInputs& in, StatsS
     key.schema_row_count_metric = r.schema_row_count_metric;
     key.schema_row_count_estimate = r.schema_row_count_estimate;
     refresh_detail::referenced_keys(in, r, key.wanted, key.all_columns);
+    if (!key.all_columns && !also_read.empty()) {
+        key.wanted.insert(key.wanted.end(), also_read.begin(), also_read.end());
+        std::sort(key.wanted.begin(), key.wanted.end());
+        key.wanted.erase(std::unique(key.wanted.begin(), key.wanted.end()), key.wanted.end());
+    }
     if (RelationStatsPtr cached = store.scan_base(key)) return cached;
     RelationStatsPtr base = compute_scan_base(in, r, key);
     store.set_scan_base(std::move(key), base);
@@ -669,6 +677,12 @@ private:
     RelationStatsPtr compute(NodeId nid, const StepRow& r, const std::vector<Child>& children) {
         const int32_t kind = r.kind;
         if (kind == sk().scan) return scan_stats(nid, r);
+        // A dataset function whose manifest describes its files from their footers
+        // (READ_PARQUET) is estimated as the scan it is; any other has no statistics.
+        if (kind == sk().function_dataset && r.manifest != nullptr && r.manifest->file_count() != 0 &&
+            r.manifest->file(0).has_footer) {
+            return scan_stats(nid, r);
+        }
         if (kind == sk().materialized_cte_ref) {
             RelationStatsPtr stamped = in_.store->cte_ptr(r.cte_key);
             return stamped ? stamped : refresh_detail::empty_stats(kUnknownRowCount);

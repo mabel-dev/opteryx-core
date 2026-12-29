@@ -22,6 +22,7 @@ from libcpp.vector cimport vector
 from rugo.parquet_reader cimport AggColumnStat
 
 from draken.core.buffers cimport DrakenType
+from draken.draken_native import DrakenType as PyDrakenType
 from draken.core.buffers cimport draken_type_fixed_itemsize
 
 
@@ -65,6 +66,19 @@ cdef class FileColumnStats:
         if s.total_uncompressed_size <= 0:
             return None
         return s.total_uncompressed_size
+
+    cpdef dict variant_leaves(self):
+        """{Parquet column path: DrakenType} of the typed VARIANT leaves the footer
+        states statistics for (rugo's AggregateColumnStats: a string or int64 leaf
+        that holds every value its path has)."""
+        cdef size_t i
+        out = {}
+        for i in range(self._stats.size()):
+            if self._stats[i].variant_leaf:
+                out[self._stats[i].name.decode("utf-8")] = (
+                    PyDrakenType.INT64 if self._stats[i].physical_type == b"int64" else PyDrakenType.VARCHAR
+                )
+        return out
 
 
 cdef FileColumnStats file_column_stats_from_agg(vector[AggColumnStat]& src):

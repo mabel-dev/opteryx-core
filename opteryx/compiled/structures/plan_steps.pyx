@@ -40,6 +40,7 @@ from opteryx.compiled.structures.expressions import publish
 
 cdef object _StepType = None
 cdef object _SchemaColumn = None
+cdef object _ExpressionColumn = None
 cdef object _RelationSchema = None
 
 
@@ -337,18 +338,22 @@ cdef inline void _row_keys(StepRow* row, object keys, vector[StepKey]& out) exce
 
 
 cdef inline void _row_schema_slots(object schema, vector[uint32_t]& out) except *:
-    """The bound columns of `schema` as ColumnTable slots; an unbound descriptor
-    column has none and is not mirrored (the refresh has no identity for it)."""
-    global _SchemaColumn
+    """The bound columns of `schema` as ColumnTable slots - a column the scan
+    computes (a path pushed into a VARIANT) with the ones it reads; an unbound
+    descriptor column has none and is not mirrored (the refresh has no identity
+    for it)."""
+    global _SchemaColumn, _ExpressionColumn
     if _SchemaColumn is None:
+        from opteryx.compiled.planner.column_table import ExpressionColumn
         from opteryx.compiled.planner.column_table import SchemaColumn
 
         _SchemaColumn = SchemaColumn
+        _ExpressionColumn = ExpressionColumn
     out.clear()
     if schema is None:
         return
     for column in (schema.minted_columns() if type(schema).__name__ == "RelationSchema" else schema.columns):
-        if type(column) is _SchemaColumn:
+        if type(column) is _SchemaColumn or type(column) is _ExpressionColumn:
             out.push_back(<uint32_t>column.slot)
 
 
@@ -6117,6 +6122,11 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef void _sync_row(self) except *:
         PlanStep._sync_row(self)
         _row_str(self._relation, self._row.relation)
+        _row_str(self._alias, self._row.alias)
+        _row_exprs(self._row, self._predicates, self._row.predicates)
+        _row_scan_schema(self._row, self._schema)
+        _row_manifest(self._row, self._manifest)
+        self._row.limit = _row_int(self._limit)
         self._check_row_arena()
 
     def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, vortex_credentialed_filesystem=None, vortex_file_sizes=None, vortex_files=None, column_aliases=None, column_bytes=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None, whole_file_bytes=None):
@@ -6179,6 +6189,7 @@ cdef class FunctionDatasetStep(PlanStep):
     def alias(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._alias = value
+        _row_str(self._alias, self._row.alias)
 
     @property
     def args(self):
@@ -6503,6 +6514,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         _require_optional_int("FunctionDatasetStep.limit", value)
         self._limit = value
+        self._row.limit = _row_int(self._limit)
 
     @property
     def topn_boundary_key(self):
@@ -6528,6 +6540,7 @@ cdef class FunctionDatasetStep(PlanStep):
     def manifest(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._manifest = value
+        _row_manifest(self._row, self._manifest)
 
     @property
     def named_args(self):
@@ -6566,6 +6579,8 @@ cdef class FunctionDatasetStep(PlanStep):
     def predicates(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._predicates = _require_expression_list("FunctionDatasetStep.predicates", value)
+        _row_exprs(self._row, self._predicates, self._row.predicates)
+        self._resync_on_arena_conflict()
 
     @property
     def relation(self):
@@ -6594,6 +6609,7 @@ cdef class FunctionDatasetStep(PlanStep):
     def schema(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._schema = value
+        _row_scan_schema(self._row, self._schema)
 
     @property
     def series_column(self):

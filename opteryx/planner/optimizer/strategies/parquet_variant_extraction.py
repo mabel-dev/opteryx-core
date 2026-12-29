@@ -41,6 +41,8 @@ of every row the scan's own prefilter keeps - where the unpushed extraction pars
 only the rows the whole filter keeps.
 """
 
+import re
+
 from draken.draken_native import DrakenType
 
 from opteryx import config
@@ -48,6 +50,7 @@ from opteryx.compiled.structures.expressions import is_expression
 from opteryx.expression import NodeType
 from opteryx.models.dataset_format import PARQUET
 from opteryx.models.dataset_format import manifest_format
+from opteryx.models.manifest import Manifest
 from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner import PlanStep
@@ -68,6 +71,21 @@ def _reads_parquet(node: PlanStep) -> bool:
         and node.manifest is not None
         and manifest_format(node.manifest, dataset=node.relation or "") == PARQUET
     )
+
+
+# `<column>`, any number of `->'<key>'`, one `->>'<key>'`; no key holds a quote or a dot.
+_LEAF_PATH = re.compile(r"[^'>]+(->'[^'.>]+')*->>'[^'.>]+'")
+
+
+def _leaf_column(spec: str):
+    """The Parquet column path of the typed leaf a `->>` path spec reads when the file
+    shreds it (`data->'a'->>'b'` -> `data.typed_value.a.typed_value.b.typed_value`), or
+    None: a path ending `->`, or a key holding a quote or a dot, which the dotted name
+    could not tell from a deeper path."""
+    if _LEAF_PATH.fullmatch(spec) is None:
+        return None
+    base, *keys = spec.replace("->>", "->").split("->")
+    return base + "".join(".typed_value." + key[1:-1] for key in keys) + ".typed_value"
 
 
 class ParquetVariantExtractionStrategy(ScanExtractionStrategy):
@@ -98,9 +116,33 @@ class ParquetVariantExtractionStrategy(ScanExtractionStrategy):
 
     def complete(self, plan: LogicalPlan, context) -> LogicalPlan:
         plan = super().complete(plan, context)
+        self._carry_leaf_statistics(plan)
         if not config.features.disable_variant_typed_path:
             self._record_typed_paths(plan)
         return plan
+
+    def _carry_leaf_statistics(self, plan: LogicalPlan) -> None:
+        """A pushed `->>` path column takes the statistics of the shredded leaf it reads:
+        the manifest holds one column per typed leaf its footers state statistics for, named
+        by Parquet column path (rugo AggregateColumnStats: only a leaf holding every value
+        its path has), and gains a column named as the pushed one with that leaf's cells.
+        A path ending `->` returns JSON text, which a string leaf's value hashes do not
+        describe, so it carries nothing."""
+        for nid, node in plan.nodes(True):
+            if not _reads_parquet(node) or node.manifest is None:
+                continue
+            native = node.manifest.native
+            by_identity = {column.identity: column for column in node.schema.columns}
+            for identity, spec in (node.parquet_physical_by_identity or {}).items():
+                column = by_identity[identity]
+                leaf = _leaf_column(spec)
+                source = None if leaf is None else native.position_of(leaf)
+                if source is None or native.position_of(column.name) is not None:
+                    continue
+                native = native.with_column_from(column.name, column.column_type.physical, source)
+            if native is not node.manifest.native:
+                node.manifest = Manifest(native, node.manifest.schema)
+                plan[nid] = node
 
     def _record_typed_paths(self, plan: LogicalPlan) -> None:
         """docs/parquet_variant_path_read_design.md §5: a pushed `->>` path read ONLY under

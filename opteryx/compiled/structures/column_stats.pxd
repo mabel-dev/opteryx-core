@@ -13,6 +13,7 @@ cdef class FileColumnStats:
 
     cpdef void bind_schema(self, list column_names)
     cpdef object get_uncompressed_size(self, int field_id)
+    cpdef dict variant_leaves(self)
 
 
 cdef FileColumnStats file_column_stats_from_agg(vector[AggColumnStat]& src)

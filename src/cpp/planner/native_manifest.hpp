@@ -591,6 +591,27 @@ public:
         return out;
     }
 
+    // This manifest with one more column, `name`, whose cell in every file is
+    // the `source` column's: a path pushed into the scan under the statistics of
+    // the VARIANT leaf it reads.
+    NativeManifest with_column_from(const std::string& name, size_t source) const {
+        std::vector<std::string> columns = columns_;
+        columns.push_back(name);
+        NativeManifest out(std::move(columns), bounds_are_ordinal_, stats_are_authoritative_);
+        out.min_k = min_k;
+        out.histogram = histogram;
+        out.char_class = char_class;
+        out.owned_min_k_ = owned_min_k_;
+        out.owned_histogram_ = owned_histogram_;
+        out.owned_char_class_ = owned_char_class_;
+        for (size_t row = 0; row < files_.size(); ++row) {
+            const size_t added = out.add_file(files_[row]);
+            for (size_t c = 0; c < columns_.size(); ++c) out.cell(added, c) = cell(row, c);
+            out.cell(added, columns_.size()) = cell(row, source);
+        }
+        return out;
+    }
+
 private:
     // The rows at one path: the first (what find_file answers) and how many.
     struct PathRows {

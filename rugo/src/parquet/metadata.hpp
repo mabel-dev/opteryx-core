@@ -328,9 +328,20 @@ struct AggColumnStat {
   // hash prefix and lower-bound row count, heaviest first. Empty = NOT STATED
   // (no key, or a file rugo did not write), never "no frequent values".
   std::vector<rugo_parquet::FileMcvEntry> frequent;
+  // A typed leaf of a shredded VARIANT, named by its Parquet column path
+  // (AggregateColumnStats appends these after the top-level columns).
+  bool variant_leaf = false;
 };
 
 // Aggregate column statistics across all row groups in a single C++ pass.
 // Binary comparison avoids decoding intermediate values — only the winner
 // per column is decoded by the caller (Cython).
+//
+// After the top-level columns, one entry per typed leaf of a shredded VARIANT
+// (`variant_leaf`), named by its Parquet column path
+// (`data.typed_value.kind.typed_value`): the null count, the writer's file-level
+// distinct count and, for a string leaf, its most frequent values. Only from a
+// file rugo wrote, for a string or int64 leaf, and only where the leaf's sibling
+// `value` chunk holds nothing in every row group - the leaf then holds every
+// value the path has, so the figures are the path's. No bounds, sum or size.
 std::vector<AggColumnStat> AggregateColumnStats(const FileStats &fs);

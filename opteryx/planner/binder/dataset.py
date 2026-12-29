@@ -1452,14 +1452,8 @@ def visit_function_dataset(
         schema = RelationSchema(name=relation_name, columns=schema_columns)
         context.schemas[relation_name] = schema
 
-        # Manifest: file_path/file_format/file_size_in_bytes only. record_count and
-        # column_stats are left at their defaults (0/None) -- they're pruning
-        # accelerators for cost-based optimizer strategies (manifest pruning,
-        # stats-only COUNT(*), LIMIT-driven file pruning), which are Scan-only today
-        # and don't fire for a FunctionDataset-typed node regardless -- an accepted
-        # v1 gap, not an oversight; predicate/projection/limit pushdown (the
-        # correctness-affecting kind) already applies generically to FunctionDataset
-        # nodes the same as Scan.
+        # Manifest: each file with its row counts and its own footer statistics, as a
+        # folder of Parquet files gets them (FileSystemTable._native_manifest).
         file_infos = filesystem.get_file_info(parquet_files)
         # SECURITY + CORRECTNESS: a READ_* path is the CUSTOMER's object - mutable,
         # and readable only with the caller's own credential. Every Parquet cache tier
@@ -1494,14 +1488,24 @@ def visit_function_dataset(
         node.column_bytes = column_bytes(
             schema_columns, sum(rows for rows, _, _ in footers), encoded_sizes
         )
+        # After the schema's columns, one per typed VARIANT leaf a footer states
+        # statistics for, named by its Parquet column path: a path pushed into the
+        # scan takes its statistics from its leaf (ParquetVariantExtractionStrategy).
+        leaves = {}
+        for _, _, column_stats in footers:
+            leaves.update(column_stats.variant_leaves())
         builder = NativeManifestBuilder(
-            tuple(column.name for column in schema.columns),
-            tuple(column.column_type.physical for column in schema.columns),
+            tuple(column.name for column in schema.columns) + tuple(leaves),
+            tuple(column.column_type.physical for column in schema.columns) + tuple(leaves.values()),
             False,
             True,
         )
-        for f, info in zip(parquet_files, file_infos):
-            builder.add_file(f, "PARQUET", 0, info.size or 0)
+        for f, info, (record_count, row_group_count, column_stats) in zip(
+            parquet_files, file_infos, footers, strict=True
+        ):
+            row = builder.add_file(f, "PARQUET", -1, info.size or 0)
+            builder.set_file_counts(row, record_count, row_group_count)
+            builder.set_footer(row, column_stats)
         manifest = Manifest(builder.build({}), schema)
 
         # node.connector is a real FileSystemTable (not just a predicate-pushdown

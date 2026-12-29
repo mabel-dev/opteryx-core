@@ -779,13 +779,52 @@ One JSONBench shard (1M rows, 0.48 GB JSONL) through `variant/load.py`, five run
 Not built, and why:
 
 - **The planner's use of leaf NDV/MCV.** A pushed path column is known to the planner by
-  its rendered expression; the manifest has no such column, `READ_PARQUET` puts no footer
-  statistics in its manifest at all, and a leaf's entry is only true where the sibling
-  `value` column holds nothing. This needs a design.
+  its rendered expression; the manifest has no such column, and a leaf's entry is only
+  true where the sibling `value` column holds nothing. This needs a design.
+  (`READ_PARQUET` put no footer statistics in its manifest at all; built 2026-12-29: it
+  now sets each file's counts and footer, as a folder of Parquet files does —
+  `tests/unit/planner/binder/test_read_parquet_manifest_footer.py`. Top-level columns only.)
 - **Leaf bloom filters.** Not written, and the reader's probe matches a predicate to a
   column by name, so it could not reach one. JSONBench's five queries have no point lookup
   on a high-cardinality path, so they would not use one.
 - **Leaf page index.** Still declined by the writer (`page_index_bound_kind`).
+
+**Leaf statistics, built 2026-12-29, and NOT YET USED BY AN ESTIMATE [measured].** Built:
+rugo's footer aggregation returns one entry per typed leaf (string or int64, rugo-written,
+sibling `value` empty in every row group), named by Parquet column path; `READ_PARQUET` and
+a folder of Parquet files hold them as manifest columns (not an ANALYZEd folder); a pushed
+`->>` path column gets a manifest column of its own name with its leaf's cells (distinct
+count, null count, string most-frequent-values; no bounds or sum). On the JSONBench shard:
+`collection` 14 distinct / 5,328 nulls, `did` ~178,662. Tests:
+`tests/unit/optimizer/test_parquet_variant_leaf_statistics.py`.
+A refreshed estimate does not read them, for two reasons outside this work:
+1. A scan's statistics mirror only `SchemaColumn` schema columns
+   (`plan_steps.pyx` `_row_schema_slots`); a pushed path is an `ExpressionColumn`, so it
+   has no statistics at the scan. `WHERE data->>'kind' = 'identity'` over 1M rows estimates
+   100,000 (the default); the true count is 5,328. Including it also changes the scan's
+   byte totals, which metering reads - needs a ruling.
+2. `READ_PARQUET` is a FunctionDataset, and the statistics refresh computes scan statistics
+   for Scan steps only: its estimate is 0 rows whatever its manifest holds. So the
+   footer statistics loaded into its manifest reach no estimate either.
+**Both closed 2026-12-29 [measured].** (1) `_row_schema_slots` mirrors an `ExpressionColumn`
+too; the meter names pushed paths as computed (`data_processed._scan_bytes`), and a path
+column carries no byte size, so metered bytes did not move. (2) A FunctionDataset whose
+manifest describes its files from their footers is estimated by `scan_stats`
+(`statistics_refresh.hpp`); its step row now mirrors alias, predicates, schema, manifest
+and limit. On the JSONBench shard, folder and `READ_PARQUET` alike: `GROUP BY collection`
+1,000,000 -> 14 (true 14); `collection = 'app.bsky.feed.like'` 100,000 -> 448,943 (true
+448,944); `= 'app.bsky.feed.post'` -> 15,446 (true 90,816: not a listed frequent value);
+`kind = 'identity'` -> 500,000 (true 5,328: 2 distinct, no frequent-value list written).
+`READ_PARQUET` went from 0 rows to these. JSONBench answers unchanged; its times were not
+A/B'd (one run, both engines ~1.3x slower than the earlier run).
+A table scan reading only a pushed path metered 0 bytes, where `READ_PARQUET` metered the
+whole VARIANT column (231 MB on the shard): fixed 2026-12-29 - the scan's byte total now
+includes the column a pushed path is read from (`scan_read_bytes` `also_read`), so both
+meter 231,018,302. This RAISES what such a table query bills.
+A VARIANT column's null fraction at the scan read 28.6 (the footer aggregation summed
+every leaf's null count into the top-level column): fixed 2026-12-29. A VARIANT's null
+count is its `metadata` leaf's; any other column of more than one leaf (struct, map) now
+states none, where it stated the same wrong sum.
 
 What does read a leaf today: row-group min/max pruning for a `->>` path
 (`_prune_row_groups`, with the `value`-is-empty guard).

@@ -1,6 +1,6 @@
 # Our own zstd: design and plan
 
-Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). Every native reader uses it since 2026-12-28, and only the WebAssembly build links libzstd's decoder (CORE-36, CORE-37; §9, Phase 3). A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz on the i5 found no fault either, but does not cover its ARM-only parts. Gate RULED 2026-12-28: keep (CORE-34). The Axion check of the build in main (CORE-41) is skipped by the same ruling, so its Axion figures stay those timed with the option on the command line. D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
+Status: DECODER BUILT, 2026-12-26 (§9). Faster than libzstd on all six sets on the M5 and i5, but about level on ClickBench on Axion with the workers' flags (2026-12-27). Every native reader uses it since 2026-12-28, and only the WebAssembly build links libzstd's decoder (CORE-36, CORE-37; §9, Phase 3). A 9.5-hour fuzz found no fault in the first loop. A faster one for ARM replaced it on 2026-12-27 (CORE-42); its own overnight fuzz on the i5 found no fault either, nor did one on 2026-12-29 of the decoder as changed for CORE-37. Neither covers the ARM-only parts. Gate RULED 2026-12-28: keep (CORE-34). The Axion check of the build in main (CORE-41) is skipped by the same ruling, so its Axion figures stay those timed with the option on the command line. D1-D4 RULED 2026-12-26 (§10). Work is tracked in Jira under CORE-25.
 
 Tags: **[M]** measured, **[C]** read from the code, **[E]** estimate, not verified.
 
@@ -531,13 +531,17 @@ i5 figures are padded against padded. lineitem varied by 3.7% between rounds the
   132 MB, best of 14 passes: 156.6 ms before, 138.9 ms after, libzstd 143 ms. The cost was copying: all
   output went through the window buffer, and part of it moved again when the window slid. `StreamReader` now
   decodes straight into the caller's buffer once that holds everything a match can reach.
-  Not timed on the i5 or Axion, nor through a query. Not fuzzed for long since the change; the corpus replays clean.
+  Not timed on the i5 or Axion, nor through a query. Fuzzed overnight since the change (below).
 - **One input libzstd took is now refused:** a `.zst` frame with a window over 128 MB that declares its size
   and fits the caller's buffer in one read. libzstd skipped its window limit there. D4's limit has no exception.
 - Avro has no window limit now, as it decodes in one piece; libzstd refused a window over 128 MB.
 - **Linux build checked, i5, 28 Dec** (g++ 12.2, x86, decoder sha256 `c11774a573f8`): it builds, every extension
   loads with all symbols resolved at once, and no libzstd decode symbol is left. The skene, zstd and rugo tests
   that can run there pass; the others need Python packages that box lacks. The Avro fuzz corpus replays clean.
+- **Overnight fuzz of this decoder, i5, 29 Dec:** 173,041,669 inputs over 9.5 hours (sha256 `c11774a573f8`),
+  five workers, all ran to the end with nothing found. It covers the one-piece decoder and `StreamReader`,
+  each checked against libzstd or the other. ARM-only parts were not fuzzed: the i5 is x86.
+  Logs: `scratch/zstd_fast/night28/`.
 
 **Phase 4: encoder.** Needs its own go-ahead after Phase 3. If it passes §8, the vendored
 encoder is deleted. The decoder source stays (D5).

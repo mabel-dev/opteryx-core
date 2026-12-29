@@ -256,7 +256,13 @@ def _scan_bytes(node, plan_context) -> int:
     if node.manifest is not None and node.manifest.get_file_count() == 0:
         return 0
     computed = () if node.row_identity_files is None else _ROW_ADDRESS_COLUMNS
-    return plan_context.statistics.scan_read_bytes(node, computed)
+    # So is a path pushed into a VARIANT: the scan computes it from the column it reads,
+    # which is read - and billed, as _function_bytes bills it - though the query no
+    # longer names it.
+    paths = node.parquet_physical_by_identity or {}
+    computed += tuple(c.name for c in node.schema.columns if c.identity in paths)
+    sources = tuple({spec.split("->", 1)[0] for spec in paths.values()})
+    return plan_context.statistics.scan_read_bytes(node, computed, sources)
 
 
 def normalise_workspaces(workspaces: Optional[Iterable[str]]) -> frozenset:

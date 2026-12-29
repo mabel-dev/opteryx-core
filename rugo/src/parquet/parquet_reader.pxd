@@ -151,6 +151,7 @@ cdef extern from "metadata.hpp":
         bint has_min
         bint has_max
         bint null_count_complete
+        bint variant_leaf
 
     vector[AggColumnStat] AggregateColumnStats(const FileStats& fs)
 

@@ -985,7 +985,32 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         # analyzed dataset's files keep the manifest's order.
         ordered = data_names if analyzed is None else analyzed.file_paths()
 
-        builder = NativeManifestBuilder(names, physical, analyzed is not None, True)
+        footers = []
+        leaves = {}
+        if dataset_fmt == PARQUET:
+            from opteryx.connectors.parquet_io.pool_reader import fetch_column_stats_many
+
+            try:
+                # strict: the returned list is parallel to `ordered` by contract
+                footers = list(
+                    zip(ordered, fetch_column_stats_many(self.filesystem, ordered, sizes), strict=True)
+                )
+            except (OSError, ValueError, RuntimeError):
+                # The C++ footer batch is all-or-nothing: one unreadable file
+                # costs the whole set, and every file's counts stay UNKNOWN.
+                footers = []
+            # After the schema's columns, one per typed VARIANT leaf a footer states
+            # statistics for, named by its Parquet column path (a pushed path takes
+            # its statistics from its leaf: ParquetVariantExtractionStrategy).
+            # shortcut: none for an ANALYZEd dataset (carry_analyzed needs the ANALYZE
+            # manifest's own columns), upgrade when ANALYZE describes paths.
+            if analyzed is None:
+                for _, (_, _, column_stats) in footers:
+                    leaves.update(column_stats.variant_leaves())
+
+        builder = NativeManifestBuilder(
+            names + tuple(leaves), physical + tuple(leaves.values()), analyzed is not None, True
+        )
         rows = {}
         for path in ordered:
             rows[path] = builder.add_file(path, dataset_fmt, -1, sizes.get(path, 0))
@@ -1023,17 +1048,6 @@ class FileSystemTable(BaseTable, PredicatePushable, LimitPushable, TopNPushable)
         elif dataset_fmt == VORTEX:
             file_bounded, file_nulls = self._vortex_file_stats(builder, names, rows, ordered, sizes)
         elif dataset_fmt == PARQUET:
-            from opteryx.connectors.parquet_io.pool_reader import fetch_column_stats_many
-
-            try:
-                # strict: the returned list is parallel to `ordered` by contract
-                footers = list(
-                    zip(ordered, fetch_column_stats_many(self.filesystem, ordered, sizes), strict=True)
-                )
-            except (OSError, ValueError, RuntimeError):
-                # The C++ footer batch is all-or-nothing: one unreadable file
-                # costs the whole set, and every file's counts stay UNKNOWN.
-                footers = []
             for path, (record_count, row_group_count, column_stats) in footers:
                 builder.set_file_counts(rows[path], record_count, row_group_count)
                 builder.set_footer(rows[path], column_stats)

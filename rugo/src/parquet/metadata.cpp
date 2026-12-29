@@ -3,6 +3,7 @@
 #include "thrift.hpp"
 #include "chunk_sum.hpp"
 #include "file_ndv.hpp"
+#include "nested_json.hpp"  // chunk_holds_nothing
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1699,6 +1700,62 @@ static double DistinctDomainEstimate(double d, double n) {
   return hi;
 }
 
+// AggregateColumnStats' typed VARIANT leaves (metadata.hpp says which and why).
+static void AppendVariantLeafStats(const FileStats &fs, std::vector<AggColumnStat> &result) {
+  static const std::string kTyped = ".typed_value";
+  const std::vector<ColumnStats> &first = fs.row_groups[0].columns;
+  for (size_t leaf = 0; leaf < first.size(); ++leaf) {
+    const ColumnStats &col = first[leaf];
+    const std::string &name = col.name;
+    if (name.size() <= kTyped.size() ||
+        name.compare(name.size() - kTyped.size(), kTyped.size(), kTyped) != 0)
+      continue;
+    const bool text = col.physical_type == "byte_array" && col.logical_type == "varchar";
+    if (!text && !(col.physical_type == "int64" && col.logical_type == "int64")) continue;
+    if (col.max_repetition_level != 0) continue;
+    auto ndv = fs.key_value_metadata.find(std::string(rugo_parquet::kFileNdvKeyPrefix) + name);
+    if (ndv == fs.key_value_metadata.end()) continue;
+
+    const std::string value_name = name.substr(0, name.size() - kTyped.size()) + ".value";
+    size_t value = first.size();
+    for (size_t k = 0; k < first.size(); ++k) {
+      if (first[k].name == value_name) { value = k; break; }
+    }
+    if (value == first.size()) continue;
+
+    AggColumnStat agg;
+    agg.name = name;
+    agg.variant_leaf = true;
+    agg.physical_type = col.physical_type;
+    agg.logical_type = col.logical_type;
+    bool whole = true;
+    for (const RowGroupStats &rg : fs.row_groups) {
+      if (rg.columns.size() != first.size() || rg.columns[leaf].null_count < 0 ||
+          !rugo::chunk_holds_nothing(rg.columns[value])) {
+        whole = false;
+        break;
+      }
+      agg.null_count += rg.columns[leaf].null_count;
+    }
+    if (!whole) continue;
+
+    bool exact = false;
+    int64_t count = 0;
+    if (!rugo_parquet::parse_file_ndv(ndv->second, &exact, &count))
+      throw std::runtime_error("parquet footer: malformed " + ndv->first + " value '" + ndv->second + "'");
+    // A sketch's count is not a floor; the writer only sketches past 1024 values.
+    agg.distinct_count = exact ? count : 1024;
+    agg.distinct_estimate = count;
+    if (text) {
+      auto mcv = fs.key_value_metadata.find(std::string(rugo_parquet::kFileMcvKeyPrefix) + name);
+      if (mcv != fs.key_value_metadata.end() &&
+          !rugo_parquet::parse_file_mcv(mcv->second, &agg.frequent))
+        throw std::runtime_error("parquet footer: malformed " + mcv->first + " value");
+    }
+    result.push_back(std::move(agg));
+  }
+}
+
 std::vector<AggColumnStat> AggregateColumnStats(const FileStats &fs) {
   // Build display-name → index map from schema_columns (top-level only).
   ankerl::unordered_dense::map<std::string, size_t> col_index;
@@ -1734,6 +1791,8 @@ std::vector<AggColumnStat> AggregateColumnStats(const FileStats &fs) {
   // or an overflowing fold). `sum_seen` starts every column unknown until its
   // first chunk contributes.
   std::vector<uint8_t> sum_poisoned(result.size(), 0);
+  // The one leaf a nested column's null count is read from (see the null count).
+  std::vector<std::string> null_leaf(result.size());
 
   for (const auto &rg : fs.row_groups) {
     for (const auto &col : rg.columns) {
@@ -1817,8 +1876,22 @@ std::vector<AggColumnStat> AggregateColumnStats(const FileStats &fs) {
         }
       }
 
-      // Aggregate null count.
-      if (agg.null_count_complete) {
+      // Aggregate null count. A nested column's leaves each count the rows THAT
+      // LEAF holds nothing in, so their sum is not the column's null rows (a
+      // shredded VARIANT's read as 28 nulls a row). A VARIANT's `metadata` leaf
+      // is required inside its group: null exactly where the column is. Any
+      // other column of more than one leaf states no null count.
+      bool counts_nulls = true;
+      if (dot != std::string::npos) {
+        if (fs.schema_columns[it->second].logical_type == "variant") {
+          counts_nulls = col_name == display + ".metadata";
+        } else if (null_leaf[it->second].empty()) {
+          null_leaf[it->second] = col_name;
+        } else if (null_leaf[it->second] != col_name) {
+          agg.null_count_complete = false;
+        }
+      }
+      if (counts_nulls && agg.null_count_complete) {
         if (col.null_count >= 0) {
           agg.null_count += col.null_count;
         } else {
@@ -1914,6 +1987,7 @@ std::vector<AggColumnStat> AggregateColumnStats(const FileStats &fs) {
                                          distinct_ceiling[i]);
       }
     }
+    AppendVariantLeafStats(fs, result);
   }
 
   return result;

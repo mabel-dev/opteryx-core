@@ -153,7 +153,7 @@ cdef extern from "planner/statistics_refresh.hpp" namespace "opteryx::planner":
     cdef cppclass StepKinds:
         int32_t scan, filter, join, aggregate_and_group, aggregate, limit
         int32_t heap_sort, distinct, project, union_ "union_", intersect, except_ "except_"
-        int32_t materialized_cte_ref, order
+        int32_t materialized_cte_ref, order, function_dataset
 
     cdef cppclass PredicateNote:
         uint32_t nid
@@ -235,11 +235,20 @@ cdef extern from *:
     // A scan step's read bytes: its memoized base statistics' byte total, less
     // the columns named in `not_read` (ones the scan computes). They keep their
     // size in the statistics themselves: a computed column still takes memory
-    // in every operator above the scan.
+    // in every operator above the scan. Columns named in `also_read` are ones
+    // the scan reads to compute those (the VARIANT a pushed path comes from),
+    // counted whether or not the query names them.
     static inline bool scan_read_bytes(const opteryx::planner::SelectivityInputs& in,
                                        opteryx::planner::StatsStore& store, const opteryx::planner::StepRow& row,
-                                       const std::vector<std::string>& not_read, int64_t* hi, uint64_t* lo) {
-        auto base = opteryx::planner::scan_base_statistics(in, store, row);
+                                       const std::vector<std::string>& not_read,
+                                       const std::vector<std::string>& also_read, int64_t* hi, uint64_t* lo) {
+        std::vector<uint32_t> also;
+        for (auto slot : row.schema_slots) {
+            const auto& name = in.columns->row(slot).name;
+            if (std::find(also_read.begin(), also_read.end(), name) != also_read.end())
+                also.push_back(in.columns->root(slot));
+        }
+        auto base = opteryx::planner::scan_base_statistics(in, store, row, also);
         if (not_read.empty()) return relation_total_bytes(*base, hi, lo);
         opteryx::planner::RelationStats read = *base;
         for (auto slot : row.schema_slots) {
@@ -265,7 +274,8 @@ cdef extern from *:
     cbool relation_total_bytes(const RelationStats& r, int64_t* hi, uint64_t* lo)
     cbool store_set_cte(StatsStore& store, const string& key, uint32_t nid) except +
     cbool c_scan_read_bytes "scan_read_bytes"(const SelectivityInputs& inputs, StatsStore& store, const StepRow& row,
-                                             const vector[string]& not_read, int64_t* hi, uint64_t* lo) except +
+                                             const vector[string]& not_read, const vector[string]& also_read,
+                                             int64_t* hi, uint64_t* lo) except +
     double c_manifest_selectivity "manifest_selectivity"(const SelectivityInputs& inputs, const StepManifest& m,
                                                          const vector[uint32_t]& schema_slots, int64_t predicate) except +
 
@@ -311,6 +321,7 @@ cdef const StepKinds* _step_kinds() except NULL:
         _STEP_KINDS.except_ = LogicalPlanStepType.Except.value
         _STEP_KINDS.materialized_cte_ref = LogicalPlanStepType.MaterializedCteRef.value
         _STEP_KINDS.order = LogicalPlanStepType.Order.value
+        _STEP_KINDS.function_dataset = LogicalPlanStepType.FunctionDataset.value
         _STEP_KINDS_LOADED = True
     return &_STEP_KINDS
 
@@ -631,18 +642,22 @@ cdef class StatisticsStore:
         if not store_set_cte(self._store, cte_key.encode("utf-8"), nid):
             raise InvalidInternalStateError(f"Node {nid} has no statistics to record for CTE {cte_key!r}.")
 
-    def scan_read_bytes(self, PlanStep scan not None, tuple not_read=()):
+    def scan_read_bytes(self, PlanStep scan not None, tuple not_read=(), tuple also_read=()):
         """The dense logical bytes a scan step reads: its base statistics (before
         any predicate) summed over the columns with a known size; 0 when none.
-        Schema columns named in `not_read` are left out of the sum."""
+        Schema columns named in `not_read` are left out of the sum; ones named in
+        `also_read` are in it whether or not the query names them."""
         cdef vector[string] c_not_read
+        cdef vector[string] c_also_read
         for name in not_read:
             c_not_read.push_back(name.encode("utf-8"))
+        for name in also_read:
+            c_also_read.push_back(name.encode("utf-8"))
         cdef SelectivityInputs inputs
         self._inputs(inputs)
         cdef int64_t hi = 0
         cdef uint64_t lo = 0
-        if not c_scan_read_bytes(inputs, self._store, scan._row[0], c_not_read, &hi, &lo):
+        if not c_scan_read_bytes(inputs, self._store, scan._row[0], c_not_read, c_also_read, &hi, &lo):
             return 0
         return _int128(hi, lo)
 

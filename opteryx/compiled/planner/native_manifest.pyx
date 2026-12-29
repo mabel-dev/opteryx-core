@@ -970,6 +970,19 @@ cdef class NativeManifest:
         out.sketches = self.sketches
         return out
 
+    def with_column_from(self, str name, physical, size_t source):
+        """This manifest with one more column `name` (a DrakenType `physical`),
+        every file's cell that of the column at position `source`. This one is
+        untouched."""
+        cdef NativeManifest out = NativeManifest.__new__(NativeManifest)
+        out._manifest = _new_with_column_from(
+            self._manifest[0], name.encode("utf-8"), self._position(source)
+        )
+        out.columns = self.columns + (name,)
+        out.physical = self.physical + (physical,)
+        out.sketches = self.sketches
+        return out
+
     # --- answers read straight off the statistics ----------------------------
 
     def extremes(self, size_t position):
@@ -1232,9 +1245,14 @@ cdef extern from *:
     new_subset(const opteryx::planner::NativeManifest& m, const std::vector<size_t>& rows) {
         return new opteryx::planner::NativeManifest(m.subset(rows));
     }
+    static inline opteryx::planner::NativeManifest*
+    new_with_column_from(const opteryx::planner::NativeManifest& m, const std::string& name, size_t source) {
+        return new opteryx::planner::NativeManifest(m.with_column_from(name, source));
+    }
     """
     End _decoded "decoded_end_of"(const Bounds& b, cbool is_min)
     CNativeManifest* _new_subset "new_subset"(const CNativeManifest& m, const vector[size_t]& rows) except +
+    CNativeManifest* _new_with_column_from "new_with_column_from"(const CNativeManifest& m, const string& name, size_t source) except +
 
 
 from decimal import Decimal as _Decimal
