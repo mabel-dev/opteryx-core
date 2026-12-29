@@ -3943,6 +3943,14 @@ inline bool is_rugo_owned_kv_key(const std::string &key) {
   return key.rfind("rugo.", 0) == 0 || key.rfind("draken.", 0) == 0;
 }
 
+// Does `c` get file-level `rugo.ndv` / `rugo.mcv` entries? A top-level scalar column, and a
+// shredded VARIANT's typed leaf (ruled 2026-12-29), keyed by its Parquet column path. A
+// leaf's path always ends in a structural name, so this cannot mistake a field called
+// "typed_value". Not the `metadata` and `value` leaves: their bytes are encodings, not values.
+inline bool has_file_value_stats(const ColumnInput &c) {
+  return c.path.empty() || c.path.back() == "typed_value";
+}
+
 // `extra_kv`: the caller's own file-level entries, written after rugo's, verbatim.
 inline void write_file_kv(TCompactWriter &fm,
                           const std::vector<ColumnInput> &schema_cols,
@@ -3958,7 +3966,7 @@ inline void write_file_kv(TCompactWriter &fm,
     if (file_ndv->size() != schema_cols.size())
       throw std::logic_error("write_file_kv: file NDV values do not match the schema");
     for (size_t i = 0; i < schema_cols.size(); i++)
-      if (!(*file_ndv)[i].empty() && schema_cols[i].path.empty())   // keys name top-level fields
+      if (!(*file_ndv)[i].empty() && has_file_value_stats(schema_cols[i]))
         kv.emplace_back(std::string(rugo_parquet::kFileNdvKeyPrefix) + schema_cols[i].name,
                         (*file_ndv)[i]);
   }
@@ -3966,7 +3974,7 @@ inline void write_file_kv(TCompactWriter &fm,
     if (file_mcv->size() != schema_cols.size())
       throw std::logic_error("write_file_kv: file MCV values do not match the schema");
     for (size_t i = 0; i < schema_cols.size(); i++)
-      if (!(*file_mcv)[i].empty() && schema_cols[i].path.empty())
+      if (!(*file_mcv)[i].empty() && has_file_value_stats(schema_cols[i]))
         kv.emplace_back(std::string(rugo_parquet::kFileMcvKeyPrefix) + schema_cols[i].name,
                         (*file_mcv)[i]);
   }

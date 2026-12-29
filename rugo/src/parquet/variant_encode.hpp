@@ -216,24 +216,23 @@ struct RowEncoder {
         return scratch[static_cast<size_t>(depth)];
     }
 
-    // An object of `m[i]` for the `n` listed indexes (already in name order).
-    void object(std::string& o, const std::vector<Member>& m, const std::vector<uint32_t>& take, int depth) {
+    // An object of the `n` members at `m` (already in name order).
+    void object(std::string& o, const Member* m, uint32_t n, int depth) {
         std::string& body = buffer(depth);
         std::vector<uint32_t> offsets;
         uint32_t max_id = 0;
-        for (uint32_t i : take) {
+        for (uint32_t i = 0; i < n; ++i) {
             offsets.push_back(static_cast<uint32_t>(body.size()));
             max_id = std::max(max_id, id_of(m[i].key));
             value(body, m[i].val, depth + 1);
             if (body.size() > UINT32_MAX) throw std::runtime_error("an object of more than 4 GiB cannot be held in a VARIANT");
         }
         offsets.push_back(static_cast<uint32_t>(body.size()));
-        const uint32_t n = static_cast<uint32_t>(take.size());
         const uint32_t id_w = enc::width_of(max_id), off_w = enc::width_of(offsets.back());
         const bool large = n > 0xFF;
         o.push_back(static_cast<char>((((large ? 1u : 0u) << 4 | (id_w - 1) << 2 | (off_w - 1)) << 2) | 2));
         enc::uint_le(o, n, large ? 4 : 1);
-        for (uint32_t i : take) enc::uint_le(o, id_of(m[i].key), id_w);
+        for (uint32_t i = 0; i < n; ++i) enc::uint_le(o, id_of(m[i].key), id_w);
         for (uint32_t off : offsets) enc::uint_le(o, off, off_w);
         o.append(body);
     }
@@ -250,9 +249,7 @@ struct RowEncoder {
         case YYJSON_TYPE_STR: enc::string(o, yyjson_get_str(v), yyjson_get_len(v)); return;
         case YYJSON_TYPE_OBJ: {
             const std::vector<Member>& m = sorted_members(v, depth);
-            std::vector<uint32_t> all(m.size());
-            for (uint32_t i = 0; i < all.size(); ++i) all[i] = i;
-            object(o, m, all, depth);
+            object(o, m.data(), static_cast<uint32_t>(m.size()), depth);
             return;
         }
         case YYJSON_TYPE_ARR: {
@@ -443,13 +440,22 @@ class Shredder {
                 return;
             }
             row_.begin_row();
-            pair(root_, v, 1, true);
+            binary_.clear();
+            binary_members_.clear();
+            pair(root_, v, 1);
             row_.seal_keys();
             ShredLeaf& md = leaves_[0];
             md.def.push_back(1);
             md.offset.push_back(static_cast<uint32_t>(md.bytes.size()));
             row_.metadata(md.bytes);
-            pair(root_, v, 1, false);
+            // A binary value holds the ids of its field names, which exist once every name
+            // of the row is in: the walk listed them, they are written now.
+            for (const Binary& b : binary_) {
+                ShredLeaf& l = leaves_[static_cast<size_t>(b.leaf)];
+                l.offset.push_back(static_cast<uint32_t>(l.bytes.size()));
+                if (b.val != nullptr) row_.value(l.bytes, b.val, 0);
+                else row_.object(l.bytes, binary_members_.data() + b.from, b.to - b.from, 0);
+            }
         });
         for (ShredLeaf& l : leaves_) {
             if (l.kind == ShredLeaf::Metadata || l.kind == ShredLeaf::Value || l.kind == ShredLeaf::String) {
@@ -549,27 +555,25 @@ class Shredder {
         }
     }
 
-    // The typed leaf of a scalar pair takes `v`? Writes it when it does (and `write`).
-    bool typed(const Pair& p, yyjson_val* v, int level, bool write) {
+    // The typed leaf of a scalar pair takes `v`? Writes it when it does.
+    bool typed(const Pair& p, yyjson_val* v, int level) {
         ShredLeaf& l = leaves_[static_cast<size_t>(p.typed_leaf)];
         const yyjson_type kind = yyjson_get_type(v);
         switch (p.kind) {
         case ShredType::String:
             if (kind != YYJSON_TYPE_STR) return false;
-            if (write) {
-                l.offset.push_back(static_cast<uint32_t>(l.bytes.size()));
-                l.bytes.append(yyjson_get_str(v), yyjson_get_len(v));
-            }
+            l.offset.push_back(static_cast<uint32_t>(l.bytes.size()));
+            l.bytes.append(yyjson_get_str(v), yyjson_get_len(v));
             break;
         case ShredType::Bool:
             if (kind != YYJSON_TYPE_BOOL) return false;
-            if (write) l.boolean.push_back(yyjson_is_true(v) ? 1 : 0);
+            l.boolean.push_back(yyjson_is_true(v) ? 1 : 0);
             break;
         case ShredType::Int64: {
             if (kind != YYJSON_TYPE_RAW) return false;
             const Number n = classify_number(yyjson_get_raw(v), yyjson_get_len(v));
             if (n.kind != Number::Int) return false;
-            if (write) l.i64.push_back(n.i);
+            l.i64.push_back(n.i);
             break;
         }
         case ShredType::Decimal: {
@@ -577,77 +581,71 @@ class Shredder {
             const Number n = classify_number(yyjson_get_raw(v), yyjson_get_len(v));
             // Only a literal of the column's own scale: at any other it would read back as other text.
             if (n.kind != Number::Decimal || n.scale != p.scale || n.digits > p.precision) return false;
-            if (write) {
-                if (p.precision <= 18) l.i64.push_back(static_cast<int64_t>(n.unscaled));
-                else l.i128.push_back(n.unscaled);
-            }
+            if (p.precision <= 18) l.i64.push_back(static_cast<int64_t>(n.unscaled));
+            else l.i128.push_back(n.unscaled);
             break;
         }
         default: return false;
         }
-        if (write) l.def.push_back(static_cast<uint8_t>(level + 1));
+        l.def.push_back(static_cast<uint8_t>(level + 1));
         return true;
     }
 
-    // One row of pair `pi`. `v` is its value, or null when the field is missing; `level` the
-    // definition level its enclosing group is present at. `collect` only gathers the field
-    // names the row's binary values will use; otherwise every leaf under the pair gets its row.
-    void pair(int pi, yyjson_val* v, int level, bool collect) {
+    // One row of pair `pi`: every leaf under the pair gets its row. `v` is its value, or null
+    // when the field is missing; `level` the definition level its enclosing group is present
+    // at. A binary value is listed in `binary_` and its field names collected; encode() writes
+    // it. One walk: walking the row once for its names and again to write it cost each object
+    // its member sort and name lookups twice (profile 2026-12-28).
+    void pair(int pi, yyjson_val* v, int level) {
         const Pair& p = pairs_[static_cast<size_t>(pi)];
         if (v == nullptr) {                                        // missing: value and typed_value both null
-            if (!collect) for (int i = p.first_leaf; i < p.end_leaf; ++i) null_at(i, level);
+            for (int i = p.first_leaf; i < p.end_leaf; ++i) null_at(i, level);
             return;
         }
         if (p.kind == ShredType::Object && yyjson_is_obj(v)) {
             // The shredded fields go to their pairs; what is left is the residual object.
             const std::vector<RowEncoder::Member>& m = row_.sorted_members(v, 0);
-            // Scratch kept per nesting level: allocating the two for every object was a fifth
-            // of the encode (profile 2026-12-28). A deque, so a deeper level's first use does
+            // Scratch kept per nesting level: allocating it for every object was a fifth of
+            // the encode (profile 2026-12-28). A deque, so a deeper level's first use does
             // not move the ones the calls above it still hold.
-            while (scratch_.size() <= static_cast<size_t>(level)) scratch_.emplace_back();
-            std::vector<uint32_t>& residual = scratch_[static_cast<size_t>(level)].residual;
-            std::vector<yyjson_val*>& found = scratch_[static_cast<size_t>(level)].found;
-            residual.clear();
+            while (found_.size() <= static_cast<size_t>(level)) found_.emplace_back();
+            std::vector<yyjson_val*>& found = found_[static_cast<size_t>(level)];
             found.assign(p.names.size(), nullptr);
+            const uint32_t from = static_cast<uint32_t>(binary_members_.size());
             for (uint32_t i = 0; i < m.size(); ++i) {
                 const auto at = std::lower_bound(p.names.begin(), p.names.end(), m[i].key,
                     [](const std::string& name, const RowEncoder::Key& k) {
                         return RowEncoder::key_less({name.data(), name.size()}, k);
                     });
                 if (at != p.names.end() && at->size() == m[i].key.len &&
-                    std::memcmp(at->data(), m[i].key.s, m[i].key.len) == 0)
+                    std::memcmp(at->data(), m[i].key.s, m[i].key.len) == 0) {
                     found[static_cast<size_t>(at - p.names.begin())] = m[i].val;
-                else
-                    residual.push_back(i);
-            }
-            if (collect) {
-                for (uint32_t i : residual) {
+                } else {
+                    binary_members_.push_back(m[i]);
                     row_.keys.push_back(m[i].key);
                     row_.collect(m[i].val, 1);
                 }
-            } else if (residual.empty()) {
+            }
+            const uint32_t to = static_cast<uint32_t>(binary_members_.size());
+            if (to == from) {
                 null_at(p.value_leaf, level);
             } else {
-                ShredLeaf& l = leaves_[static_cast<size_t>(p.value_leaf)];
-                l.def.push_back(static_cast<uint8_t>(level + 1));
-                l.offset.push_back(static_cast<uint32_t>(l.bytes.size()));
-                row_.object(l.bytes, m, residual, 0);
+                leaves_[static_cast<size_t>(p.value_leaf)].def.push_back(static_cast<uint8_t>(level + 1));
+                binary_.push_back({p.value_leaf, nullptr, from, to});
             }
             // `m` is the encoder's depth-0 scratch, which a field's own object reuses: the
-            // members were copied out into `found` above.
-            for (size_t f = 0; f < p.fields.size(); ++f) pair(p.fields[f], found[f], level + 1, collect);
+            // members were copied out into `found` and `binary_members_` above.
+            for (size_t f = 0; f < p.fields.size(); ++f) pair(p.fields[f], found[f], level + 1);
             return;
         }
-        if (p.typed_leaf >= 0 && typed(p, v, level, !collect)) {
-            if (!collect) null_at(p.value_leaf, level);
+        if (p.typed_leaf >= 0 && typed(p, v, level)) {
+            null_at(p.value_leaf, level);
             return;
         }
         // Not what the pair shreds: the whole value is binary, and nothing under typed_value is set.
-        if (collect) { row_.collect(v, 0); return; }
-        ShredLeaf& l = leaves_[static_cast<size_t>(p.value_leaf)];
-        l.def.push_back(static_cast<uint8_t>(level + 1));
-        l.offset.push_back(static_cast<uint32_t>(l.bytes.size()));
-        row_.value(l.bytes, v, 0);
+        row_.collect(v, 0);
+        leaves_[static_cast<size_t>(p.value_leaf)].def.push_back(static_cast<uint8_t>(level + 1));
+        binary_.push_back({p.value_leaf, v, 0, 0});
         for (int i = p.first_leaf; i < p.end_leaf; ++i)
             if (i != p.value_leaf) null_at(i, level);
     }
@@ -657,11 +655,12 @@ class Shredder {
     std::vector<Pair> pairs_;
     int root_ = 0;
     RowEncoder row_;
-    struct ObjectScratch {
-        std::vector<uint32_t> residual;      // the members of an object that are not shredded
-        std::vector<yyjson_val*> found;      // per shredded field, its value in the object
-    };
-    std::deque<ObjectScratch> scratch_;      // indexed by pair()'s level
+    std::deque<std::vector<yyjson_val*>> found_;   // by pair()'s level: per shredded field, its value in the object
+    // The row's binary values, in the order the walk met them: `val` whole, or (val null)
+    // the residual object of members [from, to) of binary_members_.
+    struct Binary { int leaf; yyjson_val* val; uint32_t from, to; };
+    std::vector<Binary> binary_;
+    std::vector<RowEncoder::Member> binary_members_;
 };
 
 }  // namespace variant

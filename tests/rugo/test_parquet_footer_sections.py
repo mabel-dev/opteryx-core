@@ -304,3 +304,31 @@ def test_patch_does_not_restate_a_cut_bound_as_exact():
 
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])
+
+
+# ---- shredded VARIANT leaves ------------------------------------------------------------------------
+
+
+def test_typed_variant_leaves_state_ndv_and_mcv_under_their_column_path():
+    """A shredded VARIANT's typed leaves get the file-level entries, keyed by Parquet column
+    path (ruled 2026-12-29). Its `metadata` and `value` leaves hold encodings and get none."""
+    rows = [
+        '{"kind":"%s","n":%d,"flag":%s}' % ("abc"[i % 3], i % 40, "true" if i % 2 else "false")
+        for i in range(2048)
+    ]
+    from rugo import jsonl
+
+    lines = "".join('{"id":%d,"data":%s}\n' % (i, r) for i, r in enumerate(rows)).encode()
+    (morsel,) = list(jsonl.read_jsonl(lines, explicit_schema={"id": "INT64", "data": "VARIANT"}))
+    buf = write_parquet(morsel, max_rows_per_row_group=512)
+    kv = _kv(_footer(buf))
+    assert kv["rugo.ndv.data.typed_value.kind.typed_value"] == "exact:3"
+    assert kv["rugo.ndv.data.typed_value.n.typed_value"] == "exact:40"
+    # a bool leaf is not tracked, as a bool column is not; nor the encodings
+    stated = {k for k in kv if k.startswith(("rugo.ndv.", "rugo.mcv."))}
+    assert not any(k.endswith((".metadata", ".value")) or ".flag." in k for k in stated), stated
+
+    # a patch carries a VARIANT through unchanged, and its leaves' entries with it
+    pkv = _kv(_footer(patch_columns(buf, rename={"id": "ident"})))
+    assert {k: v for k, v in pkv.items() if ".data." in k} == {k: v for k, v in kv.items() if ".data." in k}
+    assert pkv["rugo.ndv.data.typed_value.kind.typed_value"] == "exact:3"

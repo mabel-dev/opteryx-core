@@ -147,6 +147,13 @@ object). *Recommend:* shredded members in schema order, then residual members in
 order. JSON object order carries no meaning; `nested_json.hpp` already took "schema order,
 cheapest".
 
+**What a VARIANT guarantees (ruled 2026-12-29: checked when used).** A VARIANT value is not
+promised to be valid JSON. One read from Parquet, or returned by `->`, always is. One read
+from JSONL is an object or array whose brackets balance and nothing more: `{"a" 1}` is
+accepted, because validating would cost the reader a parse it is built to avoid. Invalid
+text fails where it is first parsed: a `->` / `->>` / `@?` over that row, or a Parquet or
+JSONL write. `CAST(x AS VARIANT)` is refused, so there is no other way in.
+
 ## 4. Read path (rugo, native)
 
 ### 4.1 Footer + whole-value reads
@@ -351,6 +358,15 @@ match go to `value` — always correct, only slower. Typed leaves get normal sta
 page indexes.
 
 `shortcut: arrays are never shredded, upgrade when a workload filters inside arrays.`
+
+**The sample is whatever the first write holds (ruled 2026-12-29: accepted).** The streaming
+writer fixes the shredding from its first `write_row_group` call, however few rows that is,
+and does not hold rows back to gather a fuller sample: holding back delays the first bytes
+written. `write_parquet` uses the first `max_rows_per_row_group` rows. A field absent from
+that sample is not shredded anywhere in the file. Its values are still stored and read
+correctly from `value`; they have no typed leaf, so no statistics, no pruning and no
+pass-through read. Nothing reports it. A write whose first rows are unrepresentative (a
+small first morsel, or a sort that puts one record shape first) pays this for the file.
 
 ### 5.3 What writes VARIANT
 Every rugo Parquet write of a DRAKEN_VARIANT column (CTAS, INSERT, dataset writes, OPTIMIZE

@@ -10,7 +10,8 @@
 // hashes per row group and states the file's heaviest ones in FileMetaData
 // key_value_metadata (parquet.thrift field 5):
 //
-//   key   "rugo.mcv." + the column's TOP-LEVEL name
+//   key   "rugo.mcv." + the column's name, as `rugo.ndv` names it (file_ndv.hpp): a typed
+//         leaf of a shredded VARIANT goes by its Parquet column path
 //   value "h32c32:" + base64 of up to kFileMcvMaxEntries entries of 8 bytes:
 //         uint32 LE  low 32 bits of the value's XXH64 (seed 0) over its PLAIN
 //                    bytes, as the bloom filter hashes it

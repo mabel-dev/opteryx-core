@@ -748,11 +748,47 @@ So nobody re-checks:
   bind NVARCHAR, which the 2026-08-08 ruling did not cover). *Recommend: yes, scoped to
   path columns as `_scan_category` already scopes the optimizer gate.*
 - **R-c (R2):** how a leaf is named in `rugo.ndv` / `rugo.mcv`, and whether leaves get
-  blooms by default.
+  blooms by default. **RULED 2026-12-29: named by its Parquet column path; string leaves
+  get bloom filters by default; NDV for leaves is to be built.**
 - **R-d (R5):** only after its measurement — whether compaction may move leaves without
-  rendering text.
+  rendering text. **CLOSED 2026-12-29:** no ruling asked; the parallel encode halved
+  OPTIMIZE and nothing further is proposed.
 - **R3** changes when the streaming writer cuts its first row group (it buffers). Say if
-  that is not acceptable.
+  that is not acceptable. **RULED 2026-12-29: not acceptable — the writer does not hold
+  rows back. Learning from the first write is accepted and documented
+  (`docs/parquet_variant_design.md` §5.2).**
+- **What a VARIANT guarantees. RULED 2026-12-29: checked when used.** JSONL may put
+  bracket-balanced non-JSON into a VARIANT; it fails where first parsed or written
+  (`docs/parquet_variant_design.md` §3).
+- **Writer speed. RULED 2026-12-29: it matters (JSONBench load).** "One walk for a row with
+  no residual" (R4) is to be built.
+
+## Built 2026-12-29 [measured]
+
+One JSONBench shard (1M rows, 0.48 GB JSONL) through `variant/load.py`, five runs each.
+
+- **One walk per row in the encoder (R4).** `Shredder::pair` no longer walks a row once for
+  its field names and again to write it; binary values are listed during the one walk and
+  written once the row's names are known. Process CPU 4.65-4.79 s -> 4.27-4.38 s (-8%);
+  wall 1.2 s both. Output byte-identical apart from the build stamp.
+- **NDV/MCV for typed leaves (R2, ruling R-c).** The writer already computed them and
+  dropped them at the footer; they are now written under `rugo.ndv.` / `rugo.mcv.` + the
+  leaf's Parquet column path, and carried by the patch path. Footer 86.1 -> 96.5 KB on a
+  92.8 MB file (30 entries); no time change. **Nothing reads them yet** (below).
+
+Not built, and why:
+
+- **The planner's use of leaf NDV/MCV.** A pushed path column is known to the planner by
+  its rendered expression; the manifest has no such column, `READ_PARQUET` puts no footer
+  statistics in its manifest at all, and a leaf's entry is only true where the sibling
+  `value` column holds nothing. This needs a design.
+- **Leaf bloom filters.** Not written, and the reader's probe matches a predicate to a
+  column by name, so it could not reach one. JSONBench's five queries have no point lookup
+  on a high-cardinality path, so they would not use one.
+- **Leaf page index.** Still declined by the writer (`page_index_bound_kind`).
+
+What does read a leaf today: row-group min/max pruning for a `->>` path
+(`_prune_row_groups`, with the `value`-is-empty guard).
 
 ## Sign-off for any item built from this
 

@@ -199,6 +199,9 @@ jobs:
           - name: rest
             args: --ignore=tests/sql --ignore=tests/unit/connectors
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write  # Workload Identity Federation → GCS reads
     steps:
 
       - name: Checkout code
@@ -267,10 +270,13 @@ jobs:
       - name: Checkout opteryx-catalog beside the workspace
         run: git clone --depth 1 https://github.com/mabel-dev/opteryx-catalog.git "$GITHUB_WORKSPACE/../opteryx-catalog"
 
+      # Keyless (Workload Identity Federation), no stored key. The account can only
+      # read gs://mabel_data; gs://opteryx is public.
       - name: "Authenticate to Google Cloud"
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: '${{ secrets.GCP_KEY }}'
+          workload_identity_provider: projects/762690895289/locations/global/workloadIdentityPools/github/providers/github
+          service_account: gh-regression@mabeldev.iam.gserviceaccount.com
 
       # tests/fuzzing is NOT part of this run. The fuzzers seed themselves randomly,
       # so a commit's result depended on which seeds it drew: a push went red

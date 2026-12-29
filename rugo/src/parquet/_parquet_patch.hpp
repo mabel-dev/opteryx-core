@@ -947,8 +947,8 @@ inline std::vector<uint8_t> PatchParquetColumns(const uint8_t *src, size_t src_l
   if (source_is_rugo) {
     for (size_t j = 0; j < cols.size(); j++) {
       const int s = cols[j].src_index;
-      if (s < 0 || cols[j].reencode || cols[j].shape.is_array || !cols[j].shape.path.empty())
-        continue;   // the keys name top-level fields: a group's leaves have none
+      if (s < 0 || cols[j].reencode || cols[j].shape.is_array || !has_file_value_stats(cols[j].shape))
+        continue;
       const std::string &src_name = fs.row_groups[0].columns[(size_t)s].name;
       auto mt = fs.key_value_metadata.find(
           std::string(rugo_parquet::kFileMcvKeyPrefix) + src_name);

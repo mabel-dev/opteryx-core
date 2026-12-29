@@ -8,7 +8,9 @@
 // computes for every chunk, and states it once in FileMetaData
 // key_value_metadata (parquet.thrift field 5):
 //
-//   key   "rugo.ndv." + the column's TOP-LEVEL name
+//   key   "rugo.ndv." + the column's name: a top-level column's own, or for a typed leaf of
+//         a shredded VARIANT its Parquet column path joined with '.'
+//         (`data.typed_value.commit.typed_value.collection.typed_value`)
 //   value "exact:<n>"    n distinct non-null values, counted exactly
 //         "kmv1024:<n>"  n estimated by a K=1024 KMV sketch (~3% relative
 //                        standard error), at least 1024
@@ -17,6 +19,10 @@
 // without the key means NOT TRACKED, never zero (an all-null column, a bool or
 // LIST column, or a file rugo patched). Readers trust the key only in a file
 // whose `created_by` identifies rugo — the same rule as `rugo.sum`.
+//
+// A leaf's count is of the values held IN THE LEAF. A row whose value at that path is not
+// the leaf's type sits in the sibling `value` column and is not counted, so the entry
+// describes the path only where `value` holds nothing for it.
 #include <cstdint>
 #include <string>
 #include <string_view>
