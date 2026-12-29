@@ -214,6 +214,18 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
                 raise PropertyGraphRelation(self.dataset) from exc
             raise DatasetNotFoundError(dataset=self.dataset, connector=self.__type__) from exc
 
+    @property
+    def filesystem(self):
+        """The filesystem this table's data files must be read with, or None for the
+        platform's own (`resolve_scan_filesystem`). An external catalog can vend a
+        storage credential with a table; its dataset then supplies a filesystem
+        holding that credential as `data_filesystem`."""
+        return getattr(self.table, "data_filesystem", None)
+
+    @property
+    def storage_type(self):
+        return getattr(self.filesystem, "storage_type", None)
+
     def can_push_topn(self, order_by) -> bool:
         return single_physical_column_topn(order_by)
 
@@ -978,8 +990,11 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         """The resolved snapshot's manifest parquet, decoded natively over the
         relation's schema, with its merge-on-read deletes resolved.
 
-        Cached by the manifest's location - written once per snapshot, never
-        rewritten - and the layout it was decoded against. The bytes are read
+        Cached by the workspace, the manifest's location - written once per
+        snapshot, never rewritten - and the layout it was decoded against. The
+        workspace, because an external catalog says where its own manifests are: a
+        hit is a read that was never made, so it must not answer for a manifest
+        only another workspace has been allowed to open. The bytes are read
         for the RESOLVED snapshot by its own id: asking for "current" again
         could meet a commit that landed since, pairing this snapshot's schema
         with the next one's files."""
@@ -998,7 +1013,14 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
             # a snapshot with no manifest is an empty dataset
             return _empty_manifest(self.schema, bounds_are_ordinal)
 
-        key = (location, names, physical, tuple(sorted(position_of_field_id.items())), bounds_are_ordinal)
+        key = (
+            self.workspace,
+            location,
+            names,
+            physical,
+            tuple(sorted(position_of_field_id.items())),
+            bounds_are_ordinal,
+        )
         native = _decoded_manifest_cache_get(key)
         if native is not None:
             return native
@@ -1074,7 +1096,7 @@ class _MaintenanceLeaseHandle:
 
 
 # Decoded catalog manifests, shared across queries (the connector is recreated
-# per query). Keyed by manifest location + the layout decoded against; bounded
+# per query). Keyed by workspace + manifest location + the layout decoded against; bounded
 # by entry count AND by the manifests' own resident bytes
 # (NativeManifest.resident_bytes), LRU eviction. An entry is only ever read: a
 # Manifest narrows by COPYING (subset / with_paths), never in place.
