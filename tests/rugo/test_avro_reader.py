@@ -674,9 +674,9 @@ def test_uuid_inside_a_record_renders_lowercase_text():
 
 
 def test_uuid_string_that_is_not_a_uuid_fails():
-    data = _write(_record([{"name": "u", "type": {"type": "string", "logicalType": "uuid"}}]),
-                  [{"u": "not-a-uuid"}])
-    _refuses(data, r"uuid value is not 8-4-4-4-12")
+    # Built by hand: fastavro (1.15.0 on) refuses to write an invalid uuid.
+    schema = b'{"type":"record","name":"r","fields":[{"name":"u","type":{"type":"string","logicalType":"uuid"}}]}'
+    _refuses(_container(schema, _zz(10) + b"not-a-uuid", 1), r"uuid value is not 8-4-4-4-12")
 
 
 @pytest.mark.parametrize("lt", ["timestamp-nanos", "local-timestamp-micros"])
