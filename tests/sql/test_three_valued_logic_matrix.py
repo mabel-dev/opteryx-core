@@ -302,14 +302,6 @@ def _over(source, sql):
     )
 
 
-def _known_refusal(position, predicate, error):
-    """Valid SQL the engine refuses today. Refusing is not a wrong answer; wrong rows from
-    the same shapes still fail."""
-    return (
-        predicate.startswith("b != ") and "does not produce a true/false result" in str(error)
-    ) or (position == "GROUP BY p" and "output column the engine could not resolve" in str(error))
-
-
 def _wrong_positions(sources, source, predicate, truth):
     """{position: (expected, got)} for every position whose answer is not the oracle's."""
     relation = sources[source]
@@ -322,8 +314,6 @@ def _wrong_positions(sources, source, predicate, truth):
         try:
             got = sorted(_fetch(sql), key=repr)
         except Exception as error:  # reported with every other position, then failed
-            if _known_refusal(position, predicate, error):
-                return
             got = f"{type(error).__name__}: {error}"
         if got != sorted(expected, key=repr):
             wrong[position] = (expected, got)
@@ -422,8 +412,6 @@ def test_subquery_predicate_is_three_valued(sources, source, contents, kind):
     wrong = {}
     for q, other in (("t.i > 1", _Q[1]), ("t.i <= 1", lambda r: _not(_Q[1](r)))):
         for shape, fn in FILTER_POSITIONS.items():
-            if kind == "IN" and shape.startswith("NOT (NOT ({p})"):
-                continue  # refused by the engine
             expected = [(row["n"],) for row, t in zip(ROWS, truths) if fn(t, other(row)) is True]
             got = sorted(_fetch(f"SELECT t.n FROM {outer} WHERE {shape.format(p=p, q=q)}"))
             if got != expected:
@@ -435,6 +423,59 @@ def test_subquery_predicate_is_three_valued(sources, source, contents, kind):
         if got != expected:
             wrong[f"SELECT p, filtered above by {q}"] = (expected, got)
     assert not wrong, _report(f"{kind} over {contents}", wrong)
+
+
+_BOOLEAN_TESTS = {
+    "b = TRUE": lambda b: b,
+    "TRUE = b": lambda b: b,
+    "b != FALSE": lambda b: b,
+    "b = FALSE": _not,
+    "b != TRUE": _not,
+}
+
+
+@pytest.mark.parametrize("source", ["values", "parquet"])
+@pytest.mark.parametrize("test", _BOOLEAN_TESTS)
+@pytest.mark.parametrize("column", ["CAST(b AS BOOLEAN)", "(b)", "i > 1"])
+def test_projected_boolean_filters(sources, source, test, column):
+    """`alias = TRUE` is rewritten to the expression behind the alias. When that is a plain
+    column the filter's root is a bare BOOLEAN column, which was refused."""
+    value = (lambda row: _Q[1](row)) if column == "i > 1" else (lambda row: row["b"])
+    relation = f"(SELECT {column} AS b, n FROM {sources[source]}) AS w"
+    truths = [_BOOLEAN_TESTS[test](value(row)) for row in ROWS]
+    for shape, want in ((test, True), (f"NOT ({test})", False), (f"NOT (NOT ({test}))", True)):
+        expected = [(row["n"],) for row, t in zip(ROWS, truths) if t is want]
+        assert sorted(_fetch(f"SELECT n FROM {relation} WHERE {shape}")) == expected, shape
+
+
+# Keys the optimizer replaces with another expression: the key must stay the output column.
+_FOLDED_KEYS = {
+    "i = 1 OR i = 2": lambda i: None if i is None else i in (1, 2),
+    "(i = 1 OR i = 2)": lambda i: None if i is None else i in (1, 2),
+    "i = 1 OR i IN (2, 3)": lambda i: None if i is None else i in (1, 2, 3),
+    "i > 1 AND 1 = 1": lambda i: None if i is None else i > 1,
+    "i IS NOT DISTINCT FROM 1": lambda i: i == 1,
+    "i IS DISTINCT FROM 1": lambda i: i != 1,
+    "i + 0": lambda i: i,
+    "(i)": lambda i: i,
+    "((i))": lambda i: i,
+}
+
+
+@pytest.mark.parametrize("source", ["values", "parquet"])
+@pytest.mark.parametrize("key", _FOLDED_KEYS)
+def test_group_by_a_rewritten_key(sources, source, key):
+    groups = [_FOLDED_KEYS[key](row["i"]) for row in ROWS]
+    expected = sorted(((k, groups.count(k)) for k in set(groups)), key=repr)
+    relation = sources[source]
+    for sql in (
+        f"SELECT {key} AS v, COUNT(*) AS c FROM {relation} GROUP BY {key}",
+        f"SELECT {key} AS v, COUNT(*) AS c FROM {relation} GROUP BY 1",
+        f"SELECT {key} AS v, COUNT(*) AS c FROM {relation} GROUP BY {key} HAVING COUNT(*) > 0",
+        f"SELECT {key} AS v, COUNT(*) AS c FROM {relation} GROUP BY {key} ORDER BY {key}",
+        f"SELECT v, c FROM (SELECT {key} AS v, COUNT(*) AS c FROM {relation} GROUP BY {key}) AS g",
+    ):
+        assert sorted(_fetch(sql), key=repr) == expected, sql
 
 
 if __name__ == "__main__":  # pragma: no cover

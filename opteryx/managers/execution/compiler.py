@@ -61,6 +61,7 @@ from opteryx.compiled.structures.expressions import And
 from opteryx.compiled.structures.expressions import Cast
 from opteryx.compiled.structures.expressions import Literal
 from opteryx.compiled.structures.expressions import Function
+from opteryx.compiled.structures.expressions import UnaryOperator
 
 _QUEUE_DEPTH = 4
 
@@ -1539,6 +1540,27 @@ class _Compiler:
             self._rewrite_decimal_compares(self._rewrite_between(
                 self._rewrite_case(expr)))))
 
+    def _as_mask(self, expr):
+        """`expr` as a filter root. A bare BOOLEAN column is a load, which may arrive
+        dict- or constant-shaped, not a mask; `IS TRUE` of it is one and keeps the same
+        rows. The optimizer leaves this root behind (`alias = TRUE` over a plain column,
+        `NOT NOT (x IN (subquery))`)."""
+        while expr.node_type == NodeType.NESTED:
+            expr = expr.centre
+        column = expr.schema_column
+        if (
+            expr.node_type in (NodeType.IDENTIFIER, NodeType.EVALUATED)
+            and column.column_type is not None
+            and column.column_type.physical == DrakenType.BOOL
+        ):
+            return UnaryOperator(
+                value="IsTrue",
+                centre=expr,
+                schema_column=column,
+                arena=self.plan_context.expressions,
+            )
+        return expr
+
     def _lower_expression(self, expr, what):
         # Every caller lowers a BOOLEAN predicate (WHERE / HAVING / nested-loop
         # `on`) that is handed to add_expr_filter. Admit exactly what the engine's
@@ -1561,7 +1583,7 @@ class _Compiler:
         from opteryx.operators._operators import bytecode_is_c_native_predicate
         from opteryx.operators._operators import bytecode_non_c_native_op
 
-        bc = self._lower_bytecode(expr)
+        bc = self._lower_bytecode(self._as_mask(expr))
         if not bytecode_is_c_native_predicate(bc):
             # The gate has two independent halves; say which one said no rather than
             # blaming an operation when the program was in fact non-bool-final.
@@ -1608,7 +1630,7 @@ class _Compiler:
         from opteryx.operators._operators import bytecode_is_bool_final
 
         root = self._compose_predicate_nodes(predicates)
-        bc = self._lower_bytecode(root)
+        bc = self._lower_bytecode(self._as_mask(root))
         if not bytecode_is_bool_final(bc):
             _unsupported(
                 f"filtering on {md_code(format_expression(root))} directly",

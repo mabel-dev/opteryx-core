@@ -839,7 +839,16 @@ class ConstantFoldingStrategy(OptimizationStrategy):
             context.optimized_plan[context.node_id] = node
 
         if node.node_type == LogicalPlanStepType.AggregateAndGroup:
-            node.groups = [g.centre if g.node_type == NodeType.NESTED else g for g in node.groups]
+            # A wrapper that carries an identity its centre does not have stays: a folded
+            # key (`x OR FALSE` -> x) is read above under the identity it was written with.
+            node.groups = [
+                g.centre
+                if g.node_type == NodeType.NESTED
+                and g.centre.schema_column is not None
+                and g.centre.schema_column.identity == g.schema_column.identity
+                else g
+                for g in node.groups
+            ]
             node.groups = [
                 _fold(g, self.telemetry, plan_context=context.plan_context)
                 for g in node.groups
