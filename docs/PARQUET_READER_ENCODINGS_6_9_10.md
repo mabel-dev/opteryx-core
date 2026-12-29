@@ -264,8 +264,9 @@ dictionary the writer built. `"fast"` still writes ALP only when asked.
 `alp=False` turns it off.
 
 Every footer now states `rugo.write_profile` = `<profile>:<policy version>`
-(`fast:1`, `storage:1`), so compaction can later find files written under a
-lighter or older policy. Compaction does not read it yet. Raise the version in
+(`fast:1`, `storage:1`), and compaction rule D rewrites files written under a
+lighter or older policy, in relations with a FLOAT32/FLOAT64 column (ARRAYs
+included), after rules A-C. Raise the version in
 `_parquet_writer.hpp` when a profile's policy changes enough to rewrite files.
 
 ### Measured ALP size (rugo, zstd on top, 20k values) [M, single run]

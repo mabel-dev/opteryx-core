@@ -1199,7 +1199,9 @@ pypi's point lookups (P4, P8 roughly double), net slower than b4 on GCS. The
   `OPTIMIZE … FINAL` counts a stale file as needing work, so a window of
   already-compacted files is rewritten up to the disk budget in one pass
   (without a sort key: every stale file). With the knob off nothing is read and
-  nothing changes. A threshold change makes every file stale again.
+  nothing changes. A threshold change makes every file stale again. Since
+  2026-12-29 the same rule, knob or not, also marks a file stale in a relation
+  with float columns when its `rugo.write_profile` is not the current "storage".
 - **Tests**: `tests/planner/test_compaction_layout_debt.py` (rule order, one per
   pass, single-file, FINAL windows, nothing stale = nothing selected),
   `tests/storage/test_narrow_layout_sink.py` (local store end to end: off = no
