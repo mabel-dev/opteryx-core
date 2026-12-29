@@ -1076,6 +1076,10 @@ class ConcurrentModificationError(DatabaseError):
     NOTHING was published - the data files this statement wrote are orphans the
     reclamation sweeps collect.
 
+    MERGE, UPDATE and DELETE raise it for the whole time since their scan, when a commit
+    in it may have changed or removed rows: publishing would leave this statement's copy
+    of a row beside the other writer's.
+
     Deliberately NOT retried automatically. Whether the work survives the race
     depends on what won it: a winner that appended leaves this statement's
     assumptions intact, but a winner that compacted has moved rows between

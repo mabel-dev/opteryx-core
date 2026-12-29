@@ -91,6 +91,7 @@ class MergeNode(BasePlanNode):
         # held, so the index is exact and free where a per-row string would be
         # dragged through the join for no information gain.
         self.file_paths = step.file_paths
+        self.baseline_snapshot_id = step.baseline_snapshot_id
         # The provenance receipt and its producer - see InsertNode.
         # The connector API takes a list (None: not recorded); step lists are tuples.
         self.read_sources = None if step.read_sources is None else list(step.read_sources)
@@ -188,6 +189,7 @@ class MergeNode(BasePlanNode):
                     operation=self.operation,
                     read_sources=self.read_sources,
                     produced_by=self.produced_by,
+                    baseline_snapshot_id=self.baseline_snapshot_id,
                 )
             except Exception:
                 # A refused commit leaves the outputs referenced by nothing.

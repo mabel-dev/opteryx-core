@@ -21,11 +21,13 @@ Three rule families, tried in the order ``compact()`` used:
   C  delete debt      one file rewritten purely to shed merge-on-read deletes.
                       The case A and B never reach: an at-target file that is
                       heavily deleted.
-  D  layout debt      one file rewritten purely because it was written without
-                      the per-column layout the engine now writes
-                      (PARQUET_WRITE_NARROW_CHUNK_BYTES). Last, and only when
-                      that knob is on: without it existing data never moves,
-                      because A-C (and FINAL on compacted files) select nothing.
+  D  layout debt      one file rewritten purely because of how it was written:
+                      without the per-column layout the engine now writes
+                      (PARQUET_WRITE_NARROW_CHUNK_BYTES, when that knob is on),
+                      or, in a relation with float columns, without the current
+                      "storage" profile (rugo.write_profile). Last: without it
+                      existing data never moves, because A-C (and FINAL on
+                      compacted files) select nothing.
 
 A dataset whose manifest holds a SINGLE file is rejected unless rule C or D
 fires: there is nothing to merge it with, so only a rewrite-in-place to shed
@@ -72,10 +74,11 @@ class CompactionFile:
     deleted_record_count: int = 0
 
     layout_stale: bool = False
-    """Written without the per-column layout the engine writes now — its footer
-    does not carry the current ``rugo.narrow_chunk_bytes``. Not a manifest fact:
-    the planning strategy reads it off the footers, and only when the layout is
-    on, so it is False whenever it was not looked at."""
+    """Not written the way compaction writes now — its footer does not carry the
+    current ``rugo.narrow_chunk_bytes`` (layout on) or ``rugo.write_profile``
+    (relation with float columns). Not a manifest fact: the planning strategy
+    reads it off the footers, and only when one of the two applies, so it is
+    False whenever it was not looked at."""
 
 
 def compaction_files(manifest) -> List[CompactionFile]:
@@ -453,7 +456,7 @@ def _select_layout_debt(
     entries: Sequence[CompactionFile],
     sort_column: Optional[str],
 ) -> Optional[CompactionPlan]:
-    """Rewrite one file written without the current per-column layout.
+    """Rewrite one file not written with the current layout or storage profile.
 
     Rule C's shape: no size floor, no partner, one file per pass, rewritten in
     place by a single-file ``combine`` that keeps its row order (a sorted file

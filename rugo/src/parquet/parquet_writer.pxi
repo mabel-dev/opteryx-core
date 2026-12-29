@@ -80,6 +80,11 @@ from parquet_writer cimport (
 )
 
 
+# The footer key naming the write profile, and the version of the "storage" policy written now.
+WRITE_PROFILE_KEY = (<bytes>parquet_writer.kWriteProfileKey).decode("ascii")
+STORAGE_PROFILE_VERSION = parquet_writer.kStorageProfileVersion
+
+
 cdef int _resolve_profile(str where, str compression, str profile) except -1:
     """Map a profile name to its enum, rejecting contradictions.
 
@@ -155,7 +160,7 @@ def write_parquet(Morsel morsel not None, str compression="zstd",
                   str profile="fast",
                   bint page_index=True,
                   Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
-                  alp=False, bint statistics=True,
+                  alp=None, bint statistics=True,
                   Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                   Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None):
     """Serialize a Morsel to a parquet file (bytes).
@@ -164,7 +169,8 @@ def write_parquet(Morsel morsel not None, str compression="zstd",
     profile: "fast" (default) or "storage" — selects the compression effort.
         The zstd level is never passed in; it is chosen per column from the
         column's physical type. "fast" is for CTAS/upload latency; "storage"
-        raises only the BYTE_ARRAY level, for the defragmenter. Requires
+        raises only the BYTE_ARRAY level and tries ALP on float columns (see
+        alp), for the defragmenter. Requires
         compression="zstd"; pairing it with "none" raises ValueError.
         Independently of the profile, a column chunk whose compressed form is
         not smaller than its raw form is stored raw and marked UNCOMPRESSED.
@@ -218,16 +224,19 @@ def write_parquet(Morsel morsel not None, str compression="zstd",
     sorted_descending: sort direction for `sorted_by` (default ascending).
         nulls_first is implied: True for ascending, False for descending
         (matches draken's own null-ordering convention).
-    alp: False (default) writes FLOAT32/FLOAT64 data pages PLAIN. True encodes
+    alp: None (default) lets the profile decide: False for "fast", True for
+        "storage". False writes FLOAT32/FLOAT64 data pages PLAIN. True encodes
         every FLOAT32/FLOAT64 column's data pages (ARRAY leaves included) with
         ALP, parquet encoding 10; an iterable of column names (str) limits it
         to those, and naming a column that is absent or not FLOAT32/FLOAT64
         raises ValueError. ALP is a Preview encoding in the parquet spec: a
-        reader without ALP support cannot read those columns, so it is opt-in.
-        A chunk keeps ALP only when it is smaller than PLAIN (bytes before
-        compression); otherwise that chunk is written PLAIN. A
-        dictionary-encoded chunk is unaffected (its data pages are codes and
-        its dictionary page stays PLAIN).
+        reader without ALP support cannot read those columns, so
+        "fast" does not use it unasked. A chunk keeps ALP only when it is smaller
+        than PLAIN (before compression for "fast", as stored for "storage");
+        otherwise that chunk is written PLAIN. "storage"
+        also takes ALP over a dictionary it built when ALP stores smaller. Any
+        other dictionary-encoded chunk is unaffected (its data pages are codes
+        and its dictionary page stays PLAIN).
     statistics: True (default) writes each column chunk's Statistics (null
         count, min/max, distinct count), its `rugo.sum`, its SizeStatistics and
         the file's `rugo.ndv.*` entries, which is what lets a reader prune row
@@ -277,7 +286,7 @@ def write_parquet_with_bounds(Morsel morsel not None, str compression="zstd",
                               str profile="fast",
                               bint page_index=True,
                               Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
-                              alp=False,
+                              alp=None,
                               Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                               Py_ssize_t narrow_held_budget_bytes=0):
     """Like write_parquet, but also returns per-column min/max bounds.
@@ -357,7 +366,7 @@ cdef _encode(list ranges, str compression, bint want_bounds, object bloom_filter
              object sorted_by=None, bint sorted_descending=False,
              str profile="fast", bint page_index=True,
              Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
-             object alp=False, bint statistics=True,
+             object alp=None, bint statistics=True,
              Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
              Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None):
     # The Python edge of the column conversion: resolve the options and each
@@ -374,9 +383,11 @@ cdef _encode(list ranges, str compression, bint want_bounds, object bloom_filter
         opt.bloom_by_name = True
         for _bn in bloom_filters:
             opt.bloom_names.insert(_to_std_string(_bn))
-    # ALP: none / every FLOAT32-64 column / named columns.
+    # ALP: none / every FLOAT32-64 column / named columns. None = the profile decides.
+    if alp is None:
+        alp = profile == "storage"
     opt.alp_all = (alp is True)
-    opt.alp_by_name = not opt.alp_all and alp is not False and alp is not None
+    opt.alp_by_name = not opt.alp_all and alp is not False
     if opt.alp_by_name:
         for _an in alp:
             opt.alp_requested.push_back(_to_std_string(_an))
@@ -565,7 +576,7 @@ cdef class _StreamingParquetWriter:
                   object sorted_by=None, bint sorted_descending=False,
                   str profile="fast", bint page_index=True,
                   Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
-                  object alp=False, bint statistics=True,
+                  object alp=None, bint statistics=True,
                   Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                   Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
                   dict key_value_metadata=None):
@@ -720,7 +731,7 @@ def open_parquet_writer(sink, str compression="zstd", bloom_filters=True,
                         sorted_by=None, bint sorted_descending=False,
                         str profile="fast", bint page_index=True,
                         Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
-                        alp=False, bint statistics=True,
+                        alp=None, bint statistics=True,
                         Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                         Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
                         dict key_value_metadata=None):
@@ -764,7 +775,7 @@ def write_parquet_stream(morsel_iter, sink, str compression="zstd",
                          sorted_by=None, bint sorted_descending=False,
                          str profile="fast", bint page_index=True,
                          Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
-                         alp=False, bint statistics=True,
+                         alp=None, bint statistics=True,
                          Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                          Py_ssize_t narrow_held_budget_bytes=0):
     """Stream an iterable of Morsels to a byte-chunk `sink` as one parquet file.

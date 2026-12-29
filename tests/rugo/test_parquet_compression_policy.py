@@ -10,8 +10,9 @@ Two rules, both decided by the writer rather than the caller:
 
   1. The zstd level comes from the column's physical type and the write
      profile. Callers pick "fast" (default, CTAS/upload) or "storage"
-     (defragmenter); they never pass a level. Only BYTE_ARRAY columns respond
-     to the profile — numerics are byte-identical across both.
+     (defragmenter); they never pass a level. BYTE_ARRAY columns take a higher
+     level under "storage", and float columns try ALP; every other type is
+     byte-identical across both.
 
   2. A 95% KEEP FLOOR. A column chunk is stored compressed only when its
      compressed form is below 95% of its raw bytes; otherwise the raw pages are
@@ -41,7 +42,7 @@ sys.path.insert(1, os.path.join(sys.path[0], "../.."))
 import pytest
 
 import opteryx
-from rugo.parquet import write_parquet, write_parquet_stream
+from rugo.parquet import append_row_groups, patch_columns, write_parquet, write_parquet_stream
 
 
 def _morsel(sql: str):
@@ -71,6 +72,18 @@ def _roundtrip(buf: bytes):
     return {n: table.column(n).to_pylist() for n in table.column_names}
 
 
+def _before_footer(buf: bytes) -> bytes:
+    """Everything but the footer, which names the profile (`rugo.write_profile`)."""
+    return buf[: -8 - int.from_bytes(buf[-8:-4], "little")]
+
+
+def _write_profile(buf: bytes):
+    import pyarrow.parquet as pq
+
+    value = (pq.ParquetFile(io.BytesIO(buf)).metadata.metadata or {}).get(b"rugo.write_profile")
+    return None if value is None else value.decode()
+
+
 # Long, repetitive strings: the one type that responds to the profile.
 STRINGY = "SELECT name || ' ' || name || ' ' || name AS s, id FROM $planets"
 
@@ -87,13 +100,12 @@ def test_fast_is_the_default():
     assert write_parquet(morsel) == write_parquet(morsel, profile="fast")
 
 
-def test_numeric_columns_are_identical_across_profiles():
-    """Only BYTE_ARRAY takes the storage level, so an all-numeric file must not
-    change at all between profiles — the policy's whole point."""
-    morsel = _morsel("SELECT id, gravity, orbital_period FROM $planets")
-    assert write_parquet(morsel, profile="fast") == write_parquet(
-        morsel, profile="storage"
-    )
+def test_integer_columns_are_identical_across_profiles():
+    """Only BYTE_ARRAY takes the storage level and only floats try ALP, so an
+    all-integer file must not change at all between profiles."""
+    morsel = _morsel("SELECT id, id * 1000 AS k FROM $planets")
+    fast, storage = (_before_footer(write_parquet(morsel, profile=p)) for p in ("fast", "storage"))
+    assert fast == storage
 
 
 def test_incompressible_chunk_is_stored_raw():
@@ -204,7 +216,7 @@ def test_storage_profile_is_not_larger_on_strings():
     morsel = _morsel(STRINGY)
     fast = write_parquet(morsel, profile="fast")
     storage = write_parquet(morsel, profile="storage")
-    assert len(storage) <= len(fast)
+    assert len(_before_footer(storage)) <= len(_before_footer(fast))
 
 
 @pytest.mark.parametrize("rows, large", [(6000, True), (2000, False)])
@@ -225,6 +237,36 @@ def test_large_storage_strings_ignore_matches_shorter_than_six(rows, large):
     assert _codecs(storage)["s"] == {"ZSTD"}
     assert (len(storage) > len(fast)) == large
     assert _roundtrip(storage) == _roundtrip(fast)
+
+
+@pytest.mark.parametrize("profile", ["fast", "storage"])
+def test_the_footer_records_the_write_profile(profile):
+    """Both writers state it, with or without statistics, and whatever the policy chose:
+    a storage file where ALP never paid must not look unprocessed to compaction."""
+    morsel = _morsel(STRINGY)
+    sink = io.BytesIO()
+    write_parquet_stream([morsel], sink.write, profile=profile)
+    for buf in (
+        write_parquet(morsel, profile=profile),
+        write_parquet(morsel, profile=profile, statistics=False),
+        sink.getvalue(),
+    ):
+        assert _write_profile(buf) == f"{profile}:1"
+
+
+def test_a_patched_file_keeps_the_write_profile_only_when_every_chunk_is_copied():
+    buf = write_parquet(_morsel(STRINGY), profile="storage")
+    donor = write_parquet(_morsel("SELECT 1 AS extra"), compression="none", dictionary=False)
+    assert _write_profile(patch_columns(buf, rename={"id": "renamed"})) == "storage:1"
+    assert _write_profile(patch_columns(buf, drop=["id"])) == "storage:1"
+    assert _write_profile(patch_columns(buf, add=[donor])) is None
+
+
+def test_a_file_with_appended_row_groups_states_no_write_profile():
+    """Its row groups can come from writes under different profiles."""
+    storage = write_parquet(_morsel(STRINGY), profile="storage")
+    fast = write_parquet(_morsel(STRINGY), profile="fast")
+    assert _write_profile(append_row_groups(storage, fast)) is None
 
 
 def test_streaming_writer_carries_the_profile():

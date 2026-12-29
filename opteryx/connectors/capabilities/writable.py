@@ -271,6 +271,8 @@ class Writable:
         operation: str = "merge",
         read_sources: Optional[List[dict]] = None,
         produced_by: Optional[str] = None,
+        *,
+        baseline_snapshot_id: Optional[int],
     ) -> None:
         """Commit pre-written data files AND row-level deletes as ONE snapshot.
 
@@ -301,6 +303,9 @@ class Writable:
                 history could not tell a reader which one ran. It changes
                 nothing about what is committed. A store is free to reject a
                 word it does not know.
+            baseline_snapshot_id: the snapshot of the relation this statement read,
+                None if it had none. The commit is refused if any commit since may
+                have changed or removed rows.
 
         Raises:
             ValueError: If the relation doesn't exist, both arguments are empty,

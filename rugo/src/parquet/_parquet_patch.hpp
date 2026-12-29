@@ -969,6 +969,16 @@ inline std::vector<uint8_t> PatchParquetColumns(const uint8_t *src, size_t src_l
       file_ndv[j] = it->second;
     }
   }
+  // The write profile still holds when every column is copied byte-for-byte (a rename or a drop). A
+  // synthesised or re-encoded column was not written under it, so the file then states none.
+  std::string write_profile;
+  const bool all_copied = std::all_of(cols.begin(), cols.end(), [](const auto &c) {
+    return c.src_index >= 0 && !c.reencode;
+  });
+  if (source_is_rugo && all_copied) {
+    auto it = fs.key_value_metadata.find(kWriteProfileKey);
+    if (it != fs.key_value_metadata.end()) write_profile = it->second;
+  }
   // Opteryx's own file-level entries (opteryx.embedding.*) describe the file's rows, not
   // the chunks rugo re-lays: carried verbatim, in key order so the footer is
   // deterministic. Any other foreign key (ARROW:schema, ...) may describe the columns
@@ -978,7 +988,7 @@ inline std::vector<uint8_t> PatchParquetColumns(const uint8_t *src, size_t src_l
     if (entry.first.rfind("opteryx.", 0) == 0) caller_kv.push_back(entry);
   std::sort(caller_kv.begin(), caller_kv.end());
   write_parquet_footer(out, shapes, (size_t)fs.num_rows, rg_metas, all_rg_cols,
-                       &file_ndv, 0, &file_mcv, &caller_kv);
+                       &file_ndv, 0, &file_mcv, &caller_kv, write_profile);
   return out;
 }
 

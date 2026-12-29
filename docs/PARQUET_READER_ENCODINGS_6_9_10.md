@@ -257,6 +257,17 @@ D6 order as recommended. **D3 is still open** (see below).
   The BYTE_STREAM_SPLIT tests in `test_parallel_page_validation.py` now assert
   correct decoding instead of refusal.
 
+**Changed 2026-12-29 (ruled):** `alp` now defaults to `None`, meaning the profile
+decides. `profile="storage"` (compaction) tries ALP on every float column and
+keeps it only when it stores fewer bytes, after zstd, than PLAIN and than a
+dictionary the writer built. `"fast"` still writes ALP only when asked.
+`alp=False` turns it off.
+
+Every footer now states `rugo.write_profile` = `<profile>:<policy version>`
+(`fast:1`, `storage:1`), so compaction can later find files written under a
+lighter or older policy. Compaction does not read it yet. Raise the version in
+`_parquet_writer.hpp` when a profile's policy changes enough to rewrite files.
+
 ### Measured ALP size (rugo, zstd on top, 20k values) [M, single run]
 
 | data | ALP | PLAIN |

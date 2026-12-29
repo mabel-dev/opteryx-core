@@ -72,6 +72,8 @@ from rugo.rugo_native import read_metadata_from_memoryview
 from rugo.rugo_native import DEFAULT_ROWS_PER_ROW_GROUP
 from rugo.rugo_native import DEFAULT_ROW_GROUPS_PER_BLOCK
 from rugo.rugo_native import DEFAULT_BLOCK_ROWS
+from rugo.rugo_native import STORAGE_PROFILE_VERSION
+from rugo.rugo_native import WRITE_PROFILE_KEY
 from rugo.rugo_native import decode_value
 from rugo.rugo_native import _make_scan_row_group
 
@@ -959,7 +961,7 @@ def write_parquet(morsel, compression: str = "zstd", bloom_filters=True,
                   sorted_by=None, sorted_descending: bool = False,
                   profile: str = "fast", page_index: bool = True,
                   row_groups_per_block: int = DEFAULT_ROW_GROUPS_PER_BLOCK,
-                  alp=False, statistics: bool = True,
+                  alp=None, statistics: bool = True,
                   narrow_chunk_bytes: int = 0, narrow_run_blocks: int = 0,
                   narrow_held_budget_bytes: int = 0, field_ids=None) -> bytes:
     """Serialize a Morsel to Parquet bytes.
@@ -968,8 +970,9 @@ def write_parquet(morsel, compression: str = "zstd", bloom_filters=True,
     profile: "fast" (default) or "storage" — how hard to compress. The zstd
         level is not a caller knob; it is chosen per column from the column's
         physical type, because only BYTE_ARRAY columns respond to it. "fast"
-        suits CTAS and uploads; "storage" raises only the string level and is
-        for the defragmenter. Requires compression="zstd".
+        suits CTAS and uploads; "storage" raises only the string level, tries ALP
+        on float columns (see alp), and is for the defragmenter. The footer
+        records it as `rugo.write_profile`, e.g. "storage:1". Requires compression="zstd".
     bloom_filters: True (all equality-friendly columns), False, or an iterable
         of column names. Split-block bloom filters; floats/bools are excluded.
     dictionary: True (default) dictionary-encodes eligible columns; False
@@ -1041,14 +1044,18 @@ def write_parquet(morsel, compression: str = "zstd", bloom_filters=True,
         ``rugo.__distribution__``, which says which of the two you have.
     sorted_descending: sort direction for sorted_by (default ascending).
         nulls_first is implied (True for ascending, False for descending).
-    alp: False (default) writes FLOAT32/FLOAT64 data pages PLAIN; True encodes
+    alp: None (default) lets the profile decide: False for "fast", True for
+        "storage". False writes FLOAT32/FLOAT64 data pages PLAIN; True encodes
         every FLOAT32/FLOAT64 column (ARRAY leaves included) with ALP, parquet
         encoding 10; an iterable of column names limits it to those (a named
         column that is absent or not FLOAT32/FLOAT64 raises ValueError). ALP is
-        a Preview encoding: readers without it cannot read those columns, so it
-        is opt-in. A chunk keeps ALP only when it is smaller than PLAIN (bytes
-        before compression); otherwise that chunk is written PLAIN.
-        Dictionary-encoded chunks are unaffected.
+        a Preview encoding: readers without it cannot read those columns, so
+        "fast" does not use it unasked. A chunk keeps ALP only when it is smaller
+        than PLAIN (before compression for "fast", as stored for "storage");
+        otherwise that chunk is written PLAIN.
+        "storage"
+        also takes ALP over a dictionary it built when ALP stores smaller; in
+        "fast", dictionary-encoded chunks are unaffected.
     statistics: True (default) writes each column chunk's Statistics (null
         count, min/max, distinct count), its rugo.sum, its SizeStatistics and
         the file's rugo.ndv.* entries — what lets a reader prune row groups.
@@ -1129,7 +1136,7 @@ def write_parquet_with_bounds(morsel, compression: str = "zstd", bloom_filters=T
                               sorted_by=None, sorted_descending: bool = False,
                               profile: str = "fast", page_index: bool = True,
                               row_groups_per_block: int = DEFAULT_ROW_GROUPS_PER_BLOCK,
-                              alp=False, narrow_chunk_bytes: int = 0,
+                              alp=None, narrow_chunk_bytes: int = 0,
                               narrow_run_blocks: int = 0, narrow_held_budget_bytes: int = 0):
     """Like write_parquet but also returns {col_index: (min, max)} bounds.
 
@@ -1158,7 +1165,7 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
                         sorted_by=None, sorted_descending: bool = False,
                         profile: str = "fast", page_index: bool = True,
                         row_groups_per_block: int = DEFAULT_ROW_GROUPS_PER_BLOCK,
-                        alp=False, statistics: bool = True,
+                        alp=None, statistics: bool = True,
                         narrow_chunk_bytes: int = 0, narrow_run_blocks: int = 0,
                         narrow_held_budget_bytes: int = 0, field_ids=None,
                         key_value_metadata=None):
@@ -1233,7 +1240,7 @@ def write_parquet_stream(morsel_iter, sink, compression: str = "zstd",
                          sorted_by=None, sorted_descending: bool = False,
                          profile: str = "fast", page_index: bool = True,
                          row_groups_per_block: int = DEFAULT_ROW_GROUPS_PER_BLOCK,
-                         alp=False, statistics: bool = True,
+                         alp=None, statistics: bool = True,
                          narrow_chunk_bytes: int = 0, narrow_run_blocks: int = 0,
                          narrow_held_budget_bytes: int = 0) -> int:
     """Stream an iterable of Morsels to a byte-chunk `sink` as one Parquet file.

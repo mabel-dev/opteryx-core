@@ -216,6 +216,21 @@ def test_alp_round_trip_is_bit_exact(dtype, width, max_page_bytes):
         assert _float_bits(got, width) == _float_bits(expected, width), name
 
 
+@pytest.mark.parametrize("max_page_bytes", [0, 4096])
+@pytest.mark.parametrize("dtype,width", [(DrakenType.FLOAT64, 8), (DrakenType.FLOAT32, 4)],
+                         ids=["float64", "float32"])
+def test_alp_written_by_rugo_is_read_by_pyarrow(dtype, width, max_page_bytes):
+    """An independent reader must agree with our ALP writer. Needs a PyArrow that reads ALP (27 does)."""
+    for name, values in _alp_cases(random.Random(11)):
+        morsel = _alp_morsel(values, dtype)
+        buf = rp.write_parquet(morsel, alp=True, dictionary=False, max_page_bytes=max_page_bytes)
+        if name in ("decimal", "integral", "nulls"):  # the size gate may write the others PLAIN
+            assert ENC_ALP in _chunk_meta(buf).encodings, name
+        got = pq.read_table(io.BytesIO(buf)).column("x").to_pylist()
+        expected = morsel.column(b"x").to_pylist()
+        assert _float_bits(got, width) == _float_bits(expected, width), name
+
+
 def _alp_morsel(values, dtype=DrakenType.FLOAT64):
     return Morsel.from_vectors(["x"], [vector_from_sequence(values, dtype=dtype)])
 
@@ -277,6 +292,60 @@ def test_alp_gate_is_decided_per_row_group(streaming):
     alp, plain = (sorted([ENC_ALP, ENC_RLE]), [ENC_ALP]), (sorted([ENC_PLAIN, ENC_RLE]), [ENC_PLAIN])
     assert _row_group_encodings(buf) == [alp, plain, alp]
     assert _float_bits(_read(buf), 8) == _float_bits(values, 8)
+
+
+# Few distinct magnitudes: ALP's body is smaller than PLAIN's, but PLAIN compresses to less.
+_ALP_LOSES_AFTER_ZSTD = [float(10 ** (i % 12)) for i in range(N_ROWS)]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("name,values,chosen", [
+    ("decimal", [round(random.Random(i).uniform(0, 1000), 2) for i in range(N_ROWS)], ENC_ALP),
+    ("noise", _NOISE, ENC_PLAIN),
+    ("loses_after_zstd", _ALP_LOSES_AFTER_ZSTD, ENC_PLAIN),
+])
+def test_storage_profile_keeps_whichever_stores_smaller(name, values, chosen, streaming):
+    """profile="storage" tries ALP unasked and compares the bytes it would store."""
+    morsel = _alp_morsel(values)
+
+    def write(**kw):
+        if not streaming:
+            return rp.write_parquet(morsel, dictionary=False, **kw)
+        sink = io.BytesIO()
+        with rp.open_parquet_writer(sink.write, dictionary=False, **kw) as w:
+            w.write_row_group(morsel)
+        return sink.getvalue()
+
+    storage, plain = write(profile="storage"), write(profile="storage", alp=False)
+    assert chosen in _chunk_meta(storage).encodings
+    assert ENC_ALP not in _chunk_meta(plain).encodings
+    assert ENC_ALP not in _chunk_meta(write()).encodings  # "fast" never does it unasked
+    if chosen == ENC_ALP:
+        assert len(storage) < len(plain)
+    else:
+        assert storage == plain
+    assert _read(storage) == values
+
+
+def test_the_storage_gate_case_does_win_before_compression():
+    """Guards the case above: the "fast" gate, which counts raw bytes, keeps ALP for it."""
+    buf = rp.write_parquet(_alp_morsel(_ALP_LOSES_AFTER_ZSTD), alp=True, dictionary=False)
+    assert ENC_ALP in _chunk_meta(buf).encodings
+
+
+@pytest.mark.parametrize("name,values,alp_wins", [
+    ("many_distinct", [round(random.Random(i).uniform(0, 1000), 2) for i in range(65536)], True),
+    ("few_distinct", [random.Random(i).choice([1.5, 2.25, 9.75]) for i in range(65536)], False),
+])
+def test_storage_profile_keeps_the_smaller_of_dictionary_and_alp(name, values, alp_wins):
+    morsel = _alp_morsel(values)
+    storage = rp.write_parquet(morsel, profile="storage")
+    dictionary = rp.write_parquet(morsel, profile="storage", alp=False)
+    assert ENC_RLE_DICTIONARY in _chunk_meta(dictionary).encodings
+    assert (ENC_ALP in _chunk_meta(storage).encodings) == alp_wins
+    assert (len(storage) < len(dictionary)) == alp_wins
+    assert _read(storage) == values
+    assert pq.read_table(io.BytesIO(storage)).column("x").to_pylist() == values
 
 
 def test_alp_dictionary_chunk_is_unchanged():

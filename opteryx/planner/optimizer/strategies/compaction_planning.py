@@ -56,6 +56,8 @@ through their `should_i_run` gate (D-10).
 
 from typing import Optional
 
+from draken.draken_native import DrakenType
+
 from opteryx import config
 from opteryx.planner.compaction import CompactionPlan
 from opteryx.planner.compaction import SelectionOutcome
@@ -78,6 +80,13 @@ def plan_has_compaction(plan) -> bool:
     return (
         plan.has_step(LogicalPlanStepType.CompactionCommit)
     )
+
+
+def _holds_floats(column_type) -> bool:
+    """A FLOAT32/FLOAT64 column, or an ARRAY of them at any depth."""
+    while column_type.element is not None:
+        column_type = column_type.element
+    return column_type.physical in (DrakenType.FLOAT32, DrakenType.FLOAT64)
 
 
 def _source_below(plan, nid, wanted):
@@ -215,22 +224,29 @@ class CompactionPlanningStrategy(OptimizationStrategy):
         return select(files, key_ranges)
 
     def _mark_layout_debt(self, sink, scan, manifest, files) -> None:
-        """Flag the parquet files written without the per-column layout the
-        engine writes now (`CompactionFile.layout_stale`, rule D).
+        """Flag the parquet files compaction would write differently now
+        (`CompactionFile.layout_stale`, rule D): without the per-column layout, when
+        PARQUET_WRITE_NARROW_CHUNK_BYTES is on, or without the current "storage" write
+        profile, when the relation has a float column - the type that gains most from
+        it (ALP).
 
-        Only when PARQUET_WRITE_NARROW_CHUNK_BYTES is on — with it off nothing is
-        stale and no footer is read, so OPTIMIZE costs exactly what it did. On, it
-        is ONE batched footer acquisition over the relation's parquet files (the
-        footer cache usually holds them: the scan that follows reads the same
-        footers). The layout is not a manifest fact, so this is the one place
-        selection's inputs come from storage rather than the manifest.
+        When neither applies nothing is stale and no footer is read. Otherwise it is
+        ONE batched footer acquisition over the relation's parquet files (the footer
+        cache usually holds them: the scan that follows reads the same footers).
+        Neither is a manifest fact, so this is the one place selection's inputs come
+        from storage rather than the manifest.
 
         Fails OPEN: a footer that cannot be read leaves every file unflagged and
         says so, so a layout migration never blocks the compaction rules A-C."""
-        if config.PARQUET_WRITE_NARROW_CHUNK_BYTES <= 0:
+        check_layout = config.PARQUET_WRITE_NARROW_CHUNK_BYTES > 0
+        check_profile = any(_holds_floats(column.column_type) for column in scan.schema.columns)
+        if not check_layout and not check_profile:
             return
+        from rugo.parquet import WRITE_PROFILE_KEY
+
         from opteryx.connectors.parquet_io.parquet_writer import NARROW_CHUNK_BYTES_KEY
         from opteryx.connectors.parquet_io.parquet_writer import layout_is_current
+        from opteryx.connectors.parquet_io.parquet_writer import storage_profile_is_current
         from opteryx.connectors.parquet_io.pool_reader import fetch_footer_key_values_many
         from opteryx.operators._operators import resolve_scan_filesystem
         from opteryx.operators._operators import scan_footer_bytes_cache
@@ -248,7 +264,7 @@ class CompactionPlanningStrategy(OptimizationStrategy):
         try:
             filesystem, _ = resolve_scan_filesystem(scan.connector, paths)
             found = fetch_footer_key_values_many(
-                filesystem, paths, [NARROW_CHUNK_BYTES_KEY], sizes or None,
+                filesystem, paths, [NARROW_CHUNK_BYTES_KEY, WRITE_PROFILE_KEY], sizes or None,
                 scan_footer_bytes_cache())
         except Exception as exc:  # noqa: BLE001 - fail open, reported below
             self.record_decision(
@@ -259,13 +275,17 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             return
         stale = 0
         for entry, key_values in zip(parquet, found, strict=True):
-            entry.layout_stale = not layout_is_current(key_values)
+            entry.layout_stale = not layout_is_current(key_values) or (
+                check_profile and not storage_profile_is_current(key_values)
+            )
             stale += entry.layout_stale
         self.record_decision(
             "compaction",
             f"layout debt on {sink.relation_name}: {stale} of {len(parquet)} parquet "
-            f"file(s) written without narrow_chunk_bytes="
-            f"{config.PARQUET_WRITE_NARROW_CHUNK_BYTES}",
+            f"file(s) not written with the current "
+            + " or ".join(
+                ["narrow_chunk_bytes"] * check_layout + ["storage profile"] * check_profile
+            ),
         )
 
     def _choose_merge(self, plan, sink_nid, sink, scan, manifest, files, positions) -> None:

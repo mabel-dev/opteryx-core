@@ -93,6 +93,9 @@ cdef extern from "_parquet_writer.hpp" namespace "rugo_pq_write":
         vector[string] path
         vector[SchemaGroup] groups
 
+    const char* kWriteProfileKey
+    const int kStorageProfileVersion
+
     cdef cppclass ColumnStats:
         bint has_minmax
         vector[uint8_t] min_bytes

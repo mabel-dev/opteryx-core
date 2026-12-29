@@ -264,8 +264,8 @@ struct ColumnInput {
 
   // ---- ALP (parquet encoding 10) ----
   // Encode this FLOAT/DOUBLE column's data pages with ALP instead of PLAIN
-  // (alp_encode below). Opt-in: ALP is a Preview encoding, and a reader without
-  // it cannot read the column at all. Dictionary pages stay PLAIN (the spec
+  // (alp_encode below). ALP is a Preview encoding, and a reader without it cannot
+  // read the column at all, so only the "storage" profile sets it unasked. Dictionary pages stay PLAIN (the spec
   // requires it) and a dictionary-encoded chunk's data pages are codes, so only
   // a PLAIN chunk changes. Set on any other type it is a hard error.
   bool alp = false;
@@ -476,24 +476,59 @@ inline void put_be_from_le(std::vector<uint8_t> &out, const uint8_t *le,
 
 // ---- definition levels (max def level = 1, bit width 1) ----
 //
-// RLE/bit-packing hybrid, run-length form: collapse consecutive equal levels
-// into RLE runs. Header = (run_len << 1) | 0 (low bit 0 = RLE run), then the
-// value packed in ceil(bitWidth/8) = 1 byte. Correct for any null pattern and
-// what PyArrow's reader expects in a v1 data page.
+// RLE/bit-packing hybrid. At bit width 1 a bit-packed run IS the validity bitmap,
+// so the page is walked in whole validity bytes (groups of 8 levels): a long
+// stretch of all-valid or all-null bytes becomes an RLE run, everything between
+// is copied through as one bit-packed run. Staying on byte boundaries means only
+// the page's final group can need padding, the one place padding is legal (see
+// encode_dict_indices).
+//
+// A page of one repeated level is always ONE RLE run, however short: the reader's
+// all-present fast path (LevelStreamIsSingleRunOf) recognises only that form.
 inline std::vector<uint8_t> encode_def_levels(const uint8_t *validity,
                                               size_t num_rows) {
+  // An RLE run costs 2-4 bytes, plus a new header for the literal after it.
+  constexpr size_t kMinRleGroups = 8;
   std::vector<uint8_t> out;
-  size_t i = 0;
-  while (i < num_rows) {
-    uint8_t v = is_valid(validity, i) ? 1 : 0;
-    size_t run = 1;
-    while (i + run < num_rows &&
-           (is_valid(validity, i + run) ? 1 : 0) == v)
-      run++;
-    put_varint(out, (uint64_t)run << 1);
-    out.push_back(v);
-    i += run;
+  if (num_rows == 0) return out;
+  auto emit_rle = [&](size_t run, uint8_t level) {
+    put_varint(out, (uint64_t)run << 1); // low bit 0 => RLE run
+    out.push_back(level);
+  };
+  if (validity == nullptr) {
+    emit_rle(num_rows, 1);
+    return out;
   }
+
+  const size_t groups = (num_rows + 7) / 8;
+  // Bits past num_rows in the last validity byte are not ours to read.
+  const uint8_t tail_mask = (uint8_t)(0xFFu >> (groups * 8 - num_rows));
+  auto group_is = [&](size_t g, uint8_t fill) {
+    const uint8_t mask = (g + 1 == groups) ? tail_mask : 0xFF;
+    return ((validity[g] ^ fill) & mask) == 0;
+  };
+  auto emit_bitpacked = [&](size_t from, size_t to) {
+    if (from == to) return;
+    put_varint(out, ((uint64_t)(to - from) << 1) | 1u); // low bit 1 => bit-packed
+    out.insert(out.end(), validity + from, validity + to);
+    if (to == groups) out.back() &= tail_mask;
+  };
+
+  size_t literal = 0; // first group not yet emitted
+  size_t g = 0;
+  while (g < groups) {
+    const uint8_t fill = (validity[g] & 1) ? 0xFF : 0x00;
+    size_t end = g;
+    while (end < groups && group_is(end, fill)) end++;
+    const size_t run = end - g;
+    if (run >= kMinRleGroups || run == groups) {
+      emit_bitpacked(literal, g);
+      emit_rle(std::min(run * 8, num_rows - g * 8), fill & 1);
+      literal = end;
+    }
+    g = run > 0 ? end : g + 1;
+  }
+  emit_bitpacked(literal, groups);
   return out;
 }
 
@@ -739,27 +774,55 @@ inline void encode_values_alp(const ColumnInput &col, size_t num_rows,
                                 "(column '" + col.name + "')");
 }
 
-// The ALP gate. A chunk that asks for ALP keeps it only when its ALP values take fewer bytes than
-// PLAIN's (present values x width); otherwise its pages are PLAIN. As in the dictionary gate,
-// both sides are counted before compression. It is set on the per-row-group views, which the
+// The ALP gate. A chunk that asks for ALP keeps it only when it takes fewer bytes than PLAIN;
+// otherwise its pages are PLAIN. "fast" counts both sides before compression, as the dictionary
+// gate does. "storage" counts what the chunk would store (after zstd and the keep floor), because a
+// smaller ALP body can compress to a larger one. It is set on the per-row-group views, which the
 // pages and the footer both read, so the declared encoding always matches the pages.
-inline void gate_alp(std::vector<ColumnInput> &rg_cols, size_t rg_rows) {
-  for (ColumnInput &c : rg_cols) {
-    if (!c.alp || c.codes) continue;  // a PRESERVE-dict chunk's pages are codes
-    ColumnInput values = c;
-    size_t n = rg_rows, present = rg_rows;
-    if (c.is_array) {
-      values.type = c.elem_type;
-      values.validity = nullptr;
-      n = present = c.num_elements;
-    } else if (c.validity) {
-      present = 0;
-      for (size_t r = 0; r < n; r++) present += is_valid(c.validity, r);
-    }
-    std::vector<uint8_t> body;
-    encode_values_alp(values, n, body);
-    c.alp = body.size() < present * (values.type == PT_FLOAT ? 4 : 8);
+inline void gate_alp_column(ColumnInput &c, size_t rg_rows, int profile) {
+  ColumnInput values = c;
+  size_t n = rg_rows, present = rg_rows;
+  if (c.is_array) {
+    values.type = c.elem_type;
+    values.validity = nullptr;
+    n = present = c.num_elements;
+  } else if (c.validity) {
+    present = 0;
+    for (size_t r = 0; r < n; r++) present += is_valid(c.validity, r);
   }
+  std::vector<uint8_t> body;
+  encode_values_alp(values, n, body);
+  if (profile != PROFILE_STORAGE) {
+    c.alp = body.size() < present * (values.type == PT_FLOAT ? 4 : 8);
+    return;
+  }
+  const ZstdSettings zstd = zstd_settings_for(c, profile);
+  auto stored = [&](const std::vector<uint8_t> &raw) {
+    const size_t compressed = zstd_compress_block(raw, zstd).size();
+    return compressed_clears_floor(compressed, raw.size()) ? compressed : raw.size();
+  };
+  std::vector<uint8_t> plain;
+  encode_values(values, n, plain);
+  c.alp = stored(body) < stored(plain);
+}
+
+// One row group's sliced columns, for the gate to settle.
+struct AlpGateJob {
+  std::vector<ColumnInput> *cols;
+  size_t rows;
+};
+
+// Gate every ALP column of `jobs` (a block) at once on the writer pool: the storage gate compresses.
+inline void gate_alp(const std::vector<AlpGateJob> &jobs, int profile) {
+  std::vector<std::future<void>> futs;
+  for (const AlpGateJob &j : jobs)
+    for (ColumnInput &c : *j.cols) {
+      if (!c.alp || c.codes) continue;  // a PRESERVE-dict chunk's pages are codes
+      futs.push_back(rugo_writer::pool().submit_task(
+          [&c, rows = j.rows, profile]() { gate_alp_column(c, rows, profile); }));
+    }
+  for (std::future<void> &f : futs) f.wait();
+  for (std::future<void> &f : futs) f.get();
 }
 
 // ---- DELTA_BINARY_PACKED (non-dictionary INT32/INT64 chunks) ----
@@ -3439,6 +3502,18 @@ inline void encode_column_chunk(EncodedRowGroup &erg,
       }
     }
 
+    // "storage" stores the smaller of a built dictionary and ALP. A PRESERVE-dict chunk has no row
+    // values to encode, so it stays a dictionary.
+    PageBuild pb;
+    if (use_dict && profile == PROFILE_STORAGE && rg_cols[i].alp && !rg_cols[i].codes) {
+      auto stored = [](size_t compressed, size_t raw) {
+        return compressed_clears_floor(compressed, raw) ? compressed : raw;
+      };
+      pb = build_data_pages(rg_cols[i], rg_rows, codec, zstd, max_page_bytes, want_index);
+      use_dict = stored(dcb.bytes.size(), dcb.plain_bytes.size()) <=
+                 stored(pb.bytes.size(), pb.plain_bytes.size());
+    }
+
     if (use_dict) {
       // Both the bytes and the dictionary-page length move together — the
       // plain dictionary page is a different size, and data_page_offset is
@@ -3456,8 +3531,8 @@ inline void encode_column_chunk(EncodedRowGroup &erg,
       relativise_pages(i, std::move(dcb.pages), (int64_t)dcb.dict_page_len);
       erg.chunks[i].bytes = std::move(dcb.bytes);
     } else {
-      PageBuild pb = build_data_pages(rg_cols[i], rg_rows, codec, zstd,
-                                      max_page_bytes, want_index);
+      if (pb.bytes.empty())  // not already built for the comparison above
+        pb = build_data_pages(rg_cols[i], rg_rows, codec, zstd, max_page_bytes, want_index);
       keep_compressed(pb, i);
       meta.sizes[i]        = pb.bytes.size();
       meta.uncompressed[i] = pb.uncompressed_total;
@@ -3937,6 +4012,21 @@ inline void append_draken_logical_kv(
 // forever (docs/PARQUET_WRITE_FOR_READ_SPEED.md §4.7.3).
 inline constexpr const char *kNarrowChunkBytesKey = "rugo.narrow_chunk_bytes";
 
+// The footer key that records which write profile the file was written under and the version of that
+// profile's policy, e.g. "storage:1", so compaction can find files an older or lighter policy wrote.
+// It states what was applied, not what it chose: a file where ALP never paid carries it all the same,
+// or compaction would rewrite that file forever. Raise a version when that profile's policy changes
+// enough to be worth rewriting files for. A patched file keeps it only when
+// every chunk was copied (_parquet_patch.hpp); a file with appended row groups states none.
+inline constexpr const char *kWriteProfileKey = "rugo.write_profile";
+inline constexpr int kFastProfileVersion = 1;
+inline constexpr int kStorageProfileVersion = 1;
+
+inline std::string write_profile_value(int profile) {
+  return profile == PROFILE_STORAGE ? "storage:" + std::to_string(kStorageProfileVersion)
+                                    : "fast:" + std::to_string(kFastProfileVersion);
+}
+
 // The prefixes of the footer keys rugo writes itself. A caller's own entries
 // (StreamingParquetWriter::set_key_value_metadata) may not use them.
 inline bool is_rugo_owned_kv_key(const std::string &key) {
@@ -3952,14 +4042,17 @@ inline bool has_file_value_stats(const ColumnInput &c) {
 }
 
 // `extra_kv`: the caller's own file-level entries, written after rugo's, verbatim.
+// `write_profile`: the kWriteProfileKey value; empty = not stated.
 inline void write_file_kv(TCompactWriter &fm,
                           const std::vector<ColumnInput> &schema_cols,
                           const std::vector<std::string> *file_ndv,
                           size_t narrow_chunk_bytes = 0,
                           const std::vector<std::string> *file_mcv = nullptr,
-                          const std::vector<std::pair<std::string, std::string>> *extra_kv = nullptr) {
+                          const std::vector<std::pair<std::string, std::string>> *extra_kv = nullptr,
+                          const std::string &write_profile = "") {
   std::vector<std::pair<std::string, std::string>> kv;
   append_draken_logical_kv(kv, schema_cols);
+  if (!write_profile.empty()) kv.emplace_back(kWriteProfileKey, write_profile);
   if (narrow_chunk_bytes > 0)
     kv.emplace_back(kNarrowChunkBytesKey, std::to_string(narrow_chunk_bytes));
   if (file_ndv != nullptr) {
@@ -4064,7 +4157,8 @@ inline void write_parquet_footer(std::vector<uint8_t> &out,
                                  const std::vector<std::string> *file_ndv = nullptr,
                                  size_t narrow_chunk_bytes = 0,
                                  const std::vector<std::string> *file_mcv = nullptr,
-                                 const std::vector<std::pair<std::string, std::string>> *extra_kv = nullptr) {
+                                 const std::vector<std::pair<std::string, std::string>> *extra_kv = nullptr,
+                                 const std::string &write_profile = "") {
   const char *MAGIC = "PAR1";
   TCompactWriter fm;
   fm.structBegin();
@@ -4106,7 +4200,7 @@ inline void write_parquet_footer(std::vector<uint8_t> &out,
     fm.writeI64Field(6, rg_compressed);                 // total_compressed_size
     fm.structEnd();
   }
-  write_file_kv(fm, schema_cols, file_ndv, narrow_chunk_bytes, file_mcv, extra_kv); // key_value_metadata (field 5, optional)
+  write_file_kv(fm, schema_cols, file_ndv, narrow_chunk_bytes, file_mcv, extra_kv, write_profile); // key_value_metadata (field 5, optional)
   fm.writeStringField(6, RUGO_PARQUET_CREATED_BY); // created_by
   // column_orders (field 7): one TypeDefinedOrder per leaf column.
   fm.writeFieldHeader(CT_LIST, 7);
@@ -4252,14 +4346,16 @@ inline std::vector<uint8_t> WriteParquet(const std::vector<ColumnInput> &cols,
        block_first += row_groups_per_block) {
     const size_t block_end = std::min(n_rg, block_first + row_groups_per_block);
     std::vector<RowGroupJob> jobs;
+    std::vector<AlpGateJob> gates;
     jobs.reserve(block_end - block_first);
     for (size_t rg = block_first; rg < block_end; rg++) {
       size_t rg_start = rg * rg_size;
       size_t rg_rows  = std::min(rg_size, num_rows - rg_start);
       all_rg_cols[rg] = slice_row_group_cols(cols, rg_start, rg_rows);
-      gate_alp(all_rg_cols[rg], rg_rows);
+      gates.push_back(AlpGateJob{&all_rg_cols[rg], rg_rows});
       jobs.push_back(RowGroupJob{&all_rg_cols[rg], rg_rows});
     }
+    gate_alp(gates, profile);
     std::vector<EncodedRowGroup> block =
         encode_row_groups(jobs, codec, profile, max_page_bytes, want_index, statistics);
     // base_offset == 0: `file` already starts at absolute 0 and includes the
@@ -4286,7 +4382,7 @@ inline std::vector<uint8_t> WriteParquet(const std::vector<ColumnInput> &cols,
   const std::vector<std::string> ndv_values = ndv.values();
   const std::vector<std::string> mcv_values = mcv.values(ndv);
   write_parquet_footer(file, cols, num_rows, rg_meta, all_rg_cols, &ndv_values,
-                       runs.chunk_bytes, &mcv_values);
+                       runs.chunk_bytes, &mcv_values, nullptr, write_profile_value(profile));
 
   if (out_stats) {
     // One pool task per column: each is an independent pass over its whole
@@ -4381,7 +4477,7 @@ class StreamingParquetWriter {
       require_same_schema(rg_cols);
     }
     std::vector<ColumnInput> cols = rg_cols;
-    gate_alp(cols, rg_rows);
+    gate_alp({AlpGateJob{&cols, rg_rows}}, profile_);
     block_.push_back(encode_row_group(cols, rg_rows, codec_, profile_,
                                       max_page_bytes_, want_index_, statistics_));
     // Footer reads only shape fields (never data pointers) from these — store a
@@ -4419,7 +4515,7 @@ class StreamingParquetWriter {
     const std::vector<std::string> mcv_values = mcv_.values(ndv_);
     write_parquet_footer(buf_, schema_cols_, (size_t)total_rows_, rg_meta_,
                          all_rg_cols_, &ndv_values, runs_.chunk_bytes, &mcv_values,
-                         &extra_kv_);
+                         &extra_kv_, write_profile_value(profile_));
     return take_pending();
   }
 

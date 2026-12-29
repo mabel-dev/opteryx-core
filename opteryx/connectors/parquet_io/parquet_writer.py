@@ -48,6 +48,17 @@ def layout_is_current(footer_key_values: dict) -> bool:
     return footer_key_values.get(NARROW_CHUNK_BYTES_KEY) == str(wanted)
 
 
+def storage_profile_is_current(footer_key_values: dict) -> bool:
+    """Whether a file's footer says it was written under rugo's "storage" profile, at
+    the policy version this engine writes or a NEWER one: engines on two releases would
+    otherwise rewrite each other's files forever."""
+    from rugo.parquet import STORAGE_PROFILE_VERSION
+    from rugo.parquet import WRITE_PROFILE_KEY
+
+    profile, _, version = footer_key_values.get(WRITE_PROFILE_KEY, "").partition(":")
+    return profile == "storage" and version.isdigit() and int(version) >= STORAGE_PROFILE_VERSION
+
+
 class LocalDataFileWriter:
     """One parquet file in `relation_dir`, written a row group at a time.
 

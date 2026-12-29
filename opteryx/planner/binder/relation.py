@@ -3113,11 +3113,10 @@ def _embedding_fill(
     )
 
 
-def _target_row_identity_files(graph, relation_name: str) -> tuple:
-    """The file list of the one Scan in `graph` asked for row identity - the MERGE /
-    UPDATE / DELETE target (merge_desugar stamps exactly one). Its scan was bound
-    before this sink (post-order), so the list is set unless the bind read no manifest
-    (a schema-only bind), where nothing executes and the empty list is never indexed."""
+def _target_row_identity_scan(graph, relation_name: str) -> PlanStep:
+    """The one Scan in `graph` asked for row identity - the MERGE / UPDATE / DELETE
+    target (merge_desugar stamps exactly one). It was bound before this sink
+    (post-order), so its file list and snapshot are settled."""
     from opteryx.exceptions import InvalidInternalStateError
     from opteryx.planner.logical_planner import LogicalPlanStepType
 
@@ -3131,8 +3130,7 @@ def _target_row_identity_files(graph, relation_name: str) -> tuple:
             f"the write sink for {relation_name} expected exactly one Scan addressing rows, "
             f"found {len(targets)}"
         )
-    files = targets[0].row_identity_files
-    return () if files is None else files
+    return targets[0]
 
 
 def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
@@ -3213,7 +3211,12 @@ def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     # meet a commit that landed in between, and the scan's pruned list numbers its
     # files differently: either way the index addresses the wrong file and the
     # statement deletes rows it never matched.
-    node.file_paths = _target_row_identity_files(self.graph, node.relation_name)
+    # It is unset only when the bind read no manifest (a schema-only bind), where nothing
+    # executes and the empty list is never indexed.
+    target_scan = _target_row_identity_scan(self.graph, node.relation_name)
+    node.file_paths = target_scan.row_identity_files or ()
+    # The commit is refused if rows changed since THIS snapshot, not since the commit began.
+    node.baseline_snapshot_id = target_scan.connector.snapshot_id
     node.columns = []  # binder convention; MERGE produces no output columns
 
     # ---- output shape -----------------------------------------------------

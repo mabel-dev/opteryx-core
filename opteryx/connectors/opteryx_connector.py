@@ -2327,6 +2327,8 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         operation: str = "merge",
         read_sources: Optional[list] = None,
         produced_by: Optional[str] = None,
+        *,
+        baseline_snapshot_id: Optional[int],
     ) -> None:
         """Commit pre-written parquet files and row-level deletes as ONE snapshot.
 
@@ -2340,7 +2342,11 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         composes its own default naming the file and row counts.
 
         `operation` names the statement - the catalog stamps it on the snapshot
-        and the audit record, and validates it against its own vocabulary."""
+        and the audit record, and validates it against its own vocabulary.
+
+        The dataset is loaded afresh here, so the catalog's own pointer check covers only
+        the time since this load. `baseline_snapshot_id`, the snapshot the statement read,
+        is what covers the time since its scan."""
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
         manifest = self._catalog_manifest_bytes("merge_commit", rows)
@@ -2353,6 +2359,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 author=author,
                 commit_message=commit_message,
                 operation=operation,
+                baseline_snapshot_id=baseline_snapshot_id,
                 **self._provenance_kwargs(dataset.merge_commit, read_sources, produced_by),
             )
 

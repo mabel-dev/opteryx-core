@@ -8438,6 +8438,7 @@ cdef class MaterializedCteRefStep(PlanStep):
 cdef class MergeStep(PlanStep):
     """The Merge logical plan step."""
 
+    cdef object _baseline_snapshot_id
     cdef object _connector
     cdef str _executing_task
     cdef tuple _file_paths
@@ -8453,9 +8454,10 @@ cdef class MergeStep(PlanStep):
     cdef object _write_coalesce_rows
     cdef tuple _embedding_fill
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, connector=None, executing_task=None, file_paths=None, operation=None, produced_by=None, read_sources=None, relation_name=None, source_tail_id=None, statement_name=None, target_alias=None, target_column_names=None, target_schema=None, write_coalesce_rows=None, embedding_fill=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, baseline_snapshot_id=None, connector=None, executing_task=None, file_paths=None, operation=None, produced_by=None, read_sources=None, relation_name=None, source_tail_id=None, statement_name=None, target_alias=None, target_column_names=None, target_schema=None, write_coalesce_rows=None, embedding_fill=None):
         self.node_type = _step_types().Merge
         self._init_common(columns, all_relations, pre_update_columns, uuid)
+        self.baseline_snapshot_id = baseline_snapshot_id
         self.connector = connector
         self.executing_task = executing_task
         self.file_paths = file_paths
@@ -8470,6 +8472,17 @@ cdef class MergeStep(PlanStep):
         self.target_schema = target_schema
         self.write_coalesce_rows = write_coalesce_rows
         self.embedding_fill = embedding_fill
+
+    @property
+    def baseline_snapshot_id(self):
+        """The target snapshot the statement reads; None when it has none."""
+        return self._baseline_snapshot_id
+
+    @baseline_snapshot_id.setter
+    def baseline_snapshot_id(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        _require_optional_int("MergeStep.baseline_snapshot_id", value)
+        self._baseline_snapshot_id = value
 
     @property
     def connector(self):
@@ -8612,6 +8625,7 @@ cdef class MergeStep(PlanStep):
 
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
+        out["baseline_snapshot_id"] = self._baseline_snapshot_id
         out["connector"] = self._connector
         out["executing_task"] = self._executing_task
         out["file_paths"] = self._file_paths
@@ -8638,6 +8652,7 @@ cdef class MergeStep(PlanStep):
         new.node_type = self.node_type
         memo[id(self)] = new
         self._copy_common_into(new, memo)
+        new._baseline_snapshot_id = _copy_field(self._baseline_snapshot_id, memo)
         new._connector = _copy_field(self._connector, memo)
         new._executing_task = _copy_field(self._executing_task, memo)
         new._file_paths = _copy_field(self._file_paths, memo)
@@ -8659,6 +8674,7 @@ cdef class MergeStep(PlanStep):
         cdef MergeStep new = MergeStep.__new__(MergeStep)
         new.node_type = self.node_type
         self._share_common_into(new)
+        new._baseline_snapshot_id = self._baseline_snapshot_id
         new._connector = self._connector
         new._executing_task = self._executing_task
         new._file_paths = self._file_paths
@@ -12006,7 +12022,7 @@ cpdef frozenset steps_with(str field):
             "band_lower_closed": frozenset({T.Join}),
             "band_upper": frozenset({T.Join}),
             "band_upper_closed": frozenset({T.Join}),
-            "baseline_snapshot_id": frozenset({T.CompactionCommit}),
+            "baseline_snapshot_id": frozenset({T.CompactionCommit, T.Merge}),
             "cardinality": frozenset({T.AddRelationship}),
             "cluster_columns": frozenset({T.AlterRelation}),
             "collection_name": frozenset({T.CloneCollection, T.CreateCollection}),
