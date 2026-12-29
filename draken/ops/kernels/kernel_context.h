@@ -24,15 +24,6 @@ struct cast_timestamp_ctx {
 };
 
 /**
- * Context for BC_CAST with DECIMAL(precision, scale) constraint.
- * Used by _decimal_cast kernels.
- */
-struct cast_decimal_ctx {
-    int32_t precision;  // e.g., 38
-    int32_t scale;      // e.g., 6
-};
-
-/**
  * Context for BC_CAST to ARRAY(element_type).
  * Stores the target element type for array cast.
  *
@@ -45,14 +36,6 @@ struct cast_decimal_ctx {
 struct cast_array_ctx {
     int element_type;  // DrakenType enum value
     int safe;          // 0 = raise on a bad row (`::`), 1 = NULL that row (TRY_CAST)
-};
-
-/**
- * Context for BC_CAST to VARCHAR(length).
- * Stores the max length constraint.
- */
-struct cast_varchar_ctx {
-    int32_t max_length;
 };
 
 /**
@@ -147,18 +130,6 @@ static inline const struct json_ptr_token* extraction_ctx_tokens(
     off = (off + 3u) & ~(size_t)3u;
     return (const struct json_ptr_token*)((const unsigned char*)c + off);
 }
-
-/**
- * Context for BC_CASE (not in 9a scope, but defined for completeness).
- * Stores compiled bytecode branches and condition arrays for case evaluation.
- */
-struct case_ctx {
-    void** cond_bcs;       // Array of CompiledBytecode* for conditions
-    uint32_t n_conds;      // Number of condition branches
-    void** result_bcs;     // Array of CompiledBytecode* for results
-    void* else_bc;         // CompiledBytecode* for else branch (may be NULL)
-    int assemble_kind;     // AssembleKind enum (how to assemble result)
-};
 
 /**
  * Context for draken_in_list — bind-time membership set, allocated by copying

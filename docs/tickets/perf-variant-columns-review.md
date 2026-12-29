@@ -705,6 +705,23 @@ one buffer, where pass 2 runs its own thread pool; the engine runs it serially p
 Not measured: a wide projection (tens of columns), where pass 2's share would be larger;
 the fleet's 4 cores.
 
+Follow-up, same day [measured]: the profiled query wanted the record's LAST key, and the
+early exit's first step stayed at 64 bytes on every line (it only grew on an accepted
+exit), so each 344-byte line was indexed in six steps and parsed six times. Pass 1's
+share above is inflated by that. Fixed in `interpreter.cpp`: a line read whole with every
+wanted column present starts the next line at its length. Median of 15, three queries
+interleaved in one process:
+
+| Query | before | after |
+|---|---|---|
+| four columns incl. the last key | 61.0 ms | 38.8–39.3 ms |
+| the last key alone | 44.9 ms | 32.1–33.0 ms |
+| three early keys | 31.6 ms | 31.3–33.0 ms |
+
+Limits: a wanted key absent from every line still takes the stepped path; the step only
+grows (as before), so once a late key is seen, later lines no longer than it are read
+whole even if their own wanted keys sit early.
+
 ---
 
 ## Checked and found fine

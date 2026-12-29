@@ -60,6 +60,7 @@ from .optimization_strategy import OptimizationStrategy, OptimizerContext
 from .redundant_cast import _eliminate_redundant_casts
 from opteryx.compiled.structures.expressions import Nested
 from opteryx.compiled.structures.expressions import UnaryOperator
+from opteryx.compiled.structures.expressions import rewrite_children
 from opteryx.compiled.structures.expressions import Function
 
 
@@ -494,23 +495,6 @@ def fold_constants(root: Expression, telemetry: QueryTelemetry, *, plan_context)
                 return node
 
         if root.node_type == NodeType.COMPARISON_OPERATOR:
-            # anything LIKE '%' is true for non null values
-            if (
-                root.value in ("Like", "ILike")
-                and root.left.node_type == NodeType.IDENTIFIER
-                and root.right.node_type == NodeType.LITERAL
-                and root.right.value == b"%"
-            ):
-                # column LIKE '%' is True
-                node = UnaryOperator(arena=plan_context.expressions)
-                node.value = "IsNotNull"
-                node.schema_column = root.schema_column
-                node.centre = root.left
-                node.query_column = root.query_column
-                node.alias = root.alias
-                telemetry.optimization_constant_fold_reduce += 1
-                return node
-
             # `@>` / `@>>` / `<<=` / `>>=` with a NULL on either side, or `@?` with a NULL path, is NULL
             # for every row. A NULL document for `@?` is a type error, raised at lowering.
             null_left = root.left.node_type == NodeType.LITERAL and root.left.value is None
@@ -782,6 +766,31 @@ def _fold(expression: Expression, telemetry: QueryTelemetry, *, plan_context) ->
     return folded
 
 
+def _match_all_like_to_not_null(node, telemetry: QueryTelemetry):
+    """`col LIKE '%'` -> `col IS NOT NULL`, for a Filter's condition only.
+
+    For a NULL `col` the LIKE is NULL and the IS NOT NULL is FALSE. A filter drops the
+    row either way, and AND/OR cannot turn that difference into a TRUE, so the walk goes
+    through those and stops at everything else: under a NOT, an IS test or a CASE, or as
+    a SELECT value, the two give different answers.
+    """
+    if node.node_type in (NodeType.AND, NodeType.OR, NodeType.NESTED, NodeType.DNF, NodeType.CNF):
+        return rewrite_children(
+            node, lambda child: _match_all_like_to_not_null(child, telemetry), share=True
+        )
+    if (
+        node.node_type == NodeType.COMPARISON_OPERATOR
+        and node.value in ("Like", "ILike")
+        and node.left.node_type == NodeType.IDENTIFIER
+        and node.right.node_type == NodeType.LITERAL
+        and node.right.value == b"%"
+    ):
+        telemetry.optimization_constant_fold_reduce += 1
+        # no schema_column: it names the LIKE, and this computes something else
+        return UnaryOperator(value="IsNotNull", centre=node.left, arena=node.arena)
+    return node
+
+
 class ConstantFoldingStrategy(OptimizationStrategy):
     def visit(self, node: PlanStep, context: OptimizerContext) -> OptimizerContext:
         """
@@ -790,8 +799,9 @@ class ConstantFoldingStrategy(OptimizationStrategy):
         """
         # fold constants when referenced in filter clauses (WHERE/HAVING)
         if node.node_type == LogicalPlanStepType.Filter:
-            node.condition = _fold(
-                node.condition, self.telemetry, plan_context=context.plan_context
+            node.condition = _match_all_like_to_not_null(
+                _fold(node.condition, self.telemetry, plan_context=context.plan_context),
+                self.telemetry,
             )
             if (
                 node.condition.node_type == NodeType.LITERAL

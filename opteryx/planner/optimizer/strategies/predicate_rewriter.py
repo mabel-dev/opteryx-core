@@ -1308,10 +1308,12 @@ def rewrite_date_trunc_to_range(predicate, telemetry: QueryTelemetry, *, plan_co
         return _connective_in_place_of(predicate, NodeType.AND, "And", gte_pred, lt_pred)
 
     elif operator == "Lt":
-        # col < floor
+        # col < floor (aligned) or col < next_floor (non-aligned: the literal's own
+        # bucket truncates to floor, which is below the literal)
+        bound = floor_val if is_aligned else next_floor
         return predicate.replace(
             value="Lt", left=column_node, right=make_timestamp_literal(
-                floor_val, plan_context=plan_context
+                bound, plan_context=plan_context
             )
         )
 

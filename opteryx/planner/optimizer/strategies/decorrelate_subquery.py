@@ -3162,9 +3162,8 @@ def _materialize_boolean_value(
     # A LEFT JOIN's own "no match" NULL already encodes non-existence, so the
     # count's value is never read — only its NULL-ness — and no separate
     # COALESCE is needed. Reuses `remove`'s own (already bound, already BOOL)
-    # schema_column rather than minting one: constant_folding.py's `LIKE '%'`
-    # -> `IsNotNull` rewrite does the same for the same reason — this node
-    # slots into a general boolean expression exactly where `remove` sat.
+    # schema_column rather than minting one: this node slots into a general
+    # boolean expression exactly where `remove` sat, and computes the same value.
     substituted = UnaryOperator(arena=plan_context.expressions)
     substituted.value = "IsNull" if negated else "IsNotNull"
     substituted.schema_column = remove.schema_column

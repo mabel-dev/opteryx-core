@@ -330,10 +330,6 @@ struct MapBuilder {
     bool prefix_mode = false;
     bool prefix_ran_out = false;
     uint32_t tail_from = 0;
-    // The first byte after the value that finished the last record parse_record read (every
-    // wanted column resolved, or an inline predicate failed); 0 when it never was. Set in
-    // the full walk too, so the early exit can size its next line's first step.
-    uint32_t done_at = 0;
     int tail_depth = 0;
 
     // Line discipline. A JSONL line is a record: whitespace, ONE object whose closing '}'
@@ -833,7 +829,7 @@ struct MapBuilder {
     __attribute__((always_inline))
 #endif
     inline size_t parse_record(const StructuralWindow& w, size_t i, size_t& fail_at) {
-        ordinal = 0; found = 0; record_dead = false; done_at = 0;
+        ordinal = 0; found = 0; record_dead = false;
         if constexpr (kColumns) ++rec_gen;
         cur_record_start_pos = w.ix[i];
         saw_open_brace_since_newline = true;
@@ -917,7 +913,6 @@ struct MapBuilder {
             } else {
                 RUGO_FAIL(v);  // ':' / ']' / a newline where a value must start
             }
-            if (stop) done_at = after;
             done |= stop;
             if (kColumns && prefix_mode && done) {
                 tail_from = after;
@@ -1099,12 +1094,14 @@ MapBuilder<kColumns> run_map(
                 const StructuralWindow win{buffer, index.data(), n};
                 if (whole) {
                     line_end = a + indexed;
-                    b.done_at = 0;
+                    b.found = 0;
                     walk_window<kColumns, false>(b, win, blen, lines, li);
-                    // No early exit on this line: the next starts from where this record
-                    // was finished, or from the whole line when it never was. Left at 64, a
-                    // read of a record's last key parses every line once per step.
-                    hint = ((b.done_at ? b.done_at - a : indexed) + 63) & ~static_cast<size_t>(63);
+                    // Every wanted column was there and the line still had to be read
+                    // whole: a wanted key is late in the record, so the next line starts at
+                    // this length. Left at 64, such a read parses every line once per step.
+                    // A line that lacks a wanted key says nothing about the next one.
+                    if (b.found >= b.num_wanted)
+                        hint = std::max(hint, (indexed + 63) & ~static_cast<size_t>(63));
                     break;
                 }
                 if (b.parse_prefix(win)) {
