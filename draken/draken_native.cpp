@@ -8375,6 +8375,13 @@ NB_MODULE(draken_native, m) {
         "Build a constant-shape NVARCHAR Vector (data_length==1, selection=zero-vector).\n"
         "value must be bytes (validated as UTF-8) or None (→ all-null constant).\n"
         "Raises if value is not bytes/None or the bytes are not valid UTF-8.");
+    m.def("vector_variant_null_constant",
+        [](uint32_t length) {
+            return make_string_constant(nb::none(), length, DRAKEN_VARIANT, /*validate_utf8=*/false);
+        },
+        nb::arg("length"),
+        "Build an all-null constant-shape VARIANT Vector. NULL only: a VARIANT value\n"
+        "comes from the VARIANT cast kernel, which checks it is JSON.");
 
     // Zero-copy length-adjust view of a constant-shape Vector (executor cold path).
     m.def("vector_constant_view",

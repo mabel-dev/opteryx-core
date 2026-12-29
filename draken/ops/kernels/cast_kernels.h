@@ -102,6 +102,10 @@ VecResult draken_cast_string_to_blob(void* ctx, const DrakenVector* vector);
 // Python closure path (`_c_native_cast` returns None for safe=True).
 VecResult draken_cast_string_to_nvarchar(void* ctx, const DrakenVector* vector);
 
+// -> VARIANT: checks each value is JSON (the `IS JSON` rule), then retags. A value
+// that is not JSON raises, or gives NULL under TRY_CAST (binary_op_ctx.safe).
+VecResult draken_cast_string_to_variant(void* ctx, const DrakenVector* vector);
+
 VecResult draken_cast_integer_to_float64(void* ctx, const DrakenVector* vector);
 VecResult draken_cast_integer_to_int64(void* ctx, const DrakenVector* vector);
 VecResult draken_cast_integer_to_string(void* ctx, const DrakenVector* vector);

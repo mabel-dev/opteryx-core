@@ -52,7 +52,13 @@ size_t scan_structural_index_cont(const uint8_t* data, size_t length, uint32_t b
 // everything between, and newlines are always written. A depth walk from the opening
 // bracket (interpreter.cpp depth_walk) therefore stops at the same entry, with the same
 // position, as over the full index. `data` must begin at a line start.
-size_t scan_structural_index_top(const uint8_t* data, size_t length, uint32_t base, uint32_t* out);
+//
+// `deepest` is set to an upper bound on the bracket depth any accepted record reaches - the
+// entries left out no longer say how deep one nests. It is the OR of a bound per 64-byte
+// block, so below a power of two exactly when they all are, or negative (no bound) when a
+// malformed line closed more than it opened.
+size_t scan_structural_index_top(const uint8_t* data, size_t length, uint32_t base, uint32_t* out,
+                                 int64_t* deepest);
 
 // The early-exit tail check (build_columns, interpreter.hpp). [data, data + length) is the
 // UNREAD rest of a record's line — from just after the value that finished the record to

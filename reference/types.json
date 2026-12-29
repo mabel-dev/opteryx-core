@@ -1022,7 +1022,9 @@
     "variant": {
         "canonical_name": "VARIANT",
         "aliases": [],
-        "accepted_spellings": [],
+        "accepted_spellings": [
+            "variant"
+        ],
         "family": "nested",
         "flags": {
             "numeric": false,
@@ -1031,13 +1033,24 @@
             "parameterized": false
         },
         "metadata": {
-            "description": "A semi-structured type produced exclusively by the `->` operator when extracting a JSON field from a VARCHAR/NVARCHAR/VARBINARY column. Use `->` to extract a field as VARIANT (a JSON value), or `->>` to extract the same field as NVARCHAR (JSON strings unquoted to plain text).",
-            "example": "'{\"a\": 1}' -> 'a'",
-            "cast_to": [],
+            "description": "A semi-structured type holding a JSON value: made from JSON text with CAST, or by the `->` operator when extracting a JSON field. Use `->` to extract a field as VARIANT (a JSON value), or `->>` to extract the same field as NVARCHAR (JSON strings unquoted to plain text).",
+            "example": "'{\"a\": 1}'::VARIANT",
+            "cast_to": [
+                {
+                    "type": "from VARCHAR/NVARCHAR/VARBINARY",
+                    "example": "CAST(payload AS VARIANT)",
+                    "note": "The text must be JSON, by the same rule as `IS JSON`, and is kept exactly as written. Text that is not JSON is an error; TRY_CAST gives NULL."
+                },
+                {
+                    "type": "to VARCHAR/NVARCHAR/VARBINARY",
+                    "example": "CAST(doc AS VARCHAR)",
+                    "note": "The JSON text. A JSON string keeps its quotes \u2014 use `->>` to get a field without them."
+                }
+            ],
             "comparable_with": [],
-            "notes": "VARIANT is NOT produced by reading JSON files/columns directly \u2014 file connectors map JSON object/struct columns to NVARCHAR. VARIANT only appears as the result of the `->` operator; there is no PARSE_JSON()/TO_VARIANT() function. To check JSON text before extracting from it, use `IS [NOT] JSON [VALUE | SCALAR | ARRAY | OBJECT]` \u2014 `WHERE payload IS NOT JSON` finds the malformed rows. It also accepts a VARIANT, so `(doc -> 'a') IS JSON ARRAY` tests what `->` returned.",
+            "notes": "VARIANT is NOT produced by reading JSON files/columns directly \u2014 file connectors map JSON object/struct columns to NVARCHAR. There is no PARSE_JSON()/TO_VARIANT() function: use `CAST(text AS VARIANT)`. To check JSON text before extracting from it, use `IS [NOT] JSON [VALUE | SCALAR | ARRAY | OBJECT]` \u2014 `WHERE payload IS NOT JSON` finds the malformed rows. It also accepts a VARIANT, so `(doc -> 'a') IS JSON ARRAY` tests what `->` returned.",
             "limitations": [
-                "You cannot CAST any value to VARIANT \u2014 it is read-only at the SQL level.",
+                "Only text can be CAST to VARIANT \u2014 a number, boolean, date or array cannot.",
                 "VARIANT values cannot be compared with = or <. Extract a field first.",
                 "VARIANT columns cannot be used in GROUP BY, ORDER BY, or JOIN conditions directly \u2014 extract and cast first."
             ]

@@ -125,6 +125,28 @@ def test_a_record_deeper_than_a_variant_holds(tmp_path, caplog, record):
     assert any("skipped 1 record(s) nested deeper than 1024" in m for m in session.messages)
 
 
+# The reader judges depth from its structural index, which differs by query: a plain read
+# leaves out what is inside a top-level value, one that also reads a path does not.
+@pytest.mark.parametrize("select, where", [
+    ("data", ""),
+    ("data->'a'->>'b' AS p, data", ""),
+    ("data", " WHERE data->>'kind' = 'commit'"),
+])
+def test_depth_is_judged_the_same_however_the_record_is_read(tmp_path, select, where):
+    # Many brackets side by side are not depth, and one record's depth is not the next one's.
+    flat = '{"kind":"commit","a":[' + "[]," * 3000 + "0]}"
+    keep = [flat] + [r.replace("{", '{"kind":"commit",', 1) for r in FITS]
+    drop = [r.replace("{", '{"kind":"commit",', 1) for r in TOO_DEEP]
+    path = tmp_path / "mixed.jsonl"
+    path.write_text("\n".join([keep[0], drop[0], keep[1], drop[1], keep[2]]) + "\n")
+    session = opteryx.session()
+    morsels = list(session.execute_to_morsels(
+        f"SELECT {select} AS v FROM READ_JSONL('{path}', as_variant => 'data', ignore_errors => true)" + where
+    ))
+    assert sum(m.num_rows for m in morsels) == len(keep)
+    assert any("skipped 2 record(s) nested deeper than 1024" in m for m in session.messages)
+
+
 def test_no_warning_when_nothing_is_skipped(jsonl):
     session = opteryx.session()
     for _ in session.execute_to_morsels(

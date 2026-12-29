@@ -32,6 +32,10 @@ struct StructuralWindow {
     const uint8_t*  buf;
     const uint32_t* ix;
     size_t          n;
+    // `ix` is the depth <= 1 index, and `deepest` its bound (scan_structural_index_top).
+    // Otherwise it is the full index, whose entries bound the depth themselves.
+    bool            top_only = false;
+    int64_t         deepest = 0;
     inline uint8_t at(size_t i) const { return buf[ix[i]]; }
 };
 
@@ -362,11 +366,17 @@ struct MapBuilder {
     uint32_t too_deep_at = 0;
     uint32_t too_deep_count = 0;
 
-    // The record [open, close] is the whole_record column's value and nests deeper than a
-    // VARIANT holds: count it and do not bank it (ColumnMap::too_deep*).
-    inline bool refuse_too_deep(uint32_t open, uint32_t close) {
+    // The record from entry `i` to entry `close` is the whole_record column's value and nests
+    // deeper than a VARIANT holds: count it and do not bank it (ColumnMap::too_deep*). The
+    // index already bounds how deep it can nest - a level takes two entries of the full index
+    // - so its bytes are read again (variant_too_deep) only when that bound passes the limit.
+    inline bool refuse_too_deep(const StructuralWindow& w, size_t i, size_t close) {
         if constexpr (kColumns) {
-            if (proj->whole_slot < 0 || !rugo::variant_too_deep(buffer + open, close - open + 1)) return false;
+            if (proj->whole_slot < 0) return false;
+            const uint64_t bound = w.top_only ? static_cast<uint64_t>(w.deepest) : (close - i + 1) / 2;
+            if (bound <= static_cast<uint64_t>(rugo::kVariantMaxDepth)) return false;  // negative: huge
+            const uint32_t open = w.ix[i];
+            if (!rugo::variant_too_deep(buffer + open, w.ix[close] - open + 1)) return false;
             if (!too_deep_found) { too_deep_found = true; too_deep_at = open; }
             ++too_deep_count;
             return true;
@@ -1000,7 +1010,7 @@ void walk_window(MapBuilder<kColumns>& b, const StructuralWindow& w, uint32_t bu
             continue;
         }
         if (b.record_dead) { b.discard_record(); b.record_dead = false; }
-        else if (!b.refuse_too_deep(pos, w.ix[close])) { b.stage_whole(pos, w.ix[close]); b.bank_record(); }
+        else if (!b.refuse_too_deep(w, i, close)) { b.stage_whole(pos, w.ix[close]); b.bank_record(); }
         b.tail_start = w.ix[close] + 1;
         i = close;
     }
@@ -1162,10 +1172,11 @@ MapBuilder<kColumns> run_map(
                 z = nl ? static_cast<size_t>(static_cast<const uint8_t*>(nl) - buffer) + 1 : buffer_length;
             }
             room((z - a) + 64);
+            int64_t deepest = 0;
             const size_t n = top_only
-                ? scan_structural_index_top(buffer + a, z - a, static_cast<uint32_t>(a), index.data())
+                ? scan_structural_index_top(buffer + a, z - a, static_cast<uint32_t>(a), index.data(), &deepest)
                 : scan_structural_index(buffer + a, z - a, static_cast<uint32_t>(a), index.data());
-            walk_window<kColumns, false>(b, StructuralWindow{buffer, index.data(), n}, blen, lines, li);
+            walk_window<kColumns, false>(b, StructuralWindow{buffer, index.data(), n, top_only, deepest}, blen, lines, li);
             scanned += z - a;
             reserve_from_density();
             a = z;

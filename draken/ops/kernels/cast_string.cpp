@@ -10,6 +10,7 @@
 #include "core/alloc.h"
 #include "core/vector_alloc.h"
 #include "core/string_slot.h"
+#include "ops/json_validate.h"   // json_is_wellformed (yyjson) — CAST(... AS VARIANT)
 #include "ops/float_ops.h"   // fp_canon (NaN/-0.0 canonicalization)
 #include "fast_float.h"      // string → double parse (vendored)
 #include "utf8.h"            // utf8nvalid (vendored) — CAST(... AS NVARCHAR) validation
@@ -722,6 +723,52 @@ VecResult draken_cast_string_to_nvarchar(void* ctx, const DrakenVector* v) {
             }
         }
         return string_retag_core(v, DRAKEN_NVARCHAR);
+    });
+}
+
+// VARCHAR/NVARCHAR/VARBINARY -> VARIANT: check each value is JSON, then retag.
+//
+// A VARIANT holds JSON text in the string layout, so the bytes are kept exactly as
+// written (key order, spacing, number spelling, repeated keys). The check is the one
+// `IS JSON` runs, so `x IS JSON` is TRUE exactly where this cast succeeds, and a
+// value it accepts is one `->` / `->>` can parse. A VARIANT source is not re-checked.
+//
+// Only values a non-null row refers to are checked. A bad one raises, or gives NULL
+// under TRY_CAST.
+VecResult draken_cast_string_to_variant(void* ctx, const DrakenVector* v) {
+    DRAKEN_KERNEL_TRY({
+        if (!v) return draken_error_sentinel("Input vector is null");
+        if (v->type == DRAKEN_VARIANT) return string_retag_core(v, DRAKEN_VARIANT);
+        if (v->type != DRAKEN_VARCHAR && v->type != DRAKEN_NVARCHAR && v->type != DRAKEN_VARBINARY)
+            return draken_error_sentinel_fmt("cast string->variant: expected string, got %d", v->type);
+
+        const DrakenStringArena* sa = static_cast<const DrakenStringArena*>(v->data);
+        const uint32_t k = v->data_length;
+        std::vector<uint8_t> live;
+        const uint8_t* live_map = kernel_live_slots(v, live);   // nullptr = every slot live
+        const bool is_safe = kernel_cast_is_safe(ctx);
+        std::vector<uint8_t> bad;
+        if (is_safe) bad.assign(k > 0u ? k : 1u, 0u);
+        bool any_bad = false;
+
+        draken::ops::IsJsonReadPool pool(draken::ops::max_slot_length(v));
+        for (uint32_t j = 0u; j < k; ++j) {
+            if (live_map != nullptr && !live_map[j]) continue;
+            const DrakenStringSlot* slot = &sa->slots[j];
+            const uint8_t* bytes = str_data(slot, sa->arena);
+            const uint32_t len = str_length(slot);
+            if (draken::ops::json_is_wellformed(bytes, len, draken::ops::JSON_SHAPE_VALUE, pool)) continue;
+            if (!is_safe)
+                return draken_data_error_sentinel_fmt(
+                    "Cannot cast to VARIANT: '%.*s' is not valid JSON. Use TRY_CAST to return NULL instead.",
+                    (int)(len > 48u ? 48u : len), (const char*)bytes);
+            bad[j] = 1u;
+            any_bad = true;
+        }
+
+        VecResult r = string_retag_core(v, DRAKEN_VARIANT);
+        if (any_bad && r.data != nullptr) kernel_null_bad_rows(r, v, bad.data());
+        return r;
     });
 }
 

@@ -152,7 +152,11 @@ promised to be valid JSON. One read from Parquet, or returned by `->`, always is
 from JSONL is an object or array whose brackets balance and nothing more: `{"a" 1}` is
 accepted, because validating would cost the reader a parse it is built to avoid. Invalid
 text fails where it is first parsed: a `->` / `->>` / `@?` over that row, or a Parquet or
-JSONL write. `CAST(x AS VARIANT)` is refused, so there is no other way in.
+JSONL write.
+
+`CAST(<text> AS VARIANT)` (added 2026-12-29, reversing the earlier refusal) does check: the
+value must pass the `IS JSON` rule (one yyjson parse), and the text is kept as written. Text
+that is not JSON fails the cast, or gives NULL under `TRY_CAST`. Only text can be cast.
 
 ## 4. Read path (rugo, native)
 
@@ -509,6 +513,6 @@ shredded fields per file; typed DECIMAL leaves at the dominant scale, precision 
    ClickHouse numbers, 10M then 1B, on x86 to match their m6i.8xlarge.
 
 ## 7. Not doing
-- CAST to/from VARIANT, VARIANT comparisons (existing rulings stand).
+- VARIANT comparisons (existing ruling stands). `CAST(<text> AS VARIANT)` was on this list until 2026-12-29 (§3).
 - Shredding arrays (shortcut above).
 - Binary VARIANT in memory (D1 alternative).

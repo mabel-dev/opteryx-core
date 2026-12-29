@@ -234,7 +234,7 @@ RUGO_JSONL_SCAN_INLINE size_t index_block(const BlockMasks& m, uint64_t& prev_es
 // newline outside a string, so the block is cut into runs of constant depth at those
 // events; a block with none is kept or dropped whole.
 RUGO_JSONL_SCAN_INLINE size_t index_block_top(const uint8_t* p, uint64_t& prev_escaped, uint64_t& prev_in_string,
-                                              int64_t& depth, uint32_t idx, uint32_t* o) {
+                                              int64_t& depth, int64_t& deepest, uint32_t idx, uint32_t* o) {
     const TopMasks m = classify_top(p);
     uint64_t in_str;
     uint64_t bits = block_bits(m.b, prev_escaped, prev_in_string, in_str);
@@ -245,6 +245,7 @@ RUGO_JSONL_SCAN_INLINE size_t index_block_top(const uint8_t* p, uint64_t& prev_e
     // entry; never rising above 1 keeps every entry. Only a block that crosses between
     // the two walks its events.
     const int64_t nop = __builtin_popcountll(op), ncl = __builtin_popcountll(cl);
+    deepest |= depth + nop;  // never below the largest of them, and one instruction
     if (m.b.newline == 0 && depth - ncl >= 2) {
         depth += nop - ncl;
         return 0;  // wholly inside a top-level container: nothing kept, nothing written
@@ -482,20 +483,22 @@ size_t scan_structural_index_cont(const uint8_t* data, size_t length, uint32_t b
     return count;
 }
 
-size_t scan_structural_index_top(const uint8_t* data, size_t length, uint32_t base, uint32_t* out) {
+size_t scan_structural_index_top(const uint8_t* data, size_t length, uint32_t base, uint32_t* out,
+                                 int64_t* deepest) {
     size_t count = 0;
+    int64_t most = 0;
 #if defined(RUGO_JSONL_SCAN_NEON) || defined(RUGO_JSONL_SCAN_AVX2)
     uint64_t prev_escaped = 0, prev_in_string = 0;
     int64_t depth = 0;
     size_t i = 0;
     for (; i + 64 <= length; i += 64)
-        count += index_block_top(data + i, prev_escaped, prev_in_string, depth,
+        count += index_block_top(data + i, prev_escaped, prev_in_string, depth, most,
                                  base + static_cast<uint32_t>(i), out + count);
     if (i < length) {
         uint8_t tail[64];
         std::memset(tail, ' ', sizeof tail);
         std::memcpy(tail, data + i, length - i);
-        count += index_block_top(tail, prev_escaped, prev_in_string, depth,
+        count += index_block_top(tail, prev_escaped, prev_in_string, depth, most,
                                  base + static_cast<uint32_t>(i), out + count);
     }
 #else
@@ -520,13 +523,14 @@ size_t scan_structural_index_top(const uint8_t* data, size_t length, uint32_t ba
         }
         switch (c) {
             case '"': in_s = true; if (depth <= 1) out[count++] = pos; break;
-            case '{': case '[': if (depth <= 1) out[count++] = pos; ++depth; break;
+            case '{': case '[': if (depth <= 1) out[count++] = pos; most |= ++depth; break;
             case '}': case ']': --depth; if (depth <= 1) out[count++] = pos; break;
             case ':': case ',': if (depth <= 1) out[count++] = pos; break;
             default: break;
         }
     }
 #endif
+    *deepest = most;
     return count;
 }
 

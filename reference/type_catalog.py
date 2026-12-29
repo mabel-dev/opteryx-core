@@ -390,21 +390,24 @@ _TYPE_METADATA: dict[str, dict[str, Any]] = {
     },
     "variant": {
         "description": (
-            "A semi-structured type produced exclusively by the `->` operator when extracting a JSON field "
-            "from a VARCHAR/NVARCHAR/VARBINARY column. Use `->` to extract a field as VARIANT (a JSON value), "
+            "A semi-structured type holding a JSON value: made from JSON text with CAST, or by the `->` operator "
+            "when extracting a JSON field. Use `->` to extract a field as VARIANT (a JSON value), "
             "or `->>` to extract the same field as NVARCHAR (JSON strings unquoted to plain text)."
         ),
-        "example": "'{\"a\": 1}' -> 'a'",
-        "cast_to": [],
+        "example": "'{\"a\": 1}'::VARIANT",
+        "cast_to": [
+            {"type": "from VARCHAR/NVARCHAR/VARBINARY", "example": "CAST(payload AS VARIANT)", "note": "The text must be JSON, by the same rule as `IS JSON`, and is kept exactly as written. Text that is not JSON is an error; TRY_CAST gives NULL."},
+            {"type": "to VARCHAR/NVARCHAR/VARBINARY", "example": "CAST(doc AS VARCHAR)", "note": "The JSON text. A JSON string keeps its quotes — use `->>` to get a field without them."},
+        ],
         "comparable_with": [],
         "notes": (
-            "VARIANT is NOT produced by reading JSON files/columns directly — file connectors map JSON object/struct columns to NVARCHAR. VARIANT only appears as the result of the `->` operator; there is no PARSE_JSON()/TO_VARIANT() function. "
+            "VARIANT is NOT produced by reading JSON files/columns directly — file connectors map JSON object/struct columns to NVARCHAR. There is no PARSE_JSON()/TO_VARIANT() function: use `CAST(text AS VARIANT)`. "
             "To check JSON text before extracting from it, use `IS [NOT] JSON [VALUE | SCALAR | ARRAY | OBJECT]` — "
             "`WHERE payload IS NOT JSON` finds the malformed rows. It also accepts a VARIANT, so "
             "`(doc -> 'a') IS JSON ARRAY` tests what `->` returned."
         ),
         "limitations": [
-            "You cannot CAST any value to VARIANT — it is read-only at the SQL level.",
+            "Only text can be CAST to VARIANT — a number, boolean, date or array cannot.",
             "VARIANT values cannot be compared with = or <. Extract a field first.",
             "VARIANT columns cannot be used in GROUP BY, ORDER BY, or JOIN conditions directly — extract and cast first.",
         ],

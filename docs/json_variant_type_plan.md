@@ -24,7 +24,9 @@ unregressed. See the implementation notes at the end of this file.
   three extraction-operator rows; any other operator naturally hits the existing
   `OPERATOR_MAP` miss → "Unable to perform … you may need to cast" (fail-fast, §1). No
   VARIANT equality/ordering/arithmetic rows.
-- **No `CAST(x AS VARIANT)` and no `CAST(x AS JSON)`** — variants are a pain; not exposed as
+- **Superseded 2026-12-29 for VARIANT:** `CAST(<text> AS VARIANT)` exists; see
+  `parquet_variant_design.md` §3. `CAST(x AS JSON)` is still refused. The original ruling:
+  **no `CAST(x AS VARIANT)` and no `CAST(x AS JSON)`** — variants are a pain; not exposed as
   cast targets. (`->`/`->>` already parse string operands on the fly, so neither cast is
   needed.) The concrete-value path is `->>` → NVARCHAR text → `CAST(... AS <type>)`.
 - **`@?` (AtQuestion) is in scope** — fix it (currently broken for all string types) in this

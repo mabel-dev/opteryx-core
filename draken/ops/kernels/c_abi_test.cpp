@@ -1840,6 +1840,31 @@ void test_draken_cast_string_to_nvarchar() {
 }
 void test_cast_string_to_nvarchar_dict_shape_preserved() { run_retag_dict(draken_cast_string_to_nvarchar, DRAKEN_VARCHAR, DRAKEN_NVARCHAR); }
 
+// -> VARIANT keeps the bytes; a value that is not JSON raises, or is NULL under TRY_CAST.
+void test_draken_cast_string_to_variant() {
+    const char* rows[3] = {"{\"b\":1, \"a\":1.10}", "{\"a\" 1}", " 7 "};   // row 1: not JSON
+    DrakenVector* v = null_mid(make_string_dense(rows, 3, DRAKEN_VARCHAR));
+    VecResult r = draken_cast_string_to_variant(nullptr, v);    // the bad text sits under the NULL
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_VARIANT); CHECK(r.length == 3);
+    check_str_row(r, 0, rows[0]); check_str_row(r, 1, nullptr); check_str_row(r, 2, rows[2]);
+    free_res(r);
+    free(v->validity); v->validity = nullptr;                   // now row 1 is read
+    expect_error(draken_cast_string_to_variant(nullptr, v));
+    binary_op_ctx t{}; t.safe = 1;
+    r = draken_cast_string_to_variant(&t, v);
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_VARIANT);
+    check_str_row(r, 0, rows[0]); check_str_row(r, 1, nullptr); check_str_row(r, 2, rows[2]);
+    free_res(r); free_string_vec(v);
+}
+void test_cast_string_to_variant_dict_shape_preserved() {
+    DrakenVector* v = str_dict("[1]", "{\"long\":\"than twelve bytes\"}", DRAKEN_NVARCHAR);
+    VecResult r = draken_cast_string_to_variant(nullptr, v);
+    CHECK(!is_error(r)); CHECK(r.type == DRAKEN_VARIANT); CHECK(r.length == 5); CHECK(r.data_length == 2);
+    const char* exp[2] = {"[1]", "{\"long\":\"than twelve bytes\"}"};
+    for (uint32_t i = 0; i < 5; ++i) CHECK(res_row(r, i) == exp[kDict[i]]);
+    free_res(r); free_string_vec(v);
+}
+
 // --- ARRAY <-> VARCHAR --------------------------------------------------------
 // ARRAY parent: data is int32 offsets[k+1]; the elements are the child vector.
 static DrakenVector* make_array_parent(std::initializer_list<int32_t> offsets,
@@ -4059,6 +4084,7 @@ int main() {
         {"draken_cast_string_to_varchar", test_draken_cast_string_to_varchar},
         {"draken_cast_string_to_blob", test_draken_cast_string_to_blob},
         {"draken_cast_string_to_nvarchar", test_draken_cast_string_to_nvarchar},
+        {"draken_cast_string_to_variant", test_draken_cast_string_to_variant},
         {"draken_cast_array_to_varchar", test_draken_cast_array_to_varchar},
         {"draken_cast_integer_to_float64", test_draken_cast_integer_to_float64},
         {"draken_cast_integer_to_int64", test_draken_cast_integer_to_int64},
@@ -4342,6 +4368,7 @@ int main() {
         {"cast_string_to_varchar_dict_shape_preserved", test_cast_string_to_varchar_dict_shape_preserved},
         {"cast_string_to_blob_dict_shape_preserved", test_cast_string_to_blob_dict_shape_preserved},
         {"cast_string_to_nvarchar_dict_shape_preserved", test_cast_string_to_nvarchar_dict_shape_preserved},
+        {"cast_string_to_variant_dict_shape_preserved", test_cast_string_to_variant_dict_shape_preserved},
         {"cast_array_to_varchar_dict_shape_preserved", test_cast_array_to_varchar_dict_shape_preserved},
         {"cast_string_to_float32_out_of_range", test_cast_string_to_float32_out_of_range},
         {"cast_uint_to_int64_null_row_not_judged", test_cast_uint_to_int64_null_row_not_judged},

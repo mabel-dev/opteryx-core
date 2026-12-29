@@ -795,10 +795,10 @@ def cast(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
         _source_category = LogicalCategory.NULL  # a typed null is still a null
     if _base_target == "ARRAY":
         _fold_target = _source_category in (LogicalCategory.ARRAY, LogicalCategory.NULL)
-    elif _base_target == "NVARCHAR":
+    elif _base_target in ("NVARCHAR", "VARIANT"):
         # A NULL source has no bytes to validate and no runtime kernel (the CAST
-        # node's NVARCHAR arm is string-sourced), so it folds to a typed null —
-        # `_materialise_constant_literal` builds the NVARCHAR null constant.
+        # node's NVARCHAR/VARIANT arms are string-sourced), so it folds to a typed
+        # null — `_materialise_constant_literal` builds the null constant.
         _fold_target = _source_category == LogicalCategory.NULL
     elif _base_target == "DECIMAL":
         # Same as NVARCHAR: a NULL source folds to a typed null, which needs no kernel.
@@ -908,6 +908,7 @@ _CAST_TARGET_NAMES = (
     "DATE",
     "VARCHAR",
     "NVARCHAR",
+    "VARIANT",
     "DECIMAL",
     "BOOL",
     "ARRAY",
@@ -978,6 +979,9 @@ def _normalize_cast_type(data_type: str, *, refused_as: str) -> str:
     # to precede VARCHAR either, now that VARCHAR is matched exactly too.
     if lower_type == "nvarchar":
         return "NVARCHAR"
+
+    if lower_type == "variant":
+        return "VARIANT"
 
     # Unsigned integer widths (E33) — exact match, ahead of the substring rules below
     # (sqlparser-rs parses UINT8/16/32/64 as a distinct DataType, e.g. "UInt32").

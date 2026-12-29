@@ -40,7 +40,7 @@ import struct as _struct
 
 from draken.vectors.vector cimport Vector
 from draken.vectors.bool_vector cimport BoolVector
-from draken.core.buffers cimport DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINARY, DRAKEN_INTERVAL, DRAKEN_DATE32, DRAKEN_TIMESTAMP64, DRAKEN_ARRAY
+from draken.core.buffers cimport DRAKEN_VARCHAR, DRAKEN_NVARCHAR, DRAKEN_VARBINARY, DRAKEN_VARIANT, DRAKEN_INTERVAL, DRAKEN_DATE32, DRAKEN_TIMESTAMP64, DRAKEN_ARRAY
 from draken.core.buffers cimport DRAKEN_INT8, DRAKEN_INT16, DRAKEN_INT32, DRAKEN_INT64, DRAKEN_FLOAT32, DRAKEN_FLOAT64
 from draken.core.buffers cimport DRAKEN_UINT8, DRAKEN_UINT16, DRAKEN_UINT32, DRAKEN_UINT64
 from draken.core.buffers cimport DRAKEN_DECIMAL128, DRAKEN_DECIMAL, DRAKEN_TIME64
@@ -108,6 +108,8 @@ cdef Vector _materialise_constant_literal(object value, int physical_type,
             return Vector(_draken_native.vector_nvarchar_from_constant(None, 1))
         if physical_type == <int>DRAKEN_VARBINARY:
             return Vector(_draken_native.vector_varbinary_from_constant(None, 1))
+        if physical_type == <int>DRAKEN_VARIANT:
+            return Vector(_draken_native.vector_variant_null_constant(1))
         # Scalar numeric/date physical tags — e.g. a FULL OUTER JOIN rewritten as a
         # UNION synthesises a typed NULL for the non-preserved side's columns (see
         # opteryx/planner/binder/set_ops.py's `_cast_leg_columns_to`), which retypes
@@ -3983,7 +3985,8 @@ cdef Py_ssize_t _linearize(
                 # re-attached at the ExprProject boundary); everything else is
                 # plain fixed-width.
                 if (_cn[0].endswith("_to_string") or _cn[0].endswith("_to_varchar")
-                        or _cn[0].endswith("_to_blob") or _cn[0].endswith("_to_nvarchar")):
+                        or _cn[0].endswith("_to_blob") or _cn[0].endswith("_to_nvarchar")
+                        or _cn[0].endswith("_to_variant")):
                     slot.flags |= BC_C_NATIVE_STRING
                 elif (_cn[0].endswith("_to_timestamp") or _cn[0].endswith("_to_decimal")
                         or _cn[0] == "draken_cast_timestamp_rescale"):

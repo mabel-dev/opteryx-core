@@ -432,6 +432,11 @@ def _c_native_cast(source_physical, target_type, bint safe=False, bint source_is
         if s in _CAST_STRINGS or s == "VARIANT":
             return ("draken_cast_string_to_nvarchar", 0)
         return None
+    # → VARIANT: text that is JSON (the `IS JSON` rule), kept byte for byte.
+    if t == "VARIANT":
+        if s in _CAST_STRINGS or s == "VARIANT":
+            return ("draken_cast_string_to_variant", 0)
+        return None
     return None
 
 

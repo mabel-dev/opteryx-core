@@ -384,6 +384,7 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_cast_string_to_varchar", (kernel_fn_t)&draken_cast_string_to_varchar},
     {"draken_cast_string_to_blob", (kernel_fn_t)&draken_cast_string_to_blob},
     {"draken_cast_string_to_nvarchar", (kernel_fn_t)&draken_cast_string_to_nvarchar},
+    {"draken_cast_string_to_variant", (kernel_fn_t)&draken_cast_string_to_variant},
 
     // E33 — VARCHAR/NVARCHAR/VARBINARY → the named unsigned target (parse +
     // range-check via composition with draken_cast_string_to_int64).
