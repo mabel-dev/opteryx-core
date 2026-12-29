@@ -10,7 +10,7 @@ These are wired into the commit and release process. You do not normally run the
 
 | Script | Run by | Purpose |
 |--------|--------|---------|
-| `build_counter.py` | pre-commit hook | Bumps the build number in `opteryx/__version__.py` and `pyproject.toml` on every commit |
+| `build_counter.py` | pre-commit hook | Sets the version to `<YY>.<MM>.<build>` (date plus next build number) in `opteryx/__version__.py` and `pyproject.toml` on every commit |
 | `generate_reference.py` | pre-commit hook, `make reference` | Regenerates the `reference/` catalogs. The output is committed; edit the generator, never the output |
 | `build-wheels.sh`, `build-wheels-macos.sh` | release workflow | Builds the `opteryx_core` wheel |
 | `build-rugo-wheels.sh`, `build-rugo-wheels-macos.sh` | `release-rugo` workflow | Builds the standalone `rugo` wheel |

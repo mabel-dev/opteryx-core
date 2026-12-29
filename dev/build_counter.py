@@ -1,8 +1,8 @@
 """Build counter utility for the Draken project.
 
-This script increments the build number in the __version__.py file and commits
-the change to version control. It reads the current build number, increments it,
-updates the version file, and stages the changes for commit.
+This script sets the version to <YY>.<MM>.<build>: it increments the build number
+in the __version__.py file, takes the year and month from today's date, updates
+the version file, and stages the changes for commit.
 
 We also update the version in pyproject.toml to keep them in sync.
 """
@@ -35,8 +35,11 @@ exec(vers)  # nosec
 if __build__:
     __build__ = int(__build__) + 1
 
-__major_version__ = 26
-__minor_version__ = 12
+# <YY>.<MM>.<build>, from the UTC date of the commit. The month is not zero-padded:
+# packaging normalises 27.01.5 to 27.1.5, so the wheel would not match __version__.
+now = datetime.datetime.now(datetime.UTC)
+__major_version__ = now.year % 100
+__minor_version__ = now.month
 __revision_version__ = __build__
 __author__ = "@joocer"
 __status__ = VersionStatus.RELEASE
@@ -54,7 +57,7 @@ __build__ = {__build__}
 __author__ = "{__author__}"
 __version__ = "{__version__}"
 __lib__ = "opteryx-core"
-__build_date__ = "{datetime.datetime.now(datetime.UTC).isoformat()}Z"
+__build_date__ = "{now.isoformat()}Z"
 
 # Store the version here so:
 # 1) we don't load dependencies by storing it in __init__.py

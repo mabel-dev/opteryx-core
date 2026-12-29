@@ -84,8 +84,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": 36936718745,
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "chunk_cache_memory_percent": {
         "name": "chunk_cache_memory_percent",
@@ -152,8 +152,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": 65536,
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "cpu_l1i_cache_bytes": {
         "name": "cpu_l1i_cache_bytes",
@@ -163,8 +163,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": 131072,
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "cpu_l2_cache_bytes": {
         "name": "cpu_l2_cache_bytes",
@@ -174,8 +174,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": 8388608,
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "cpu_l2_shared_cpus": {
         "name": "cpu_l2_shared_cpus",
@@ -185,8 +185,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": 6,
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "default_storage_engine": {
         "name": "default_storage_engine",
@@ -620,8 +620,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": "InstalledVersion('opteryx-access')",
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "opteryx_catalog_version": {
         "name": "opteryx_catalog_version",
@@ -631,8 +631,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": "InstalledVersion('opteryx-catalog')",
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "opteryx_debug": {
         "name": "opteryx_debug",
@@ -654,8 +654,8 @@
         "settable": false,
         "requires_entitlement": null,
         "set_by": "not settable via SQL",
-        "default": "InstalledVersion('opteryx-iceberg')",
-        "default_source": "literal"
+        "default": null,
+        "default_source": "host"
     },
     "parquet_gcs_io_workers": {
         "name": "parquet_gcs_io_workers",
