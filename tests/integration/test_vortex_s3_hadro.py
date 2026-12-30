@@ -3,7 +3,7 @@ against a real S3-compatible server (hadro, mabel-dev/hadro) that checks SigV4 o
 
 The folder is served through the platform S3 filesystem (OpteryxS3FileSystem): planning lists it
 and reads each file's tail and zone tables with signed ranged reads, and the scan reads through
-the presigned URLs `native_locations` gives it. A request that is mis-signed, mis-addressed or
+the URLs and keys `native_locations` gives it. A request that is mis-signed, mis-addressed or
 mis-ranged fails here as it would on AWS. The files are written locally by the reference writer;
 nothing is fetched from a cloud store. Every answer is checked against the same query over the
 same files on local disk.
@@ -85,7 +85,7 @@ def bucket(tmp_path_factory):
     saved = {name: os.environ.get(name) for name in _AWS_VARS}
     for name in _AWS_VARS:
         os.environ.pop(name, None)
-    config = hadro.Config(data=str(root), access_key=ACCESS_KEY, secret_key=SECRET_KEY)
+    config = hadro.Config(data=str(root), access_key=ACCESS_KEY, secret_key=SECRET_KEY, refuse_presigned=True)
     with hadro.Server(config=config, port=0) as server:
         os.environ.update(
             AWS_S3_ENDPOINT=server.endpoint,

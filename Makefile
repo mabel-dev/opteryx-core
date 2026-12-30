@@ -353,7 +353,7 @@ st: ## Run skene regression suite (native C++ suite + Python binding/scan/dispat
 	  -v --tb=short
 
 NATIVE_TESTS := orc-rle-test orc-present-test orc-timestamp-test i128-checked-test err-latch-test \
-	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test chunk-cache-test \
+	worker-exception-test pipeline-latch-test medius-test decoded-column-reset-test vector-rows-test chunk-cache-test \
 	simd-find-test float-text-test carchar-set-test gb-block-store-test slab-pool-test packed-codes-test \
 	variant-encode-test page-index-test rle-dict-test fsst-test column-input-build-test string-intern-table-test \
 	compression-thread-exit-test mabel-zstd-test join-row-limit-test kernel-parity
@@ -516,6 +516,19 @@ decoded-column-reset-test: ## Build and run the DecodedColumn::reset() completen
 	    -o decoded_column_reset_test
 	@$(NATIVE_TEST_DIR)/decoded_column_reset_test
 	$(call print_green,"✓ DecodedColumn reset completeness test passed")
+
+vector-rows-test: ## Build and run the FINITE_VECTOR level-run test under ASan/UBSan
+	$(call print_blue,"Building and running vector rows test...")
+	@mkdir -p $(NATIVE_TEST_DIR)
+	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/draken/simd -I$(CURDIR)/draken \
+	    $(CURDIR)/rugo/src/parquet/vector_rows_test.cpp \
+	    $(CURDIR)/rugo/src/parquet/decode_encodings.cpp \
+	    $(CURDIR)/draken/core/mem_account.cpp \
+	    $(CURDIR)/draken/core/slab_pool.cpp \
+	    -o $(NATIVE_TEST_DIR)/vector_rows_test
+	@$(NATIVE_TEST_DIR)/vector_rows_test
+	$(call print_green,"✓ vector rows test passed")
 
 string-intern-table-test: ## Build and run the parquet string intern table lookup-length test
 	$(call print_blue,"Building and running string intern table test...")
@@ -1669,11 +1682,13 @@ compile: check-python clean ## Compile all extensions in-place
 	$(call print_blue,Building Opteryx extensions...)
 	@$(PYTHON) -m pip install --quiet --upgrade setuptools wheel setuptools-rust cython
 	@$(PYTHON) setup.py build_ext --inplace -j $(JOBS)
+	@$(PYTHON) dev/check_macho_alignment.py opteryx draken rugo skene
 	$(call print_green,Compilation complete.)
 
 compile-quick: check-python ## Incremental compilation (alias: c)
 	$(call print_blue,Incremental build...)
 	@$(PYTHON) setup.py build_ext --inplace -j $(JOBS)
+	@$(PYTHON) dev/check_macho_alignment.py opteryx draken rugo skene
 	$(call print_green,Incremental build complete.)
 
 draken: check-python ## Build draken extensions only — isolated from opteryx Cython breakage

@@ -58,6 +58,7 @@
 #include "thread_pool.hpp"
 #include "page_index.hpp"
 #include "ipc_serialize.hpp"
+#include "vector_fp16_levels.hpp"
 #include "column_materialize.hpp"  // logical_is_string
 #include "list_column.hpp"
 #include "metadata.hpp"
@@ -165,7 +166,7 @@ static_assert(kStringStubInline == STR_INLINE_MAX && kStringStubPrefix == 4,
               "length-only string stubs must match the slot layout (draken/core/string_slot.h)");
 
 static inline DirectKind direct_kind_for(const DecodedColumn& d) {
-    if (!d.rep_levels.empty()) return DK_POOL;           // list
+    if (!d.rep_levels.empty() || !d.vector_rows.empty()) return DK_POOL;  // list
     const std::string& t = d.type;
     // Stage 4b: dict-encoded byte_array → direct DICT VARCHAR (before the generic
     // dict→pool exclusion below, which still sends NUMERIC dicts to the pool).
@@ -1076,6 +1077,36 @@ static inline bool build_direct_fixed(DecodedColumn& d, DirectKind dk,
     out.data = pos;
     out.validity = val;
     out.length = n;
+    return true;
+}
+
+// A FINITE_VECTOR(n) of FLOAT16 as VECTOR_FP16 storage. When every row is a vector the
+// decoded halves already are that storage and become the column's data; they are copied
+// when that would hold a block more than twice their size (a filtered chunk keeps the
+// capacity it decoded into). Throws, as the level walk does, on a malformed column.
+static inline bool build_direct_vector_fp16(DecodedColumn& d, void* (*alloc)(size_t),
+                                            void (*freefn)(void*), ColumnOut& out, bool adopt) {
+    const uint32_t dimension = _parquet::vector_fp16_dimension(d);
+    const uint32_t rows = _parquet::vector_fp16_rows(d);
+    const size_t halves = static_cast<size_t>(rows) * dimension;
+    out.length = rows;
+    out.dimension = dimension;
+    if (adopt && d.fp16_values.size() == halves && d.fp16_values.capacity() / 2 <= halves &&
+        !d.vector_rows.empty() &&
+        std::memchr(d.vector_rows.data(), 0, d.vector_rows.size()) == nullptr) {
+        out.data = d.fp16_values.release();
+        return true;
+    }
+    const size_t vbytes = std::max<size_t>((static_cast<size_t>(rows) + 63u) / 64u * 8u, 8u);
+    std::unique_ptr<void, void (*)(void*)> data(alloc(std::max<size_t>(halves * 2u, 2u)), freefn);
+    std::unique_ptr<void, void (*)(void*)> validity(alloc(vbytes), freefn);
+    if (!data || !validity) return false;
+    std::memset(validity.get(), 0xFF, vbytes);
+    const bool has_nulls = _parquet::fill_vector_fp16(d, dimension, rows,
+                                                      static_cast<uint8_t*>(data.get()),
+                                                      static_cast<uint8_t*>(validity.get()));
+    out.data = data.release();
+    if (has_nulls) out.validity = static_cast<uint8_t*>(validity.release());
     return true;
 }
 
@@ -2181,15 +2212,15 @@ class ParquetIOPipeline {
         CallRecord rec{*this, {}};
         if (gcs_grpc_connections_ > 0 && path.compare(0, 5, "gs://") == 0)
             return gcs_grpc::directpath_get_many(
-                path, ranges, auth_header_set_ ? auth_header_ : std::string(), gcs_grpc_connections_,
+                path, ranges, auth_.bearer, gcs_grpc_connections_,
                 http_tuning_set_ ? http_tuning_ : HttpClient::default_tuning(), &rec.stats);
         const std::string url = fetch_url_for(path);
         std::vector<std::pair<std::string, std::map<std::string, std::string>>> reqs;
         reqs.reserve(ranges.size());
         for (const auto& r : ranges)
-            reqs.emplace_back(url, http_headers_(
-                "bytes=" + std::to_string(r.first) + "-" + std::to_string(r.first + r.second - 1)));
-        return tl_http_client().get_many(reqs, http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
+            reqs.emplace_back(url, std::map<std::string, std::string>{
+                {"Range", "bytes=" + std::to_string(r.first) + "-" + std::to_string(r.first + r.second - 1)}});
+        return tl_http_client().get_many(reqs, auth_, http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
     }
 #endif
 
@@ -2248,7 +2279,7 @@ class ParquetIOPipeline {
                                     "-" + std::to_string(offset + size - 1);
             FetchTrack track(*this, 1);
             CallRecord rec{*this, {}};
-            bytes = tl_http_client().get(url, http_headers_(range_hdr),
+            bytes = tl_http_client().get(url, {{"Range", range_hdr}}, auth_,
                                           http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
 
         } else if (path.substr(0, 7) == "http://" || path.substr(0, 8) == "https://") {
@@ -2257,7 +2288,7 @@ class ParquetIOPipeline {
                                     "-" + std::to_string(offset + size - 1);
             FetchTrack track(*this, 1);
             CallRecord rec{*this, {}};
-            bytes = tl_http_client().get(path, http_headers_(range_hdr),
+            bytes = tl_http_client().get(path, {{"Range", range_hdr}}, auth_,
                                           http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
 
         } else
@@ -2941,7 +2972,7 @@ class ParquetIOPipeline {
                     dk = DK_POOL;
                 // Routed on the schema: a zero-row chunk decodes no levels at all.
                 if (decoded.max_rep_level > 0)
-                    dk = lt.rfind("vector_fp16(", 0) == 0 ? DK_POOL : DK_LIST;
+                    dk = lt.rfind("vector_fp16(", 0) == 0 ? DK_VECTOR_FP16 : DK_LIST;
 
                 // A length-only decode stubbed this column's payload bytes. Only the direct
                 // string builders know to read lengths instead of bytes; a pool-path
@@ -2972,7 +3003,10 @@ class ParquetIOPipeline {
                     if (dk == DK_LIST) {
                         cout.nested = build_list_column(decoded, _parquet::logical_is_string(decoded.logical_type));
                         ok = true;
-                    } else if (dk == DK_BOOL)
+                    } else if (dk == DK_VECTOR_FP16)
+                        ok = build_direct_vector_fp16(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout,
+                                                      pool_sink_.adopts_decoded_buffers);
+                    else if (dk == DK_BOOL)
                         ok = build_direct_bool(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout);
                     else if (dk == DK_VARCHAR)
                         ok = build_direct_string_plain(decoded, pool_sink_.draken_alloc, pool_sink_.draken_free, cout, length_only,
@@ -3656,8 +3690,9 @@ class ParquetIOPipeline {
                     // p_mask: the rows the predicate columns hold — the page-prune mask,
                     // narrowed by the page search when it dropped any.
                     const uint8_t* p_mask = mask_ptr;
-                    bool ok = true;
-                    if (search_i != SIZE_MAX) ok = decode_search_col(mask_ptr, p_mask);
+                    // Already empty: the page index pruned every page, so nothing was fetched.
+                    bool ok = !result.empty_filtered;
+                    if (ok && search_i != SIZE_MAX) ok = decode_search_col(mask_ptr, p_mask);
                     const size_t p_mask_rows =
                         p_mask == search_out.row_mask.data() ? search_out.row_mask.size() : mask_rows;
                     for (size_t i = 0; i < ncols_total && ok; ++i)
@@ -4141,25 +4176,13 @@ class ParquetIOPipeline {
     bool http_tuning_set_ = false;
     void set_http_tuning(const HttpTuning& t) { http_tuning_ = t; http_tuning_set_ = true; }
 
-    // Query-scoped Authorization header for the remote fetches. Same lifecycle as
-    // http_tuning_ above and for the same reason: HttpClient is thread_local and
-    // outlives any one query, so the credential travels with each request rather
-    // than being stashed on shared client state.
-    //
-    // This is the alternative to pre-signing every object. A signed URL carries
-    // its credential in the query string, which costs one IAM signBlob RPC PER
-    // FILE on Compute Engine / Cloud Run — there is no local private key on those,
-    // so the client library delegates to the IAM API (measured ~63ms each, ~6.3s
-    // for a 100-file scan). A bearer token is one credential for the caller,
-    // minted once per query, covering every object it touches.
-    //
-    // Empty (the default) means no Authorization header is sent, which is correct
-    // ONLY while the caller is still pre-signing: the URL then carries its own
-    // credential. Leaving this unset on an unsigned URL yields a 401, never an
-    // anonymous read.
-    std::string auth_header_;
-    bool auth_header_set_ = false;
-    void set_auth_header(const std::string& v) { auth_header_ = v; auth_header_set_ = true; }
+    // Query-scoped credential for the remote fetches. Same lifecycle as http_tuning_
+    // above and for the same reason: HttpClient is thread_local and outlives any one
+    // query, so the credential travels with each request rather than being stashed on
+    // shared client state. None (the default) sends an anonymous request: a public
+    // object, or a URL that carries its own signature (GCS_SIGN_URLS).
+    RequestAuth auth_;
+    void set_auth(const RequestAuth& v) { auth_ = v; }
 
     // GCS_TRANSPORT=grpc (design §5): gs:// range reads go over DirectPath through
     // the process-wide client with `connections` ALTS connections; 0 (the default)
@@ -4172,17 +4195,6 @@ class ParquetIOPipeline {
             enqueue_count_.load(std::memory_order_relaxed) != 0)
             throw std::logic_error("set_gcs_transport_grpc: called after work was submitted");
         gcs_grpc_connections_ = connections;
-    }
-
-    // All three remote-GET sites build their header map here so they cannot drift
-    // apart: a site that silently omitted the credential would 401, and only on
-    // the deployments that lack a local signing key.
-    std::map<std::string, std::string> http_headers_(const std::string& range_hdr) const {
-        std::map<std::string, std::string> h{{"Range", range_hdr}};
-        if (auth_header_set_ && !auth_header_.empty()) {
-            h.emplace("Authorization", auth_header_);
-        }
-        return h;
     }
 
     // Fetch-ahead depth: a dedicated pool of `depth` threads that only issue

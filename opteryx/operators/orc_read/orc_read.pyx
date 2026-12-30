@@ -37,7 +37,7 @@ What this node fixes at plan time:
 No predicate is pushed into the reader: both connectors decline them for an ORC dataset.
 """
 
-from opteryx.connectors.io_systems.native_locations import function_scan_urls
+from opteryx.connectors.io_systems.native_locations import function_scan_locations
 from opteryx.connectors.io_systems.native_locations import native_locations
 from opteryx.connectors.io_systems.native_locations import remote_files
 from opteryx.exceptions import NotSupportedError
@@ -80,19 +80,19 @@ cdef class OrcReadNode(ReaderNode):
         return "ORC Reader"
 
     def native_scan_locations(self) -> tuple:
-        """(urls, auth_header) for the native Source: where each of `orc_files` is read
+        """(urls, auth) for the native Source: where each of `orc_files` is read
         from and how a remote read authenticates (docs/REMOTE_AVRO_ORC_DATA_FILES_DESIGN.md).
 
-        READ_ORC (a FUNCTION scan): `function_scan_urls` - gs:// / s3:// read ANONYMOUSLY (or, with
-        `credentials =>`, through a URL signed with the customer's secret), NEVER with the
-        platform's credentials (docs/ANONYMOUS_REMOTE_READS_DESIGN.md §0); no header.
+        READ_ORC (a FUNCTION scan): `function_scan_locations` - gs:// / s3:// read ANONYMOUSLY (or, with
+        `credentials =>`, with the customer's secret), NEVER with the
+        platform's credentials (docs/ANONYMOUS_REMOTE_READS_DESIGN.md §0).
 
         A catalog table (matched by `iceberg.id`): the platform filesystem's own
-        declaration - a bearer header (GCS) or signed URLs (S3) - via `native_locations`.
+        declaration - a bearer token (GCS) or AWS keys (S3) - via `native_locations`.
         A folder of .orc files stays local only: reading its schema at bind time
         downloads the whole first file (design doc §7, phase 2)."""
         if self.orc_function_scan:
-            return function_scan_urls("READ_ORC", self.dataset, self.orc_files, self.orc_credentialed_filesystem), ""
+            return function_scan_locations("READ_ORC", self.dataset, self.orc_files, self.orc_credentialed_filesystem)
         remote = remote_files(self.orc_files)
         if remote and not self.orc_match_by_id:
             raise NotSupportedError(

@@ -93,10 +93,9 @@ struct AvroScanSpec {
     std::vector<std::string> urls;           // parallel: "" = local path, else the URL to GET
     bool deny_private_addresses = false;     // refuse non-public HTTP peers (READ_* of an
                                              // http(s) URL with ALLOW_LOCAL_READS off)
-    // The `Authorization` value every remote GET carries; empty when the URLs authenticate
-    // themselves (signed) or are anonymous (READ_AVRO). Resolved at compile time by
-    // opteryx.connectors.io_systems.native_locations - exactly one mechanism per read.
-    std::string auth_header;
+    // The credential every remote GET carries; none for a public object. Resolved at compile
+    // time by opteryx.connectors.io_systems.native_locations.
+    RequestAuth auth;
     std::string reader_schema;               // every file is read as this schema
 
     // Per DECODED column: each top-level field name once.
@@ -126,14 +125,12 @@ struct AvroScanSpec {
 namespace avro_detail {
 
 // One whole-object GET: `Accept-Encoding: identity` always (a store must not transcode a
-// stored object), and the `Authorization` header when the scan authenticates by header.
+// stored object), with the scan's credential.
 // HttpClient redacts a URL's query string in its errors, so a signed URL's credential
 // never reaches the message.
 inline std::vector<uint8_t> fetch_whole(HttpClient& http, const std::string& url,
-                                        const std::string& auth_header) {
-    std::map<std::string, std::string> headers{{"Accept-Encoding", "identity"}};
-    if (!auth_header.empty()) headers["Authorization"] = auth_header;
-    return http.get(url, headers);
+                                        const RequestAuth& auth) {
+    return http.get(url, {{"Accept-Encoding", "identity"}}, auth);
 }
 
 // One loaded file: a mapping (local) or a fetched body (remote).
@@ -414,7 +411,7 @@ private:
             return std::string();
         }
         try {
-            out.body = avro_detail::fetch_whole(*g.http, spec_->urls[i], spec_->auth_header);
+            out.body = avro_detail::fetch_whole(*g.http, spec_->urls[i], spec_->auth);
         } catch (const std::exception& e) {
             return "READ_AVRO('" + path + "'): the file could not be read: " + e.what();
         }

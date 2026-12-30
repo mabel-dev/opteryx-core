@@ -89,8 +89,8 @@ class _ScopeGuard:
     def open_input_file(self, path, columns=None, filters=None):
         return super().open_input_file(self._guard(path), columns=columns, filters=filters)
 
-    def rewrite_to_signed_url(self, path: str, expiry_seconds: int = 3600) -> str:
-        return super().rewrite_to_signed_url(self._guard(path), expiry_seconds=expiry_seconds)
+    def fetch_url(self, path: str) -> str:
+        return super().fetch_url(self._guard(path))
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self._credential.reference}>"
@@ -136,10 +136,8 @@ class CredentialedGcsFileSystem(_ScopeGuard, OpteryxGcsFileSystem):
 
     @property
     def signs_urls(self) -> bool:
-        # The bearer header, always: one token covers every object, and the
-        # header never appears in a URL that an error message might quote. The
-        # one reader that cannot send a header (the native JSONL source) asks
-        # for signed URLs explicitly - see jsonl_read.native_file_locations.
+        # The bearer token, always: it covers every object, and never appears in a
+        # URL that an error message might quote.
         return False
 
     @property
@@ -179,7 +177,7 @@ class _FixedAwsCredentials:
 
 
 class CredentialedS3FileSystem(_ScopeGuard, OpteryxS3FileSystem):
-    """S3 with a customer's access key, inside its SCOPE. Presigned URLs, SigV4."""
+    """S3 with a customer's access key, inside its SCOPE."""
 
     def __init__(self, credential):
         secret = credential.secret or {}

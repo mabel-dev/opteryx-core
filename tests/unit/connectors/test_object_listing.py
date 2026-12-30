@@ -51,73 +51,67 @@ class TestGcsListing:
         calls = []
         pages = {None: _gcs_page(["d/a.avro", "d/b.avro"], "t2"), "t2": _gcs_page(["d/c.avro"])}
 
-        def get(url, headers):
+        def get(url):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-            calls.append((url, headers))
+            calls.append(url)
             return pages[query.get("pageToken", [None])[0]]
 
-        found = list_gcs_objects(get, "gs://bkt/d", True, headers={})
+        found = list_gcs_objects(get, "gs://bkt/d", True)
         assert [f.path for f in found] == ["gs://bkt/d/a.avro", "gs://bkt/d/b.avro", "gs://bkt/d/c.avro"]
         assert len(calls) == 2
 
     def test_a_placeholder_folder_object_is_not_a_file(self):
-        found = list_gcs_objects(lambda u, h: _gcs_page(["d/", "d/a.orc"]), "bkt/d", True, headers={})
+        found = list_gcs_objects(lambda u: _gcs_page(["d/", "d/a.orc"]), "bkt/d", True)
         assert [f.path for f in found] == ["gs://bkt/d/a.orc"]
 
     def test_the_prefix_is_a_directory_so_a_sibling_is_not_matched(self):
         seen = []
-        list_gcs_objects(lambda u, h: seen.append(u) or _gcs_page([]), "bkt/space_missions", True, headers={})
+        list_gcs_objects(lambda u: seen.append(u) or _gcs_page([]), "bkt/space_missions", True)
         assert "prefix=space_missions%2F" in seen[0]
 
     def test_non_recursive_asks_for_a_delimiter(self):
         seen = []
-        list_gcs_objects(lambda u, h: seen.append(u) or _gcs_page([]), "bkt/d", False, headers={})
+        list_gcs_objects(lambda u: seen.append(u) or _gcs_page([]), "bkt/d", False)
         assert "delimiter=%2F" in seen[0]
-
-    def test_headers_are_exactly_what_the_caller_supplied(self):
-        seen = []
-        list_gcs_objects(lambda u, h: seen.append(h) or _gcs_page([]), "bkt/d", True, headers={})
-        list_gcs_objects(lambda u, h: seen.append(h) or _gcs_page([]), "bkt/d", True, headers={"Authorization": "Bearer x"})
-        assert seen == [{}, {"Authorization": "Bearer x"}]
 
     @pytest.mark.parametrize("status", [401, 403])
     def test_a_denied_anonymous_listing_says_so_and_is_never_retried(self, status):
         attempts = []
 
-        def get(url, headers):
-            attempts.append(headers)
+        def get(url):
+            attempts.append(url)
             raise HttpStatusError("HTTP denied", status)
 
         with pytest.raises(DatasetReadError, match=r"does not allow anonymous listing.*Name the file exactly"):
-            list_gcs_objects(get, "bkt/d", True, headers={}, anonymous=True)
-        assert attempts == [{}]
+            list_gcs_objects(get, "bkt/d", True, anonymous=True)
+        assert len(attempts) == 1
 
     def test_a_denied_credentialed_listing_keeps_its_ordinary_error(self):
-        def get(url, headers):
+        def get(url):
             raise HttpStatusError("HTTP 403", 403)
 
         with pytest.raises(DatasetReadError, match="Unable to list"):
-            list_gcs_objects(get, "bkt/d", True, headers={"Authorization": "Bearer x"})
+            list_gcs_objects(get, "bkt/d", True)
 
     def test_a_listing_over_the_limit_raises_naming_the_limit(self):
         names = [f"d/f{i}" for i in range(11)]
         with pytest.raises(DatasetReadError, match="more than 10 objects"):
-            list_gcs_objects(lambda u, h: _gcs_page(names), "bkt/d", True, headers={}, limit=10)
-        assert len(list_gcs_objects(lambda u, h: _gcs_page(names), "bkt/d", True, headers={}, limit=11)) == 11
+            list_gcs_objects(lambda u: _gcs_page(names), "bkt/d", True, limit=10)
+        assert len(list_gcs_objects(lambda u: _gcs_page(names), "bkt/d", True, limit=11)) == 11
 
 
 class TestS3Listing:
     def test_pages_placeholders_and_paths(self):
         pages = {None: _s3_page(["d/", "d/a.orc"], True, "tok"), "tok": _s3_page(["d/b.orc"])}
 
-        def get(url, headers):
+        def get(url):
             return pages[urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("continuation-token", [None])[0]]
 
         found = list_s3_objects(get, lambda b, q: f"http://h/{b}/?" + urllib.parse.urlencode(q), "s3://bkt/d", True)
         assert [f.path for f in found] == ["s3://bkt/d/a.orc", "s3://bkt/d/b.orc"]
 
     def test_denied_anonymous_listing(self):
-        def get(url, headers):
+        def get(url):
             raise HttpStatusError("HTTP 403", 403)
 
         with pytest.raises(DatasetReadError, match="does not allow anonymous listing"):
@@ -125,7 +119,7 @@ class TestS3Listing:
 
     def test_over_the_limit(self):
         with pytest.raises(DatasetReadError, match="more than 1 objects"):
-            list_s3_objects(lambda u, h: _s3_page(["d/a", "d/b"]), lambda b, q: "http://h/", "bkt/d", True, limit=1)
+            list_s3_objects(lambda u: _s3_page(["d/a", "d/b"]), lambda b, q: "http://h/", "bkt/d", True, limit=1)
 
 
 def test_the_limit_setting(monkeypatch):

@@ -62,9 +62,9 @@ struct OrcScanSpec {
     std::vector<std::string> urls;           // parallel: "" = local path, else the URL to GET
     bool deny_private_addresses = false;     // refuse non-public HTTP peers (READ_* of an
                                              // http(s) URL with ALLOW_LOCAL_READS off)
-    // The `Authorization` value every remote GET carries; empty when the URLs are signed.
-    // Resolved at compile time by opteryx.connectors.io_systems.native_locations.
-    std::string auth_header;
+    // The credential every remote GET carries; none for a public object. Resolved at compile
+    // time by opteryx.connectors.io_systems.native_locations.
+    RequestAuth auth;
 
     // The reader schema every file is read as: parallel vectors, one entry per column.
     std::vector<std::string> reader_names;
@@ -431,7 +431,7 @@ private:
             f->bytes.mapped = f->bytes.ptr != nullptr;
         } else {
             try {
-                f->bytes.body = avro_detail::fetch_whole(*g.http, spec_->urls[i], spec_->auth_header);
+                f->bytes.body = avro_detail::fetch_whole(*g.http, spec_->urls[i], spec_->auth);
             } catch (const std::exception& e) {
                 return "ORC('" + path + "'): the file could not be read: " + e.what();
             }

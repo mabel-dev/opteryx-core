@@ -417,7 +417,10 @@ enum DirectKind {
     // Array, the carrier the Avro and ORC readers produce.
     DK_ARRAY = 30,
     // A parquet LIST column: `nested` holds a rugo::ListColumn (parquet/list_column.hpp).
-    DK_LIST = 31
+    DK_LIST = 31,
+    // A FINITE_VECTOR(n) of FLOAT16: `data` is draken VECTOR_FP16 storage, `length` rows
+    // of `dimension` halves (null rows zeroed).
+    DK_VECTOR_FP16 = 32
 };
 
 struct ColumnOut {
@@ -428,6 +431,7 @@ struct ColumnOut {
     int64_t  ref_id = -1;            // pool path: MemoryPool ref
     uint8_t  dec_precision = 0;      // DK_DECIMAL128: descriptor
     uint8_t  dec_scale = 0;
+    uint32_t dimension = 0;          // DK_VECTOR_FP16: halves per row
     // DK_VARCHAR* string buffers (draken_alloc'd). OWNERSHIP: the consumer hands
     // these to draken_vector_own_string, which COPIES + frees them; so the
     // consumer must `morsel_take_string` (null them) to stop this destructor from

@@ -5,37 +5,21 @@ Uses the same compiled libcurl client as the GCS and HTTP filesystems, so an
 `s3://` scan takes the identical range-read path — the only S3-specific work
 here is turning an object path into a URL the C++ fetcher can GET.
 
-── Why every URL is pre-signed ──────────────────────────────────────────────
-The GCS filesystem authenticates with a bearer token: one credential for the
-caller, attached as a header to every object it touches, and signing is the
-expensive opt-in (`GCS_SIGN_URLS`) because minting a signed URL there costs an
-IAM signBlob round trip per object.
-
-S3 has neither property. SigV4 signs the *request* — the signature covers the
-method, the URI and the timestamp — so there is no single Authorization header
-that authenticates reads of two different objects, which is exactly what
-`pool_reader._native_auth_header` would need. Pre-signing is therefore not a
-fallback here, it is the only mechanism: `signs_urls` is unconditionally True
-and `native_auth_header` returns None, satisfying the pipeline's rule that
-exactly one of the two authenticates a read.
-
-The cost that made signing the exception on GCS does not exist on S3. A
-presigned URL is an HMAC chain over local strings — no network, no KMS, no IAM
-call — so it is microseconds per object, not the ~63ms signBlob RPC. Signing
-every path is the cheap path here, not the expensive one.
+── How a request authenticates ──────────────────────────────────────────────
+SigV4 signs the *request* - the method, the URI and the time - so no one header
+authenticates reads of two objects. The filesystem therefore hands out plain
+object URLs and the keys themselves (`request_auth`), and the native HTTP client
+signs each request as it sends it (src/cpp/http_client.cpp, libcurl's own signer).
+Nothing is presigned: Amazon S3 Tables refuses presigned URLs, and one expires
+under a long scan (docs/S3_SIGNED_REQUEST_READS_DESIGN.md).
 
 ── No SDK, anywhere ─────────────────────────────────────────────────────────
-Nothing here imports boto3, botocore, s3fs or minio. Signing is stdlib
-`hmac`/`hashlib` over strings; object reads go through the same compiled
+Nothing here imports boto3, botocore, s3fs or minio. Object reads go through the same compiled
 libcurl client the GCS and HTTP filesystems use; the credential chain below is
 `urllib`, `json`, `configparser` and `xml`. An SDK on the read path would mean
 a second HTTP stack with its own connection pool, its own buffering and its own
 GIL behaviour sitting underneath a scan that the C++ pipeline is supposed to
 own end to end.
-
-The one place botocore appears at all is the test suite, where it signs the
-same request as an independent oracle. That is a check on our arithmetic, not
-a dependency of the code.
 
 ── Credentials ──────────────────────────────────────────────────────────────
 Resolved lazily, on the first signature rather than at construction: the
@@ -48,14 +32,11 @@ re-resolved a few minutes ahead of it, so a rotating role is picked up without
 rebuilding anything.
 """
 
-import hashlib
-import hmac
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
-from datetime import timezone
 from enum import Enum
 from typing import Dict
 from typing import List
@@ -68,15 +49,7 @@ from opteryx.exceptions import DatasetReadError
 from opteryx.exceptions import md_cause
 from opteryx.exceptions import md_code
 
-_ALGORITHM = "AWS4-HMAC-SHA256"
-_SERVICE = "s3"
-# Presigned URLs cover the URI and the timestamp, never the body; a range GET
-# has no body, and S3 accepts the literal marker in place of a payload hash.
-_UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
 _DEFAULT_REGION = "us-east-1"
-# Long enough that a signed URL outlives the scan it was minted for, short
-# enough that one leaking into a log is not a durable credential.
-_DEFAULT_EXPIRY_SECONDS = 3600
 # Re-resolve a temporary credential this far ahead of its expiry - see
 # `AWSCredentials.is_stale` for why the margin is not optional.
 _REFRESH_MARGIN_SECONDS = 300
@@ -152,7 +125,7 @@ def endpoint_parts(bucket: str, endpoint: str, region: str) -> Tuple[str, str, s
 
 
 def _quote_key(key: str) -> str:
-    """Percent-encode an object key for the canonical URI.
+    """Percent-encode an object key as the canonical URI SigV4 signs has it.
 
     ``/`` stays literal because it is the path separator, and S3 - alone among
     AWS services - does NOT double-encode the canonical URI. Python leaves the
@@ -162,25 +135,18 @@ def _quote_key(key: str) -> str:
     return urllib.parse.quote(key, safe="/")
 
 
-def _quote_param(value: str) -> str:
-    """Percent-encode a query-string name or value for the canonical query.
-
-    Stricter than `_quote_key`: ``/`` is encoded here, since inside a query
-    parameter it is data rather than structure.
-    """
-    return urllib.parse.quote(str(value), safe="-_.~")
+def object_url(path: str, endpoint: str, region: str) -> str:
+    """The plain HTTPS URL of an ``s3://`` object, addressed as `endpoint_parts` says."""
+    bucket, key = split_path(path)
+    scheme, host, path_prefix = endpoint_parts(bucket, endpoint, region)
+    return f"{scheme}://{host}{path_prefix}/{_quote_key(key)}"
 
 
-def _sign(key: bytes, message: str) -> bytes:
-    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
-
-
-def _signing_key(secret_key: str, datestamp: str, region: str) -> bytes:
-    """The SigV4 four-stage derived key: date -> region -> service -> request."""
-    key = _sign(f"AWS4{secret_key}".encode("utf-8"), datestamp)
-    key = _sign(key, region)
-    key = _sign(key, _SERVICE)
-    return _sign(key, "aws4_request")
+def listing_url(bucket: str, query: Dict[str, str], endpoint: str, region: str) -> str:
+    """The plain URL of one ListObjectsV2 page."""
+    scheme, host, path_prefix = endpoint_parts(bucket, endpoint, region)
+    params = urllib.parse.urlencode(sorted(query.items()), quote_via=urllib.parse.quote, safe="")
+    return f"{scheme}://{host}{path_prefix}/?{params}"
 
 
 class AWSCredentials:
@@ -206,8 +172,8 @@ class AWSCredentials:
     def is_stale(self, now: float) -> bool:
         """True when this credential should be re-resolved.
 
-        The margin matters more than it looks: a presigned URL is minted now
-        and fetched by the C++ pipeline some seconds later, so a credential
+        The margin matters more than it looks: a scan is given its keys at
+        planning and signs with them until its last read, so a credential
         that is merely *not yet* expired can still expire mid-scan. Refreshing
         early costs one metadata call; refreshing late costs the query.
         """
@@ -583,21 +549,18 @@ class S3File:
 
     __slots__ = ("_data",)
 
-    def __init__(self, url: str, http_client, refusal=None):
+    def __init__(self, url: str, http_client, auth, refusal=None):
         from opteryx.compiled.http_client import HttpStatusError
 
-        # The query string is NOT quoted in an error: this is a presigned URL, and
-        # its signature, key id and any session token live there.
-        object_url = url.split("?", 1)[0]
         try:
-            self._data = http_client.get(url, headers={"Accept-Encoding": "identity"})
+            self._data = http_client.get(url, headers={"Accept-Encoding": "identity"}, auth=auth)
         except HttpStatusError as err:
             reason = refusal(err.status) if refusal else None
             raise DatasetReadError(
-                f"Unable to read {md_code(object_url)}{f': {reason}' if reason else f'. {md_cause(err)}'}"
+                f"Unable to read {md_code(url)}{f': {reason}' if reason else f'. {md_cause(err)}'}"
             ) from err
         except RuntimeError as err:
-            raise DatasetReadError(f"Unable to read {md_code(object_url)}. {md_cause(err)}") from err
+            raise DatasetReadError(f"Unable to read {md_code(url)}. {md_cause(err)}") from err
 
     @property
     def memoryview(self) -> memoryview:
@@ -610,11 +573,10 @@ class S3File:
 
 class OpteryxS3FileSystem:
     """
-    S3 filesystem using presigned URLs and direct HTTP range requests.
+    S3 filesystem using signed, direct HTTP range requests.
 
-    Every method resolves an object path to a presigned HTTPS URL and then
-    behaves exactly like the HTTP filesystem - one code path for reads, and
-    nothing S3-specific below the signing layer.
+    Every method resolves an object path to its HTTPS URL and hands it to the
+    HTTP client with the keys to sign the request with.
 
     Scope of one instance: the router
     (`parquet_read.resolve_scan_filesystem`) builds a filesystem per scan from
@@ -658,129 +620,17 @@ class OpteryxS3FileSystem:
         """Why S3 refused a request, when this filesystem can say more than the status."""
         return None
 
-    # ── URL construction ────────────────────────────────────────────────────
-
-    def _endpoint_parts(self, bucket: str) -> Tuple[str, str, str]:
-        """(scheme, host, path prefix) for a bucket - see `endpoint_parts`."""
-        return endpoint_parts(bucket, self.endpoint, self.region)
-
-    def presign(
-        self,
-        bucket: str,
-        key: str,
-        method: str = "GET",
-        query: Optional[Dict[str, str]] = None,
-        expiry_seconds: int = _DEFAULT_EXPIRY_SECONDS,
-    ) -> str:
-        """A SigV4 query-string-signed URL for one object or one listing call.
-
-        Entirely local - an HMAC chain over strings, no network - which is what
-        makes signing every path affordable here. `query` carries the operation's
-        own parameters (a ListObjectsV2 prefix, a continuation token); they are
-        signed alongside the ``X-Amz-*`` ones, because SigV4 covers the whole
-        canonical query string and a parameter added after signing invalidates
-        the signature.
-
-        Deliberately NOT covered: request headers other than ``host``. That is
-        what lets one signed URL serve every byte range of an object - the
-        ``Range`` header is unsigned, so the C++ fetcher can vary it per row
-        group without re-signing.
-        """
-        access_key, secret_key, token = self.credentials.frozen()
-
-        now = datetime.now(timezone.utc)
-        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-        datestamp = now.strftime("%Y%m%d")
-        scope = f"{datestamp}/{self.region}/{_SERVICE}/aws4_request"
-
-        scheme, host, path_prefix = self._endpoint_parts(bucket)
-        canonical_uri = f"{path_prefix}/{_quote_key(key)}" if key else f"{path_prefix}/"
-
-        params: Dict[str, str] = dict(query or {})
-        params["X-Amz-Algorithm"] = _ALGORITHM
-        params["X-Amz-Credential"] = f"{access_key}/{scope}"
-        params["X-Amz-Date"] = amz_date
-        params["X-Amz-Expires"] = str(expiry_seconds)
-        params["X-Amz-SignedHeaders"] = "host"
-        if token:
-            params["X-Amz-Security-Token"] = token
-
-        canonical_query = "&".join(
-            f"{_quote_param(name)}={_quote_param(value)}" for name, value in sorted(params.items())
-        )
-
-        canonical_request = "\n".join(
-            (
-                method,
-                canonical_uri,
-                canonical_query,
-                f"host:{host}\n",
-                "host",
-                _UNSIGNED_PAYLOAD,
-            )
-        )
-        string_to_sign = "\n".join(
-            (
-                _ALGORITHM,
-                amz_date,
-                scope,
-                hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-            )
-        )
-        signature = hmac.new(
-            _signing_key(secret_key, datestamp, self.region),
-            string_to_sign.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-
-        return f"{scheme}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
-
-    def _object_url(
-        self,
-        path: str,
-        expiry_seconds: int = _DEFAULT_EXPIRY_SECONDS,
-        method: str = "GET",
-    ) -> str:
-        """A presigned URL for one object, bound to the verb it will be used with.
-
-        SigV4 signs the METHOD as the first line of the canonical request, so a
-        URL signed for GET does not authenticate a HEAD of the same object - S3
-        rejects it with SignatureDoesNotMatch. `method` is therefore not
-        optional decoration: every caller must pass the verb it is about to
-        issue.
-        """
-        bucket, key = split_path(path)
-        return self.presign(bucket, key, method=method, expiry_seconds=expiry_seconds)
-
     # ── Native scan-path contract ───────────────────────────────────────────
 
-    @property
-    def signs_urls(self) -> bool:
-        """Always True - see the module docstring.
+    def request_auth(self):
+        """The keys every request is signed with, in this filesystem's region."""
+        from opteryx.compiled.http_client import RequestAuth
 
-        SigV4 signs the request, not the caller, so there is no static header
-        that authenticates every object in a scan. Unlike GCS this is also the
-        cheap option: signing is local HMAC, not an IAM round trip.
-        """
-        return True
+        return RequestAuth.from_aws_keys(self.region, *self.credentials.frozen())
 
-    def native_auth_header(self):
-        """None - the URLs this filesystem hands out already carry a credential.
-
-        Returning a header here as WELL as signing would put two credentials on
-        one request; S3 rejects that outright rather than picking one.
-        """
-        return None
-
-    def rewrite_to_signed_url(
-        self, path: str, expiry_seconds: int = _DEFAULT_EXPIRY_SECONDS
-    ) -> str:
-        """Convert an ``s3://`` path to a presigned HTTPS URL.
-
-        The hook `pool_reader._sign_paths` calls so the C++ pipeline can fetch
-        through libcurl with no Authorization header of its own.
-        """
-        return self._object_url(path, expiry_seconds=expiry_seconds)
+    def fetch_url(self, path: str) -> str:
+        """The URL a native fetch reads ``path`` from, with ``request_auth``'s keys."""
+        return object_url(path, self.endpoint, self.region)
 
     # ── Reads ───────────────────────────────────────────────────────────────
 
@@ -805,8 +655,8 @@ class OpteryxS3FileSystem:
         from opteryx.connectors.io_systems.object_listing import list_s3_objects
 
         return list_s3_objects(
-            self.http_client.get,
-            lambda bucket, query: self.presign(bucket, "", query=query),
+            lambda url: self.http_client.get(url, auth=self.request_auth()),
+            lambda bucket, query: listing_url(bucket, query, self.endpoint, self.region),
             base_dir,
             recursive,
             refusal=self._refusal,
@@ -828,11 +678,10 @@ class OpteryxS3FileSystem:
         # Only a 404 means "not found". Every other failure - a bad signature, a
         # wrong-region redirect, a refused credential - is reported, not folded
         # into NotFound: an object that exists being reported absent is a lie
-        # the caller cannot see through, and it is what a GET-signed HEAD used
-        # to produce for every single object.
+        # the caller cannot see through.
         if len(paths) == 1:
             try:
-                headers = self.http_client.head(self._object_url(paths[0], method="HEAD"))
+                headers = self.http_client.head(self.fetch_url(paths[0]), auth=self.request_auth())
             except HttpStatusError as err:
                 if err.status != 404:
                     reason = self._refusal(err.status)
@@ -850,8 +699,8 @@ class OpteryxS3FileSystem:
         # Fan out all HEAD requests in ONE native libcurl batch (a single C++
         # CURLM event loop, one GIL release for the whole call) rather than a
         # Python thread pool, matching the GCS filesystem.
-        requests = [(self._object_url(path, method="HEAD"), {}) for path in paths]
-        headers_list = self.http_client.head_many(requests)
+        requests = [(self.fetch_url(path), {}) for path in paths]
+        headers_list = self.http_client.head_many(requests, auth=self.request_auth())
         return [
             FileInfo(
                 path=path,
@@ -865,9 +714,8 @@ class OpteryxS3FileSystem:
     def read_ranges(self, path: str, ranges: List[Tuple[int, int]]) -> List[bytes]:
         """Read multiple byte ranges from an S3 object using HTTP range requests.
 
-        One signature serves the whole batch - ``Range`` is not a signed header
-        - and all ranges are fetched concurrently via a single get_many() call,
-        so the C++ CURLM loop handles every transfer on one thread with the GIL
+        All ranges are fetched concurrently via a single get_many() call, so the
+        C++ CURLM loop handles every transfer on one thread with the GIL
         released.
 
         Args:
@@ -880,13 +728,13 @@ class OpteryxS3FileSystem:
         if not ranges:
             return []
 
-        url = self._object_url(path)
+        url = self.fetch_url(path)
         requests = [
             (url, {"Range": f"bytes={offset}-{offset + length - 1}"}) for offset, length in ranges
         ]
 
         try:
-            return self.http_client.get_many(requests)
+            return self.http_client.get_many(requests, auth=self.request_auth())
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 
@@ -899,9 +747,12 @@ class OpteryxS3FileSystem:
         Returns:
             Total bytes written to *sink*.
         """
-        url = self._object_url(path)
         try:
-            data = self.http_client.get(url, headers={"Accept-Encoding": "identity"})
+            data = self.http_client.get(
+                self.fetch_url(path),
+                headers={"Accept-Encoding": "identity"},
+                auth=self.request_auth(),
+            )
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 
@@ -919,7 +770,7 @@ class OpteryxS3FileSystem:
                 "Column projection and filtering are not supported for S3 open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        return S3File(self._object_url(path), self.http_client, self._refusal)
+        return S3File(self.fetch_url(path), self.http_client, self.request_auth(), self._refusal)
 
     def open_input_file(self, path: str, columns=None, filters=None):
         """Open an S3 object for random access reading."""
@@ -928,4 +779,4 @@ class OpteryxS3FileSystem:
                 "Column projection and filtering are not supported for S3 open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        return S3File(self._object_url(path), self.http_client, self._refusal)
+        return S3File(self.fetch_url(path), self.http_client, self.request_auth(), self._refusal)

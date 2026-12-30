@@ -110,9 +110,7 @@ def _register_http_workspace(name, local_dir, port, subdir):
     sizes = {u: os.path.getsize(os.path.join(local_dir, subdir, f)) for u, f in zip(urls, files)}
 
     class ServedDirFileSystem(OpteryxHttpFileSystem):
-        signs_urls = True   # routes the query onto the native path (see test_fetch_blocks.py)
-
-        def rewrite_to_signed_url(self, path, expiry_seconds=3600):
+        def fetch_url(self, path):
             return path
 
         def list_file_infos(self, base_dir, recursive=True):

@@ -201,6 +201,72 @@ def test_finite_vector_empty_row_is_an_error():
         _read_column(data)
 
 
+# ---------------------------------------------------------------------------
+# rugo's own pages, edited in place. rugo writes levels as RLE runs, which the reader
+# decides without expanding (VectorRowsFromLevelRuns); these are pages it must not
+# decide that way, and must read, or refuse, exactly as the level walk does.
+# ---------------------------------------------------------------------------
+
+_ROW_16_RLE = b"\x02\x00\x1e\x01"  # repetition levels of a 16-element row: 0, then 15 x 1
+_ROW_16_PACKED = b"\x85\x00\xfe\xff"  # the same 16 levels bit-packed (a padded varint header)
+
+
+@pytest.mark.parametrize("position", [0.0, 0.5, 1.0], ids=["first", "middle", "last"])
+def test_bit_packed_levels_part_way_through_a_chunk(position):
+    data = rp.write_parquet(_morsel("v", dn.vector_fp16_from_sequence(_MANY, 16)),
+                            compression="none", max_page_bytes=512)
+    found = [i for i in range(len(data)) if data.startswith(_ROW_16_RLE * 2, i)]
+    assert len(found) > 100
+    at = found[round(position * (len(found) - 1))]
+    data = data[:at] + _ROW_16_PACKED + data[at + 4:]
+    _assert_fp16_column(_read_column(data), _MANY, 16)
+
+
+# One page holding [vector, null, vector, vector], and its two level streams.
+_REP = b"\x0c\x00\x00\x00" + b"\x02\x00\x04\x01" + b"\x04\x00\x04\x01" + b"\x02\x00\x04\x01"
+_DEF = b"\x06\x00\x00\x00" + b"\x06\x02" + b"\x02\x00" + b"\x0c\x02"
+
+
+def _edited_page(rep=_REP, definition=_DEF):
+    assert (len(rep), len(definition)) == (len(_REP), len(_DEF))
+    rows = [[1.0, 2.0, 3.0], None, [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+    data = rp.write_parquet(_morsel("v", dn.vector_fp16_from_sequence(rows, 3)),
+                            compression="none")
+    assert data.count(_REP + _DEF) == 1, "page layout is not the expected one"
+    return data.replace(_REP + _DEF, rep + definition)
+
+
+@pytest.mark.parametrize("rep, definition, message", [
+    # Row 0 has one element, row 1 two.
+    (_REP[:4] + b"\x04\x00\x02\x01" + _REP[8:], _DEF, "row 0 holds 1 elements"),
+    # The last row starts late: row 2 has four elements, row 3 two.
+    (_REP[:10] + b"\x06\x01\x02\x00\x02\x01", _DEF, "row 2 holds more than 3 elements"),
+    # Row 0's elements are at the level of an empty list.
+    (_REP, _DEF[:4] + b"\x06\x01" + _DEF[6:], "row 0 is an empty vector"),
+    # A definition level above the column's maximum.
+    (_REP, _DEF[:4] + b"\x06\x03" + _DEF[6:], "row 0 is an empty vector"),
+])
+def test_malformed_vector_levels_are_refused(rep, definition, message):
+    with pytest.raises(ValueError, match=message):
+        _read_column(_edited_page(rep, definition))
+
+
+@pytest.mark.parametrize("rep, definition", [
+    (b"\xff\xff\xff\xff" + _REP[4:], _DEF),
+    (_REP, b"\xff\xff\xff\x7f" + _DEF[4:]),
+    (_REP, _DEF[:8] + b"\x02\x02"),  # the runs stop short of the page
+], ids=["repetition-length", "definition-length", "short-runs"])
+def test_level_streams_that_do_not_cover_the_page_are_refused(rep, definition):
+    with pytest.raises((ValueError, RuntimeError)):
+        _read_column(_edited_page(rep, definition))
+
+
+def test_a_smaller_declared_dimension_is_refused():
+    data = _swap_footer(_edited_page(), _fv_group(3), _fv_group(2))
+    with pytest.raises(ValueError, match=r"FINITE_VECTOR\(2\): row 0 holds more than 2 elements"):
+        _read_column(data)
+
+
 def test_finite_vector_of_other_element_type_reads_as_array():
     """Only FLOAT16 maps to VECTOR_FP16; any other element type is the ARRAY it is."""
     typ = pa.list_(pa.field("element", pa.float32(), nullable=False))

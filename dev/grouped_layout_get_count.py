@@ -56,14 +56,8 @@ def make_http_workspace(name, local_dir, port):
     sizes = {u: os.path.getsize(os.path.join(local_dir, f)) for u, f in zip(urls, files)}
 
     class ServedDirFileSystem(OpteryxHttpFileSystem):
-        # The native scan gate admits a remote path only when the filesystem can
-        # sign it (an unsigned fetch would 401 against real object storage). The
-        # served URLs need no credential, so "signing" is the identity — which is
-        # exactly what routes the query onto the production native path instead
-        # of the trampoline.
-        signs_urls = True
-
-        def rewrite_to_signed_url(self, path, expiry_seconds=3600):
+        # The served URLs need no credential, and giving them routes the query onto the native path.
+        def fetch_url(self, path):
             return path
 
         def list_files(self, base_dir, recursive=True):

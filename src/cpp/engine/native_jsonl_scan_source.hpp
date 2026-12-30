@@ -24,8 +24,8 @@
 //
 // Files: a local file is memory-mapped; a remote one (http(s):// URLs, and public
 // gs:// / s3:// objects whose credential-free URLs planning resolved) is fetched
-// WHOLE with one GET through the native HttpClient — no credentials, ever
-// (architect ruling 2026-10-01: authenticated remote JSONL is not supported). A
+// WHOLE with one GET through the native HttpClient, with no credentials unless the
+// statement names a stored secret (READ_JSONL `credentials =>`). A
 // worker loads a file only when no loaded file has bytes left to cut, and loads run
 // outside the cursor lock, so several files load in parallel and a slow GET never
 // stalls chunks of files already loaded. A mapped file is released piecewise: the
@@ -111,7 +111,8 @@ namespace opteryx::engine {
 struct JsonlScanSpec {
     std::vector<std::string> files;          // as resolved at bind time; named in messages
     std::vector<std::string> urls;           // parallel: "" = local path, else the URL to
-                                             // GET with NO credentials
+                                             // GET
+    RequestAuth auth;                        // the stored secret's (`credentials =>`), else none
     bool deny_private_addresses = false;     // refuse non-public HTTP peers (READ_* of an
                                              // http(s) URL with ALLOW_LOCAL_READS off)
     rugo::_jsonl::ParseContext context;      // projection, predicates, pinned schema, options
@@ -426,7 +427,7 @@ private:
             m->mapped = m->ptr != nullptr;
         } else {
             try {
-                m->body = g.http->get(spec_->urls[i]);
+                m->body = g.http->get(spec_->urls[i], {}, spec_->auth);
             } catch (const std::exception& e) {
                 return "READ_JSONL('" + path + "'): the file could not be read: " + e.what();
             }

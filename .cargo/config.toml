@@ -1,6 +1,14 @@
-# macOS: allow unresolved Python symbols at link time (resolved at dlopen)
+# macOS: allow unresolved Python symbols at link time (resolved at dlopen).
+# The linker strips, not rustc: rustc's rust-objcopy leaves the string table 4-byte
+# aligned, and macOS 27 refuses to load that. strip=none overrides Cargo.toml's strip.
 [target.aarch64-apple-darwin]
-rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+rustflags = [
+    "-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup",
+    "-C", "strip=none", "-C", "link-arg=-Wl,-x", "-C", "link-arg=-Wl,-S",
+]
 
 [target.x86_64-apple-darwin]
-rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+rustflags = [
+    "-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup",
+    "-C", "strip=none", "-C", "link-arg=-Wl,-x", "-C", "link-arg=-Wl,-S",
+]

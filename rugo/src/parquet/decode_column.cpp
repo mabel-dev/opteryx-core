@@ -8,6 +8,7 @@
 #include "decode.hpp"
 #include "page_search.hpp"
 #include "decode_primitives.hpp"
+#include "vector_fp16_levels.hpp"
 #include "decode_encodings.hpp"
 #include "decode_page.hpp"
 #include "compression.hpp"
@@ -1583,7 +1584,37 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     //             list offset reconstruction (Step 10).
     draken::AppendBuffer<int32_t> all_rep_levels;
     draken::AppendBuffer<int32_t> all_def_levels;
-    if (target_col->max_repetition_level > 0) {
+
+    // A FINITE_VECTOR chunk with no dictionary: a page whose level runs prove every row
+    // whole or null adds its rows to result.vector_rows and expands no level (two int32
+    // per element otherwise). As with the deferral below, it is all or nothing: the first
+    // page that cannot be proven expands the rows so far (flush_vector_rows), and every
+    // later page expands its levels.
+    bool vector_rows_only =
+        fp16_raw && dict_size == 0 && target_col->max_repetition_level == 1 &&
+        target_col->list_def_thresholds.size() == 2u &&
+        target_col->max_definition_level == target_col->list_def_thresholds[1] + 1;
+    const uint32_t vector_dimension =
+        vector_rows_only ? rugo::_parquet::vector_fp16_dimension(result) : 0u;
+    auto flush_vector_rows = [&]() {
+      if (!vector_rows_only) return;
+      vector_rows_only = false;
+      all_rep_levels.reserve((size_t)total_needed);
+      all_def_levels.reserve((size_t)total_needed);
+      for (const uint8_t is_vector : result.vector_rows) {
+        all_rep_levels.push_back(0);
+        if (is_vector) {
+          all_rep_levels.resize_fill(all_rep_levels.size() + vector_dimension - 1u, 1);
+          all_def_levels.resize_fill(all_def_levels.size() + vector_dimension,
+                                     target_col->max_definition_level);
+        } else {
+          all_def_levels.push_back(0);
+        }
+      }
+      result.vector_rows.clear();
+    };
+
+    if (target_col->max_repetition_level > 0 && !vector_rows_only) {
       all_rep_levels.reserve((size_t)total_needed);
     }
 
@@ -1629,7 +1660,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       deferred_all_present_rows = 0;
     };
 
-    if (target_col->max_definition_level > 0 && !def_defer_eligible) {
+    if (target_col->max_definition_level > 0 && !def_defer_eligible && !vector_rows_only) {
       all_def_levels.reserve((size_t)total_needed);
     }
 
@@ -2544,6 +2575,11 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       // "no rows".
       bool page_all_present = false;
 
+      // Set when this page's rows went to result.vector_rows: neither level array was
+      // expanded, and page_present is its element count.
+      bool page_vector_rows = false;
+      int32_t page_present = page_values;
+
       // Level bit-widths (0 when the corresponding max level is 0 → not decoded).
       int rep_bit_width = 0;
       if (target_col->max_repetition_level > 0) {
@@ -2555,6 +2591,21 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         int32_t m = target_col->max_definition_level;
         while (m > 0) { def_bit_width++; m >>= 1; }
       }
+
+      auto prove_vector_rows = [&](const uint8_t* rep, size_t rep_size,
+                                   const uint8_t* def, size_t def_size) {
+        int32_t present_rows = 0;
+        if (!VectorRowsFromLevelRuns(rep, rep_size, def, def_size, page_values,
+                                     vector_dimension, def_bit_width,
+                                     target_col->list_def_thresholds[1],
+                                     target_col->max_definition_level,
+                                     result.vector_rows, present_rows))
+          return;
+        page_vector_rows = true;
+        page_present = present_rows * (int32_t)vector_dimension;  // <= page_values
+        page_rep_levels.clear();  // chunk-scoped scratch: drop any prior page
+        def_levels.clear();
+      };
 
       if (!page_header.is_v2) {
         // ── DATA_PAGE v1 ────────────────────────────────────────────────────
@@ -2596,9 +2647,27 @@ void DecodeColumnFromChunk(DecodedColumn &result,
               page_header.definition_level_encoding, "definition", target_col->name);
         if (!result.error_message.empty()) break;
 
+        if (vector_rows_only && page_header.repetition_level_encoding != 4 &&
+            page_header.definition_level_encoding != 4 && data_size >= 8) {
+          const size_t rep_bytes = ReadLE32(data_ptr);
+          if (rep_bytes <= data_size - 8) {
+            const uint8_t* def = data_ptr + 4 + rep_bytes;
+            const size_t def_bytes = ReadLE32(def);
+            if (def_bytes <= data_size - 8 - rep_bytes)
+              prove_vector_rows(data_ptr + 4, rep_bytes, def + 4, def_bytes);
+            if (page_vector_rows) {
+              data_ptr  += 8 + rep_bytes + def_bytes;
+              data_size -= 8 + rep_bytes + def_bytes;
+            }
+          }
+        }
+        if (!page_vector_rows) flush_vector_rows();
+
         // Repetition levels: RLE/bit-packed with a 4-byte LE length prefix, or
         // BIT_PACKED with none.
-        if (target_col->max_repetition_level > 0 &&
+        if (page_vector_rows) {
+          // Both level streams are consumed.
+        } else if (target_col->max_repetition_level > 0 &&
             page_header.repetition_level_encoding == 4) {
           const int64_t used = DecodeBitPackedLevels(
               data_ptr, data_size, page_values, rep_bit_width, page_rep_levels);
@@ -2627,7 +2696,9 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         }
 
         // Definition levels: the same two forms.
-        if (target_col->max_definition_level > 0 &&
+        if (page_vector_rows) {
+          // Both level streams are consumed.
+        } else if (target_col->max_definition_level > 0 &&
             page_header.definition_level_encoding == 4) {
           const int64_t used = DecodeBitPackedLevels(
               data_ptr, data_size, page_values, def_bit_width, def_levels);
@@ -2690,8 +2761,12 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         const uint8_t* values_region = compressed_data + levels_len;
         const size_t   values_csize  = compressed_size - levels_len;
 
+        if (vector_rows_only)
+          prove_vector_rows(rep_region, (size_t)rep_len, def_region, (size_t)def_len);
+        if (!page_vector_rows) flush_vector_rows();
+
         // Repetition levels: raw RLE span, EXPLICIT byte count, no prefix.
-        if (target_col->max_repetition_level > 0) {
+        if (target_col->max_repetition_level > 0 && !page_vector_rows) {
           int32_t decoded_rep = DecodeRLEBitPackedIndicesNoPrefix(
               rep_region, (size_t)rep_len, page_values, rep_bit_width,
               page_rep_levels);
@@ -2701,7 +2776,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         }
 
         // Definition levels: raw RLE span, EXPLICIT byte count, no prefix.
-        if (target_col->max_definition_level > 0) {
+        if (target_col->max_definition_level > 0 && !page_vector_rows) {
           if (def_defer_eligible && all_def_levels.empty() &&
               LevelStreamIsSingleRunOf(def_region, (size_t)def_len,
                                        page_values, def_bit_width,
@@ -2765,7 +2840,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       }
       if (page_header.encoding == 6 || page_header.encoding == 9 ||
           page_header.encoding == 10) {
-        int32_t present = page_values;
+        int32_t present = page_present;
         if (!def_levels.empty()) {
           present = 0;
           for (int32_t dl : def_levels) present += (dl == target_col->max_definition_level);
@@ -3048,8 +3123,9 @@ void DecodeColumnFromChunk(DecodedColumn &result,
       // are represented solely in the validity bitmap built from def_levels.
       // An empty def_levels means every slot is present: either the column is
       // required (levels never decoded) or this page took the all-present fast
-      // path (levels proven constant, never expanded). Both give page_values.
-      int32_t present_count = page_values;  // default: all values present
+      // path (levels proven constant, never expanded). Both give page_values. A
+      // page that went to vector_rows is neither: page_present is its own count.
+      int32_t present_count = page_present;  // default: all values present
       if (!def_levels.empty()) {
         int32_t max_def = target_col->max_definition_level;
         present_count = 0;
@@ -4257,7 +4333,36 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // A LIST column's mask is per logical row while its pages count value
     // slots, so it is filtered here, walking the repetition levels.
     RUGO_TEL_START(_mf_t0);
-    if (row_mask != nullptr && target_col->max_repetition_level > 0) {
+    if (row_mask != nullptr && !result.vector_rows.empty()) {
+      // Vectors without levels: keep each selected row's byte and its elements.
+      const size_t rows = result.vector_rows.size();
+      size_t present = 0;
+      for (size_t r = 0; r < rows; ++r) present += result.vector_rows[r];
+      if (result.fp16_values.size() != present * vector_dimension) {
+        result.error_message = "FINITE_VECTOR column '" + target_col->name + "': " +
+                               std::to_string(result.fp16_values.size()) + " values for " +
+                               std::to_string(present) + " vectors";
+        return;
+      }
+      uint16_t* values = result.fp16_values.data();
+      size_t kept = 0, from = 0, to = 0;  // rows kept; vectors read; vectors kept
+      for (size_t r = 0; r < rows; ++r) {
+        const uint8_t is_vector = result.vector_rows[r];
+        if (row_mask[r]) {
+          if (is_vector) {
+            if (to != from)
+              std::memmove(values + to * vector_dimension, values + from * vector_dimension,
+                           (size_t)vector_dimension * sizeof(uint16_t));
+            ++to;
+          }
+          result.vector_rows[kept++] = is_vector;
+        }
+        from += is_vector;
+      }
+      result.vector_rows.resize_uninit(kept);
+      result.fp16_values.resize_uninit(to * vector_dimension);
+      total_collected = (int32_t)kept;
+    } else if (row_mask != nullptr && target_col->max_repetition_level > 0) {
       // LIST column: input row_mask is per-logical-row; apply by walking rep_levels.
       // rep_level == 0 marks the start of each new logical row.
       const int32_t max_def_lvl = target_col->max_definition_level;

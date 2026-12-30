@@ -10,8 +10,8 @@ Object-store prefix listing - ONE implementation, credential-free
 The credentialed filesystems (OpteryxGcsFileSystem, OpteryxS3FileSystem) and the anonymous ones
 used by READ_* (AnonymousGcsFileSystem, AnonymousS3FileSystem) list through these functions, so
 pagination, the trailing-slash directory rule and placeholder handling exist once. The functions
-FETCH NOTHING THEMSELVES and know nothing of credentials: the caller hands in an HTTP `get` and
-the headers (GCS) or a page-URL builder (S3) that carry whatever authentication it has. This
+FETCH NOTHING THEMSELVES and know nothing of credentials: the caller hands in an HTTP `get` that
+carries whatever authentication it has. This
 module therefore contains no path to the platform's credentials, which is what lets the anonymous
 classes use it under the READ_* rule (never the system's credentials).
 
@@ -91,15 +91,13 @@ def list_gcs_objects(
     get,
     base_dir: str,
     recursive: bool = True,
-    headers=None,
     anonymous: bool = False,
     limit=None,
     api: str = GCS_API,
 ) -> list:
     """The objects under `base_dir` (``<bucket>/<prefix>``, with or without ``gs://``), via the
-    GCS JSON API. `get(url, headers)` performs the request and returns the body bytes;
-    `headers` is whatever authentication the caller has (``{}`` = none). Paginates - a
-    truncated listing would silently under-read rather than fail. A listing over `limit`
+    GCS JSON API. `get(url)` performs the request, with the caller's authentication if it
+    has any, and returns the body bytes. Paginates - a truncated listing would silently under-read rather than fail. A listing over `limit`
     objects raises."""
     path = base_dir[5:] if base_dir.startswith("gs://") else base_dir
     path = path.strip("/")
@@ -127,7 +125,7 @@ def list_gcs_objects(
             params["pageToken"] = page_token
 
         try:
-            raw = get(f"{url_base}?{urllib.parse.urlencode(params)}", dict(headers or {}))
+            raw = get(f"{url_base}?{urllib.parse.urlencode(params)}")
         except HttpStatusError as err:
             raise _failed(base_dir, err, anonymous) from err
         except RuntimeError as err:
@@ -163,9 +161,8 @@ def list_s3_objects(
     refusal=None,
 ) -> list:
     """The objects under `base_dir` (``<bucket>/<prefix>``, with or without ``s3://``), via
-    ListObjectsV2. `page_url(bucket, query)` builds each page's URL - presigned for the
-    credentialed filesystem, plain for the anonymous one - and `get(url, headers)` fetches
-    it. Paginates; a listing over `limit` objects raises. `refusal(status)` may put a refused
+    ListObjectsV2. `page_url(bucket, query)` builds each page's URL and `get(url)` fetches it,
+    with the caller's authentication if it has any. Paginates; a listing over `limit` objects raises. `refusal(status)` may put a refused
     request into the caller's own terms, or return None."""
     # nosec B405 - no defusedxml: the engine has zero dependencies. The stdlib expat enforces
     # entity amplification limits, and ElementTree never resolves external entities or fetches
@@ -192,7 +189,7 @@ def list_s3_objects(
             query["continuation-token"] = continuation_token
 
         try:
-            raw = get(page_url(bucket, query), {})
+            raw = get(page_url(bucket, query))
         except HttpStatusError as err:
             raise _failed(base_dir, err, anonymous, refusal) from err
         except RuntimeError as err:

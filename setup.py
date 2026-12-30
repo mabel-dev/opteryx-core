@@ -1705,6 +1705,7 @@ extensions.append(
             "rugo/src/parquet/metadata.hpp",
             "third_party/mabel/zstd/mabel_zstd.hpp",
             "src/cpp/http_client.hpp",
+            "src/cpp/request_auth.hpp",
             "src/cpp/gcs_grpc/directpath_fetch.hpp",
             "src/cpp/gcs_grpc/gcs_grpc_client.hpp",
             "src/cpp/pool_sink_adapter.hpp",
@@ -1790,7 +1791,7 @@ setup(
     long_description_content_type="text/markdown",
     packages=discover_packages(),
     python_requires=">=3.11",
-    url="https://github.com/mabel-dev/opteryx/",
+    url="https://opteryx.app/",
     ext_modules=cythonize(
         # DRAKEN_BUILD=1 builds everything except extensions that still
         # reference old-draken typed-vector cimports (Gap 2):

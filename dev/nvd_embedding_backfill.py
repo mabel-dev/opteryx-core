@@ -3,35 +3,38 @@
     python dev/nvd_embedding_backfill.py                       # plan only: counts and slices
     python dev/nvd_embedding_backfill.py --measure 500         # embed 500 texts, write nothing
     python dev/nvd_embedding_backfill.py --run --as <user>     # WRITES to the live table
+    python dev/nvd_embedding_backfill.py --run --as <user> --limit 100    # only 100 rows
 
 Needs OPTERYX_QWEN3_MODEL_DIR (not for the plan) and a Google login that can write the catalog
 and gs://opteryx_data. Newest CVEs go first. Each slice is one UPDATE and one commit, and takes
-only rows with no vector, so a stopped run is resumed by starting it again.
+only rows with no vector, so a stopped run is resumed by starting it again. Slices hold equal
+amounts of text, not rows, because that is what the time goes on: about 10 minutes each on the M6.
 
---run refuses to start until the hourly merge is suspended:
-
-    ALTER TRIGGER task__security__nvd_vulnerabilities_merge ON public.security._nvd_updates SUSPEND
-
-A MERGE that lands while a slice is embedding makes the engine refuse that slice, and its work is
-lost. RESUME it afterwards: each hourly delta restages the last eight days, so the next one
-catches up.
+The hourly merge stays on: it commits about 9 minutes past the hour, so slices only start from :12
+to :55. If a merge is late, or a compaction runs, while a slice is embedding, the slice is refused
+before it commits and run again. opteryx-catalog 0.4.226 does not refuse a late merge itself, and
+would leave those CVEs in the table twice. Any other commit in that time stops the run.
 """
 
 import argparse
 import os
 import sys
 import time
+from unittest import mock
 
 sys.path.insert(1, os.path.join(sys.path[0], ".."))
 
 import opteryx
+from opteryx.connectors import OpteryxConnector
 from opteryx.exceptions import ConcurrentModificationError
 
 WORKSPACE = "public"
 DATASET = "security.nvd_vulnerabilities"
-STAGING = "security._nvd_updates"
 TABLE = f"{WORKSPACE}.{DATASET}"
-RETRIES = 3
+ATTEMPTS = 3
+RERUN_AFTER = {"compact", "merge"}  # the platform's own commits
+START_FROM, START_UNTIL = 12, 55  # minutes past the hour; a slice takes about 10
+SLICE_CHARACTERS = 3_400_000  # 10 minutes at the M6's measured 5,600 characters/s
 
 
 def catalog_config() -> dict:
@@ -47,7 +50,6 @@ def catalog_config() -> dict:
 
 def bind_live_catalog():
     """Route names to the live catalog as the worker does, and return that catalog."""
-    from opteryx.connectors import OpteryxConnector
     from opteryx.connectors import Resolution
     from opteryx.connectors import set_workspace_resolver
     from opteryx.connectors import set_workspace_settings_resolver
@@ -74,19 +76,22 @@ def counts(table: str) -> tuple:
     )
 
 
-def plan_slices(table: str, size: int) -> list:
-    """(first cve_id, last cve_id, rows) for the rows with no vector, newest first."""
-    ids = [
-        row[0]
-        for row in rows(
-            f"SELECT cve_id FROM {table} WHERE description_embedding IS NULL "
-            "AND description IS NOT NULL AND description <> '' ORDER BY cve_id DESC"
-        )
-    ]
-    return [
-        (chunk[-1], chunk[0], len(chunk))
-        for chunk in (ids[at : at + size] for at in range(0, len(ids), size))
-    ]
+def plan_slices(table: str, size: int, limit: int = None) -> list:
+    """(first cve_id, last cve_id, rows) for the first `limit` rows with no vector, newest first.
+    A slice closes once it holds `size` characters of description."""
+    slices, ids, characters = [], [], 0
+    for cve_id, length in rows(
+        f"SELECT cve_id, LENGTH(description) FROM {table} WHERE description_embedding IS NULL "
+        "AND description IS NOT NULL AND description <> '' ORDER BY cve_id DESC"
+    )[:limit]:
+        ids.append(cve_id)
+        characters += length
+        if characters >= size:
+            slices.append((ids[-1], ids[0], len(ids)))
+            ids, characters = [], 0
+    if ids:
+        slices.append((ids[-1], ids[0], len(ids)))
+    return slices
 
 
 def fill_slice(table: str, first: str, last: str, user: str) -> int:
@@ -99,38 +104,78 @@ def fill_slice(table: str, first: str, last: str, user: str) -> int:
     return session.rowcount
 
 
-def run(table: str, slices: list, user: str, head, guard) -> None:
-    """`head()` is the table's (snapshot, parent snapshot); `guard()` raises if another writer
-    may commit."""
-    total, distinct, _ = counts(table)
-    if total != distinct:
-        raise SystemExit(f"{table} already has {total - distinct} duplicate CVE rows; not starting")
-    started, done, todo = time.time(), 0, sum(n for _, _, n in slices)
-    for first, last, size in slices:
-        for attempt in range(1, RETRIES + 1):
-            guard()
-            before = head()[0]
+def commits_since(dataset, snapshot_id) -> list:
+    """The operations committed after `snapshot_id`, newest first."""
+    operations = []
+    snapshot = dataset.snapshot(None)
+    while snapshot.snapshot_id != snapshot_id:
+        operations.append(snapshot.operation_type)
+        snapshot = dataset.snapshot(snapshot.parent_snapshot_id)
+    return operations
+
+
+def wait_for_the_merge(now=time.time, sleep=time.sleep) -> None:
+    """Return when a slice can start without meeting the hourly merge."""
+    minute = now() % 3600 / 60
+    if minute < START_FROM:
+        sleep((START_FROM - minute) * 60)
+    elif minute >= START_UNTIL:
+        sleep((60 + START_FROM - minute) * 60)
+
+
+def fill_unless_merged(table: str, first: str, last: str, user: str, landed) -> int:
+    """`fill_slice`, refused at its commit if `landed()` names anything but a compaction."""
+    commit = OpteryxConnector.merge_commit
+
+    def checked(self, relation_name, *args, **kwargs):
+        if set(landed()) - {"compact"}:
+            raise ConcurrentModificationError(relation_name)
+        return commit(self, relation_name, *args, **kwargs)
+
+    with mock.patch.object(OpteryxConnector, "merge_commit", checked):
+        return fill_slice(table, first, last, user)
+
+
+def run(table: str, slices: list, user: str, load, wait) -> None:
+    """`load()` is the table's catalog entry as it is now; `wait()` returns when a slice may
+    start."""
+    started = time.time()
+    for number, (first, last, _) in enumerate(slices, 1):
+        for attempt in range(1, ATTEMPTS + 1):
+            wait()
+            before = load().snapshot(None).snapshot_id
+            total, distinct, vectors = counts(table)
+            if total != distinct:
+                raise SystemExit(f"STOPPED: {table} has {total - distinct} duplicate CVE rows")
             try:
-                filled = fill_slice(table, first, last, user)
+                filled = fill_unless_merged(
+                    table, first, last, user, lambda before=before: commits_since(load(), before)
+                )
                 break
-            except ConcurrentModificationError as err:  # refused: nothing was written
-                print(f"  {first}..{last} attempt {attempt} refused: {err}", flush=True)
-                if attempt == RETRIES:
+            # opteryx-catalog up to 0.4.226 says "file(s) not in the current manifest" with a
+            # ValueError.
+            except (ConcurrentModificationError, ValueError) as err:
+                landed = set(commits_since(load(), before))
+                if attempt == ATTEMPTS or not landed or landed - RERUN_AFTER:
                     raise
-        parent = head()[1]
-        rows_now, distinct_now, vectors = counts(table)
-        if parent != before or rows_now != distinct_now or rows_now != total or filled != size:
+                print(f"  {first}..{last} attempt {attempt} lost to {landed}: {err}", flush=True)
+        landed = [op for op in commits_since(load(), before) if op != "compact"]
+        rows_now, distinct_now, vectors_now = counts(table)
+        if (
+            landed != ["update"]
+            or not rows_now == distinct_now == total
+            or vectors_now != vectors + filled
+        ):
             raise SystemExit(
-                f"STOPPED after {first}..{last}: parent {parent} (expected {before}), "
-                f"{rows_now} rows / {distinct_now} CVEs (expected {total}), "
-                f"filled {filled} (expected {size}). Check the table before running again."
+                f"STOPPED after {first}..{last}: commits {landed} (expected one update), "
+                f"{rows_now} rows / {distinct_now} CVEs (expected {total}), {vectors_now} vectors "
+                f"(expected {vectors} + {filled}). Check the table before running again."
             )
-        done += size
-        rate = done / (time.time() - started)
+        left = (time.time() - started) / number * (len(slices) - number)
         print(
-            f"{first}..{last} {filled} rows; {vectors}/{rows_now} filled "
-            f"({vectors / rows_now:.1%}); {rate:.1f} rows/s, "
-            f"{(todo - done) / rate / 3600:.1f} h left",
+            f"{time.strftime('%H:%M')} {number}/{len(slices)} {first}..{last} {filled} rows; "
+            f"{vectors_now}/{rows_now} filled ({vectors_now / rows_now:.1%}); "
+            f"{left / 3600:.1f} h left",
             flush=True,
         )
 
@@ -153,7 +198,10 @@ def measure(table: str, sample: int, todo: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--slice", type=int, default=20_000, help="rows per UPDATE")
+    parser.add_argument(
+        "--slice", type=int, default=SLICE_CHARACTERS, help="characters of text per UPDATE"
+    )
+    parser.add_argument("--limit", type=int, help="stop after this many rows")
     parser.add_argument("--threads", type=int, help="CPU threads (default: every core)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--measure", type=int, metavar="N", help="embed N texts, write nothing")
@@ -173,26 +221,17 @@ def main() -> None:
             raise SystemExit(f"model mismatch: installed {installed}, table pins {pinned}")
 
     total, distinct, filled = counts(TABLE)
-    slices = plan_slices(TABLE, args.slice)
+    slices = plan_slices(TABLE, args.slice, args.limit)
     todo = sum(n for _, _, n in slices)
     print(f"{TABLE}: {total} rows, {distinct} CVEs, {filled} filled ({filled / total:.1%})")
-    print(f"{todo} rows to fill in {len(slices)} slices of up to {args.slice}")
+    print(f"{todo} rows to fill in {len(slices)} slices of about {args.slice} characters")
 
     if args.measure:
         measure(TABLE, args.measure, todo)
     if not args.run:
         return
 
-    def head():
-        snapshot = catalog.load_dataset(DATASET).snapshot(None)
-        return snapshot.snapshot_id, snapshot.parent_snapshot_id
-
-    def guard():
-        live = [t["name"] for t in catalog.list_triggers(STAGING) if not t["suspended-at-ms"]]
-        if live:
-            raise SystemExit(f"suspend {live} on {WORKSPACE}.{STAGING} first (see the docstring)")
-
-    run(TABLE, slices, args.user, head, guard)
+    run(TABLE, slices, args.user, lambda: catalog.load_dataset(DATASET), wait_for_the_merge)
 
 
 if __name__ == "__main__":

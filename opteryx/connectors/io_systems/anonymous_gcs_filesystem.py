@@ -53,17 +53,10 @@ class AnonymousGcsFileSystem:
         from opteryx.connectors.io_systems.object_listing import anonymous_listing_limit
         from opteryx.connectors.io_systems.object_listing import list_gcs_objects
 
-        def get(url, headers):
-            # An anonymous request carries NO headers - the client call below cannot even express one.
-            if headers:
-                raise ValueError("an anonymous listing carries no request headers")
-            return self._http.http_client.get(url)
-
         return list_gcs_objects(
-            get,
+            lambda url: self._http.http_client.get(url),  # no credential
             base_dir,
             recursive,
-            headers={},
             anonymous=True,
             limit=anonymous_listing_limit(),
             api=self.api,
@@ -87,19 +80,14 @@ class AnonymousGcsFileSystem:
     # ── Native scan-path contract ───────────────────────────────────────────
     #
     # The same contract AnonymousS3FileSystem exposes: a native Source fetches the
-    # URL `rewrite_to_signed_url` returns with the header `native_auth_header`
-    # returns. Here the "signed" URL is the plain, credential-free public object URL
-    # and there is no header - the native fetch is anonymous end to end, exactly as
-    # open_input_file below is.
+    # plain, public object URL with no credential, exactly as open_input_file below does.
 
-    @property
-    def signs_urls(self) -> bool:
-        return True
+    def request_auth(self):
+        from opteryx.compiled.http_client import RequestAuth
 
-    def native_auth_header(self):
-        return None
+        return RequestAuth()
 
-    def rewrite_to_signed_url(self, path: str, expiry_seconds: int = 3600) -> str:
+    def fetch_url(self, path: str) -> str:
         return self._to_public_https_url(path)
 
     def open_input_file(self, path: str, columns=None, filters=None):

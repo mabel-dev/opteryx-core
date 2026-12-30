@@ -221,7 +221,8 @@ from posix.fcntl cimport open as posix_open, O_RDONLY
 from posix.types cimport off_t
 from posix.unistd cimport close as posix_close, pread
 from rugo.parquet_reader cimport EncodingToString, CompressionCodecToString
-from rugo.parquet_reader cimport ParquetFooterResult, FetchParquetFooter, FetchParquetFootersMany
+from opteryx.compiled.http_client cimport CRequestAuth, RequestAuth
+from rugo.parquet_reader cimport ParquetFooterResult, FetchParquetFooter
 from rugo.parquet_reader cimport footer_suffix_bytes as _cpp_footer_suffix_bytes
 
 # Cross-instance footer cache: one batched MGET serves footers another instance already
@@ -235,6 +236,9 @@ from opteryx.exceptions import DatasetDataReadError
 from opteryx.logging import get_logger
 
 _logger = get_logger(__name__)
+
+# What a read that needs no credential passes: local files, public objects.
+cdef RequestAuth _NO_AUTH = RequestAuth()
 
 _PARQUET_MAGIC = b"PAR1"
 
@@ -720,16 +724,16 @@ cdef int _count_remote_fetch_blocks_native(list work_items,
 
 
 def _pool_column_bytes(logical_type, int64_t footer_bytes, int64_t num_rows):
-    """Bytes one column of one row group takes in the scan's MemoryPool.
+    """Decoded bytes one column of one row group takes: sizes the scan's MemoryPool
+    and its byte window.
 
     The footer's ``total_uncompressed_size`` is a fair estimate for most columns,
-    but not for a FINITE_VECTOR(n) of FLOAT16 (``vector_fp16(n)``): the pool holds
-    it as draken VECTOR_FP16, n half-floats for EVERY row, null rows included
-    (``serialize_vector_fp16`` in rugo's ipc_serialize.hpp), plus a validity
+    but not for a FINITE_VECTOR(n) of FLOAT16 (``vector_fp16(n)``): it decodes
+    to draken VECTOR_FP16, n half-floats for EVERY row, null rows included
+    (``build_direct_vector_fp16`` in rugo's io_pipeline.hpp), plus a validity
     bitmap. A null vector costs the file only its levels, so a mostly-null
     embedding column reports a few KB in the footer and decodes to rows x n x 2
-    bytes - 2 KiB a row at n=1024 - which exhausted the pool on
-    public.security.nvd_vulnerabilities.description_embedding (Dec 2026).
+    bytes - 2 KiB a row at n=1024.
     """
     cdef int64_t size = footer_bytes if footer_bytes > 0 else 0
     cdef int64_t dim, dense
@@ -811,7 +815,7 @@ cdef class CppIOPipeline:
 
     def __cinit__(self, int decode_workers=4, size_t queue_capacity=256,
                   int64_t pool_size=256*1024*1024,
-                  http_tuning=None, coalesce_tuning=None, auth_header=None,
+                  http_tuning=None, coalesce_tuning=None, RequestAuth auth not None=_NO_AUTH,
                   int fetch_ahead=0, cache_versions=None):
         self.pipeline = new ParquetIOPipeline(decode_workers, queue_capacity)
         # {fetch path: object version} for files that can change under one path
@@ -849,11 +853,7 @@ cdef class CppIOPipeline:
                 <bint>_use_multiplexing, <bint>_use_pipewait, <bint>_force_http11,
                 <long>_stall_ms, <long>_ceiling_ms, <long>_connect_ms,
             )
-        # Bearer credential for the C++ fetches — the alternative to pre-signing
-        # each object (see _sign_paths). None when the connector still signs, in
-        # which case the URL carries its own credential and no header is wanted.
-        if auth_header:
-            self.pipeline.set_auth_header(auth_header.encode("utf-8"))
+        self.pipeline.set_auth(auth.value)
         if _config.GCS_TRANSPORT == "grpc":
             self.pipeline.set_gcs_transport_grpc(_config.GCS_GRPC_CONNECTIONS)
 
@@ -1227,10 +1227,10 @@ cdef extern from *:
 
     static inline FooterFetchOutcome fetch_footers_many(
             const std::vector<std::string>& paths, const std::vector<int64_t>& sizes,
-            const std::string& auth_header) {
+            const RequestAuth& auth) {
         FooterFetchOutcome out;
         try {
-            out.results = rugo::FetchParquetFootersMany(paths, sizes, auth_header);
+            out.results = rugo::FetchParquetFootersMany(paths, sizes, auth);
         } catch (const HttpError& err) {
             out.http_failed = true;
             out.http_status = err.http_status;
@@ -1251,7 +1251,7 @@ cdef extern from *:
         const string& path, int64_t file_size) except + nogil
     FooterFetchOutcome _fetch_footers_many_outcome "opteryx_pool_footer::fetch_footers_many"(
         const vector[string]& paths, const vector[int64_t]& sizes,
-        const string& auth_header) except + nogil
+        const CRequestAuth& auth) except + nogil
 
 
 cdef FileStats _parse_footer_nogil(const uint8_t* buf, size_t size) except *:
@@ -1289,7 +1289,7 @@ cdef tuple _read_footer_payload(
     str path,
     int64_t file_size,
     ParquetFooterBytesCache footer_cache,
-    str auth_header=None,
+    RequestAuth auth=_NO_AUTH,
     str cache_key=None,
 ):
     """Fetch the Parquet footer envelope. Pure C++ IO, typed cache.
@@ -1301,11 +1301,10 @@ cdef tuple _read_footer_payload(
     via stat() (local) or HEAD (http/gcs). Pass footer_cache=None to bypass
     the cache.
 
-    `auth_header` authenticates a REMOTE fetch for a filesystem that does not
-    pre-sign (`_native_auth_header`). The single-file C++ fetch cannot carry a
-    header, so a remote read with one goes through the batch fetch as a batch of
-    one; without it an evicted footer is re-read anonymously and a private bucket
-    answers 403.
+    `auth` authenticates a REMOTE fetch (`_request_auth`). The single-file C++ fetch
+    cannot carry a credential, so a remote read with one goes through the batch fetch
+    as a batch of one; without it an evicted footer is re-read anonymously and a
+    private bucket answers 403.
     """
     cdef ParquetFooterResult result
     cdef size_t env_sz
@@ -1314,7 +1313,6 @@ cdef tuple _read_footer_payload(
     cdef FooterFetchOutcome outcome
     cdef vector[string] cpp_paths
     cdef vector[int64_t] cpp_sizes
-    cdef string cpp_auth
     cdef string cpp_path
 
     if cache_key is None:
@@ -1324,12 +1322,11 @@ cdef tuple _read_footer_payload(
         if cached is not None:
             return cached, 0
 
-    if auth_header and _is_remote_url(path):
+    if auth and _is_remote_url(path):
         cpp_paths.push_back(path.encode("utf-8"))
         cpp_sizes.push_back(file_size)
-        cpp_auth = auth_header.encode("utf-8")
         with nogil:
-            outcome = _fetch_footers_many_outcome(cpp_paths, cpp_sizes, cpp_auth)
+            outcome = _fetch_footers_many_outcome(cpp_paths, cpp_sizes, auth.value)
     else:
         cpp_path = path.encode("utf-8")
         with nogil:
@@ -1348,19 +1345,16 @@ cdef tuple _read_footer_payload(
     return envelope, result.bytes_fetched
 
 
-cdef list _fetch_footers_many(list urls, list sizes, str auth_header=None):
+cdef list _fetch_footers_many(list urls, list sizes, RequestAuth auth):
     """Concurrently fetch footer envelopes for many remote files (one get_many
     batch in C++). `urls` are the already-rewritten fetch URLs; `sizes` are the
     known file sizes (no per-file HEAD). Returns envelopes (bytes) in input order.
 
-    `auth_header` authenticates the fetch when the caller did NOT pre-sign the
-    URLs. Exactly one of the two supplies the credential: a signed URL carries it
-    in the query string, an unsigned one needs the header. Neither yields an
-    anonymous request and a 403 on a private bucket.
+    `auth` authenticates the remote fetches (`_request_auth`); without one a request
+    is anonymous and a private bucket answers 403.
     """
     cdef vector[string] cpp_paths
     cdef vector[int64_t] cpp_sizes
-    cdef string cpp_auth = (auth_header or "").encode("utf-8")
     cdef Py_ssize_t i, n = len(urls)
     cdef str url
     cpp_paths.reserve(n)
@@ -1372,7 +1366,7 @@ cdef list _fetch_footers_many(list urls, list sizes, str auth_header=None):
 
     cdef FooterFetchOutcome outcome
     with nogil:
-        outcome = _fetch_footers_many_outcome(cpp_paths, cpp_sizes, cpp_auth)
+        outcome = _fetch_footers_many_outcome(cpp_paths, cpp_sizes, auth.value)
     if outcome.http_failed:
         _raise_footer_read_error(outcome)
     cdef vector[ParquetFooterResult] results
@@ -2667,51 +2661,39 @@ _RANGE_OPS = frozenset(("Gt", "GtEq", "Lt", "LtEq"))
 cdef inline bint _is_remote_url(str url):
     """True for a fetch URL the C++ HTTP client reads (as opposed to an ifstream
     path). Complements `_is_local_path`, which classifies the ORIGINAL path; this
-    classifies the post-signing FETCH url, where a gs:// original has already
-    become https://."""
+    classifies the FETCH url, where an s3:// original has already become https://."""
     return (url.startswith("gs://") or url.startswith("http://")
             or url.startswith("https://"))
 
 
-cdef str _native_auth_header(object filesystem):
-    """Bearer credential for the C++ fetches, or None when the caller pre-signs.
-
-    Exactly one of this and `_sign_paths` does the authenticating — never both,
-    never neither. A filesystem that signs returns None here (its URLs already
-    carry a credential); one that does not sign returns a header, and the C++ side
-    attaches it to every range GET. Both returning nothing means an unauthenticated
-    request, which GCS answers with a 401, so a connector exposing neither hook is
-    a local filesystem by construction."""
-    header_for = getattr(filesystem, "native_auth_header", None)
-    return header_for() if header_for is not None else None
+cdef RequestAuth _request_auth(object filesystem):
+    """The credential the C++ fetches carry, as the filesystem declares it. One without the
+    hook is a local filesystem by construction and needs none."""
+    auth_for = getattr(filesystem, "request_auth", None)
+    return auth_for() if auth_for is not None else _NO_AUTH
 
 
-cdef tuple _sign_paths(object filesystem, object paths):
-    """Signed-URL rewrite (GCS): rewrites a gs:// path to a signed HTTPS URL whose
-    credential rides in the query string, for callers that cannot send a header.
+cdef tuple _fetch_urls(object filesystem, object paths):
+    """The URL the C++ side fetches each remote path from, where it is not the path itself.
 
-    Returns (orig_to_cpp, cpp_to_orig). Both are EMPTY when the filesystem does not
-    sign — a local scan, a connector with no rewrite hook, or (since bearer-token
-    support landed in the pipeline) a connector that authenticates by header
-    instead. Every caller reads through `orig_to_cpp.get(path, path)`, so an
-    unsigned path passes through unchanged and is authenticated by
-    `_native_auth_header` instead. The reverse map exists so C++ result paths
-    translate back to originals for telemetry; a caller whose native Source never
-    reports paths back (NativeScanPlan) can discard it.
-
-    Signing costs one IAM signBlob RPC per file wherever there is no local private
-    key (Compute Engine / Cloud Run), so `signs_urls` defaults to False on the GCS
-    filesystem and this returns empty maps there."""
+    Returns (orig_to_cpp, cpp_to_orig). Every caller reads through
+    `orig_to_cpp.get(path, path)`, so a path absent from the map passes through unchanged:
+    a local one (no hook), or a gs:// one read with a credential, which the pipeline
+    maps to its own transport (REST or DirectPath). The reverse map exists so C++ result
+    paths translate back to originals for telemetry; a caller whose native Source never
+    reports paths back (NativeScanPlan) can discard it."""
     cdef dict orig_to_cpp = {}
     cdef dict cpp_to_orig = {}
     cdef str cpp_path
-    sign_url = getattr(filesystem, "rewrite_to_signed_url", None)
-    if sign_url and getattr(filesystem, "signs_urls", True):
-        for path in paths:
-            if path not in orig_to_cpp:
-                cpp_path = sign_url(path)
-                orig_to_cpp[path] = cpp_path
-                cpp_to_orig[cpp_path] = path
+    fetch_url = getattr(filesystem, "fetch_url", None)
+    if fetch_url is None:
+        return orig_to_cpp, cpp_to_orig
+    cdef bint authenticated = bool(_request_auth(filesystem))
+    for path in paths:
+        if path not in orig_to_cpp and not (authenticated and path.startswith("gs://")):
+            cpp_path = fetch_url(path)
+            orig_to_cpp[path] = cpp_path
+            cpp_to_orig[cpp_path] = path
     return orig_to_cpp, cpp_to_orig
 
 
@@ -2795,7 +2777,7 @@ cdef tuple _acquire_remote_footers(
     ParquetFooterMap* footer_map,
     object prefetched_footers,
     uint64_t epoch,
-    str auth_header=None,
+    RequestAuth auth,
     dict versions=None,
 ):
     """Acquire the Parquet footer for every REMOTE file in `paths`, in three steps
@@ -2821,8 +2803,8 @@ cdef tuple _acquire_remote_footers(
     `paths` has a PARSED footer in `_PARSED_FOOTER_CACHE`, keyed by its ORIGINAL path
     (as `_vkey` makes it: with its object version when `versions` is given — see
     `_object_versions`; every tier probed and written here uses that same key).
-    The original is the stable key — a signed URL carries an expiring signature, so
-    keying the persistent caches by the fetch URL would bust them on every query.
+    The original is the stable key — a signed URL (GCS_SIGN_URLS) carries an expiring
+    signature, so keying the persistent caches by it would bust them on every query.
 
     `footer_map`, when non-NULL, additionally receives each parsed footer keyed by
     original path (the `IpcRowGroupSource` convention). Pass NULL when
@@ -2935,7 +2917,7 @@ cdef tuple _acquire_remote_footers(
         raise_if_cancelled()
         chunk_urls = batch_urls[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK]
         envelopes = _fetch_footers_many(
-            chunk_urls, batch_sizes[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK], auth_header)
+            chunk_urls, batch_sizes[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK], auth)
         pending_remote = []
         for bi in range(len(chunk_urls)):
             path = batch_orig[chunk_start + bi]
@@ -2988,12 +2970,12 @@ cdef ParquetFooterRef _footer_after_acquire(
     ParquetFooterBytesCache footer_bytes_cache,
     ParquetFooterMap* footer_map,
     uint64_t epoch,
-    str auth_header=None,
+    RequestAuth auth,
     dict versions=None,
 ):
     """The parsed footer of `path` once `_acquire_remote_footers` has run over it:
     from `footer_map` for a remote file (its postcondition, holding for cache hits
-    and fetches alike), else read directly - a local path needs no signing, so the
+    and fetches alike), else read directly - a local path needs no fetch URL, so the
     original path IS the fetch path."""
     cdef string path_bytes = path.encode("utf-8")
     cdef ParquetFooterRef footer
@@ -3012,7 +2994,7 @@ cdef ParquetFooterRef _footer_after_acquire(
             fetch_url,
             file_sizes.get(path, -1) if file_sizes else -1,
             footer_bytes_cache,
-            auth_header,
+            auth,
             _vkey(fetch_url, versions, path),
         )
         buf_ptr = <const uint8_t*>envelope
@@ -3036,7 +3018,7 @@ cpdef list fetch_column_stats_many(
     dict file_sizes = None,
     ParquetFooterBytesCache footer_bytes_cache = None,
 ):
-    """Planning-phase stats for MANY files in ONE signed, concurrent acquisition.
+    """Planning-phase stats for MANY files in ONE authenticated, concurrent acquisition.
 
     Returns [(num_rows, row_group_count, FileColumnStats), ...] parallel to `paths`;
     FileColumnStats holds its values lazily — nothing is decoded until get_min/get_max
@@ -3050,12 +3032,8 @@ cpdef list fetch_column_stats_many(
 
     This is the ONLY plan-time stats entry point, and it is batched because a
     per-file one CANNOT serve a private remote bucket (the per-file form that used
-    to live here was removed for exactly that reason). The C++ libcurl footer
-    fetches carry no Authorization header — filesystem.hpp's `gcs_to_https` only
-    swaps the scheme — so a `gs://` path must be rewritten to a signed URL before
-    it reaches C++, and it must NOT carry that signature when it is used as a
-    cache key: signatures expire, so a persistent cache keyed by the fetch URL
-    would miss on every query and grow without bound. `_acquire_remote_footers`
+    to live here was removed for exactly that reason): a remote footer needs the
+    filesystem's fetch URL and credential, and the URL is not the cache key. `_acquire_remote_footers`
     already owns both halves of that split (fetch by URL, cache by ORIGINAL path),
     and brings the shared cross-instance tier and ONE concurrent GIL-released
     batch fetch in place of the serial, GIL-held, one-round-trip-per-file loop its
@@ -3063,11 +3041,11 @@ cpdef list fetch_column_stats_many(
 
     Stats are aggregated from the footers acquired HERE (via `footer_map`), never
     from a follow-up `_PARSED_FOOTER_CACHE` lookup: that cache evicts, and a miss
-    would fall through to an UNSIGNED per-file fetch — the exact 403 this function
+    would fall through to an anonymous per-file fetch — the exact 403 this function
     exists to prevent.
 
-    Local paths need no signing — `rewrite_to_signed_url` is absent on the local
-    filesystem, so `_sign_paths` returns empty maps and every path reads through
+    Local paths need no fetch URL — `fetch_url` is absent on the local
+    filesystem, so `_fetch_urls` returns empty maps and every path reads through
     unchanged — and are footer-read directly below.
 
     A footer that fails to fetch or parse raises for the WHOLE call: the C++ batch
@@ -3084,15 +3062,15 @@ cpdef list fetch_column_stats_many(
     if not paths:
         return out
 
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
     versions = _object_versions(filesystem, paths)
     cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _request_auth(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       epoch, _native_auth_header(filesystem), versions)
+                                       epoch, _request_auth(filesystem), versions)
         agg_stats = AggregateColumnStats(deref(footer))
         out.append((
             deref(footer).num_rows,
@@ -3115,7 +3093,7 @@ cpdef set typed_paths_proven(
     leaf: in every row group the field's `value` chunk is empty. The compiler reads such a
     path typed and keeps `CAST(<path> AS INT64)` over the text for every other name.
 
-    Footers come through the same signed, batched, cached acquisition as
+    Footers come through the same batched, cached acquisition as
     fetch_column_stats_many, so the footer gate that follows reads them from the cache."""
     cdef dict orig_to_cpp
     cdef ParquetFooterMap footer_map
@@ -3124,16 +3102,16 @@ cpdef set typed_paths_proven(
     cdef set proven = set(names)
     if not paths or not proven:
         return set()
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
     versions = _object_versions(filesystem, paths)
     cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _request_auth(filesystem), versions)
     for path in paths:
         if not proven:
             break
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       epoch, _native_auth_header(filesystem), versions)
+                                       epoch, _request_auth(filesystem), versions)
         proven = {name for name in proven
                   if typed_path_proven(deref(footer), (<str>name).encode('utf-8'))}
     return proven
@@ -3146,7 +3124,7 @@ cpdef list fetch_footer_key_values_many(
     dict file_sizes = None,
     ParquetFooterBytesCache footer_bytes_cache = None,
 ):
-    """Footer key-value metadata entries, for MANY files in ONE signed, concurrent
+    """Footer key-value metadata entries, for MANY files in ONE authenticated, concurrent
     acquisition: [{key: value} for the requested `keys` a file's footer carries,
     ...] parallel to `paths`. A key the footer does not carry is absent from that
     file's dict.
@@ -3170,15 +3148,15 @@ cpdef list fetch_footer_key_values_many(
     if not paths:
         return out
 
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
     versions = _object_versions(filesystem, paths)
     cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _request_auth(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       epoch, _native_auth_header(filesystem), versions)
+                                       epoch, _request_auth(filesystem), versions)
         found = {}
         for key in wanted:
             if deref(footer).key_value_metadata.count(key) != 0:
@@ -3204,7 +3182,7 @@ cpdef list row_group_sort_claims(
     way, else None. A claim is read only from rugo-written files (ColumnStats.is_sorted's
     own gate), and it is a claim: the merge verifies it. `max_row_group_bytes` is the
     largest row group's uncompressed size, what one resident row group of the file
-    costs. Same signed, batched, cached acquisition as `fetch_column_stats_many`."""
+    costs. Same batched, cached acquisition as `fetch_column_stats_many`."""
     cdef list out = []
     cdef dict orig_to_cpp
     cdef ParquetFooterMap footer_map
@@ -3221,15 +3199,15 @@ cpdef list row_group_sort_claims(
     if not paths:
         return out
 
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
     versions = _object_versions(filesystem, paths)
     cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _request_auth(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       epoch, _native_auth_header(filesystem), versions)
+                                       epoch, _request_auth(filesystem), versions)
         claim = None
         biggest = 0
         for g in range(deref(footer).row_groups.size()):
@@ -3286,7 +3264,7 @@ cpdef list row_group_int_bounds(
     Returns a list parallel to `paths`; each entry is a list of those in row
     group order, or None for a file whose row groups do not ALL carry integer
     statistics for the column (a partial list would let a caller reason about a
-    subset of the file). Reads the same signed, concurrent, cached footers
+    subset of the file). Reads the same concurrent, cached footers
     `fetch_column_stats_many` does, so a scan of these files finds them parsed.
     """
     cdef list out = []
@@ -3304,15 +3282,15 @@ cpdef list row_group_int_bounds(
     if not paths:
         return out
 
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
     versions = _object_versions(filesystem, paths)
     cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footer_map, None, epoch, _native_auth_header(filesystem), versions)
+                            &footer_map, None, epoch, _request_auth(filesystem), versions)
 
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
-                                       epoch, _native_auth_header(filesystem), versions)
+                                       epoch, _request_auth(filesystem), versions)
         bounds = []
         for g in range(deref(footer).row_groups.size()):
             rg = &deref(footer).row_groups[g]
@@ -3394,7 +3372,7 @@ cpdef IpcRowGroupSource open_ipc_source(
 
     cdef dict orig_to_cpp
     cdef dict cpp_to_orig
-    orig_to_cpp, cpp_to_orig = _sign_paths(filesystem, paths)
+    orig_to_cpp, cpp_to_orig = _fetch_urls(filesystem, paths)
     src.orig_to_cpp = orig_to_cpp
     src.cpp_to_orig = cpp_to_orig
     cdef dict versions = _object_versions(filesystem, paths)
@@ -3426,7 +3404,7 @@ cpdef IpcRowGroupSource open_ipc_source(
     cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
     remote_files_seen, process_hits, disk_hits, tier_hits, tier_misses = _acquire_remote_footers(
         paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-        src.footer_map, prefetched_footers, epoch, _native_auth_header(filesystem), versions,
+        src.footer_map, prefetched_footers, epoch, _request_auth(filesystem), versions,
     )
     # Reported whenever this scan considered a remote file, including when the in-process
     # caches served every one of them and the remote tier was never reached — that is
@@ -3473,7 +3451,7 @@ cpdef IpcRowGroupSource open_ipc_source(
                         orig_to_cpp.get(path, path),
                         file_sizes.get(path, -1) if file_sizes else -1,
                         footer_bytes_cache,
-                        _native_auth_header(filesystem),
+                        _request_auth(filesystem),
                         _vkey(orig_to_cpp.get(path, path), versions, path),
                     )
                     footer_buf_ptr = <const uint8_t*>envelope
@@ -3561,7 +3539,7 @@ cpdef IpcRowGroupSource open_ipc_source(
         pool_size=dyn_pool_size,
         http_tuning=http_tuning,
         coalesce_tuning=coalesce_tuning,
-        auth_header=_native_auth_header(filesystem),
+        auth=_request_auth(filesystem),
         # Armed only when something is remote: a local-only scan gets the
         # validated window but no idle fetch threads.
         fetch_ahead=fetch_ahead if _any_remote_path(paths) else 0,
@@ -3604,7 +3582,7 @@ cdef class NativeScanPlan:
     during its per-morsel pull loop.
 
     Scope (see `open_native_scan_plan`): local files, plus remote files whose paths
-    the caller's filesystem rewrites to signed fetch URLs; no prefetched-footer dicts,
+    the caller's filesystem gives fetch URLs and a credential for; no prefetched-footer dicts,
     no pass-2 masks. Remote row-group pruning is min/max-stats only — the C++ bloom
     probe reads via ifstream and cannot open a URL. The native
     Source itself further requires every decoded column to land on a supported
@@ -3967,20 +3945,19 @@ cpdef NativeScanPlan open_native_scan_plan(
     `IpcRowGroupSource` — no prefetched-footer dicts, no pass-2 masks (see
     `NativeScanPlan`'s docstring for the rest of the scope boundary).
 
-    ``filesystem`` supplies the signed-URL rewrite for remote (gs://) scans, the
-    same hook `open_ipc_source` uses; pass None for a purely local scan. KEYING,
+    ``filesystem`` supplies the fetch URLs and credential of a remote scan, the
+    same hooks `open_ipc_source` uses; pass None for a purely local scan. KEYING,
     which is the subtle part:
 
-    * ``footer_map`` and ``work_items`` are keyed by the SIGNED FETCH URL, because
+    * ``footer_map`` and ``work_items`` are keyed by the FETCH URL, because
       the C++ Source uses `work_items[i].first` for BOTH the footer_map lookup and
       the `submit_row_group` fetch (native_parquet_scan_source.hpp) — one string,
       two jobs, so it has to be the one libcurl can resolve.
     * ``_PARSED_FOOTER_CACHE`` and the shared cross-instance tier stay keyed by the
-      ORIGINAL path. A signed URL carries an expiring signature, so keying the
-      persistent caches by it would miss on every query.
+      ORIGINAL path. A signed URL (GCS_SIGN_URLS) carries an expiring signature, so
+      keying the persistent caches by it would miss on every query.
 
-    Signing happens HERE, at plan time. That puts the plan→execute gap between
-    signing and last use; the signature lifetime must cover the query.
+    The credential is fixed HERE, at plan time: a temporary one must outlive the query.
 
     ``pool`` (Gap #3 Phase 2b): the query's exec ``CppThreadPool``, if the caller
     has one available (see ``execute_native``/``compile_to_native``). When given,
@@ -4069,7 +4046,7 @@ cpdef NativeScanPlan open_native_scan_plan(
     # The reverse map is discarded: the native Source never reports a path back to
     # Python (work_items[i].first is consumed entirely inside C++ — footer lookup and
     # submit_row_group), so there is nothing to translate back for telemetry.
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
     plan.fetch_paths = orig_to_cpp
     cdef dict versions = _object_versions(filesystem, paths)
 
@@ -4080,7 +4057,7 @@ cpdef NativeScanPlan open_native_scan_plan(
     # remote file.
     _footer_t0 = time.perf_counter_ns()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footers.footers, None, footers.epoch, _native_auth_header(filesystem), versions)
+                            &footers.footers, None, footers.epoch, _request_auth(filesystem), versions)
     plan.footer_fetch_ns += time.perf_counter_ns() - _footer_t0
 
     # PROTOTYPE (2026-08-14, unratified) — H5: batch the LOCAL cold footers the
@@ -4114,6 +4091,7 @@ cpdef NativeScanPlan open_native_scan_plan(
         _local_envs = _fetch_footers_many(
             _local_miss_urls,
             [file_sizes.get(p, -1) if file_sizes else -1 for p in _local_miss_paths],
+            _NO_AUTH,
         )
         for _lm_i in range(len(_local_miss_paths)):
             path = _local_miss_paths[_lm_i]
@@ -4181,7 +4159,7 @@ cpdef NativeScanPlan open_native_scan_plan(
                 _footer_t0 = time.perf_counter_ns()
                 envelope, _ = _read_footer_payload(
                     fetch_url, file_sizes.get(path, -1) if file_sizes else -1, None,
-                    _native_auth_header(filesystem)
+                    _request_auth(filesystem)
                 )
                 footer_buf_ptr = <const uint8_t*>envelope
                 footer_buf_size = len(envelope)
@@ -4317,11 +4295,7 @@ cpdef NativeScanPlan open_native_scan_plan(
         plan.pipeline_ptr = new ParquetIOPipeline(_shared_handle, 1024)
     else:
         plan.pipeline_ptr = new ParquetIOPipeline(decode_workers, 1024)
-    # The bearer credential for remote paths that were not pre-signed (the gate
-    # admitted them on it) - as every other pipeline constructor here sets it.
-    _auth = _native_auth_header(filesystem)
-    if _auth:
-        plan.pipeline_ptr.set_auth_header(_auth.encode("utf-8"))
+    plan.pipeline_ptr.set_auth(_request_auth(filesystem).value)
     # Versioned (customer) files: their version joins the chunk-cache key.
     if versions is not None:
         plan.pipeline_ptr.set_cache_versions(_cpp_cache_versions(versions, orig_to_cpp, paths))
@@ -4530,12 +4504,10 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     lists dict+plain).
 
     REMOTE paths are admitted when ``filesystem`` authenticates them natively. A path
-    is eligible if it is local (the C++ IO opens it via ifstream), OR it rewrites to a
-    signed fetch URL, OR the filesystem supplies a bearer header the C++ fetches attach
-    (`_native_auth_header`; GCS's default since bearer-token support landed in the
-    pipeline - its rewrite of gs:// to storage.googleapis.com is native). A remote path
-    with neither is rejected: its fetch would carry no credential and 401 at execution
-    time. This gate is the
+    is eligible if it is local (the C++ IO opens it via ifstream), OR the filesystem
+    gives a URL to fetch it from, OR it supplies a credential (a gs:// path, whose rewrite
+    to storage.googleapis.com is native). A remote path with neither is rejected: its
+    fetch would 401 at execution time. This gate is the
     FIRST thing to touch footers — it fills `footers` (keyed by original path), which
     the caller hands to `open_native_scan_plan` so that does no network — so it
     acquires remote footers through the batched, shared-tier `_acquire_remote_footers`
@@ -4647,9 +4619,8 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
         # against one declaration must not be waved through against another).
         request_sig.append(<string>(<str>repr(sorted(declared_shapes.items()))).encode("utf-8"))
 
-    # Transport eligibility, before any footer work: local, or remote-and-signable.
-    # An unsignable remote path fails the gate — the pipeline's libcurl fetches carry
-    # no auth header, so admitting it would 401 at execution time instead of here.
+    # Transport eligibility, before any footer work: local, or remote with a fetch URL
+    # or a credential. Admitting any other would 401 at execution time instead of here.
     #
     # Admitting remote here depends on a BUILD invariant, not just this code:
     # `opteryx.operators._operators` must be compiled with RUGO_ENABLE_HTTP (setup.py),
@@ -4658,12 +4629,12 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     # reject_remote_path() from outside its try block, the work item dies unqueued, and
     # a remote scan returns ZERO ROWS. If remote scans ever silently return nothing
     # again, check that macro before anything in this file.
-    orig_to_cpp, _ = _sign_paths(filesystem, paths)
-    auth_header = _native_auth_header(filesystem)
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
+    cdef RequestAuth auth = _request_auth(filesystem)
     versions = _object_versions(filesystem, paths)
     for path in paths:
-        if not _is_local_path(path) and path not in orig_to_cpp and not auth_header:
-            return (f"remote file {path} can be neither signed nor bearer-authenticated by "
+        if not _is_local_path(path) and path not in orig_to_cpp and not auth:
+            return (f"remote file {path} cannot be authenticated by "
                     f"filesystem {type(filesystem).__name__}")
 
     # Batched, shared-tier acquisition for every remote footer into `footers`, so the
@@ -4673,7 +4644,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
     if footers is None:
         footers = ScanFooters()
     _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
-                            &footers.footers, None, footers.epoch, auth_header, versions)
+                            &footers.footers, None, footers.epoch, auth, versions)
 
     # PROTOTYPE (2026-08-14, unratified) — H5: batch the LOCAL cold footers.
     # This gate is the FIRST toucher of local footers on the native path (it
@@ -4695,6 +4666,7 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
         _local_envs = _fetch_footers_many(
             _local_miss_urls,
             [file_sizes.get(p, -1) if file_sizes else -1 for p in _local_miss_paths],
+            _NO_AUTH,
         )
         for _lm_i in range(len(_local_miss_paths)):
             envelope = _local_envs[_lm_i]
@@ -4708,15 +4680,14 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
         fetch_url = orig_to_cpp.get(path, path)
         # A shared reference to the parsed footer (no copy): from `footers`, else the
         # cache, else a cold read parsed into the cache — and held in `footers` for
-        # the plan either way. Key is the ORIGINAL path — a signed URL's signature
-        # expires, so it would never hit twice.
+        # the plan either way. Key is the ORIGINAL path, as every persistent tier's is.
         if footers.footers.count(path.encode('utf-8')) != 0:
             footer = footers.footers[path.encode('utf-8')]
         else:
             footer = _PARSED_FOOTER_CACHE.get(_vkey(path, versions, path), footers.epoch)
         if footer.get() == NULL:
             envelope, _ = _read_footer_payload(
-                fetch_url, file_sizes.get(path, -1) if file_sizes else -1, None, auth_header
+                fetch_url, file_sizes.get(path, -1) if file_sizes else -1, None, auth
             )
             buf_ptr = <const uint8_t*>envelope
             buf_size = <size_t>len(envelope)
@@ -4990,8 +4961,8 @@ def iter_row_groups_ipc(
     Test harness entry point, kept on purpose — see `IpcRowGroupSource`.
 
     C++ Parquet IO pipeline: read + decode + serialize all in C++, no Python in hot path.
-    Supports local files (POSIX), HTTP/HTTPS (libcurl), and GCS gs:// (rewritten to
-    signed HTTPS URLs at submission time so C++ libcurl needs no auth headers).
+    Supports local files (POSIX), HTTP/HTTPS (libcurl), and GCS gs:// / s3://
+    (with the filesystem's fetch URLs and credential).
 
     Thin generator wrapper over IpcRowGroupSource for callers that want the
     (ScanRowGroup, {col: Vector}) contract (latmat pass-1, tests). The single-pass

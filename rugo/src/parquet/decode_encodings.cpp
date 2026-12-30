@@ -1077,6 +1077,87 @@ bool LevelStreamIsSingleRunOf(const uint8_t *data, size_t data_size,
 }
 
 // ---------------------------------------------------------------------------
+// VectorRowsFromLevelRuns
+// ---------------------------------------------------------------------------
+namespace {
+// Walks a level stream's RLE runs. A bit-packed, empty or truncated run ends the walk.
+struct LevelRuns {
+  const uint8_t *ptr;
+  const uint8_t *end;
+  int bytes_needed;
+  uint32_t value = 0;
+  uint32_t left = 0;
+
+  LevelRuns(const uint8_t *data, size_t size, int bit_width)
+      : ptr(data), end(data + size), bytes_needed((bit_width + 7) / 8) {}
+
+  bool load() {
+    if (left > 0) return true;
+    uint32_t header = 0;
+    int shift = 0;
+    bool terminated = false;
+    while (ptr < end && shift < 32) {
+      const uint8_t byte = *ptr++;
+      header |= ((uint32_t)(byte & 0x7F)) << shift;
+      if ((byte & 0x80) == 0) { terminated = true; break; }
+      shift += 7;
+    }
+    if (!terminated || (header & 1u) != 0u || (header >> 1) == 0u) return false;
+    if ((size_t)(end - ptr) < (size_t)bytes_needed) return false;
+    value = 0;
+    for (int i = 0; i < bytes_needed; i++) value |= ((uint32_t)*ptr++) << (i * 8);
+    left = header >> 1;
+    return true;
+  }
+  // Consume `n` levels, all equal to `want`.
+  bool take(uint32_t want, uint32_t n) {
+    while (n > 0) {
+      if (!load() || value != want) return false;
+      const uint32_t k = std::min(n, left);
+      left -= k;
+      n -= k;
+    }
+    return true;
+  }
+};
+}  // namespace
+
+bool VectorRowsFromLevelRuns(const uint8_t *rep, size_t rep_size,
+                             const uint8_t *def, size_t def_size,
+                             int32_t num_levels, uint32_t dimension,
+                             int def_bit_width, int32_t null_below, int32_t max_def,
+                             draken::AppendBuffer<uint8_t> &rows, int32_t &present_rows) {
+  const size_t rows_before = rows.size();
+  LevelRuns reps(rep, rep_size, 1);
+  LevelRuns defs(def, def_size, def_bit_width);
+  int64_t left = num_levels;
+  int32_t present = 0;
+  bool proven = true;
+  while (left > 0) {
+    proven = defs.load() && reps.take(0u, 1u);
+    if (!proven) break;
+    if (defs.value < (uint32_t)null_below) {
+      --defs.left;
+      --left;
+      rows.push_back(0);
+      continue;
+    }
+    proven = left >= (int64_t)dimension && defs.take((uint32_t)max_def, dimension) &&
+             reps.take(1u, dimension - 1u);
+    if (!proven) break;
+    left -= dimension;
+    ++present;
+    rows.push_back(1);
+  }
+  if (!proven) {
+    rows.resize_uninit(rows_before);  // shrink only
+    return false;
+  }
+  present_rows = present;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // DecodeRLEBitPackedIndicesToRuns
 // ---------------------------------------------------------------------------
 // Skip-dense variant: emits run-level SoA arrays (code, count) with no dense

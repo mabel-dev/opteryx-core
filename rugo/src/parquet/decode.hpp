@@ -185,8 +185,8 @@ struct DecodedColumnMeta {
 // Reuse contract: a DecodedColumn may be reused across column decodes via
 // reset() (retains vector capacity — the whole point). reset() MUST clear every
 // owning container below AND slice-assign the scalar base; the completeness test
-// test_decoded_column_reset_is_complete enforces this. 33 owning containers
-// (30 std::vector + `type` + `logical_type` + `error_message`) + scalars (in DecodedColumnMeta).
+// test_decoded_column_reset_is_complete enforces this. 31 owning containers
+// (28 buffers + `type` + `logical_type` + `error_message`) + scalars (in DecodedColumnMeta).
 struct DecodedColumn : DecodedColumnMeta {
   draken::AppendBuffer<uint8_t> valid_bits;       // Arrow-style validity bitmap: 1=valid, 0=null; empty=all-valid
   draken::AppendBuffer<int32_t> int32_values;
@@ -198,6 +198,10 @@ struct DecodedColumn : DecodedColumnMeta {
   // stays "int64" for the dictionary machinery: a dictionary page still lands in
   // dict_int64_values (BE sign-extended) and its codes in dict_codes_array/dict_indices.
   draken::AppendBuffer<uint16_t> fp16_values;
+  // The same leaf's rows, one byte each (1 = a vector, 0 = null), when every page's level
+  // runs proved each row whole or null (VectorRowsFromLevelRuns). rep_levels, def_levels
+  // and valid_bits are then empty: fp16_values holds exactly n elements per 1.
+  draken::AppendBuffer<uint8_t> vector_rows;
   // Flat arena for dense (non-dict) byte_array values — one entry per PRESENT
   // value, in stream order. Mirrors the string_dict_* triple below; replaces the
   // old std::vector<std::string> string_values (one heap allocation per value).
@@ -307,6 +311,7 @@ struct DecodedColumn : DecodedColumnMeta {
   void reset() {
     valid_bits.clear();          int32_values.clear();        int64_values.clear();
     int128_values.clear();       dict_indices.clear();         fp16_values.clear();
+    vector_rows.clear();
     string_arena.clear();        string_offsets.clear();       string_lens.clear();
     dict_int32_values.clear();   dict_int64_values.clear();    dict_int128_values.clear();
     dict_float32_values.clear();
@@ -344,7 +349,7 @@ struct DecodedColumn : DecodedColumnMeta {
 // kDecodedColumnVectorMembers counts every owning element container (the test's
 // X-list); all but list_def_thresholds (a std::vector copied from ColumnStats)
 // are draken::AppendBuffers.
-constexpr int kDecodedColumnVectorMembers = 27;
+constexpr int kDecodedColumnVectorMembers = 28;
 constexpr int kDecodedColumnStdVectorMembers = 1;  // list_def_thresholds
 constexpr int kDecodedColumnStringMembers = 3;  // type, logical_type, error_message
 

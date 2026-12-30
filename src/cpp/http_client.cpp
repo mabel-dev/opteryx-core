@@ -265,8 +265,42 @@ bool curl_result_retryable(CURLcode c) {
     }
 }
 
-// Only 2xx is success. CURLOPT_FOLLOWLOCATION is set on every handle, so a 3xx
-// that still reaches us is one curl could NOT follow -- S3 answers a request sent
+// Puts a request's headers and credential on its handle, returning the header list the caller frees
+// after the transfer. A signed request never follows a redirect: libcurl would send the session token
+// header to whatever host the redirect names.
+curl_slist* apply_request(CURL* easy, const std::map<std::string, std::string>& headers, const RequestAuth& auth) {
+    curl_slist* list = nullptr;
+    for (const auto& kv : headers) list = curl_slist_append(list, (kv.first + ": " + kv.second).c_str());
+    if (auth.kind == RequestAuth::Kind::kAwsKeys) {
+        // libcurl would resolve a key's "../" and then sign the object it names instead: one the
+        // caller did not ask for, and a stored secret's SCOPE check never saw.
+        curl_easy_setopt(easy, CURLOPT_PATH_AS_IS, 1L);
+        curl_easy_setopt(easy, CURLOPT_AWS_SIGV4, ("aws:amz:" + auth.region + ":s3").c_str());
+        curl_easy_setopt(easy, CURLOPT_USERNAME, auth.access_key.c_str());
+        curl_easy_setopt(easy, CURLOPT_PASSWORD, auth.secret_key.c_str());
+        if (!auth.session_token.empty())
+            list = curl_slist_append(list, ("x-amz-security-token: " + auth.session_token).c_str());
+    } else {
+        curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 5L);
+        if (auth.kind == RequestAuth::Kind::kBearer)
+            list = curl_slist_append(list, ("Authorization: " + auth.bearer).c_str());
+    }
+    if (list) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, list);
+    return list;
+}
+
+// What an HTTP error status says, with the region a signed request named: S3 answers one sent to the
+// wrong region with a redirect or a 400.
+std::string status_text(long code, const RequestAuth& auth) {
+    std::string text = "HTTP " + std::to_string(code);
+    if (auth.kind == RequestAuth::Kind::kAwsKeys && (code / 100 == 3 || code == 400))
+        text += " (signed for region '" + auth.region + "'; the bucket may be in another region)";
+    return text;
+}
+
+// Only 2xx is success. A signed request follows no redirect, and any other 3xx that
+// still reaches us is one curl could NOT follow -- S3 answers a request sent
 // to the wrong regional endpoint with exactly that: a 301 carrying no Location
 // header and an XML error document as its body. Accepting `code < 400` handed
 // that document back as if it were object bytes, so a wrong-region scan decoded
@@ -621,6 +655,7 @@ HttpClient::~HttpClient() {
 std::vector<uint8_t> HttpClient::get(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
+    const RequestAuth& auth,
     const HttpTuning* tuning_ptr,
     HttpCallStats* stats)
 {
@@ -641,21 +676,13 @@ std::vector<uint8_t> HttpClient::get(
         curl_easy_setopt(easy, CURLOPT_URL,            url.c_str());
         curl_easy_setopt(easy, CURLOPT_USERAGENT,       user_agent_.c_str());
         apply_deadlines(easy, tuning, tuning.ceiling_ms, &watch);
-        curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION,  1L);
-        curl_easy_setopt(easy, CURLOPT_MAXREDIRS,       5L);
         curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION,   ResponseBuffer::write_body);
         curl_easy_setopt(easy, CURLOPT_WRITEDATA,       &buf);
         configure_ssl(easy);
         configure_share(easy);
         configure_socket_guard(easy, &guard, deny_private_);
 
-        // Build custom header list
-        struct curl_slist* hlist = nullptr;
-        for (const auto& kv : headers) {
-            std::string line = kv.first + ": " + kv.second;
-            hlist = curl_slist_append(hlist, line.c_str());
-        }
-        if (hlist) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, hlist);
+        struct curl_slist* hlist = apply_request(easy, headers, auth);
 
         const CURLcode res = deadline_result(curl_easy_perform(easy), watch);
         curl_slist_free_all(hlist);
@@ -687,7 +714,7 @@ std::vector<uint8_t> HttpClient::get(
                         " [os_errno=" + std::to_string(os_errno) + "] url=" + redact_url(url),
                     retryable, 0);
             throw HttpError(
-                std::string("get: HTTP ") + std::to_string(http_code) + ": " + redact_url(url),
+                "get: " + status_text(http_code, auth) + ": " + redact_url(url),
                 retryable, http_code);
         }
 
@@ -703,7 +730,8 @@ std::vector<uint8_t> HttpClient::get(
 
 std::map<std::string, std::string> HttpClient::head(
     const std::string& url,
-    const std::map<std::string, std::string>& headers)
+    const std::map<std::string, std::string>& headers,
+    const RequestAuth& auth)
 {
     CURL* easy = curl_easy_init();
     if (!easy) throw std::runtime_error("curl_easy_init() failed");
@@ -716,21 +744,13 @@ std::map<std::string, std::string> HttpClient::head(
     StallWatch watch;
     apply_deadlines(easy, default_tuning(), default_tuning().ceiling_ms, &watch);
     curl_easy_setopt(easy, CURLOPT_NOBODY,          1L);  // HEAD
-    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION,  1L);
-    curl_easy_setopt(easy, CURLOPT_MAXREDIRS,       5L);
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION,  ResponseBuffer::write_headers);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA,      &buf);
     configure_ssl(easy);
     configure_share(easy);
     configure_socket_guard(easy, &guard, deny_private_);
 
-    // Build custom header list
-    struct curl_slist* hlist = nullptr;
-    for (const auto& kv : headers) {
-        std::string line = kv.first + ": " + kv.second;
-        hlist = curl_slist_append(hlist, line.c_str());
-    }
-    if (hlist) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, hlist);
+    struct curl_slist* hlist = apply_request(easy, headers, auth);
 
     CURLcode res = deadline_result(curl_easy_perform(easy), watch);
 
@@ -752,7 +772,7 @@ std::map<std::string, std::string> HttpClient::head(
     }
     if (!http_status_ok(http_code)) {
         throw HttpError(
-            std::string("HTTP ") + std::to_string(http_code) + ": " + redact_url(url),
+            status_text(http_code, auth) + ": " + redact_url(url),
             http_status_retryable(http_code), http_code);
     }
 
@@ -835,6 +855,7 @@ HttpClient::PutResponse HttpClient::put(
 
 std::vector<std::vector<uint8_t>> HttpClient::get_many(
     const std::vector<std::pair<std::string, std::map<std::string, std::string>>>& requests,
+    const RequestAuth& auth,
     const HttpTuning* tuning_ptr,
     HttpCallStats* stats)
 {
@@ -914,8 +935,6 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
             curl_easy_setopt(easy, CURLOPT_URL,            req_url.c_str());
             curl_easy_setopt(easy, CURLOPT_USERAGENT,       user_agent_.c_str());
             apply_deadlines(easy, tuning, tuning.ceiling_ms, &ctx[i].watch);
-            curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION,  1L);
-            curl_easy_setopt(easy, CURLOPT_MAXREDIRS,       5L);
             curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION,   ResponseBuffer::write_body);
             curl_easy_setopt(easy, CURLOPT_WRITEDATA,       &ctx[i].buf);
             curl_easy_setopt(easy, CURLOPT_PRIVATE,         reinterpret_cast<void*>(i));
@@ -934,11 +953,7 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
             // No CURLOPT_SHARE: the thread's CURLM keeps its own connection
             // cache; CURLSH from multi+other-thread-get() could deadlock.
 
-            for (const auto& kv : req_hdrs) {
-                std::string line = kv.first + ": " + kv.second;
-                hlists[j] = curl_slist_append(hlists[j], line.c_str());
-            }
-            if (hlists[j]) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, hlists[j]);
+            hlists[j] = apply_request(easy, req_hdrs, auth);
 
             CURLMcode mc = curl_multi_add_handle(multi, easy);
             if (mc != CURLM_OK) {
@@ -1005,8 +1020,7 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
                     throw HttpError(std::string("get_many: CURL error: ") +
                         curl_easy_strerror(ctx[i].res) + " url=" + redact_url(requests[i].first),
                         false, 0);
-                throw HttpError(std::string("get_many: HTTP ") +
-                    std::to_string(ctx[i].http_code) + ": " + redact_url(requests[i].first),
+                throw HttpError("get_many: " + status_text(ctx[i].http_code, auth) + ": " + redact_url(requests[i].first),
                     false, ctx[i].http_code);
             }
             retry_next.push_back(i);
@@ -1023,7 +1037,7 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
                            : std::string()) +
                       " [os_errno=" + std::to_string(ctx[i].os_errno) + " (" +
                       std::strerror(static_cast<int>(ctx[i].os_errno)) + ")]"
-                : std::string("HTTP ") + std::to_string(ctx[i].http_code);
+                : status_text(ctx[i].http_code, auth);
             // received vs expected + elapsed says how far the transfer got.
             const long span = range_span_bytes(requests[i].second);
             throw HttpError(
@@ -1070,6 +1084,7 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
 
 std::vector<std::map<std::string, std::string>> HttpClient::head_many(
     const std::vector<std::pair<std::string, std::map<std::string, std::string>>>& requests,
+    const RequestAuth& auth,
     const HttpTuning* tuning_ptr)
 {
     const size_t n = requests.size();
@@ -1126,8 +1141,6 @@ std::vector<std::map<std::string, std::string>> HttpClient::head_many(
             curl_easy_setopt(easy, CURLOPT_USERAGENT,       user_agent_.c_str());
             apply_deadlines(easy, tuning, tuning.ceiling_ms, &ctx[i].watch);
             curl_easy_setopt(easy, CURLOPT_NOBODY,          1L);  // HEAD
-            curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION,  1L);
-            curl_easy_setopt(easy, CURLOPT_MAXREDIRS,       5L);
             curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION,  ResponseBuffer::write_headers);
             curl_easy_setopt(easy, CURLOPT_HEADERDATA,      &ctx[i].buf);
             curl_easy_setopt(easy, CURLOPT_PRIVATE,         reinterpret_cast<void*>(i));
@@ -1140,11 +1153,7 @@ std::vector<std::map<std::string, std::string>> HttpClient::head_many(
             configure_socket_guard(easy, &ctx[i].guard, deny_private_);
             // No CURLOPT_SHARE: same rationale as get_many().
 
-            for (const auto& kv : req_hdrs) {
-                std::string line = kv.first + ": " + kv.second;
-                hlists[j] = curl_slist_append(hlists[j], line.c_str());
-            }
-            if (hlists[j]) curl_easy_setopt(easy, CURLOPT_HTTPHEADER, hlists[j]);
+            hlists[j] = apply_request(easy, req_hdrs, auth);
 
             CURLMcode mc = curl_multi_add_handle(multi, easy);
             if (mc != CURLM_OK) {
@@ -1204,8 +1213,7 @@ std::vector<std::map<std::string, std::string>> HttpClient::head_many(
                     throw HttpError(std::string("head_many: CURL error: ") +
                         curl_easy_strerror(ctx[i].res) + " url=" + redact_url(requests[i].first),
                         false, 0);
-                throw HttpError(std::string("head_many: HTTP ") +
-                    std::to_string(ctx[i].http_code) + ": " + redact_url(requests[i].first),
+                throw HttpError("head_many: " + status_text(ctx[i].http_code, auth) + ": " + redact_url(requests[i].first),
                     false, ctx[i].http_code);
             }
             retry_next.push_back(i);
@@ -1219,7 +1227,7 @@ std::vector<std::map<std::string, std::string>> HttpClient::head_many(
                 ? std::string("CURL error: ") + curl_easy_strerror(ctx[i].res) +
                       " [os_errno=" + std::to_string(ctx[i].os_errno) + " (" +
                       std::strerror(static_cast<int>(ctx[i].os_errno)) + ")]"
-                : std::string("HTTP ") + std::to_string(ctx[i].http_code);
+                : status_text(ctx[i].http_code, auth);
             throw HttpError(
                 "head_many: exhausted " + std::to_string(max_retries) + " retries (" +
                 cause + ") url=" + redact_url(requests[i].first),

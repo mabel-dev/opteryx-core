@@ -681,7 +681,7 @@ _LC_IPV4 = 6
 _LC_TIMEOFDAY = 7
 # A parquet FINITE_VECTOR(n) of FLOAT16 -> VECTOR_FP16. The declared n rides bits
 # [8:31] (no unit / precision / scale); the native decoder refuses a file whose own
-# dimension differs (native_vector_pool_decode.hpp).
+# dimension differs (native_parquet_scan_source.hpp).
 _LC_VECTOR_FP16 = 8
 # Members of the three widening ladders (signed int / unsigned int / float). A
 # declared type outside these is never a widening target — see `_widen_target`.
@@ -7257,7 +7257,7 @@ class _Compiler:
         pushed predicates and the READ_JSONL options, built into rugo's ParseContext
         by the same code read_jsonl uses, and where each file is read from — local
         paths are mapped, http(s) URLs and public gs:// / s3:// objects are fetched
-        with no credentials (JsonlReadNode.native_file_locations)."""
+        with no credentials (JsonlReadNode.native_scan_locations)."""
         from opteryx import config
         from opteryx.connectors.jsonl_io import DEFAULT_CHUNK_SIZE
         from opteryx.operators._operators import JsonlScanPlan
@@ -7282,10 +7282,12 @@ class _Compiler:
             intern_nested_text=not config.features.disable_jsonl_nested_dict,
             whole_record=scan.jsonl_whole_record,
         )
+        urls, auth = scan.native_scan_locations()
         plan = JsonlScanPlan(
             context,
             list(scan.jsonl_files),
-            scan.native_file_locations(),
+            urls,
+            auth,
             decode_names,
             [jsonl_is_nested_column(name) for name in decode_names],
             identities,
@@ -7459,7 +7461,7 @@ class _Compiler:
         The Source's own decode pool claims batches (runs of whole Avro blocks) across
         every file and decodes them through rugo's C++ Avro reader while execution
         consumes them. Fixed here, once: the files and
-        where each is read from (AvroReadNode.native_file_locations — the READ_JSONL
+        where each is read from (AvroReadNode.native_scan_locations — the READ_JSONL
         rules), the reader schema every file is read as (the first file's writer
         schema, so evolved files resolve onto the bound relation), and the top-level
         fields to decode — each once, though one can feed several identities. A
@@ -7467,7 +7469,7 @@ class _Compiler:
         block headers."""
         from opteryx.operators._operators import AvroScanPlan
 
-        urls, auth_header = scan.native_scan_locations()
+        urls, auth = scan.native_scan_locations()
         expected = scan.columns or []
         physical = list(scan.avro_physical_columns)
         zero_columns = not physical
@@ -7487,7 +7489,7 @@ class _Compiler:
             max(1, cpu_count() or 1),
             # A catalog table's files are matched to the table's columns by field id.
             scan.avro_require_field_ids,
-            auth_header,
+            auth,
         )
         plan.scan_identity = scan.identity
         self.scan_sources[scan.identity] = "NativeAvroScanSource"
@@ -7517,7 +7519,7 @@ class _Compiler:
         stripe footers."""
         from opteryx.operators._operators import OrcScanPlan
 
-        urls, auth_header = scan.native_scan_locations()
+        urls, auth = scan.native_scan_locations()
         expected = scan.columns or []
         physical = list(scan.orc_physical_columns)
         zero_columns = not physical
@@ -7527,7 +7529,7 @@ class _Compiler:
         plan = OrcScanPlan(
             list(scan.orc_files),
             urls,
-            auth_header,
+            auth,
             list(scan.orc_reader_columns),
             decode_names,
             identities,
@@ -7642,7 +7644,7 @@ class _Compiler:
         from opteryx import config
         from opteryx.operators._operators import VortexScanPlan
 
-        urls, auth_header = scan.native_scan_locations()
+        urls, auth = scan.native_scan_locations()
         # the range coalescer's bounds are Parquet's (one coalescer, rugo/src/_range_coalesce.hpp)
         coalesce = (
             float(config.PARQUET_IO_COALESCE_WASTE_RATIO),
@@ -7655,7 +7657,7 @@ class _Compiler:
         for sc in scs:
             if sc.column_type is None:
                 probe = VortexScanPlan(
-                    list(scan.vortex_files[:1]), urls[:1], list(scan.vortex_file_sizes[:1]), auth_header,
+                    list(scan.vortex_files[:1]), urls[:1], list(scan.vortex_file_sizes[:1]), auth,
                     coalesce, [sc.name], [sc.identity], [0], [0], [0], False, unit_rows, [])
                 refusal = probe.column_refusal(0)
                 if not refusal:
@@ -7677,7 +7679,7 @@ class _Compiler:
             list(scan.vortex_files),
             urls,
             list(scan.vortex_file_sizes),
-            auth_header,
+            auth,
             coalesce,
             decode_names,
             [sc.identity for sc in scs],

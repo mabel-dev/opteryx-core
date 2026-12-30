@@ -120,18 +120,65 @@ cdef extern from "http_client.hpp":
         CHttpClient(int max_connections, bint deny_private_addresses) except +_raise_http_error
         vector[unsigned char] get(
             string url,
-            cpp_map[string, string] headers
+            cpp_map[string, string] headers,
+            const CRequestAuth& auth
         ) except +_raise_http_error nogil
         cpp_map[string, string] head(
             string url,
-            cpp_map[string, string] headers
+            cpp_map[string, string] headers,
+            const CRequestAuth& auth
         ) except +_raise_http_error nogil
         vector[vector[unsigned char]] get_many(
-            vector[pair[string, cpp_map[string, string]]] requests
+            vector[pair[string, cpp_map[string, string]]] requests,
+            const CRequestAuth& auth
         ) except +_raise_http_error nogil
         vector[cpp_map[string, string]] head_many(
-            vector[pair[string, cpp_map[string, string]]] requests
+            vector[pair[string, cpp_map[string, string]]] requests,
+            const CRequestAuth& auth
         ) except +_raise_http_error nogil
+
+
+cdef class RequestAuth:
+    """How a remote read authenticates (src/cpp/request_auth.hpp). `RequestAuth()` is anonymous and
+    false. Python can make one and hand it on, but not read a secret back out of it."""
+
+    def __bool__(self):
+        return self.value.kind != AuthKind.kNone
+
+    def __eq__(self, RequestAuth other not None):
+        return self.value == other.value
+
+    @staticmethod
+    def from_bearer(str header not None):
+        """`header`: the whole Authorization value, "Bearer <token>"."""
+        cdef RequestAuth auth = RequestAuth()
+        auth.value.kind = AuthKind.kBearer
+        auth.value.bearer = _header_text(header, "authorization value")
+        return auth
+
+    @staticmethod
+    def from_aws_keys(str region not None, str access_key not None, str secret_key not None, str session_token=None):
+        """AWS keys: the client signs each request with them as it sends it."""
+        cdef RequestAuth auth = RequestAuth()
+        if ":" in region:   # libcurl's signing option is colon-separated
+            raise ValueError("an AWS region cannot contain ':'")
+        auth.value.kind = AuthKind.kAwsKeys
+        auth.value.region = _header_text(region, "AWS region")
+        auth.value.access_key = _header_text(access_key, "AWS access key id")
+        auth.value.secret_key = _header_text(secret_key, "AWS secret access key")
+        if session_token:
+            auth.value.session_token = _header_text(session_token, "AWS session token")
+        return auth
+
+
+cdef bytes _header_text(str value, str what):
+    # A line break would let whoever supplied the credential write headers of their own.
+    if not value or not value.isascii() or not value.isprintable():
+        raise ValueError(f"the {what} is empty or cannot be sent in an HTTP header")
+    return value.encode("ascii")
+
+
+NO_AUTH = RequestAuth()
 
 
 cdef class HttpClient:
@@ -177,7 +224,7 @@ cdef class HttpClient:
         self._client = new CHttpClient(max_connections, deny_private_addresses)
         self._closed = False
 
-    def get(self, str url, dict headers=None):
+    def get(self, str url, dict headers=None, RequestAuth auth not None=NO_AUTH):
         """HTTP GET. Returns bytes. Raises RuntimeError on failure.
 
         GIL is released for the network call — safe to call from many threads.
@@ -194,10 +241,10 @@ cdef class HttpClient:
 
         cdef vector[unsigned char] result
         with nogil:
-            result = self._client.get(c_url, cpp_headers)
+            result = self._client.get(c_url, cpp_headers, auth.value)
         return bytes(result)
 
-    def head(self, str url, dict headers=None):
+    def head(self, str url, dict headers=None, RequestAuth auth not None=NO_AUTH):
         """HTTP HEAD. Returns dict of response headers. Raises RuntimeError on failure.
 
         GIL is released for the network call — safe to call from many threads.
@@ -212,14 +259,15 @@ cdef class HttpClient:
             for k, v in headers.items():
                 c_headers[<string>k.encode('utf-8')] = <string>v.encode('utf-8')
         with nogil:
-            result = self._client.head(c_url, c_headers)
+            result = self._client.head(c_url, c_headers, auth.value)
         return {k.decode('utf-8'): v.decode('utf-8') for k, v in result}
 
-    def get_many(self, list requests):
+    def get_many(self, list requests, RequestAuth auth not None=NO_AUTH):
         """Batch HTTP GET. Returns list of bytes in the same order as requests.
 
         Args:
             requests: list of (url: str, headers: dict) tuples
+            auth: the one credential every request carries
 
         GIL is released for the entire batch — all N transfers run concurrently
         in C++ via the calling thread's CURLM event loop. No Python thread-pool overhead.
@@ -243,15 +291,16 @@ cdef class HttpClient:
 
         cdef vector[vector[unsigned char]] results
         with nogil:
-            results = self._client.get_many(cpp_requests)
+            results = self._client.get_many(cpp_requests, auth.value)
 
         return [bytes(r) for r in results]
 
-    def head_many(self, list requests):
+    def head_many(self, list requests, RequestAuth auth not None=NO_AUTH):
         """Batch HTTP HEAD. Returns list of header dicts, same order as requests.
 
         Args:
             requests: list of (url: str, headers: dict) tuples
+            auth: the one credential every request carries
 
         GIL is released for the entire batch -- all N HEAD requests run
         concurrently in C++ via the calling thread's CURLM event loop, same as get_many().
@@ -276,7 +325,7 @@ cdef class HttpClient:
 
         cdef vector[cpp_map[string, string]] results
         with nogil:
-            results = self._client.head_many(cpp_requests)
+            results = self._client.head_many(cpp_requests, auth.value)
 
         return [
             {k.decode('utf-8'): v.decode('utf-8') for k, v in r}

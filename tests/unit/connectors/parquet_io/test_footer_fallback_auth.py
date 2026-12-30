@@ -111,14 +111,12 @@ def _run_gate(urls, sizes, auth_header):
     script = textwrap.dedent(f"""
         import sys
         sys.path.insert(1, {REPO_ROOT!r})
+        from opteryx.compiled.http_client import RequestAuth
         from opteryx.connectors.parquet_io.pool_reader import native_scan_rejection
 
         class BearerFileSystem:
-            # What GCS exposes with signing off: no rewrite hook, a bearer header.
-            signs_urls = False
-
-            def native_auth_header(self):
-                return {auth_header!r}
+            def request_auth(self):
+                return RequestAuth.from_bearer({auth_header!r}) if {auth_header!r} else RequestAuth()
 
         try:
             reason = native_scan_rejection({urls!r}, ["x"], ["int"], file_sizes={sizes!r},

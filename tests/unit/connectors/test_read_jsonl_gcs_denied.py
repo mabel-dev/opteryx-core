@@ -129,14 +129,15 @@ def test_read_jsonl_public_gcs_object_is_read_anonymously(anonymous_http, monkey
     # execution-time read is the native Source's own GET (NativeJsonlScanSource), so
     # it is pinned at the plan instead: the URL the Source will fetch must be the
     # public object URL, which the native contract fetches with no auth header
-    # (AnonymousGcsFileSystem.native_auth_header is None).
+    # (AnonymousGcsFileSystem.request_auth is none).
     import opteryx.operators._operators as operators
 
     captured = {}
 
-    def capture(parse_context, files, urls, *args):
+    def capture(parse_context, files, urls, auth, *args):
         captured["files"] = files
         captured["urls"] = urls
+        captured["auth"] = auth
         raise _PlanCaptured()
 
     monkeypatch.setattr(operators, "JsonlScanPlan", capture)
@@ -147,9 +148,7 @@ def test_read_jsonl_public_gcs_object_is_read_anonymously(anonymous_http, monkey
     assert captured["urls"] == [url]
     assert anonymous_http.requested == [url]
 
-    from opteryx.connectors.io_systems.anonymous_gcs_filesystem import anonymous_gcs_filesystem
-
-    assert anonymous_gcs_filesystem().native_auth_header() is None
+    assert not captured["auth"]
 
 
 def test_read_jsonl_private_gcs_object_fails_loud_not_silent(anonymous_http):
@@ -183,7 +182,7 @@ def test_read_jsonl_gcs_glob_is_listed_anonymously(anonymous_http, monkeypatch):
 
     captured = {}
 
-    def capture(parse_context, files, urls, *args):
+    def capture(parse_context, files, urls, auth, *args):
         captured["files"] = files
         raise _PlanCaptured()
 
@@ -242,14 +241,14 @@ class _FakeGcsListHttpClient:
         self._items = items
         self.requested = []
 
-    def get(self, url, headers=None):
-        self.requested.append((url, headers))
+    def get(self, url, auth):
+        self.requested.append(url)
         return json.dumps({"items": self._items}).encode("utf-8")
 
 
 def test_other_gcs_read_paths_are_not_gated_by_the_read_jsonl_check():
     # The restriction lives entirely in READ_JSONL's own binder branch
-    # (visit_function_dataset) and JsonlReadNode.native_file_locations. OpteryxGcsFileSystem
+    # (visit_function_dataset) and JsonlReadNode.native_scan_locations. OpteryxGcsFileSystem
     # itself -- used by catalog-backed / ad-hoc-registered-workspace GCS scans -- must
     # remain fully able to authenticate and list/open gs:// paths; nothing about this
     # fix touches that class.

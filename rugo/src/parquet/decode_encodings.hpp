@@ -116,6 +116,20 @@ bool LevelStreamIsSingleRunOf(const uint8_t *data, size_t data_size,
                               int32_t num_values, int bit_width,
                               int32_t expect_value);
 
+// A page of a FINITE_VECTOR(dimension) leaf, decided from its level streams' run headers
+// without expanding a level: true when every row is either one null level (definition
+// level < null_below) or exactly `dimension` present levels. Appends one byte per row to
+// `rows` (1 = a vector, 0 = null) and sets `present_rows` to the page's vectors. False,
+// with `rows` as it was, for anything else, including a bit-packed run; the caller then
+// expands the levels, and their reader names any fault.
+// shortcut: RLE runs only, which is what rugo writes; read bit-packed runs too when a
+// writer that emits them for FINITE_VECTOR matters.
+bool VectorRowsFromLevelRuns(const uint8_t *rep, size_t rep_size,
+                             const uint8_t *def, size_t def_size,
+                             int32_t num_levels, uint32_t dimension,
+                             int def_bit_width, int32_t null_below, int32_t max_def,
+                             draken::AppendBuffer<uint8_t> &rows, int32_t &present_rows);
+
 // Skip-dense variant: decode RLE/bit-packed dict indices directly into run-level SoA arrays
 // with no dense intermediate allocation.  RLE segments emit one (code, count) pair per
 // segment; bit-packed segments decode values and merge consecutive equals into runs.

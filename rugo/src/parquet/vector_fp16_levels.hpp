@@ -34,6 +34,7 @@ inline uint32_t vector_fp16_dimension(const DecodedColumn& col) {
 
 // Rows in the column (a row begins where rep == 0), after checking the nesting.
 inline uint32_t vector_fp16_rows(const DecodedColumn& col) {
+    if (!col.vector_rows.empty()) return (uint32_t)col.vector_rows.size();
     if (col.max_rep_level != 1 || col.list_def_thresholds.size() != 2u ||
         col.max_def_level != col.list_def_thresholds[1] + 1)
         throw std::invalid_argument(
@@ -187,12 +188,41 @@ inline bool fill_vector_fp16_fast(const DecodedColumn& col, const VectorFp16Sour
     return true;
 }
 
+// The rows of a column whose levels were never expanded (DecodedColumn::vector_rows):
+// each stretch of vectors is one copy.
+inline bool fill_vector_fp16_rows(const DecodedColumn& col, uint32_t dimension, uint32_t rows,
+                                  uint8_t* data, uint8_t* validity) {
+    const uint8_t* is_vector = col.vector_rows.data();
+    size_t present = 0;
+    for (uint32_t r = 0; r < rows; ++r) present += is_vector[r];
+    if (col.fp16_values.size() != present * dimension)
+        throw std::invalid_argument("parquet FINITE_VECTOR: value count is not the rows' element count");
+    const size_t row_bytes = (size_t)dimension * 2u;
+    const uint16_t* src = col.fp16_values.data();
+    for (uint32_t r = 0; r < rows;) {
+        uint32_t end = r + 1;
+        while (end < rows && is_vector[end] == is_vector[r]) ++end;
+        const size_t bytes = (size_t)(end - r) * row_bytes;
+        if (is_vector[r]) {
+            std::memcpy(data + (size_t)r * row_bytes, src, bytes);
+            src += bytes / 2u;
+        } else {
+            std::memset(data + (size_t)r * row_bytes, 0, bytes);
+            for (uint32_t k = r; k < end; ++k) validity[k >> 3] &= (uint8_t)~(1u << (k & 7));
+        }
+        r = end;
+    }
+    return present != rows;
+}
+
 // Fill `data` (rows * dimension halves, little-endian, any alignment) and clear null
 // rows' bits in `validity` (which the caller presets all-valid, ceil(rows/8) bytes at
 // least). Null rows' halves are zeroed. Returns whether any row is null. `rows` is
 // vector_fp16_rows().
 inline bool fill_vector_fp16(const DecodedColumn& col, uint32_t dimension, uint32_t rows,
                              uint8_t* data, uint8_t* validity) {
+    if (!col.vector_rows.empty())
+        return fill_vector_fp16_rows(col, dimension, rows, data, validity);
     const VectorFp16Source src(col);
     bool has_nulls = false;
     if (fill_vector_fp16_fast(col, src, dimension, rows, data, validity, has_nulls))

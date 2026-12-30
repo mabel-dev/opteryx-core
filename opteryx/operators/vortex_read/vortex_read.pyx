@@ -37,7 +37,7 @@ Predicates the optimizer pushed into the scan arrive on `predicates` (ReaderNode
 Parquet; the compiler arms every one of them in the Source.
 """
 
-from opteryx.connectors.io_systems.native_locations import function_scan_urls
+from opteryx.connectors.io_systems.native_locations import function_scan_locations
 from opteryx.connectors.io_systems.native_locations import native_locations
 from opteryx.connectors.io_systems.native_locations import remote_files
 from opteryx.models import QueryProperties
@@ -78,16 +78,16 @@ cdef class VortexReadNode(ReaderNode):
         return "Vortex Reader"
 
     def native_scan_locations(self) -> tuple:
-        """(urls, auth_header) for the native Source: "" for a local file, else the URL its
-        ranges are read from, and the one Authorization value every GET carries ("" when the
-        URLs are signed) - the filesystem's own declaration, via `native_locations`.
+        """(urls, auth) for the native Source: "" for a local file, else the URL its
+        ranges are read from, and the one credential every GET carries - the filesystem's
+        own declaration, via `native_locations`.
 
-        READ_VORTEX (a FUNCTION scan): `function_scan_urls` - gs:// / s3:// read ANONYMOUSLY (or,
-        with `credentials =>`, through a URL signed with the customer's secret), NEVER with the
-        platform's credentials (docs/ANONYMOUS_REMOTE_READS_DESIGN.md §0); no header."""
+        READ_VORTEX (a FUNCTION scan): `function_scan_locations` - gs:// / s3:// read ANONYMOUSLY (or,
+        with `credentials =>`, with the customer's secret), NEVER with the
+        platform's credentials (docs/ANONYMOUS_REMOTE_READS_DESIGN.md §0)."""
         if self.vortex_function_scan:
-            return function_scan_urls(
-                "READ_VORTEX", self.dataset, self.vortex_files, self.vortex_credentialed_filesystem), ""
+            return function_scan_locations(
+                "READ_VORTEX", self.dataset, self.vortex_files, self.vortex_credentialed_filesystem)
         remote = remote_files(self.vortex_files)
         filesystem = resolve_scan_filesystem(self.connector, self.vortex_files)[0] if remote else None
         return native_locations(filesystem, self.vortex_files, str(self.relation))

@@ -37,12 +37,13 @@ What this node fixes at plan time:
   loud. A bound column whose key appears in NO record of a chunk is column drift
   and fails loud naming the file — except a nested `key->>'sub'` column, which a
   chunk may legitimately lack.
-- `native_file_locations()`: where each file is read from. Local paths are
-  mapped; `http(s)://` URLs and unauthenticated `gs://` / `s3://` objects are
-  fetched whole over plain HTTP(S). Authenticated remote reads are not supported
-  (architect ruling 2026-10-01) and are refused at plan time.
+- `native_scan_locations()`: where each file is read from. Local paths are mapped;
+  remote ones are fetched whole, with no credential unless the statement names a
+  stored secret (`credentials =>`).
 """
 
+from opteryx.compiled.http_client import RequestAuth
+from opteryx.connectors.io_systems.native_locations import function_scan_locations
 from opteryx.exceptions import NotSupportedError
 from opteryx.models import QueryProperties
 
@@ -96,35 +97,18 @@ cdef class JsonlReadNode(ReaderNode):
     def name(self) -> str:  # pragma: no cover
         return "JSONL Reader"
 
-    def native_file_locations(self) -> list:
-        """Where the native Source reads each of `jsonl_files` from: a list parallel
-        to it holding "" for a local path (memory-mapped) or the URL to GET with no
-        credentials. Raises NotSupportedError for anything else, before any byte is
-        read.
+    def native_scan_locations(self) -> tuple:
+        """(urls, auth) for the native Source: "" for a local path (memory-mapped) or the
+        URL to GET each of `jsonl_files` from, and the credential to GET it with. Raises
+        NotSupportedError for anything else, before any byte is read.
 
-        SECURITY: READ_JSONL is a bare dataset function — any SQL text can name any
-        path — so a user-supplied gs:// / s3:// path is NEVER read with this
-        process's platform credentials. It is rewritten to its public object URL by
-        the anonymous filesystems the binder already reads it through
-        (anonymous_gcs_filesystem / anonymous_s3_filesystem), whose native contract
-        guarantees no auth header; the store's own ACL decides the outcome. A
-        connector-backed (catalog) scan reads through the connector's filesystem,
-        which may hold platform credentials, so its remote files are refused rather
-        than fetched anonymously or with those credentials."""
+        SECURITY: READ_JSONL is a bare dataset function - any SQL text can name any path -
+        so `function_scan_locations` never reads one with this process's credentials. A
+        connector-backed (catalog) scan reads through the connector's filesystem, which may
+        hold platform credentials, so its remote files are refused rather than fetched
+        anonymously or with those credentials."""
         credentialed = getattr(self.connector, "credentialed_filesystem", None)
-        if credentialed is not None:
-            # READ_JSONL(..., credentials => '<workspace>.<name>'): the binder built
-            # this from a stored customer secret, checked every file against the
-            # secret's SCOPE, and the filesystem checks again here. The native Source
-            # sends no headers, so each file goes as a short-lived URL signed with
-            # that secret - never with this process's own credentials. The URL's
-            # query string carries the signature, which is why the HTTP client
-            # never quotes a query string in an error.
-            return [
-                credentialed.rewrite_to_signed_url(file, expiry_seconds=900)
-                for file in self.jsonl_files
-            ]
-        if getattr(self.connector, "filesystem", None) is not None:
+        if credentialed is None and getattr(self.connector, "filesystem", None) is not None:
             for path in self.jsonl_files:
                 if "://" in path:
                     raise NotSupportedError(
@@ -132,35 +116,8 @@ cdef class JsonlReadNode(ReaderNode):
                         "read from local files only — authenticated remote JSONL reads "
                         "are not supported."
                     )
-            return ["" for _ in self.jsonl_files]
-        path = self.dataset
-        protocol = path.split("://")[0] if "://" in path else ""
-        if protocol == "":
-            return ["" for _ in self.jsonl_files]
-        if protocol in ("http", "https"):
-            return list(self.jsonl_files)
-        if protocol == "gs":
-            from opteryx.connectors.io_systems.anonymous_gcs_filesystem import (
-                anonymous_gcs_filesystem,
-            )
-
-            filesystem = anonymous_gcs_filesystem()
-        elif protocol == "s3":
-            from opteryx.connectors.io_systems.anonymous_s3_filesystem import (
-                anonymous_s3_filesystem,
-            )
-
-            filesystem = anonymous_s3_filesystem()
-        else:
-            raise NotSupportedError(
-                f"READ_JSONL('{path}'): '{protocol}://' is not a supported scheme; "
-                "READ_JSONL reads local paths, http(s):// URLs and public gs:// / s3:// objects."
-            )
-        if filesystem.native_auth_header() is not None:
-            raise NotSupportedError(
-                f"READ_JSONL('{path}'): an authenticated read is not supported."
-            )
-        return [filesystem.rewrite_to_signed_url(file) for file in self.jsonl_files]
+            return ["" for _ in self.jsonl_files], RequestAuth()
+        return function_scan_locations("READ_JSONL", self.dataset, self.jsonl_files, credentialed)
 
     def pinned_schema(self) -> dict:
         """The bind-time schema pinned onto every chunk, ``{physical_name:

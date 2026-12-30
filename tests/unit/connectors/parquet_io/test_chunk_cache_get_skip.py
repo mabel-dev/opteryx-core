@@ -124,11 +124,8 @@ def _register_http_workspace(name, local_dir, port, subdir):
     sizes = {u: os.path.getsize(os.path.join(local_dir, subdir, f)) for u, f in zip(urls, files)}
 
     class ServedDirFileSystem(OpteryxHttpFileSystem):
-        # Signing is the identity: it routes the query onto the native path
-        # (memory: an unsignable remote path runs the trampoline instead).
-        signs_urls = True
-
-        def rewrite_to_signed_url(self, path, expiry_seconds=3600):
+        # The served URLs need no credential, and giving them routes the query onto the native path.
+        def fetch_url(self, path):
             return path
 
         def list_file_infos(self, base_dir, recursive=True):

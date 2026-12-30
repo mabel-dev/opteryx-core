@@ -1,8 +1,8 @@
 """The engine reads a parquet FINITE_VECTOR(n) of FLOAT16 as VECTOR(n) (ruling D-7).
 
 rugo names the leaf `vector_fp16(n)`; the schema declares VECTOR(n) (VECTOR_FP16),
-the footer gate admits only that n, and NativeParquetScanSource decodes the pool's
-TAG_VECTOR_FP16 straight into the VECTOR_FP16 layout. A file of the folder that
+the footer gate admits only that n, and the decode worker hands NativeParquetScanSource
+finished VECTOR_FP16 buffers (DK_VECTOR_FP16). A file of the folder that
 lacks the column reads it as NULL. rugo writes every file here.
 """
 
@@ -60,6 +60,25 @@ def test_engine_reads_finite_vector_as_vector_fp16(tmp_path):
     assert types == {(dn.DrakenType.VECTOR_FP16, 3)}
 
 
+@pytest.mark.parametrize("predicate, keep", [
+    ("id % 7 = 0", lambda i: i % 7 == 0),
+    ("id = 1234", lambda i: i == 1234),
+    ("id >= 2990", lambda i: i >= 2990),
+    ("id < 0", lambda i: False),
+    ("id >= 0", lambda i: True),
+])
+@pytest.mark.parametrize("nulls", [True, False])
+def test_engine_filters_the_vector_with_its_row(tmp_path, predicate, keep, nulls):
+    # Rows kept and dropped, over many pages. With no nulls the decoded buffer itself
+    # becomes the column, unless the filter left it mostly empty.
+    values = [None if nulls and i % 5 == 2 else [float(i % 2000), 0.5, float(-(i % 100))]
+              for i in range(3000)]
+    morsel = Morsel.from_vectors(["id", "v"], [_ids(0, 3000), _vectors(values)])
+    (tmp_path / "a.parquet").write_bytes(rp.write_parquet(morsel, max_page_bytes=1024))
+    rows, _ = _engine(f"SELECT id, v FROM '{tmp_path}' WHERE {predicate}")
+    assert rows == [(i, v) for i, v in enumerate(values) if keep(i)]
+
+
 def test_engine_reads_null_from_a_file_without_the_column(tmp_path):
     # `a_new` names the folder's schema; `b_old` was written before `v` existed.
     _write(tmp_path / "a_new.parquet", {"id": _ids(0, len(VALUES)), "v": _vectors(VALUES)})
@@ -76,11 +95,9 @@ def test_engine_refuses_a_file_of_another_dimension(tmp_path):
         _engine(f"SELECT id, v FROM '{tmp_path}'")
 
 
-def test_mostly_null_wide_vector_fits_the_scan_pool(tmp_path):
-    # A null vector costs the file only its levels, but the scan's MemoryPool
-    # holds VECTOR_FP16 dense: n half-floats for every row, null rows included.
-    # Sizing the pool from the footer's total_uncompressed_size alone left it at
-    # the 256 MiB floor and failed "MemoryPool exhausted serializing column"
+def test_mostly_null_wide_vector_scans(tmp_path):
+    # A null vector costs the file only its levels but decodes to n half-floats. When
+    # vectors went through the scan's MemoryPool this shape exhausted it
     # (public.security.nvd_vulnerabilities.description_embedding, Dec 2026).
     # 200,000 rows x 1024 x 2 bytes is ~400 MB decoded.
     rows, dim = 200_000, 1024

@@ -169,3 +169,12 @@ def test_rewrite_to_signed_url_keeps_service_account_key_path(monkeypatch):
 )
 def test_object_url_is_the_json_api_url_with_the_object_name_encoded_whole(path, url):
     assert OpteryxGcsFileSystem.object_url(path) == url
+
+
+@pytest.mark.parametrize("sign", [False, True])
+def test_a_read_authenticates_by_the_token_or_by_the_url_never_both(monkeypatch, sign):
+    monkeypatch.setenv("GCS_SIGN_URLS", str(sign).lower())
+    filesystem = _make_filesystem(FakeWorkloadIdentityCredentials(token="t"))
+    monkeypatch.setattr(OpteryxGcsFileSystem, "rewrite_to_signed_url", lambda self, path: "https://signed.example/url")
+    signed = filesystem.fetch_url("gs://b/k") == "https://signed.example/url"
+    assert (signed, bool(filesystem.request_auth())) == (sign, not sign)

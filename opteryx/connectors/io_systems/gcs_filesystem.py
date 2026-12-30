@@ -62,22 +62,13 @@ class GcsFile:
 
     __slots__ = ("_data",)
 
-    def __init__(self, path: str, http_client, access_token):
+    def __init__(self, path: str, http_client, auth):
         """Initialize GCS file by reading entire object."""
-        from opteryx.utils import paths
-
-        # strip gs:// prefix
-        if path.startswith("gs://"):
-            path = path[5:]
-
-        bucket, _, _, _ = paths.get_parts(path)
-        object_full_path = urllib.parse.quote(path[(len(bucket) + 1) :], safe="")
-        url = f"https://storage.googleapis.com/{bucket}/{object_full_path}"
-
         try:
             self._data = http_client.get(
-                url,
-                headers={"Authorization": f"Bearer {access_token}", "Accept-Encoding": "identity"},
+                OpteryxGcsFileSystem.object_url(path),
+                headers={"Accept-Encoding": "identity"},
+                auth=auth,
             )
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
@@ -162,18 +153,18 @@ class OpteryxGcsFileSystem:
 
         return config.get_bool("GCS_SIGN_URLS", False)
 
-    def native_auth_header(self):
-        """Authorization header for the C++ fetches, or None when pre-signing.
+    def request_auth(self):
+        """The credential the native fetches carry: the bearer token, or none when the
+        URLs `fetch_url` gives are signed."""
+        from opteryx.compiled.http_client import RequestAuth
 
-        Exactly one mechanism authenticates a given read. When signing is on the
-        URL already carries its credential and this returns None; when it is off
-        this supplies the header instead. Returning None here while ALSO not
-        signing would send an anonymous request, which GCS refuses with a 401 —
-        it never reads as public.
-        """
-        if self.signs_urls:
-            return None
-        return self._bearer
+        return RequestAuth() if self.signs_urls else RequestAuth.from_bearer(self._bearer)
+
+    def _bearer_auth(self):
+        """The credential of this filesystem's own reads, whose URLs are never signed."""
+        from opteryx.compiled.http_client import RequestAuth
+
+        return RequestAuth.from_bearer(self._bearer)
 
     def _resolve_signing_service_account_email(self) -> str:
         """Return the concrete service account email used for IAM-backed signing.
@@ -231,7 +222,7 @@ class OpteryxGcsFileSystem:
         from opteryx.connectors.io_systems.object_listing import list_gcs_objects
 
         return list_gcs_objects(
-            self.http_client.get, base_dir, recursive, headers={"Authorization": self._bearer}
+            lambda url: self.http_client.get(url, auth=self._bearer_auth()), base_dir, recursive
         )
 
     def get_file_info(self, paths: Union[str, List[str]]):
@@ -268,15 +259,11 @@ class OpteryxGcsFileSystem:
                 )
             return int(content_length)
 
-        # Capture a single valid bearer token for this batch.
-        bearer = self._bearer
+        auth = self._bearer_auth()
 
         # Fast path: avoid batch overhead for the common single-path case.
         if len(paths) == 1:
-            headers = self.http_client.head(
-                self.object_url(paths[0]),
-                headers={"Authorization": bearer},
-            )
+            headers = self.http_client.head(self.object_url(paths[0]), auth=auth)
             size = _content_length(paths[0], headers)
             info = FileInfo(
                 path=paths[0], type=FileType.File, size=size, version=version_from_headers(headers)
@@ -289,8 +276,8 @@ class OpteryxGcsFileSystem:
         # pool would force each worker thread to cross back into the
         # interpreter once per path, which is off-limits outside the
         # planning/execution hand-off.
-        requests = [(self.object_url(path), {"Authorization": bearer}) for path in paths]
-        headers_list = self.http_client.head_many(requests)
+        requests = [(self.object_url(path), {}) for path in paths]
+        headers_list = self.http_client.head_many(requests, auth=auth)
         infos = [
             FileInfo(
                 path=path,
@@ -320,26 +307,13 @@ class OpteryxGcsFileSystem:
         if not ranges:
             return []
 
-        # Normalize path
-        if path.startswith("gs://"):
-            path = path[5:]
-
-        from opteryx.utils import paths as path_utils
-
-        bucket, _, _, _ = path_utils.get_parts(path)
-        object_full_path = urllib.parse.quote(path[(len(bucket) + 1) :], safe="")
-        url = f"https://storage.googleapis.com/{bucket}/{object_full_path}"
-
-        # Capture a single valid bearer token for the entire batch.
-        bearer = self._bearer
-
+        url = self.object_url(path)
         requests = [
-            (url, {"Authorization": bearer, "Range": f"bytes={offset}-{offset + length - 1}"})
-            for offset, length in ranges
+            (url, {"Range": f"bytes={offset}-{offset + length - 1}"}) for offset, length in ranges
         ]
 
         try:
-            return self.http_client.get_many(requests)
+            return self.http_client.get_many(requests, auth=self._bearer_auth())
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 
@@ -362,19 +336,11 @@ class OpteryxGcsFileSystem:
         Returns:
             Total bytes written to *sink*.
         """
-        from opteryx.utils import paths
-
-        if path.startswith("gs://"):
-            path = path[5:]
-
-        bucket, _, _, _ = paths.get_parts(path)
-        object_full_path = urllib.parse.quote(path[(len(bucket) + 1) :], safe="")
-        url = f"https://storage.googleapis.com/{bucket}/{object_full_path}"
-
         try:
             data = self.http_client.get(
-                url,
-                headers={"Authorization": self._bearer, "Accept-Encoding": "identity"},
+                self.object_url(path),
+                headers={"Accept-Encoding": "identity"},
+                auth=self._bearer_auth(),
             )
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
@@ -388,8 +354,7 @@ class OpteryxGcsFileSystem:
 
     @staticmethod
     def object_url(path: str) -> str:
-        """The HTTPS URL of a ``gs://`` object, for a caller that authenticates by
-        header (``native_auth_header``) rather than by signing. The object name is
+        """The plain HTTPS URL of a ``gs://`` object. The object name is
         percent-encoded whole, slashes included, as the JSON API expects."""
         from opteryx.utils import paths as path_utils
 
@@ -397,6 +362,10 @@ class OpteryxGcsFileSystem:
         bucket, _, _, _ = path_utils.get_parts(norm_path)
         object_full_path = urllib.parse.quote(norm_path[(len(bucket) + 1) :], safe="")
         return f"https://storage.googleapis.com/{bucket}/{object_full_path}"
+
+    def fetch_url(self, path: str) -> str:
+        """The URL a native fetch reads ``path`` from, with ``request_auth``'s credential."""
+        return self.rewrite_to_signed_url(path) if self.signs_urls else self.object_url(path)
 
     def rewrite_to_signed_url(self, path: str, expiry_seconds: int = 3600) -> str:
         """Convert a gs:// path to a V4 signed HTTPS URL valid for expiry_seconds.
@@ -460,9 +429,7 @@ class OpteryxGcsFileSystem:
                 "Column projection and filtering are not supported for GCS open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        # Ensure token is fresh before handing it to GcsFile (which reads immediately).
-        _ = self._bearer
-        return GcsFile(path, self.http_client, self.client_credentials.token)
+        return GcsFile(path, self.http_client, self._bearer_auth())
 
     def open_input_file(self, path: str, columns=None, filters=None):
         """Open a GCS object for random access reading.
@@ -477,6 +444,4 @@ class OpteryxGcsFileSystem:
                 "Column projection and filtering are not supported for GCS open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        # Ensure token is fresh before handing it to GcsFile (which reads immediately).
-        _ = self._bearer
-        return GcsFile(path, self.http_client, self.client_credentials.token)
+        return GcsFile(path, self.http_client, self._bearer_auth())

@@ -1,17 +1,16 @@
 """Unit tests for OpteryxS3FileSystem.
 
-No network: the compiled HTTP client is replaced with a mock everywhere, and
-the signing tests are pure computation. The one test that reaches outside the
-module cross-checks our SigV4 presigner against botocore's, which is the only
-way to prove the canonical request is right rather than merely self-consistent.
+No network: the compiled HTTP client is replaced with a mock everywhere. The
+signatures themselves are libcurl's, and are checked by a server that verifies
+them in tests/integration/test_s3_hadro.py.
 """
 
 import json
 import os
+import pickle
 import subprocess
 import sys
 import time
-import urllib.parse
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -20,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from opteryx.compiled.http_client import HttpStatusError
+from opteryx.compiled.http_client import RequestAuth
 from opteryx.connectors.io_systems import create_filesystem
 from opteryx.connectors.io_systems import s3_filesystem as s3_module
 from opteryx.connectors.io_systems.s3_filesystem import FileType
@@ -36,16 +36,7 @@ REPO_ROOT = os.path.dirname(
 
 ACCESS_KEY = "AKIAIOSFODNN7EXAMPLE"
 SECRET_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-FIXED_NOW = datetime(2026, 8, 21, 12, 0, 0, tzinfo=timezone.utc)
-
-
-class _FrozenDatetime:
-    """Stands in for `datetime` so a signature is reproducible."""
-
-    @staticmethod
-    def now(tz=None):
-        return FIXED_NOW
-
+KEYS = RequestAuth.from_aws_keys("eu-west-2", ACCESS_KEY, SECRET_KEY)
 
 _AWS_VARS = (
     "AWS_ACCESS_KEY_ID",
@@ -92,10 +83,6 @@ def fs(aws_env):
     return filesystem
 
 
-def _query_of(url: str) -> dict:
-    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-
-
 # ── paths ────────────────────────────────────────────────────────────────────
 
 
@@ -126,59 +113,54 @@ def test_create_filesystem_resolves_s3(aws_env):
 # ── the native scan-path contract ────────────────────────────────────────────
 
 
-def test_signs_urls_is_always_true(fs):
-    """SigV4 is per-request, so a static header cannot authenticate a scan."""
-    assert fs.signs_urls is True
+def test_request_auth_is_the_keys(fs):
+    assert fs.request_auth() == KEYS
 
 
-def test_native_auth_header_is_none(fs):
-    """Exactly one of signing and a header authenticates - never both."""
-    assert fs.native_auth_header() is None
-
-
-def test_rewrite_to_signed_url_produces_https(fs):
-    url = fs.rewrite_to_signed_url("s3://bucket/data/file.parquet")
-    assert url.startswith("https://bucket.s3.eu-west-2.amazonaws.com/data/file.parquet?")
-    assert "X-Amz-Signature=" in url
-
-
-# ── signing ──────────────────────────────────────────────────────────────────
-
-
-def test_presign_includes_required_parameters(fs):
-    query = _query_of(fs.presign("bucket", "key.parquet", expiry_seconds=900))
-    assert query["X-Amz-Algorithm"] == "AWS4-HMAC-SHA256"
-    assert query["X-Amz-SignedHeaders"] == "host"
-    assert query["X-Amz-Expires"] == "900"
-    assert query["X-Amz-Credential"].startswith(f"{ACCESS_KEY}/")
-    assert query["X-Amz-Credential"].endswith("/eu-west-2/s3/aws4_request")
-    assert len(query["X-Amz-Signature"]) == 64
-
-
-def test_presign_carries_session_token(aws_env):
+def test_request_auth_carries_the_session_token(aws_env):
     aws_env.setenv("AWS_SESSION_TOKEN", "session-token-value")
-    filesystem = OpteryxS3FileSystem()
-    query = _query_of(filesystem.presign("bucket", "key.parquet"))
-    assert query["X-Amz-Security-Token"] == "session-token-value"
+    assert OpteryxS3FileSystem().request_auth() == RequestAuth.from_aws_keys(
+        "eu-west-2", ACCESS_KEY, SECRET_KEY, "session-token-value"
+    )
 
 
-def test_presign_encodes_the_key_but_not_separators(fs):
-    url = fs.presign("bucket", "a folder/part=1/file.parquet")
-    path = urllib.parse.urlsplit(url).path
-    assert path == "/a%20folder/part%3D1/file.parquet"
+def test_a_credential_that_cannot_be_a_header_is_refused_without_being_quoted():
+    for args in [
+        ("eu-west-2", ACCESS_KEY, "CANARY\r\nX-Injected: 1"),
+        ("eu-west-2", ACCESS_KEY, SECRET_KEY, "CANARY\n"),
+        ("eu-west-2", "", SECRET_KEY),
+        ("eu:CANARY", ACCESS_KEY, SECRET_KEY),
+    ]:
+        with pytest.raises(ValueError) as refused:
+            RequestAuth.from_aws_keys(*args)
+        assert "CANARY" not in str(refused.value)
 
 
-def test_dotted_bucket_uses_path_style(fs):
-    """A dotted bucket breaks the wildcard certificate, so it must not be a subdomain."""
-    url = fs.presign("my.data.bucket", "key.parquet")
-    assert url.startswith("https://s3.eu-west-2.amazonaws.com/my.data.bucket/key.parquet?")
+def test_the_keys_have_no_text_form_and_cannot_be_serialised():
+    assert SECRET_KEY not in repr(KEYS) + str(KEYS) + f"{KEYS}"
+    with pytest.raises(TypeError):
+        pickle.dumps(KEYS)
+
+
+# ── object URLs ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path, url",
+    [
+        ("s3://bucket/data/file.parquet", "https://bucket.s3.eu-west-2.amazonaws.com/data/file.parquet"),
+        ("s3://bucket/a folder/part=1/f", "https://bucket.s3.eu-west-2.amazonaws.com/a%20folder/part%3D1/f"),
+        # A dotted bucket breaks the wildcard certificate, so it must not be a subdomain.
+        ("s3://my.data.bucket/key", "https://s3.eu-west-2.amazonaws.com/my.data.bucket/key"),
+    ],
+)
+def test_fetch_url_is_the_plain_object_url(fs, path, url):
+    assert fs.fetch_url(path) == url
 
 
 def test_endpoint_override_uses_path_style(aws_env):
     aws_env.setenv("AWS_S3_ENDPOINT", "http://minio.internal:9000")
-    filesystem = OpteryxS3FileSystem()
-    url = filesystem.presign("bucket", "key.parquet")
-    assert url.startswith("http://minio.internal:9000/bucket/key.parquet?")
+    assert OpteryxS3FileSystem().fetch_url("s3://bucket/key") == "http://minio.internal:9000/bucket/key"
 
 
 def test_region_defaults_when_unset(monkeypatch):
@@ -190,38 +172,10 @@ def test_region_defaults_when_unset(monkeypatch):
     assert OpteryxS3FileSystem().region == "us-east-1"
 
 
-def test_presigned_url_matches_botocore(fs, monkeypatch):
-    """Cross-check the canonical request against the reference implementation.
-
-    Everything else here proves our signature is well FORMED; only this proves
-    it is CORRECT - a canonical request that differs from AWS's by a byte still
-    produces 64 plausible hex characters, and fails at the first read.
-    """
-    botocore_auth = pytest.importorskip("botocore.auth")
-    from botocore.awsrequest import AWSRequest
-    from botocore.credentials import Credentials
-
-    monkeypatch.setattr(s3_module, "datetime", _FrozenDatetime)
-    monkeypatch.setattr(botocore_auth, "get_current_datetime", lambda: FIXED_NOW)
-
-    ours = fs.presign("my-bucket", "data/part-1.parquet", expiry_seconds=900)
-
-    request = AWSRequest(
-        method="GET",
-        url="https://my-bucket.s3.eu-west-2.amazonaws.com/data/part-1.parquet",
-    )
-    signer = botocore_auth.S3SigV4QueryAuth(
-        Credentials(ACCESS_KEY, SECRET_KEY), "s3", "eu-west-2", expires=900
-    )
-    signer.add_auth(request)
-
-    assert _query_of(ours) == _query_of(request.url)
-
-
 # ── reads ────────────────────────────────────────────────────────────────────
 
 
-def test_read_ranges_signs_once_and_sets_range_headers(fs):
+def test_read_ranges_sends_the_keys_and_the_range_headers(fs):
     fs.http_client.get_many = Mock(return_value=[b"aaa", b"bbb"])
 
     result = fs.read_ranges("s3://bucket/file.parquet", [(0, 3), (10, 3)])
@@ -229,8 +183,8 @@ def test_read_ranges_signs_once_and_sets_range_headers(fs):
     assert result == [b"aaa", b"bbb"]
     requests = fs.http_client.get_many.call_args[0][0]
     assert [headers["Range"] for _, headers in requests] == ["bytes=0-2", "bytes=10-12"]
-    # One signature serves the whole batch - Range is not a signed header.
-    assert len({url for url, _ in requests}) == 1
+    assert {url for url, _ in requests} == {fs.fetch_url("s3://bucket/file.parquet")}
+    assert fs.http_client.get_many.call_args.kwargs["auth"] == KEYS
 
 
 def test_read_ranges_empty_is_a_no_op(fs):
@@ -262,34 +216,11 @@ def test_get_file_info_reports_non_404_failures(fs):
     """A failure that is not a 404 leaves the object's existence UNKNOWN.
 
     Folding it into NotFound is a lie the caller cannot see through - and it is
-    what a wrong-region 301, or the GET-signed HEAD this filesystem used to
-    issue, produced for objects that were sitting right there.
+    what a wrong-region 301 produced for objects that were sitting right there.
     """
     fs.http_client.head = Mock(side_effect=HttpStatusError("HTTP 301: ...", 301))
     with pytest.raises(DatasetReadError):
         fs.get_file_info("s3://bucket/elsewhere.parquet")
-
-
-def test_get_file_info_signs_for_head_not_get(fs):
-    """SigV4 covers the METHOD, so a GET-signed URL cannot authenticate a HEAD.
-
-    Signing every stat as a GET meant S3 answered SignatureDoesNotMatch for
-    every object in the bucket.
-    """
-    fs.http_client.head = Mock(return_value={"content-length": "1"})
-    fs.get_file_info("s3://bucket/file.parquet")
-    single_url = fs.http_client.head.call_args[0][0]
-
-    fs.http_client.head_many = Mock(return_value=[{"content-length": "1"}] * 2)
-    fs.get_file_info(["s3://bucket/a.parquet", "s3://bucket/b.parquet"])
-    batch_urls = [url for url, _ in fs.http_client.head_many.call_args[0][0]]
-
-    for url in [single_url, *batch_urls]:
-        head_signed = fs.presign("bucket", url.split("/")[3].split("?")[0], method="HEAD")
-        get_signed = fs.presign("bucket", url.split("/")[3].split("?")[0], method="GET")
-        signature = url.split("X-Amz-Signature=")[1]
-        assert signature == head_signed.split("X-Amz-Signature=")[1]
-        assert signature != get_signed.split("X-Amz-Signature=")[1]
 
 
 def test_get_file_info_batches_multiple_paths(fs):
@@ -564,14 +495,13 @@ def test_chain_without_any_source_fails_the_read(clean_env):
 def test_no_sdk_is_imported_at_runtime():
     """The read path must not pull in boto3, botocore, s3fs or minio.
 
-    Asserted in a subprocess because this test module imports botocore itself
-    as a signing oracle - in-process, `sys.modules` proves nothing.
+    Asserted in a subprocess because another test may have imported one.
     """
     program = (
         "import sys\n"
         "from opteryx.connectors.io_systems.s3_filesystem import OpteryxS3FileSystem\n"
         "fs = OpteryxS3FileSystem(region='eu-west-2')\n"
-        "fs.presign('bucket', 'key.parquet')\n"
+        "fs.request_auth()\n"
         "banned = {'boto3', 'botocore', 's3fs', 'minio', 'aiobotocore', 'boto'}\n"
         "print(','.join(sorted(m for m in sys.modules if m.split('.')[0] in banned)))\n"
     )

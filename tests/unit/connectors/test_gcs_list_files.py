@@ -28,7 +28,7 @@ class FakeHttpClient:
         self.requested = []
         self._call = 0
 
-    def get(self, url, headers=None):
+    def get(self, url, auth):
         self.requested.append(url)
         page = self.pages[self._call]
         self._call += 1

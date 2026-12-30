@@ -36,11 +36,10 @@ What this node fixes at plan time:
   column named by its field id (opteryx.connectors.avro_io.table_reader_schema). Every file is read with it as
   the reader schema, so files whose schemas evolved resolve onto the bound relation
   (docs/AVRO_READER_DESIGN.md §19.3) and a file that cannot fails loud naming it.
-- `native_file_locations()`: where each file is read from — the READ_JSONL rules for
-  READ_AVRO; local files only for a catalog Scan (no authenticated remote reads yet).
+- `native_scan_locations()`: where each file is read from, and with what credential.
 """
 
-from opteryx.connectors.io_systems.native_locations import function_scan_urls
+from opteryx.connectors.io_systems.native_locations import function_scan_locations
 from opteryx.connectors.io_systems.native_locations import native_locations
 from opteryx.connectors.io_systems.native_locations import remote_files
 from opteryx.exceptions import NotSupportedError
@@ -74,7 +73,7 @@ cdef class AvroReadNode(ReaderNode):
         dataset. The physical planner supplies everything the reader needs: the files,
         the pruned columns translated to reader-schema field names (parallel to the
         step's columns), the reader schema, and (READ_AVRO `credentials =>` only) the
-        filesystem that signs each file's URL."""
+        filesystem each file is read through."""
         ReaderNode.__init__(self, properties, step)
         self.avro_files = avro_files
         self.avro_physical_columns = avro_physical_columns
@@ -87,24 +86,17 @@ cdef class AvroReadNode(ReaderNode):
     def name(self) -> str:  # pragma: no cover
         return "Avro Reader"
 
-    def native_file_locations(self) -> list:
-        """Where the native Source reads each of `avro_files` from (READ_AVRO): "" for a local
-        path (memory-mapped) or the URL to GET. The rule - never the platform's credentials -
-        lives in `function_scan_urls`. A manifest-backed Scan has its own method,
-        `native_scan_locations`."""
-        return function_scan_urls("READ_AVRO", self.dataset, self.avro_files, self.avro_credentialed_filesystem)
-
     def native_scan_locations(self) -> tuple:
-        """(urls, auth_header) for the native Source: where each of `avro_files` is read
+        """(urls, auth) for the native Source: where each of `avro_files` is read
         from and how a remote read authenticates (docs/REMOTE_AVRO_ORC_DATA_FILES_DESIGN.md).
 
-        READ_AVRO: the anonymous / credentialed rules of `native_file_locations`, no
-        header. A catalog table (Iceberg shape): the platform filesystem's own declaration -
-        a bearer header (GCS) or signed URLs (S3) - via `native_locations`. A folder of
+        READ_AVRO: `function_scan_locations` - never the platform's credentials. A catalog
+        table (Iceberg shape): the platform filesystem's own, via `native_locations`. A folder of
         .avro files stays local only: reading its schema at bind time downloads the whole
         first file (design doc §7, phase 2)."""
         if not self.avro_manifest_scan:
-            return self.native_file_locations(), ""
+            return function_scan_locations(
+                "READ_AVRO", self.dataset, self.avro_files, self.avro_credentialed_filesystem)
         remote = remote_files(self.avro_files)
         if remote and not self.avro_require_field_ids:
             raise NotSupportedError(

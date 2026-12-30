@@ -27,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include "request_auth.hpp"
+
 #include <curl/curl.h>  // needed for curl_lock_data / curl_lock_access in callback signatures
 
 // Thrown on an HTTP/transport failure. `retryable` is true for transient causes
@@ -152,7 +154,8 @@ public:
      * `tuning.stall_ms` / `ceiling_ms` / `connect_ms`, as get_many() does.
      *
      * @param url      URL to fetch
-     * @param headers  Optional request headers (e.g. Range, Authorization)
+     * @param headers  Optional request headers (e.g. Range)
+     * @param auth     The credential; a request signed with AWS keys never follows a redirect
      * @param tuning   Optional per-call override; nullptr uses default_tuning()
      * @return Response body bytes
      * @throws HttpError on network error, timeout, or HTTP 4xx/5xx
@@ -160,6 +163,7 @@ public:
     std::vector<uint8_t> get(
         const std::string& url,
         const std::map<std::string, std::string>& headers = {},
+        const RequestAuth& auth = {},
         const HttpTuning* tuning = nullptr,
         HttpCallStats* stats = nullptr
     );
@@ -170,13 +174,15 @@ public:
      * Uses curl_easy_perform() — each call has its own CURL* easy handle.
      *
      * @param url     URL to query
-     * @param headers Optional request headers (e.g. Authorization)
+     * @param headers Optional request headers
+     * @param auth    The credential, as get()
      * @return Response headers map (lower-case keys)
      * @throws std::runtime_error on network error, timeout, or HTTP 4xx/5xx
      */
     std::map<std::string, std::string> head(
         const std::string& url,
-        const std::map<std::string, std::string>& headers = {}
+        const std::map<std::string, std::string>& headers = {},
+        const RequestAuth& auth = {}
     );
 
     /**
@@ -215,12 +221,14 @@ public:
      * so Python threads are not blocked while network I/O runs.
      *
      * @param requests  Vector of (url, headers) pairs
+     * @param auth      The one credential every request carries, as get()
      * @param tuning    Optional per-call override; nullptr uses default_tuning()
      * @return Vector of response bodies in the same order as requests
      * @throws HttpError on any network error, timeout, or HTTP 4xx/5xx
      */
     std::vector<std::vector<uint8_t>> get_many(
         const std::vector<std::pair<std::string, std::map<std::string, std::string>>>& requests,
+        const RequestAuth& auth = {},
         const HttpTuning* tuning = nullptr,
         HttpCallStats* stats = nullptr
     );
@@ -240,12 +248,14 @@ public:
      * released once for the entire call, not once per request.
      *
      * @param requests  Vector of (url, headers) pairs
+     * @param auth      The one credential every request carries, as get()
      * @param tuning    Optional per-call override; nullptr uses default_tuning()
      * @return Vector of response-header maps (lower-case keys), same order as requests
      * @throws HttpError on any network error, timeout, or HTTP 4xx/5xx
      */
     std::vector<std::map<std::string, std::string>> head_many(
         const std::vector<std::pair<std::string, std::map<std::string, std::string>>>& requests,
+        const RequestAuth& auth = {},
         const HttpTuning* tuning = nullptr
     );
 

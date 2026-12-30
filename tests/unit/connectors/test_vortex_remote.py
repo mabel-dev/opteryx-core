@@ -31,6 +31,7 @@ import pyarrow as pa
 import vortex as vx
 
 import opteryx
+from opteryx.compiled.http_client import RequestAuth
 from opteryx.connectors.io_systems._file_info import FileInfoLike
 
 from tests.unit.connectors._recording_object_store import Store
@@ -41,17 +42,15 @@ ROWS = 200_000   # per file: four 65,536-row units
 
 class StoreFileSystem:
     """gs://bucket/key objects served by the recording store: listed from its contents, read
-    in ranges over HTTP, authenticated by a bearer header (no signed URLs)."""
-
-    signs_urls = False
+    in ranges over HTTP, authenticated by a bearer header."""
 
     def __init__(self, store):
         self.store = store
 
-    def native_auth_header(self):
-        return TOKEN
+    def request_auth(self):
+        return RequestAuth.from_bearer(TOKEN)
 
-    def object_url(self, path):
+    def fetch_url(self, path):
         return f"{self.store.base}/{path.split('://', 1)[1]}"
 
     def list_file_infos(self, prefix, recursive=True):
@@ -72,7 +71,7 @@ class StoreFileSystem:
         out = []
         for offset, length in ranges:
             request = urllib.request.Request(
-                self.object_url(path),
+                self.fetch_url(path),
                 headers={"Range": f"bytes={offset}-{offset + length - 1}", "Authorization": TOKEN},
             )
             with urllib.request.urlopen(request) as response:

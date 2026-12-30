@@ -18,17 +18,16 @@
 
 namespace rugo::vortex {
 
-// How a scan reaches its remote files: one Authorization value for every GET ("" when the URLs
-// are signed) and the range coalescer's bounds (rugo::coalesce_ranges).
+// How a scan reaches its remote files: the one credential every GET carries and the range coalescer's bounds (rugo::coalesce_ranges).
 struct RemoteAccess {
-    std::string auth_header;
+    RequestAuth auth;
     double waste_ratio = 0.10;
     int64_t max_bytes = 0;
     int64_t gap_bytes = 0;
 };
 
 // One byte range of one object. `name` is what an error names: the scan's path, never the URL,
-// which may carry a signature.
+// which may carry a signature (GCS_SIGN_URLS).
 struct RangeRead {
     const std::string* url;
     const std::string* name;
@@ -70,7 +69,6 @@ inline Fetched fetch_ranges(const std::vector<RangeRead>& reads, const RemoteAcc
         for (CoalesceGroup& g : object_groups) {
             std::map<std::string, std::string> headers{
                 {"Range", "bytes=" + std::to_string(g.start) + "-" + std::to_string(g.end - 1)}};
-            if (!access.auth_header.empty()) headers.emplace("Authorization", access.auth_header);
             requests.emplace_back(*urls[o], std::move(headers));
             for (size_t& x : g.extents) x = extents[o][x].slot;   // extent index -> read index
             group_name.push_back(reads[g.extents[0]].name);
@@ -78,7 +76,7 @@ inline Fetched fetch_ranges(const std::vector<RangeRead>& reads, const RemoteAcc
         }
     }
     Fetched out;
-    out.buffers = vortex_http_client().get_many(requests);
+    out.buffers = vortex_http_client().get_many(requests, access.auth);
     out.at.resize(reads.size());
     for (size_t g = 0; g < groups.size(); ++g) {
         const uint64_t want = static_cast<uint64_t>(groups[g].end - groups[g].start);

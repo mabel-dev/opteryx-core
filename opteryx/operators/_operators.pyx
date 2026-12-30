@@ -63,6 +63,7 @@ from opteryx.compiled.morsel_queue cimport PyMorselQueue, MorselQueue, PyChunkQu
 from libcpp.vector cimport vector as cppvector
 from libcpp.pair cimport pair
 from libcpp.string cimport string
+from opteryx.compiled.http_client cimport CRequestAuth, RequestAuth
 from opteryx.connectors.parquet_io.pool_reader cimport NativeScanPlan, ParquetIOPipeline, ParquetBloomProbe, DeclaredNode
 from opteryx.compiled.structures.footer_cache cimport ParquetFooterMap
 from opteryx.compiled.structures.memory_pool cimport MemoryPool, CppMemoryPool
@@ -337,6 +338,7 @@ cdef extern from "engine/native_jsonl_scan_source.hpp" namespace "opteryx::engin
     cdef cppclass JsonlScanSpec:
         cppvector[string] files
         cppvector[string] urls
+        CRequestAuth auth
         bint deny_private_addresses
         cppvector[string] decode_names
         cppvector[uint8_t] drift_exempt
@@ -362,7 +364,7 @@ cdef extern from "engine/native_avro_scan_source.hpp" namespace "opteryx::engine
         cppvector[uint32_t] emit_index
         bint zero_columns
         bint require_field_ids
-        string auth_header
+        CRequestAuth auth
         int decode_workers
         int64_t rows_read
         int64_t bytes_read
@@ -376,7 +378,7 @@ cdef extern from "vortex/scan.hpp" namespace "rugo::vortex" nogil:
         pass
     VortexPruneTerm vortex_prune_term "rugo::vortex::prune_term"(uint32_t column, uint8_t op, cppvector[int64_t] values)
     cdef cppclass VortexRemoteAccess "rugo::vortex::RemoteAccess":
-        string auth_header
+        CRequestAuth auth
         double waste_ratio
         int64_t max_bytes
         int64_t gap_bytes
@@ -425,7 +427,7 @@ cdef extern from "engine/native_orc_scan_source.hpp" namespace "opteryx::engine"
         cppvector[string] files
         cppvector[string] urls
         bint deny_private_addresses
-        string auth_header
+        CRequestAuth auth
         cppvector[string] reader_names
         cppvector[int64_t] reader_field_ids
         cppvector[int32_t] reader_types
@@ -2012,8 +2014,8 @@ cdef class JsonlScanPlan:
     """Owns the C++ JsonlScanSpec NativeJsonlScanSource borrows for one READ_JSONL scan.
 
     A plain holder, not a planner: the compiler resolved the files (and, parallel
-    to them, the URL each remote one is fetched from with no credentials — "" for a
-    local path), the physical
+    to them, the URL each remote one is fetched from — "" for a local path — and the
+    credential it is fetched with), the physical
     columns to decode (each once) and which are nested columns exempt from the drift
     check, the identities to emit under with the decoded column each one reads (a
     physical column can feed several identities), and built rugo's ParseContext through
@@ -2025,7 +2027,7 @@ cdef class JsonlScanPlan:
     cdef JsonlScanSpec spec
     cdef public object scan_identity
 
-    def __init__(self, object parse_context, list files, list urls, list decode_names,
+    def __init__(self, object parse_context, list files, list urls, RequestAuth auth not None, list decode_names,
                  list drift_exempt, list out_identities, list emit_index,
                  bint zero_columns, long long chunk_size, int decode_workers):
         if len(decode_names) != len(drift_exempt):
@@ -2055,6 +2057,7 @@ cdef class JsonlScanPlan:
             self.spec.files.push_back((<str>path).encode("utf-8"))
         for url in urls:
             self.spec.urls.push_back((<str>url).encode("utf-8"))
+        self.spec.auth = auth.value
         self.spec.deny_private_addresses = _deny_private_addresses(files)
         for name in decode_names:
             self.spec.decode_names.push_back((<str>name).encode("utf-8"))
@@ -2114,7 +2117,7 @@ cdef class OrcScanPlan:
     cdef OrcScanSpec spec
     cdef public object scan_identity
 
-    def __init__(self, list files, list urls, str auth_header, list reader_columns,
+    def __init__(self, list files, list urls, RequestAuth auth not None, list reader_columns,
                  list decode_names, list out_identities, list emit_index, bint zero_columns,
                  bint match_by_id, int decode_workers):
         if len(out_identities) != len(emit_index):
@@ -2147,7 +2150,7 @@ cdef class OrcScanPlan:
         for url in urls:
             self.spec.urls.push_back((<str>url).encode("utf-8"))
         self.spec.deny_private_addresses = _deny_private_addresses(files)
-        self.spec.auth_header = auth_header.encode("utf-8")
+        self.spec.auth = auth.value
         for name, field_id_obj, dtype_obj, precision_obj, scale_obj, nullable_obj, child_obj, depth_obj, declared_obj in reader_columns:
             field_id = -1 if field_id_obj is None else field_id_obj
             dtype = dtype_obj
@@ -2284,13 +2287,12 @@ cdef class VortexScanPlan:
     cdef VortexScanSpec spec
     cdef public object scan_identity
 
-    def __init__(self, list files, list urls, list sizes, str auth_header, tuple coalesce,
+    def __init__(self, list files, list urls, list sizes, RequestAuth auth not None, tuple coalesce,
                  list decode_names, list out_identities, list emit_index,
                  list string_types, list logical_coerce, bint zero_columns, uint64_t unit_rows,
                  list prune_terms):
         """`urls` / `sizes`: parallel to `files`, the URL each is read from ("" = local, mapped)
-        and its size in bytes; `auth_header` the Authorization every remote GET carries ("" when
-        the URLs are signed); `coalesce` the range coalescer's (waste_ratio, max_bytes, gap_bytes)
+        and its size in bytes; `auth` the credential every remote GET carries; `coalesce` the range coalescer's (waste_ratio, max_bytes, gap_bytes)
         (docs/VORTEX_FORMAT_PROPOSAL.md §9.17). `prune_terms`: (decode_names index, op code,
         [stored int64 values]) — the WHERE's conjuncts tested against each column's zone bounds;
         the op code a rugo::vortex::PruneOp."""
@@ -2320,7 +2322,7 @@ cdef class VortexScanPlan:
             sources.urls.push_back((<str>url).encode("utf-8"))
         for size in sizes:
             sources.sizes.push_back(<uint64_t>size)
-        sources.access.auth_header = auth_header.encode("utf-8")
+        sources.access.auth = auth.value
         sources.access.waste_ratio = <double>coalesce[0]
         sources.access.max_bytes = <int64_t>coalesce[1]
         sources.access.gap_bytes = <int64_t>coalesce[2]
@@ -2427,7 +2429,7 @@ cdef class AvroScanPlan:
 
     def __init__(self, list files, list urls, str reader_schema, list decode_names,
                  list out_identities, list emit_index, bint zero_columns, int decode_workers,
-                 bint require_field_ids, str auth_header):
+                 bint require_field_ids, RequestAuth auth not None):
         if len(out_identities) != len(emit_index):
             raise ValueError("AvroScanPlan: out_identities and emit_index must be parallel")
         if len(set(decode_names)) != len(decode_names):
@@ -2465,7 +2467,7 @@ cdef class AvroScanPlan:
             self.spec.emit_index.push_back(emit_slot)
         self.spec.zero_columns = zero_columns
         self.spec.require_field_ids = require_field_ids
-        self.spec.auth_header = auth_header.encode("utf-8")
+        self.spec.auth = auth.value
         self.spec.decode_workers = decode_workers
         self.spec.rows_read = -1
         self.spec.bytes_read = -1

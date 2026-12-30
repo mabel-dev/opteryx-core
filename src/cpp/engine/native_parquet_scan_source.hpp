@@ -25,8 +25,7 @@
 //     dict-shaped, DK_BOOL dense) plus DECIMAL128, dense (DK_DECIMAL128) or
 //     dict-shaped (DK_DECIMAL128_DICT — pyarrow's default encoding for precision
 //     > 18; __int128 dictionary + uint32 codes). A DK_POOL
-//     column is decoded only when the plan flagged what it is (decimal, or a
-//     FINITE_VECTOR of FLOAT16); an unflagged one sets ErrCtx and stops the scan rather than
+//     column is decoded only when the plan flagged it decimal; an unflagged one sets ErrCtx and stops the scan rather than
 //     guessing.
 //   - WP-11: a projected DATE / TIMESTAMP / int64-backed DECIMAL column decodes
 //     physically as int64 (DK_INT64/DICT) or DK_POOL; the plan flags it via
@@ -93,7 +92,6 @@
 #include "core/vector_owner.h"    // VectorOwner, OwnedBuffer
 #include "memory_pool.hpp"        // opteryx::MemoryPool
 #include "native_decimal_pool_decode.hpp"  // build_pool_decimal_column
-#include "native_vector_pool_decode.hpp"   // build_pool_vector_fp16_column
 #include "native_varchar_pool_decode.hpp"  // emit_*_string_column
 #include "native_list_column.hpp"          // build_list_column (DK_LIST)
 #include "native_array_column.hpp"         // build_array_column (DK_ARRAY)
@@ -147,9 +145,8 @@ enum : int {
     // (INT64), per FILE, so the scan rescales from the file's unit
     // (ColumnOut::time_unit) to microseconds and attaches the descriptor.
     LC_TIMEOFDAY = 7,
-    // A FINITE_VECTOR(n) of FLOAT16 lands DK_POOL (it has repetition levels) as
-    // TAG_VECTOR_FP16, already in VECTOR_FP16 layout; the declared n is checked
-    // against the file's (native_vector_pool_decode.hpp).
+    // A FINITE_VECTOR(n) of FLOAT16 arrives as DK_VECTOR_FP16, already in VECTOR_FP16
+    // layout; the declared n is checked against the file's (build_column).
     LC_VECTOR_FP16 = 8,
 };
 static inline int lc_kind(int packed)      { return packed & 0xF; }
@@ -437,11 +434,33 @@ struct NativeScanColumnBuilder {
         // the decoded data disagree — a direct-kind buffer read as a list would be
         // silent garbage, so fail loud instead.
         const bool is_vector = lc_kind(coerce_for(i)) == LC_VECTOR_FP16;
-        if (is_vector && dk != rugo::DK_POOL) {
-            err.code = 1;
-            err.msg = "NativeParquetScanSource: column planned as VECTOR_FP16 did not "
-                      "decode to the pool path";
-            return false;
+        if (is_vector) {
+            if (dk != rugo::DK_VECTOR_FP16) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: column planned as VECTOR_FP16 did not "
+                          "decode as a vector";
+                return false;
+            }
+            const uint32_t dimension = result.columns[i].dimension;
+            if (dimension != static_cast<uint32_t>(lc_dimension(coerce_for(i)))) {
+                err.code = 1;
+                err.msg = "NativeParquetScanSource: the file's vector dimension is not the "
+                          "declared one";
+                return false;
+            }
+            uint8_t* validity = nullptr;
+            void* data = rugo::morsel_take_direct(result, i, &validity);
+            OwnedBuffer<void> data_buf(data);
+            OwnedBuffer<uint8_t> val_buf(validity);
+            DrakenVector v = draken_vector_from_dense(data, result.columns[i].length,
+                                                      DRAKEN_VECTOR_FP16, validity);
+            out.own = std::make_shared<VectorOwner>(v, std::move(data_buf), std::move(val_buf));
+            LogicalType lt;
+            lt.kind = LogicalKind::VECTOR;
+            lt.dimension = dimension;
+            out.own->logical_type = logical_type_intern(lt);
+            out.view = out.own->vec;
+            return true;
         }
         if (is_array_column(i)) {
             if (dk != rugo::DK_LIST) {
@@ -459,15 +478,6 @@ struct NativeScanColumnBuilder {
             return true;
         }
         if (dk == rugo::DK_POOL) {
-            if (is_vector) {
-                if (pool == nullptr) {
-                    err.code = 1;
-                    err.msg = "NativeParquetScanSource: VECTOR_FP16 column with no wired MemoryPool";
-                    return false;
-                }
-                return build_pool_vector_fp16_column(pool, result.columns[i].ref_id,
-                                                     lc_dimension(coerce_for(i)), out, err);
-            }
             bool is_decimal = pool != nullptr && decimal_columns != nullptr &&
                                i < decimal_columns->size() && (*decimal_columns)[i] != 0;
             if (is_decimal) {

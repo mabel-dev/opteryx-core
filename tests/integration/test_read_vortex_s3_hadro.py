@@ -71,7 +71,7 @@ def servers(tmp_path_factory):
     saved = {name: os.environ.get(name) for name in _AWS_VARS}
     for name in _AWS_VARS:
         os.environ.pop(name, None)
-    config = hadro.Config(data=str(root), access_key=ACCESS_KEY, secret_key=SECRET_KEY)
+    config = hadro.Config(data=str(root), access_key=ACCESS_KEY, secret_key=SECRET_KEY, refuse_presigned=True)
     with hadro.Server(config=config, port=0) as signing, hadro.Server(data=str(root)) as open_server:
         os.environ.update(
             AWS_REGION="eu-west-2",

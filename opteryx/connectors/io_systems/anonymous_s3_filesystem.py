@@ -28,8 +28,6 @@ saying so - it is NEVER retried with a signed request. That is the rule this cla
 keep: READ_* never uses the platform's identity.
 """
 
-import urllib.parse
-
 
 class AnonymousS3FileSystem:
     """See module docstring for the full rationale."""
@@ -45,29 +43,15 @@ class AnonymousS3FileSystem:
         self.endpoint = (config.get("AWS_S3_ENDPOINT") or "").rstrip("/")
         self.region = _resolve_region()
 
-    def _page_url(self, bucket: str, query: dict) -> str:
-        """The UNSIGNED URL of one ListObjectsV2 page, addressed as the object URLs are."""
-        from opteryx.connectors.io_systems.s3_filesystem import endpoint_parts
-
-        scheme, host, path_prefix = endpoint_parts(bucket, self.endpoint, self.region)
-        return urllib.parse.urlunsplit(
-            (scheme, host, f"{path_prefix}/", urllib.parse.urlencode(query, quote_via=urllib.parse.quote), "")
-        )
-
     def list_file_infos(self, base_dir: str, recursive: bool = True) -> list:
         """The objects under `base_dir` (s3://bucket/prefix), listed anonymously."""
         from opteryx.connectors.io_systems.object_listing import anonymous_listing_limit
         from opteryx.connectors.io_systems.object_listing import list_s3_objects
-
-        def get(url, headers):
-            # An anonymous request carries NO headers - the client call below cannot even express one.
-            if headers:
-                raise ValueError("an anonymous listing carries no request headers")
-            return self._http.http_client.get(url)
+        from opteryx.connectors.io_systems.s3_filesystem import listing_url
 
         return list_s3_objects(
-            get,
-            self._page_url,
+            lambda url: self._http.http_client.get(url),  # no credential
+            lambda bucket, query: listing_url(bucket, query, self.endpoint, self.region),
             base_dir,
             recursive,
             anonymous=True,
@@ -78,30 +62,22 @@ class AnonymousS3FileSystem:
         return [info.path for info in self.list_file_infos(base_dir, recursive)]
 
     def _to_public_url(self, path: str) -> str:
-        from opteryx.connectors.io_systems.s3_filesystem import _quote_key
-        from opteryx.connectors.io_systems.s3_filesystem import endpoint_parts
-        from opteryx.connectors.io_systems.s3_filesystem import split_path
+        from opteryx.connectors.io_systems.s3_filesystem import object_url
 
-        bucket, key = split_path(path)
-        scheme, host, path_prefix = endpoint_parts(bucket, self.endpoint, self.region)
-        return urllib.parse.urlunsplit((scheme, host, f"{path_prefix}/{_quote_key(key)}", "", ""))
+        return object_url(path, self.endpoint, self.region)
 
     # ── Native scan-path contract ───────────────────────────────────────────
     #
     # The C++ pipeline has no s3:// scheme of its own (gs:// is rewritten to
-    # storage.googleapis.com natively; s3:// is not), so a READ_PARQUET scan
-    # reaches it through `pool_reader._sign_paths`. The "signed" URL here is the
-    # plain, credential-free object URL, and there is no auth header - the fetch
-    # is anonymous end to end.
+    # storage.googleapis.com natively; s3:// is not), so a scan is given the plain
+    # object URL, and no credential - the fetch is anonymous end to end.
 
-    @property
-    def signs_urls(self) -> bool:
-        return True
+    def request_auth(self):
+        from opteryx.compiled.http_client import RequestAuth
 
-    def native_auth_header(self):
-        return None
+        return RequestAuth()
 
-    def rewrite_to_signed_url(self, path: str, expiry_seconds: int = 3600) -> str:
+    def fetch_url(self, path: str) -> str:
         return self._to_public_url(path)
 
     # ── Reads ───────────────────────────────────────────────────────────────

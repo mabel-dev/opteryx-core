@@ -1,8 +1,8 @@
 """S3 support, end to end, against a real S3-compatible server (hadro).
 
 The unit tests in tests/unit/connectors/test_s3_filesystem.py mock the HTTP
-client, so they prove the SigV4 signer and the XML parsing are right in
-isolation. Nothing there proves that a query naming s3:// data actually comes
+client, so they prove the URLs, the credential chain and the XML parsing
+are right in isolation. Nothing there proves that a query naming s3:// data actually comes
 back with the right rows. This module does: every test runs SQL through the
 engine against hadro (mabel-dev/hadro), a read-only S3 server that serves a
 local directory and, with keys set, checks SigV4 signatures on every request -
@@ -26,9 +26,11 @@ hadro is found as an installed package, else as the sibling checkout
 ../hadro/src, else the module is skipped.
 """
 
+import http.server
 import os
 import shutil
 import sys
+import threading
 
 import pytest
 
@@ -43,10 +45,17 @@ for _sibling in ("hadro/src", "opteryx-catalog"):
 hadro = pytest.importorskip("hadro", reason="hadro (S3 test server) is not importable")
 
 import opteryx  # noqa: E402
+from opteryx.compiled.http_client import HttpClient  # noqa: E402
+from opteryx.compiled.http_client import HttpStatusError  # noqa: E402
+from opteryx.compiled.http_client import RequestAuth  # noqa: E402
+from opteryx.connectors.io_systems.s3_filesystem import FileType  # noqa: E402
+from opteryx.connectors.io_systems.s3_filesystem import OpteryxS3FileSystem  # noqa: E402
 from opteryx.connectors.io_systems.s3_filesystem import reset_credential_cache  # noqa: E402
 from opteryx.exceptions import DatasetDataReadError  # noqa: E402
 from opteryx.exceptions import DatasetReadError  # noqa: E402
 from opteryx.exceptions import NotSupportedError  # noqa: E402
+from opteryx.managers.secrets import ObjectStoreCredential  # noqa: E402
+from opteryx.managers.secrets import register_secret_resolver  # noqa: E402
 
 TESTDATA = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "testdata"))
 
@@ -100,7 +109,9 @@ def s3(s3_root):
     saved = {name: os.environ.get(name) for name in _AWS_VARS}
     for name in _AWS_VARS:
         os.environ.pop(name, None)
-    config = hadro.Config(data=str(s3_root), access_key=ACCESS_KEY, secret_key=SECRET_KEY)
+    config = hadro.Config(
+        data=str(s3_root), access_key=ACCESS_KEY, secret_key=SECRET_KEY, refuse_presigned=True
+    )
     with hadro.Server(config=config, port=0) as server, hadro.Server(data=str(s3_root)) as open_server:
         server.open_endpoint = open_server.endpoint
         os.environ.update(
@@ -188,6 +199,70 @@ def test_read_csv(s3_public):
     assert remote
 
 
+@pytest.fixture(scope="module")
+def gap_file(s3_root):
+    """One row group, one page index, and a gap: the first pages hold ids 0-1999 and names
+    a..., the last ids 8000-9999 and names z.... A value in the gap is inside the row group's
+    min/max, so only the page index can prove the row group holds no match."""
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
+    ids = [*range(2000), *range(8000, 10000)]
+    path = s3_root / "gap" / "gap.parquet"
+    path.parent.mkdir(exist_ok=True)
+    pq.write_table(
+        pa.table({
+            "id": pa.array(ids, pa.int64()),
+            "name": [f"{'a' if i < 5000 else 'z'}{i:06d}" for i in ids],
+            "v": pa.array([i * 7919 % 10007 for i in ids], pa.int64()),
+        }),
+        path,
+        write_page_index=True,
+        use_dictionary=False,
+        compression="none",
+        # A page ends only on a batch boundary, so no page spans the gap.
+        write_batch_size=1000,
+        data_page_size=1,
+    )
+    return path
+
+
+@pytest.mark.parametrize("select", ["COUNT(*)", "id", "name", "v", "*"])
+@pytest.mark.parametrize(
+    "where, matches, all_pruned",
+    [
+        ("name IN ('m', 'u')", 0, True),
+        ("name = 'm' OR name = 'u'", 0, True),
+        ("name = 'm'", 0, True),
+        ("id IN (4000, 5000)", 0, True),
+        ("id = 4000", 0, True),
+        ("id > 3000 AND id < 7000", 0, True),
+        ("name IN ('m', 'u') AND v > 10", 0, True),
+        # Each conjunct keeps a page, but no page of both: the masks AND to nothing.
+        ("name = 'a000001' AND id = 9000", 0, True),
+        ("name IN ('m', 'a000001')", 1, False),
+        ("id IN (4000, 9000)", 1, False),
+        ("name IN ('m', 'u') OR id = 3", 1, False),
+        ("name NOT IN ('m', 'u')", 4000, False),
+    ],
+)
+def test_page_index_proves_a_row_group_empty(s3_public, gap_file, select, where, matches, all_pruned):
+    """A row group whose every page the index rules out is never fetched, so it must
+    not be decoded either: it failed with "coalesced range fetch did not cover column"."""
+    sql = f"SELECT {select} FROM READ_PARQUET('{{}}') WHERE {where}"
+    session = opteryx.session()
+    remote = []
+    for morsel in session.execute_to_morsels(sql.format("s3://gap/gap.parquet")):
+        remote.extend(morsel.to_arrow().to_pylist())
+    assert _sorted(remote) == _sorted(_rows(sql.format(gap_file)))
+    if select == "COUNT(*)":
+        assert list(remote[0].values()) == [matches]
+    else:
+        assert len(remote) == matches
+    diags = session.telemetry.get("io_scan_diagnostics") or []
+    assert sum(d["page_index_row_groups_pruned"] for d in diags) == all_pruned
+
+
 def test_missing_object_is_a_read_error(s3_public):
     with pytest.raises(DatasetReadError):
         _rows("SELECT * FROM READ_PARQUET('s3://planets/no-such-file.parquet')")
@@ -252,6 +327,36 @@ def test_read_functions_never_sign(s3, sql):
     assert os.environ["AWS_SECRET_ACCESS_KEY"] == SECRET_KEY
     with pytest.raises(DatasetReadError):
         _rows(sql)
+
+
+@pytest.mark.parametrize(
+    "function, path, local",
+    [
+        ("READ_PARQUET", "s3://planets/planets.parquet", "planets/planets.parquet"),
+        ("READ_PARQUET", "s3://tweets/ten_files/*.parquet", "flat/ten_files/*.parquet"),
+        ("READ_CSV", "s3://text/customers.csv", "generated/customers.csv"),
+        ("READ_JSONL", "s3://text/users.jsonl", "jsonl_perf/data.jsonl"),
+        ("READ_JSONL", "s3://text/*.jsonl", "jsonl_perf/data.jsonl"),
+    ],
+)
+def test_a_read_with_a_stored_secret_is_signed_with_that_secret(s3, monkeypatch, function, path, local):
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "not-the-secret")  # the platform's own must not be used
+    reset_credential_cache()
+    register_secret_resolver(
+        lambda context, reference, path: ObjectStoreCredential(
+            kind="aws_access_key",
+            reference=reference,
+            secret={"access_key_id": ACCESS_KEY, "secret_access_key": SECRET_KEY, "region": "eu-west-2"},
+            admits=lambda path: True,
+        )
+    )
+    try:
+        got = _rows(f"SELECT * FROM {function}('{path}', credentials => 'lake.reader')")
+    finally:
+        register_secret_resolver(None)
+        monkeypatch.undo()
+        reset_credential_cache()
+    assert got and _sorted(got) == _sorted(_rows(f"SELECT * FROM {function}('{TESTDATA}/{local}')"))
 
 
 # ── Catalog table with s3:// data files (the production route) ──────────────
@@ -438,12 +543,100 @@ def test_catalog_scan_signs_with_platform_credentials(s3_cold_catalog_table, cap
             # never makes a request, so it could not be refused.
             _rows(f"SELECT a FROM {s3_cold_catalog_table}")
         # The refusal says what the status means; the status and the object are
-        # logged. Neither carries the presigned credential the URL held.
+        # logged. Neither carries anything of the credential.
         assert "access to the data file was denied" in str(refused.value)
         assert "HTTP 403" in caplog.text
         for text in (str(refused.value), caplog.text):
-            assert "X-Amz-Signature" not in text
-            assert "X-Amz-Credential" not in text
+            assert ACCESS_KEY not in text
+            assert "not-the-secret" not in text
     finally:
         os.environ["AWS_SECRET_ACCESS_KEY"] = SECRET_KEY
         reset_credential_cache()
+
+
+# ── The signature itself, verified by a server ──────────────────────────────
+
+
+AWKWARD_KEYS = [
+    "a b.txt",
+    "p=1/q&r.txt",
+    "plus+.txt",
+    "at@,;:$!*'().txt",
+    "~tilde_under-dash.txt",
+    "caf\u00e9/\u65e5\u672c.txt",
+    "percent%20literal.txt",
+    "hash#query?.txt",
+    "double//slash.txt",
+]
+
+
+@pytest.mark.parametrize("key", AWKWARD_KEYS)
+def test_a_signed_read_of_an_awkward_name(s3, s3_root, key):
+    if "//" not in key:  # hadro keeps objects as files, which cannot hold an empty path segment
+        target = s3_root / "lake" / "awkward" / key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"0123456789")
+    fs = OpteryxS3FileSystem()
+    path = f"s3://lake/awkward/{key}"
+    if "//" in key:
+        # Reaching "not found" is the proof: a bad signature is a 403.
+        assert fs.get_file_info(path).type == FileType.NotFound
+        return
+    assert fs.get_file_info(path).size == 10
+    assert bytes(fs.open_input_stream(path).memoryview) == b"0123456789"
+    assert [bytes(part) for part in fs.read_ranges(path, [(0, 2), (4, 3)])] == [b"01", b"456"]
+    assert path in fs.list_files("s3://lake/awkward")
+
+
+class _RecordingStore(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.seen.append((self.path, dict(self.headers)))
+        self.send_response(self.server.status)
+        if self.server.status == 302:
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def recorder():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingStore)
+    server.seen, server.status = [], 200
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def _signed_get(server, path="/b/k"):
+    auth = RequestAuth.from_aws_keys("eu-west-2", ACCESS_KEY, SECRET_KEY, "the-session-token")
+    HttpClient(max_connections=1).get(f"http://127.0.0.1:{server.server_port}{path}", auth=auth)
+
+
+def test_a_signed_request_carries_a_signed_session_token_and_never_the_secret(recorder):
+    _signed_get(recorder)
+    [(_, headers)] = recorder.seen
+    lowered = {name.lower(): value for name, value in headers.items()}
+    assert lowered["x-amz-security-token"] == "the-session-token"
+    assert "x-amz-security-token" in lowered["authorization"].split("SignedHeaders=")[1]
+    assert f"Credential={ACCESS_KEY}/" in lowered["authorization"]
+    assert SECRET_KEY not in repr(headers)
+
+
+def test_dot_segments_in_a_key_reach_the_store_unresolved(recorder):
+    """SECURITY: libcurl resolves "../" by default, which would sign and fetch an object
+    that a stored secret's SCOPE check never saw."""
+    _signed_get(recorder, "/b/exports/../private/k")
+    assert recorder.seen[0][0] == "/b/exports/../private/k"
+
+
+def test_a_signed_request_follows_no_redirect(recorder):
+    recorder.status = 302
+    with pytest.raises(HttpStatusError, match="signed for region 'eu-west-2'") as refused:
+        _signed_get(recorder)
+    assert refused.value.status == 302
+    assert len(recorder.seen) == 1
+    assert SECRET_KEY not in str(refused.value) and "the-session-token" not in str(refused.value)

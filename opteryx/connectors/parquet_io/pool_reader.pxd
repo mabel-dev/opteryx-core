@@ -13,6 +13,7 @@ from libcpp.unordered_map cimport unordered_map
 
 from opteryx.compiled.structures.memory_pool cimport MemoryPool, CppMemoryPool
 from opteryx.compiled.structures.footer_cache cimport ParquetFooterBytesCache, ParquetFooterMap, ParquetFooterRef
+from opteryx.compiled.http_client cimport CRequestAuth
 from opteryx.compiled.thread_pool cimport CppThreadPool, PriorityPool
 from rugo.parquet_reader cimport ColumnStats, RowGroupStats, FileStats
 
@@ -112,10 +113,9 @@ cdef extern from "io_pipeline.hpp" namespace "rugo":
         void set_http_tuning(long max_host_connections, int max_retries,
                               bint use_multiplexing, bint use_pipewait, bint force_http11,
                               long stall_ms, long ceiling_ms, long connect_ms)
-        # Query-scoped Authorization header, the alternative to pre-signing every
-        # object — one credential for the caller instead of one IAM signBlob RPC
-        # per file. Same set-once-at-plan-time lifecycle as set_http_tuning above.
-        void set_auth_header(const string& v)
+        # Query-scoped credential for the remote fetches. Same set-once-at-plan-time
+        # lifecycle as set_http_tuning above.
+        void set_auth(const CRequestAuth& v)
         # GCS_TRANSPORT=grpc: gs:// ranges over DirectPath with `connections` ALTS
         # connections. Plan-time, once, before any submit.
         void set_gcs_transport_grpc(int connections) except +

@@ -25,6 +25,7 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
 import opteryx
+from opteryx.compiled.http_client import RequestAuth
 from opteryx.connectors.io_systems._file_info import FileInfoLike
 from opteryx.exceptions import InvalidFunctionParameterError
 from opteryx.managers import secrets as secrets_module
@@ -91,8 +92,8 @@ class _FakeStore:
 
     open_input_stream = open_input_file
 
-    def native_auth_header(self):
-        return f"Bearer {CANARY}"
+    def request_auth(self):
+        return RequestAuth.from_bearer(f"Bearer {CANARY}")
 
     def __repr__(self):
         return "<FakeStore>"
@@ -284,10 +285,12 @@ def test_a_credentialed_s3_filesystem_never_uses_the_chain(monkeypatch):
         admits=lambda p: p.startswith("s3://acme-lake/exports/"),
     )
     fs = credentialed_filesystem(credential, "s3")
-    url = fs.rewrite_to_signed_url("s3://acme-lake/exports/a.parquet")
-    assert "X-Amz-Signature=" in url and AWS_EXAMPLE_KEY_ID in url
+    assert fs.fetch_url("s3://acme-lake/exports/a.parquet").endswith("/exports/a.parquet")
+    assert fs.request_auth() == RequestAuth.from_aws_keys(
+        "eu-west-2", AWS_EXAMPLE_KEY_ID, "abcdEFGHijklMNOPqrstUVWXyz0123456789+/AB"
+    )
     with pytest.raises(ScopeRefused):
-        fs.rewrite_to_signed_url("s3://acme-lake/private/a.parquet")
+        fs.fetch_url("s3://acme-lake/private/a.parquet")
     with pytest.raises(ScopeRefused):
         fs.list_files("s3://acme-lake/")
     with pytest.raises(PermissionError, match="cannot read gs://"):
@@ -331,7 +334,7 @@ def test_an_s3_refusal_names_the_secret_and_the_cause(status, expected):
     from opteryx.exceptions import DatasetReadError
 
     class _Client:
-        def get(self, url, headers=None):
+        def get(self, url, headers=None, auth=None):
             raise HttpStatusError(f"HTTP {status}", status)
 
         head = get
@@ -357,27 +360,14 @@ def test_an_s3_refusal_names_the_secret_and_the_cause(status, expected):
         assert CANARY not in message and AWS_EXAMPLE_KEY_ID not in message and "X-Amz-" not in message
 
 
-def test_s3_file_errors_never_quote_a_query_string():
-    from opteryx.connectors.io_systems.s3_filesystem import S3File
-    from opteryx.exceptions import DatasetReadError
-
-    class _Client:
-        def get(self, url, headers=None):
-            raise RuntimeError("HTTP 403")
-
-    with pytest.raises(DatasetReadError) as raised:
-        S3File(f"https://acme.s3.amazonaws.com/k?X-Amz-Security-Token={CANARY}", _Client())
-    assert CANARY not in str(raised.value)
-
-
 # -- SEC-16: the canary, for credentials => reads --------------------------------
 
 
 @pytest.fixture
 def s3_canary(monkeypatch):
     """A REAL credentialed S3 filesystem whose session token is the canary,
-    pointed at a closed local port: every fetch fails, with a real presigned URL
-    (signature, key id, X-Amz-Security-Token) in hand when it does."""
+    pointed at a closed local port: every fetch fails, with the keys and the
+    session token in hand when it does."""
     from opteryx.connectors.io_systems import s3_filesystem
 
     monkeypatch.setenv("AWS_S3_ENDPOINT", "http://127.0.0.1:9")

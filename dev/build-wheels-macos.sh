@@ -55,5 +55,11 @@ for whl in dist/*.whl; do
   delocate-wheel -w dist/delocated -v "$whl"
 done
 
+unpacked="$(mktemp -d)"
+for whl in dist/delocated/*.whl; do
+  unzip -q "$whl" -d "$unpacked/$(basename "$whl" .whl)"
+done
+python dev/check_macho_alignment.py "$unpacked"
+
 echo "=== opteryx_core macOS wheels ==="
 ls -lh dist/delocated/*.whl || { echo "No macOS wheels produced"; exit 1; }

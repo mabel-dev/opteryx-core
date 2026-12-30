@@ -34,6 +34,7 @@
 // local-filesystem + bytes reader only. When the macro is unset, libcurl is
 // never included and remote paths fail loud (see file_size_of / read_range /
 // FetchParquetFootersMany). This keeps rugo/ source genuinely curl-free.
+#include "request_auth.hpp"
 #ifdef RUGO_ENABLE_HTTP
 #include "http_client.hpp"
 #endif
@@ -334,24 +335,20 @@ static constexpr long kFooterMaxHostConnections = 32;
  * pread (no network — already cheap), sized by the same rule. Pass -1 in
  * `file_sizes` when a size is unknown.
  *
+ * `auth` authenticates every remote fetch; none is an anonymous request, which a
+ * private bucket refuses.
+ *
  * Returns one ParquetFooterResult per input path, in input order.
  */
 inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
         const std::vector<std::string>& paths,
         const std::vector<int64_t>& file_sizes,
-        const std::string& auth_header = std::string()) {
+        const RequestAuth& auth = {}) {
     const size_t count = paths.size();
     std::vector<ParquetFooterResult> results(count);
 
-    // Both suffix-range rounds below build their headers here. `auth_header` is
-    // the caller's bearer credential when it is NOT pre-signing the URLs; empty
-    // means the URL carries its own signature and no header is wanted. A remote
-    // footer fetched with neither is anonymous, which a private bucket answers
-    // with a 403 — the failure this function's caller documents at length.
-    auto headers_for = [&auth_header](std::string range) {
-        std::map<std::string, std::string> h{{"Range", std::move(range)}};
-        if (!auth_header.empty()) h.emplace("Authorization", auth_header);
-        return h;
+    auto headers_for = [](std::string range) {
+        return std::map<std::string, std::string>{{"Range", std::move(range)}};
     };
 
     std::vector<size_t> remote_idx;
@@ -420,7 +417,7 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
     // Every round runs under the footer batch's own connection cap.
     HttpTuning tuning = HttpClient::default_tuning();
     tuning.max_host_connections = kFooterMaxHostConnections;
-    std::vector<std::vector<uint8_t>> tails = footer_http_client().get_many(reqs, &tuning);
+    std::vector<std::vector<uint8_t>> tails = footer_http_client().get_many(reqs, auth, &tuning);
 
     // Round 2: footers larger than the suffix window (footer_suffix_bytes) — fetch footer+suffix
     // exactly, again via a suffix range so no file size is needed.
@@ -446,7 +443,7 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
     }
 
     if (!extra_reqs.empty()) {
-        std::vector<std::vector<uint8_t>> extras = footer_http_client().get_many(extra_reqs, &tuning);
+        std::vector<std::vector<uint8_t>> extras = footer_http_client().get_many(extra_reqs, auth, &tuning);
         for (size_t e = 0; e < extra_remote.size(); ++e) {
             size_t k = extra_remote[e];
             size_t i = remote_idx[k];

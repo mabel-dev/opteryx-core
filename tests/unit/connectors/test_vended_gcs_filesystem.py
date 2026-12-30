@@ -19,6 +19,7 @@ setattr(_exceptions, "DatasetNotFound", type("DatasetNotFound", (Exception,), {}
 sys.modules.setdefault("opteryx_catalog", types.ModuleType("opteryx_catalog"))
 sys.modules.setdefault("opteryx_catalog.exceptions", _exceptions)
 
+from opteryx.compiled.http_client import RequestAuth
 from opteryx.connectors import opteryx_connector
 from opteryx.connectors.io_systems import vended_gcs_filesystem
 from opteryx.connectors.io_systems.vended_gcs_filesystem import VendedGcsFileSystem
@@ -27,24 +28,25 @@ from opteryx.exceptions import DatasetReadError
 from opteryx.operators._operators import resolve_scan_filesystem
 
 TOKEN = "ya29.CANARY-51d0"
+BEARER = RequestAuth.from_bearer(f"Bearer {TOKEN}")
 
 
 class _Http:
-    """Records the Authorization header of every request."""
+    """Records the credential of every request."""
 
     def __init__(self):
         self.sent = []
 
-    def get(self, url, headers=None):
-        self.sent.append(headers["Authorization"])
+    def get(self, url, headers=None, *, auth):
+        self.sent.append(auth)
         return b"data"
 
-    def head(self, url, headers=None):
-        self.sent.append(headers["Authorization"])
+    def head(self, url, headers=None, *, auth):
+        self.sent.append(auth)
         return {"content-length": "4", "x-goog-generation": "7"}
 
-    def get_many(self, requests, *args, **kwargs):
-        self.sent += [headers["Authorization"] for _, headers in requests]
+    def get_many(self, requests, *, auth):
+        self.sent.append(auth)
         return [b"data" for _ in requests]
 
 
@@ -74,8 +76,8 @@ def test_every_request_carries_the_vended_token(http):
     fs.open_input_file("gs://b/k")
     fs.read_ranges("gs://b/k", [(0, 4)])
     assert fs.get_file_info("gs://b/k").version == "g:7"
-    assert len(http.sent) == 4 and set(http.sent) == {f"Bearer {TOKEN}"}
-    assert fs.native_auth_header() == f"Bearer {TOKEN}"
+    assert http.sent == [BEARER] * 4
+    assert fs.request_auth() == BEARER
 
 
 def test_it_never_signs_a_url(http, monkeypatch):
@@ -83,7 +85,7 @@ def test_it_never_signs_a_url(http, monkeypatch):
     monkeypatch.setenv("GCS_SIGN_URLS", "true")
     fs = VendedGcsFileSystem(TOKEN)
     assert fs.signs_urls is False
-    assert fs.native_auth_header() == f"Bearer {TOKEN}"
+    assert fs.request_auth() == BEARER
     with pytest.raises(DatasetReadError, match="cannot sign"):
         fs.rewrite_to_signed_url("gs://b/k")
 
@@ -96,16 +98,16 @@ def test_a_token_about_to_expire_is_renewed_once(http):
         return "second", time.time() + 3600
 
     fs = VendedGcsFileSystem(TOKEN, time.time() + 60, renew)
-    assert [fs.native_auth_header() for _ in range(3)] == ["Bearer second"] * 3
+    assert [fs.request_auth() for _ in range(3)] == [RequestAuth.from_bearer("Bearer second")] * 3
     assert renewed == [1]
     fs = VendedGcsFileSystem(TOKEN, time.time() + 3600, renew)
-    assert fs.native_auth_header() == f"Bearer {TOKEN}"
+    assert fs.request_auth() == BEARER
     assert renewed == [1]
 
 
 def test_a_catalog_whose_tokens_are_short_lived_is_still_read(http):
     fs = VendedGcsFileSystem(TOKEN, time.time() + 30, lambda: ("short", time.time() + 30))
-    assert fs.native_auth_header() == "Bearer short"
+    assert fs.request_auth() == RequestAuth.from_bearer("Bearer short")
 
 
 @pytest.mark.parametrize("renew", [None, lambda: ("stale", time.time() - 1)])
@@ -122,7 +124,7 @@ def test_a_token_that_is_not_one_header_value_is_refused(http, token):
         VendedGcsFileSystem(token)
     fs = VendedGcsFileSystem(TOKEN, time.time() - 1, lambda: (token, None))
     with pytest.raises(DatasetReadError, match="cannot be sent"):
-        fs.native_auth_header()
+        fs.request_auth()
 
 
 def test_the_token_is_not_shown_or_serialised(http):

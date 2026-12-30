@@ -1161,8 +1161,8 @@ def visit_function_dataset(
             for (name, _), schema_column in zip(columns, schema_columns)
         }
         node.avro_reader_schema = reader_schema
-        # With `credentials`, the reader signs each file's URL with this filesystem
-        # (AvroReadNode.native_file_locations); otherwise it re-derives the anonymous
+        # With `credentials`, the reader reads each file through this filesystem
+        # (AvroReadNode.native_scan_locations); otherwise it re-derives the anonymous
         # one from the path's scheme.
         node.avro_credentialed_filesystem = filesystem if credential is not None else None
         # No predicate is pushed into the reader (Avro has no statistics), so no
@@ -1240,7 +1240,7 @@ def visit_function_dataset(
             for (name, _), schema_column in zip(columns, schema_columns)
         }
         node.orc_reader_columns = reader_columns(path, schema_columns, match_by_id=False)
-        # With `credentials`, the reader signs each file's URL with this filesystem
+        # With `credentials`, the reader reads each file through this filesystem
         # (OrcReadNode.native_scan_locations); otherwise it re-derives the anonymous one from the
         # path's scheme. No predicate is pushed into the reader, so no connector.
         node.orc_credentialed_filesystem = filesystem if credential is not None else None

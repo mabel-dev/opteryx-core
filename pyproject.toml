@@ -1,6 +1,6 @@
 [project]
 name = "opteryx_core"
-version = "26.12.4108"
+version = "26.12.4109"
 description = "Embeddable analytical SQL engine: Python planning, native execution, zero install dependencies"
 requires-python = '>=3.11'
 readme = {file = "README.md", content-type = "text/markdown"}
@@ -13,7 +13,7 @@ dependencies = []
 opteryx = "opteryx.command:main"
 
 [project.urls]
-Homepage = "https://opteryx.dev/"
+Homepage = "https://opteryx.app/"
 Documentation = "https://docs.opteryx.app/"
 Repository = "https://github.com/mabel-dev/opteryx-core"
 Issues = "https://github.com/mabel-dev/opteryx-core/issues"
