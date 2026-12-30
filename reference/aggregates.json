@@ -72,7 +72,7 @@
         },
         "examples": [
             {
-                "sql": "SELECT APPROX_COUNT_DISTINCT(name) FROM $planets;",
+                "sql": "SELECT APPROX_COUNT_DISTINCT(id) FROM $planets;",
                 "result": [
                     "9"
                 ]
