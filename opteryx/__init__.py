@@ -23,6 +23,11 @@ analytics over local or remote data sources.
 For more information check out https://opteryx.app.
 """
 
+# First, so the files are on their way while the imports below run.
+from opteryx import _read_ahead
+
+_read_ahead.start_engine()
+
 import datetime
 import logging
 import os

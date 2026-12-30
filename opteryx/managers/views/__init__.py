@@ -30,8 +30,7 @@ def _view_plan_from_definition(definition, *, plan_context) -> Optional[Tuple[ob
     """Build (plan, ctes) for a view definition, or None."""
     if definition is None:
         return None
-    view_plan, view_ctes = _view_as_plan(definition.statement, plan_context=plan_context)
-    return _bind_row_count_estimate(view_plan, definition.last_row_count), view_ctes
+    return _view_as_plan(definition.statement, plan_context=plan_context)
 
 
 def resolve_relation(relation: str, telemetry, catalog_cache=None, memo=None, *, plan_context):
@@ -267,15 +266,3 @@ def _parse_view(view_sql: str) -> dict:
 
         raise_parse_error(clean_sql, parser_error)
     return parsed_statements[0]
-
-
-def _bind_row_count_estimate(logical_plan: dict, row_count: Optional[int]) -> dict:
-    """Bind a row count estimate to the logical plan's root node."""
-    if row_count is None:
-        return logical_plan
-
-    root_nid = logical_plan.exit_point()
-    root_node = logical_plan[root_nid]
-    root_node.estimated_row_count = row_count
-    logical_plan[root_nid] = root_node
-    return logical_plan

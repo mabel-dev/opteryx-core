@@ -192,7 +192,8 @@ value. Two cases:
 | spill | `spill_store.hpp`, wherever hashes are spilled | 8 B | 16 B (phase 0 confirms which paths spill hashes) |
 
 **Unchanged:**
-- KMV sketch family 2 keeps 64 bits, taken from `lo`, so E39 adds no sketch drift beyond E38's.
+- KMV sketch family 2 keeps its 64-bit `Vector.hash()` (XXH3 for strings over 12 B). It is
+  stored and merged across files, so it can never use Gryponyx, whose keys are random per process.
 - Approximate filters stay 64-bit, because a false positive only costs work: the
   runtime key filter (`runtime_key_filter.hpp`, to be confirmed in phase 0) and
   the parquet bloom probe.

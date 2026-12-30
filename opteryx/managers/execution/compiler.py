@@ -4622,23 +4622,30 @@ class _Compiler:
                                           absent=absent,
                                           declared_shapes=self._declared_nested_shapes(scan, read_scs),
                                           footers=footers)
-        # A file written before the table's embedding index existed holds no vectors. Its
+        # A file written before a search index existed holds none of it (vectors, words). Its
         # rows read as NULL, which a search ranks last and never matches, so a search over
         # a table with such files can miss rows. That is warned about, once per index,
         # not refused: the answer is useful, just possibly incomplete (RAG design §6.3).
-        # Any other read (a write carrying vectors forward, a SELECT) reads NULL quietly.
-        if absent and scan.connector is not None and scan.connector.searched_embedding_indexes:
-            unembedded: dict = {}
+        # Any other read (a write carrying the index forward, a SELECT) reads NULL quietly.
+        if absent and scan.connector is not None:
+            unindexed: dict = {}
             for path, missing in absent.items():
                 for k in missing:
-                    if read_scs[k].name in scan.connector.searched_embedding_indexes:
-                        unembedded.setdefault(read_scs[k].name, set()).add(path)
-            for index_name, files in sorted(unembedded.items()):
+                    name = read_scs[k].name
+                    if name in scan.connector.searched_embedding_indexes:
+                        unindexed.setdefault((name, "embedding"), set()).add(path)
+                    elif name in scan.connector.searched_text_indexes:
+                        unindexed.setdefault((name, "text"), set()).add(path)
+            for (index_name, index_type), files in sorted(unindexed.items()):
                 message = (
-                    f"Not all rows have the `{index_name}` embedding index ({len(files)} of "
+                    f"Not all rows have the `{index_name}` {index_type} index ({len(files)} of "
                     f"{len(paths)} file(s) were written before it was created), so search "
-                    "results may be incomplete. Rewriting those rows embeds them (a "
-                    "materialized view's REFRESH does)."
+                    "results may be incomplete. "
+                    + (
+                        "`OPTIMIZE TABLE` indexes them."
+                        if index_type == "text"
+                        else "Rewriting those rows embeds them (a materialized view's REFRESH does)."
+                    )
                 )
                 if message not in self.warnings:
                     self.warnings.append(message)

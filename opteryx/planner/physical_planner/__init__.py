@@ -929,12 +929,12 @@ def _create_unset_property_node(logical_node, query_properties, registry):
     return registry.create("Relation Management", query_properties, logical_node, action="unset_property")
 
 
-def _create_create_embedding_index_node(logical_node, query_properties, registry):
-    return registry.create("Relation Management", query_properties, logical_node, action="create_embedding_index")
+def _create_create_index_node(logical_node, query_properties, registry):
+    return registry.create("Relation Management", query_properties, logical_node, action="create_index")
 
 
-def _create_drop_embedding_index_node(logical_node, query_properties, registry):
-    return registry.create("Relation Management", query_properties, logical_node, action="drop_embedding_index")
+def _create_drop_index_node(logical_node, query_properties, registry):
+    return registry.create("Relation Management", query_properties, logical_node, action="drop_index")
 
 
 def _create_rollback_relation_node(logical_node, query_properties, registry):
@@ -1121,8 +1121,8 @@ _DISPATCH = {
     LogicalPlanStepType.DropTag:          _create_drop_tag_node,
     LogicalPlanStepType.SetProperty:      _create_set_property_node,
     LogicalPlanStepType.UnsetProperty:    _create_unset_property_node,
-    LogicalPlanStepType.CreateEmbeddingIndex: _create_create_embedding_index_node,
-    LogicalPlanStepType.DropEmbeddingIndex: _create_drop_embedding_index_node,
+    LogicalPlanStepType.CreateIndex: _create_create_index_node,
+    LogicalPlanStepType.DropIndex: _create_drop_index_node,
     LogicalPlanStepType.RollbackRelation: _create_rollback_relation_node,
     LogicalPlanStepType.AddColumn:        _create_add_column_node,
     LogicalPlanStepType.DropColumn:       _create_drop_column_node,

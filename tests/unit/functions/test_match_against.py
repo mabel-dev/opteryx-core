@@ -238,7 +238,7 @@ def test_match_without_an_index_is_refused():
 
 
 def test_match_on_an_unindexed_column_of_an_indexed_table_is_refused(store):
-    with pytest.raises(UnsupportedSyntaxError, match="embedding index on `id`"):
+    with pytest.raises(UnsupportedSyntaxError, match="search index on `id`"):
         _rows("SELECT name FROM ws.planets_v WHERE MATCH (id) AGAINST ('Earth')")
 
 
@@ -308,9 +308,10 @@ def test_multi_column_match_is_refused_not_silently_dropped():
 
 
 @pytest.mark.parametrize("modifier", ["IN BOOLEAN MODE", "IN NATURAL LANGUAGE MODE"])
-def test_search_modifiers_are_refused_not_silently_dropped(modifier):
-    with pytest.raises(UnsupportedSyntaxError):
-        _rows(f"SELECT name FROM $planets WHERE MATCH (name) AGAINST ('Earth' {modifier})")
+def test_search_modifiers_are_refused_not_silently_dropped(store, modifier):
+    """They choose how a TEXT index is searched (tests/storage/test_text_index_match.py)."""
+    with pytest.raises(UnsupportedSyntaxError, match=f"`{modifier}` needs a text index"):
+        _rows(f"SELECT name FROM ws.planets_v WHERE MATCH (name) AGAINST ('Earth' {modifier})")
 
 
 def test_internal_name_is_not_callable_directly():

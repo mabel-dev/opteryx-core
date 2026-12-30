@@ -16,7 +16,19 @@
 #include "ipc_serialize.hpp"
 #include "list_wire.hpp"
 #include "metadata.hpp"
+#include "ops/key_id128.h"
 #include "orc/orc_reader.hpp"
+
+// draken_native, home of the per-process keys, is not in this bundle. Fixed keys are
+// safe here: only the string intern table hashes with them, and it compares the bytes.
+extern "C" const DrakenKeyId128Keys* draken_key_id128_keys(void) {
+  static const DrakenKeyId128Keys k = {{{0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full},
+                                        {0x165667B19E3779F9ull, 0xD6E8FEB86659FD93ull},
+                                        {0xFF51AFD7ED558CCDull, 0xC4CEB9FE1A85EC53ull},
+                                        {0x2545F4914F6CDD1Dull, 0x8CB92BA72F3D8DD7ull}},
+                                       {0x1234567890ABCDEFull, 0x0FEDCBA987654321ull}};
+  return &k;
+}
 
 namespace {
 

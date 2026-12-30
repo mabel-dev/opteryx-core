@@ -55,6 +55,7 @@ class CompactionCommitNode(BasePlanNode):
         self.sorted_by: Optional[str] = step.sorted_by
         self.result: Optional[NonTabularResult] = None
         self._lease = None
+        self._text_indexes = step.text_indexes or ()
 
         self._stream = DataFileStream(
             self.connector,
@@ -98,6 +99,18 @@ class CompactionCommitNode(BasePlanNode):
             f"{removed['snapshots']:,} snapshot and {removed['tmp']:,} temporary file(s)"
         )
 
+    def _fill_text_indexes(self, morsel):
+        """Index every row of a pass over files written before a text index existed
+        (CompactionPlanningStrategy says which indexes); any other pass carries the words."""
+        from opteryx.compiled.vector_ops.vector_ops import index_terms
+
+        for source, column in self._text_indexes:
+            names = morsel.column_names
+            morsel = morsel.select([n for n in names if n != column.encode()])
+            morsel.append_vector(column, index_terms(morsel._cxx_column(source)))
+            morsel = morsel.select(names)
+        return morsel
+
     def _push_impl(self, morsel):
         if self._lease is None and self.retired_files:
             # Claimed with the first rows, before any output is written: another holder
@@ -107,7 +120,7 @@ class CompactionCommitNode(BasePlanNode):
             )
         if morsel is not _EOS_SENTINEL:
             try:
-                self._stream.push(morsel)
+                self._stream.push(self._fill_text_indexes(morsel))
             except Exception:
                 self._stream.abandon()
                 self._release_lease()

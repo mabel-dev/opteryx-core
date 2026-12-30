@@ -169,15 +169,11 @@ def _aliased(expr: dict, alias: str) -> dict:
 MERGE_EMBEDDING_TEXT_COLUMN = "$merge_embedding_text"
 
 
-def _embedding_columns(connector, relation_name: str) -> Dict[str, str]:
+def _embedding_columns(schema, relation_name: str) -> Dict[str, str]:
     """The target's embedding column, mapped to the text column it describes: {} or one."""
     from opteryx.types.schema import is_vector_index
 
-    embeddings = {
-        c.name: c.purpose["describes"]
-        for c in connector.relation_schema(relation_name).columns
-        if is_vector_index(c)
-    }
+    embeddings = {c.name: c.purpose["describes"] for c in schema.columns if is_vector_index(c)}
     if len(embeddings) > 1:
         raise UnsupportedSyntaxError(
             f"{relation_name} has {len(embeddings)} embedding columns; a table has one."
@@ -185,12 +181,22 @@ def _embedding_columns(connector, relation_name: str) -> Dict[str, str]:
     return embeddings
 
 
-def _refuse_embedding_assignment(assignments, embeddings: Dict[str, str], owner: str) -> None:
+def _text_index_columns(schema) -> Dict[str, str]:
+    """The target's text index columns, each mapped to the text column it describes. The sink
+    splits every rewritten row's text again, so the projection holds NULL in their place."""
+    from opteryx.types.schema import text_indexes
+
+    return {column: source for source, column in text_indexes(schema)}
+
+
+def _refuse_index_assignment(assignments, embeddings, text_indexes, owner: str) -> None:
+    indexes = {**embeddings, **text_indexes}
     for column in assignments:
-        if column in embeddings:
+        if column in indexes:
+            kind = "embedding" if column in embeddings else "text index"
             raise UnsupportedSyntaxError(
-                f"{owner} cannot set `{column}`: it is the embedding column of "
-                f"`{embeddings[column]}`, filled on every write from that text."
+                f"{owner} cannot set `{column}`: it is the {kind} column of "
+                f"`{indexes[column]}`, filled on every write from that text."
             )
 
 
@@ -626,7 +632,9 @@ def plan_merge(statement, *, plan_context, **kwargs):
     target_columns = list(connector.relation_column_names(target_name))
     if not target_columns:
         raise UnsupportedSyntaxError(f"**MERGE INTO** target {target_name} has no columns.")
-    embeddings = _embedding_columns(connector, target_name)
+    target_schema = connector.relation_schema(target_name)
+    embeddings = _embedding_columns(target_schema, target_name)
+    text_indexes = _text_index_columns(target_schema)
 
     # Re-key every arm's assignments by the target's own spelling BEFORE the
     # blend chain is built - it looks columns up by schema name, so an
@@ -642,7 +650,7 @@ def plan_merge(statement, *, plan_context, **kwargs):
         arm.assignments = _resolve_assignments(
             arm.assignments, target_columns, target_name, owner
         )
-        _refuse_embedding_assignment(arm.assignments, embeddings, owner)
+        _refuse_index_assignment(arm.assignments, embeddings, text_indexes, owner)
 
     # ── the population guards ────────────────────────────────────────────────
     # Without a NOT MATCHED BY SOURCE arm there are no target-only rows to tell
@@ -710,8 +718,11 @@ def plan_merge(statement, *, plan_context, **kwargs):
             result_for,
         )
     for column in target_columns:
-        # The embedding column is never blended (it takes no assignment): the old vector.
-        value = _ident(target_alias, column) if column in embeddings else blended[column]
+        # An index column is never blended (it takes no assignment): an embedding is the old vector.
+        if column in text_indexes:
+            value = _null()
+        else:
+            value = _ident(target_alias, column) if column in embeddings else blended[column]
         projection.append(_aliased(value, column))
 
     projection.append(_aliased(action_expr, MERGE_ACTION_COLUMN))
@@ -1130,11 +1141,15 @@ def plan_update(statement, *, plan_context, **kwargs):
     resolved = _resolve_assignments(
         assignments, target_columns, relation_name, "**UPDATE**'s **SET**"
     )
-    embeddings = _embedding_columns(connector, relation_name)
-    _refuse_embedding_assignment(resolved, embeddings, "**UPDATE**'s **SET**")
+    schema = connector.relation_schema(relation_name)
+    embeddings = _embedding_columns(schema, relation_name)
+    text_indexes = _text_index_columns(schema)
+    _refuse_index_assignment(resolved, embeddings, text_indexes, "**UPDATE**'s **SET**")
 
     projection = [
-        _aliased(resolved.get(column) or _identifier(column), column)
+        _aliased(
+            _null() if column in text_indexes else resolved.get(column) or _identifier(column), column
+        )
         for column in target_columns
     ]
     projection.append(_aliased(_int(MERGE_UPDATE), MERGE_ACTION_COLUMN))

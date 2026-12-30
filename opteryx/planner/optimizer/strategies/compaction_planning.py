@@ -179,6 +179,11 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             sink.retired_files = [files[row].file_path for row in positions]
             plan[scan_id] = scan
             sink.baseline_snapshot_id = scan.connector.snapshot_id
+            # Filled for the whole pass when one of its files lacks the index, else carried.
+            sink.text_indexes = [
+                (source, column) for source, column in sink.text_indexes or ()
+                if any(column not in entry.text_indexes_held for entry in selected.files)
+            ]
             # The ordering claim the sink writes into its output files. Only a
             # sort-aware plan has one: its rows arrive through the Order node,
             # so every row group is ordered on the primary key. A brute plan's
@@ -226,27 +231,30 @@ class CompactionPlanningStrategy(OptimizationStrategy):
     def _mark_layout_debt(self, sink, scan, manifest, files) -> None:
         """Flag the parquet files compaction would write differently now
         (`CompactionFile.layout_stale`, rule D): without the per-column layout, when
-        PARQUET_WRITE_NARROW_CHUNK_BYTES is on, or without the current "storage" write
+        PARQUET_WRITE_NARROW_CHUNK_BYTES is on, without the current "storage" write
         profile, when the relation has a float column - the type that gains most from
-        it (ALP).
+        it (ALP), or without the column of a text index the relation has, which the
+        rewrite fills.
 
-        When neither applies nothing is stale and no footer is read. Otherwise it is
-        ONE batched footer acquisition over the relation's parquet files (the footer
+        When none applies nothing is stale and no footer is read. Otherwise it is
+        a batched footer acquisition over the relation's parquet files (the footer
         cache usually holds them: the scan that follows reads the same footers).
-        Neither is a manifest fact, so this is the one place selection's inputs come
+        None is a manifest fact, so this is the one place selection's inputs come
         from storage rather than the manifest.
 
         Fails OPEN: a footer that cannot be read leaves every file unflagged and
         says so, so a layout migration never blocks the compaction rules A-C."""
         check_layout = config.PARQUET_WRITE_NARROW_CHUNK_BYTES > 0
         check_profile = any(_holds_floats(column.column_type) for column in scan.schema.columns)
-        if not check_layout and not check_profile:
+        text_indexes = [column for _, column in sink.text_indexes or ()]
+        if not check_layout and not check_profile and not text_indexes:
             return
         from rugo.parquet import WRITE_PROFILE_KEY
 
         from opteryx.connectors.parquet_io.parquet_writer import NARROW_CHUNK_BYTES_KEY
         from opteryx.connectors.parquet_io.parquet_writer import layout_is_current
         from opteryx.connectors.parquet_io.parquet_writer import storage_profile_is_current
+        from opteryx.connectors.parquet_io.pool_reader import fetch_column_stats_many
         from opteryx.connectors.parquet_io.pool_reader import fetch_footer_key_values_many
         from opteryx.operators._operators import resolve_scan_filesystem
         from opteryx.operators._operators import scan_footer_bytes_cache
@@ -266,6 +274,10 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             found = fetch_footer_key_values_many(
                 filesystem, paths, [NARROW_CHUNK_BYTES_KEY, WRITE_PROFILE_KEY], sizes or None,
                 scan_footer_bytes_cache())
+            columns = (
+                fetch_column_stats_many(filesystem, paths, sizes or None, scan_footer_bytes_cache())
+                if text_indexes else ()
+            )
         except Exception as exc:  # noqa: BLE001 - fail open, reported below
             self.record_decision(
                 "compaction",
@@ -273,18 +285,27 @@ class CompactionPlanningStrategy(OptimizationStrategy):
                 f"({type(exc).__name__})",
             )
             return
-        stale = 0
         for entry, key_values in zip(parquet, found, strict=True):
             entry.layout_stale = not layout_is_current(key_values) or (
                 check_profile and not storage_profile_is_current(key_values)
             )
-            stale += entry.layout_stale
+        for entry, (rows, _, held) in zip(parquet, columns):
+            held.bind_schema(text_indexes)
+            # A column a file holds always has a size.
+            entry.text_indexes_held = tuple(
+                column for i, column in enumerate(text_indexes)
+                if held.get_uncompressed_size(i) is not None
+            )
+            if rows and len(entry.text_indexes_held) < len(text_indexes):
+                entry.layout_stale = True
+        stale = sum(entry.layout_stale for entry in parquet)
         self.record_decision(
             "compaction",
             f"layout debt on {sink.relation_name}: {stale} of {len(parquet)} parquet "
             f"file(s) not written with the current "
             + " or ".join(
                 ["narrow_chunk_bytes"] * check_layout + ["storage profile"] * check_profile
+                + ["text index"] * bool(text_indexes)
             ),
         )
 

@@ -663,23 +663,6 @@ extensions = [
         extra_compile_args=C_FLAGS + ["-std=c99"],
     ),
     Extension(
-        "opteryx.third_party.cyan4973.xxhash",
-        sources=[
-            "opteryx/third_party/cyan4973/xxhash.pyx",
-            "third_party/cyan4973/xxhash.c",
-            "src/cpp/xxhash_build_info.c",
-        ],
-        include_dirs=include_dirs,
-        define_macros=[
-            ("XXH_NO_XXH128", "1"),
-            # Opteryx-specific optimizations for analytics workloads
-            ("XXH_INLINE_ALL", "1"),  # Force inlining for better optimization
-            ("XXH_ACCEPT_NULL_INPUT_POINTER", "0"),  # We never pass NULL
-            ("XXH_FORCE_ALIGN_CHECK", "0"),  # Inputs are properly aligned
-        ],
-        extra_compile_args=C_FLAGS,
-    ),
-    Extension(
         "opteryx.third_party.yyjson.cyyjson",
         sources=[
             "opteryx/third_party/yyjson/cyyjson.pyx",
@@ -736,6 +719,15 @@ extensions = [
         include_dirs=include_dirs,
         language="c++",
         extra_compile_args=CPP_FLAGS,
+        extra_link_args=LD_EXTRA,
+    ),
+    # Reads the engine's files ahead at import. Runs before the CPU check, hence the baseline ISA.
+    Extension(
+        "opteryx._read_ahead",
+        sources=["opteryx/_read_ahead.pyx", "src/cpp/read_ahead.cpp"],
+        include_dirs=include_dirs,
+        language="c++",
+        extra_compile_args=PROBE_CPP_FLAGS,
         extra_link_args=LD_EXTRA,
     ),
     # SIMD capability probe — exposes cpu_architecture() to Python
@@ -1469,6 +1461,13 @@ extensions.extend(
             extra_compile_args=CPP_FLAGS,
             extra_link_args=vector_ops_link_args,
             define_macros=[("VENDORED_DIGESTS", "1")],
+            depends=[
+                "opteryx/compiled/vector_ops/_index_terms.hpp",
+                "src/cpp/word_splitter.hpp",
+                "src/cpp/word_splitter_tables.h",
+                "src/cpp/unicode_text.hpp",
+                "draken/core/unicode_lowercase.h",
+            ],
         ),
     ]
 )
@@ -1503,6 +1502,8 @@ _vectors_op_cpp = [
     "opteryx/compiled/nanobind/vector_sketch_reduce.cpp",
     # Local-disk file IO (was opteryx.compiled.io.disk_reader).
     "src/cpp/disk_reader_native.cpp",
+    # Text-index word splitter.
+    "src/cpp/word_splitter_native.cpp",
 ]
 # Vendored sources pulled in by individual kernels — compiled ONCE for the module.
 _vectors_extra_sources = [
@@ -1541,6 +1542,11 @@ extensions.append(
             # ManifestCell's layout is shared across extensions (a NativeManifest
             # is filled in place across them): a change to it must rebuild them all.
             "src/cpp/planner/native_manifest.hpp",
+            "src/cpp/word_splitter.hpp",
+            "src/cpp/word_splitter_tables.h",
+            "draken/core/unicode_lowercase.h",
+            "src/cpp/unicode_text.hpp",
+            "src/cpp/qwen3_tokenizer_tables.h",
         ],
     )
 )
@@ -1612,7 +1618,11 @@ extensions.append(
             # draken/core/fp16.h -> <fp16/fp16.h>: rows are packed to fp16 (VECTOR_FP16).
             "third_party/usearch/fp16/include",
         ],
-        depends=["src/cpp/qwen3_tokenizer.hpp", "src/cpp/qwen3_tokenizer_tables.h"],
+        depends=[
+            "src/cpp/qwen3_tokenizer.hpp",
+            "src/cpp/qwen3_tokenizer_tables.h",
+            "src/cpp/unicode_text.hpp",
+        ],
         extra_compile_args=CPP_FLAGS
         + ["-fno-strict-aliasing", "-DNB_COMPACT_ASSERTIONS"]
         + ([] if is_win() else ["-fvisibility=hidden", "-fvisibility-inlines-hidden"]),

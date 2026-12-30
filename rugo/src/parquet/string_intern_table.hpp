@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "ops/key_id128.h"
+
 // ─── Open-addressed string intern table ──────────────────────────────────────
 // Replaces std::unordered_map<std::string, int32_t> for the per-column-chunk
 // unified dictionary on byte_array columns.  Designed for the parquet decode
@@ -17,7 +19,7 @@
 //   - No per-call heap allocation: arena bytes are the canonical key storage;
 //     slots reference into the arena by (offset, length).
 //   - Open addressing with linear probing → one cache line per probe.
-//   - 8-byte-chunked FNV-style hash → ~3-5 ns per short URL-sized value.
+//   - Gryponyx (AES) hash: 16-byte lanes, no byte-at-a-time tail.
 struct StringInternSlot {
   uint64_t hash;
   uint32_t arena_off;
@@ -29,6 +31,7 @@ struct StringInternTable {
   std::vector<StringInternSlot> slots;
   size_t mask = 0;     // capacity - 1; capacity is always a power of two
   size_t used = 0;
+  const draken::ops::KeyId128Ctx ids;
 
   inline bool empty() const { return used == 0; }
 
@@ -50,27 +53,32 @@ struct StringInternTable {
     }
   }
 
-  // 8-byte-chunked FNV-1a–style hash. The multiply only carries upward, so bytes 6-7 of
-  // each chunk never reach the low bits that pick a slot: without the finalizer ids and
-  // timestamps cluster (8-digit ids: 215 slots a lookup). string_intern_table_test.cpp.
-  static inline uint64_t hash_bytes(const char* data, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    size_t i = 0;
-    while (i + 8 <= len) {
-      uint64_t chunk;
-      std::memcpy(&chunk, data + i, 8);
-      h ^= chunk;
-      h *= 0x100000001b3ULL;
-      i += 8;
+  // The low word of the bytes' Gryponyx id, the hash GROUP BY keys use (E39). Up to 12
+  // bytes the slot is built in registers: storing it and loading it back stalls (x86, 2x).
+  inline uint64_t hash_bytes(const char* data, size_t len) const {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    if (len > STR_INLINE_MAX) {
+      DrakenStringSlot slot;
+      slot.ext.length = static_cast<uint32_t>(len);
+      slot.ext.arena_offset = 0;
+      return ids.string_id_ext(&slot, p).lo;
     }
-    while (i < len) {
-      h ^= static_cast<uint8_t>(data[i]);
-      h *= 0x100000001b3ULL;
-      ++i;
+    uint64_t lo = len, hi = 0;   // length, bytes 0-3 | bytes 4-11
+    if (len >= 4) {
+      lo |= load4(p) << 32;
+      const size_t rest = len - 4;
+      const uint64_t tail = load4(p + rest);
+      hi = rest >= 4 ? (load4(p + 4) | tail << ((rest - 4) * 8)) : tail >> ((4 - rest) * 8);
+    } else if (len > 0) {
+      lo |= (uint64_t{p[0]} | uint64_t{p[len >> 1]} << (8 * (len >> 1)) |
+             uint64_t{p[len - 1]} << (8 * (len - 1))) << 32;
     }
-    h ^= h >> 32;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 29;
-    return h;
+    return draken::aes::lo64(ids.gryp4(draken::aes::words(lo, hi)));
+  }
+
+  static inline uint64_t load4(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
   }
 };

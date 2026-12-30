@@ -34,7 +34,10 @@ from libc.stdint cimport uint64_t
 from libc.stdint cimport uintptr_t
 from libcpp cimport bool as cbool
 from libcpp.string cimport string
+from cpython.bytes cimport PyBytes_FromStringAndSize
+from libcpp.memory cimport make_unique
 from libcpp.memory cimport shared_ptr
+from libcpp.memory cimport unique_ptr
 from libcpp.optional cimport optional
 from libcpp.unordered_map cimport unordered_map
 from libcpp.vector cimport vector
@@ -2078,4 +2081,53 @@ def iceberg_bounds(uint32_t rows, lower, upper, null_counts, dict ordinal_types)
         max_values = [bounds.max_values[k] if bounds.has_max[k] else None for k in range(n)]
         nulls = [bounds.null_counts[k] if bounds.has_null_count[k] else None for k in range(n)]
         out.append((field_ids, min_values, max_values, nulls))
+    return out
+
+
+cdef extern from "planner/iceberg_position_deletes.hpp" namespace "opteryx::planner::iceberg":
+    cdef cppclass _PositionDeletes "opteryx::planner::iceberg::PositionDeletes":
+        _PositionDeletes(vector[string] paths) except +
+        void begin(const vector[size_t]& files) except +
+        void add(const DrakenVector* path, const DrakenVector* pos) except +
+        cbool named(size_t file) except +
+        const vector[uint32_t]& rows(size_t file) except +
+
+
+def iceberg_position_deletes(list paths, delete_files):
+    """The rows Iceberg v2 position delete files delete from the data files `paths`.
+
+    `delete_files` yields (name, files, morsels) per delete file: the indexes into
+    `paths` it is in force for, and its rows as morsels of `file_path` and `pos`.
+    Returns one (rows, names) per data file: the deleted ordinals, ascending and
+    distinct, as a uint32 memoryview, and the delete files that hold them
+    (src/cpp/planner/iceberg_position_deletes.hpp)."""
+    cdef vector[string] c_paths
+    for path in paths:
+        c_paths.push_back((<str?>path).encode("utf-8"))
+    cdef unique_ptr[_PositionDeletes] deletes = make_unique[_PositionDeletes](c_paths)
+    cdef vector[size_t] in_force
+    cdef size_t file
+    cdef const vector[uint32_t]* rows
+    cdef list names = [[] for _ in paths]
+    for name, files, morsels in delete_files:
+        in_force = files
+        deref(deletes).begin(in_force)
+        try:
+            for morsel in morsels:
+                path_vector = morsel.column("file_path")
+                pos_vector = morsel.column("pos")
+                deref(deletes).add(
+                    draken_vector_unwrap(<PyObject*>path_vector._nb),
+                    draken_vector_unwrap(<PyObject*>pos_vector._nb),
+                )
+        except ValueError as err:
+            raise ValueError(f"Iceberg position delete file {name} cannot be read: {err}") from err
+        for file in in_force:
+            if deref(deletes).named(file):
+                (<list>names[file]).append(name)
+    cdef list out = []
+    for file in range(c_paths.size()):
+        rows = &deref(deletes).rows(file)
+        data = PyBytes_FromStringAndSize(<const char*>rows.data(), <Py_ssize_t>(rows.size() * 4))
+        out.append((memoryview(data).cast("I"), names[file]))
     return out

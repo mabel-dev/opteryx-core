@@ -11,20 +11,19 @@ The third-party code is organized into two locations:
      compression libraries (`zstd`, `lz4`, `snappy`) shared by both the
      `opteryx_core` and standalone `rugo` wheels.
    - These are the upstream library implementations.
-   - Example: `third_party/cyan4973/xxhash.h` (header + `xxhash.c` impl stub)
+   - Example: `third_party/cyan4973/xxhash.h` (used header-only)
 
 2. **`/opteryx/third_party/`** (this directory)
    - Contains only Python wrappers and Cython interfaces over the C/C++ that
      lives in `/third_party/` — bindings, not vendored source.
    - Includes `.pyx` (Cython implementation) and `.pxd` (Cython interface) files
    - Also contains pure Python third-party modules
-   - Example: `opteryx/third_party/cyan4973/xxhash.pyx` wraps `third_party/cyan4973`
+   - Example: `opteryx/third_party/yyjson/cyyjson.pyx` wraps `third_party/yyjson`
 
 ## Current Third-Party Libraries
 
 ### Compiled Extensions and Native Wrappers
 
-- **cyan4973** - xxHash fast hashing (Cython wrapper; C source in `third_party/cyan4973`)
 - **fastfloat** - Fast float parsing
 - **mabel** - Base encoding helpers (base16/base64/base85)
 - **mbleven** - Owned Cython implementation of modified Levenshtein distance

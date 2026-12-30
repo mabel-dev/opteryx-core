@@ -32,7 +32,7 @@ from opteryx.types.logical_type import (
 )
 from opteryx.types import logical_type as _lt
 from opteryx.types.schema import RelationSchema
-from opteryx.types.schema import is_vector_index
+from opteryx.types.schema import search_index_type
 from opteryx.utils import random_string
 
 # JSONL columns rugo's decoder can currently produce that READ_JSONL knows how to
@@ -1787,15 +1787,17 @@ def visit_function_dataset(
 
 
 def _mark_invisible(schema, described, context: BindingContext, table) -> None:
-    """A table's embedding (vector_index) columns are invisible: out of `*`, selectable by
-    name. Each is also recorded against the text column it describes, so COSINE / MATCH
-    over that column read it (RAG design §6.2); `table` names the embedder that made it."""
+    """A table's search index columns are invisible: out of `*`, selectable by name. Each is
+    also recorded against the text column it describes, so COSINE / MATCH over that column
+    read it (RAG design §6.2); `table` names the embedder that made an embedding."""
     for described_column in described.columns:
-        if is_vector_index(described_column):
-            index_column = schema.column(described_column.name)
-            context.invisible_identities.add(index_column.identity)
-            source = schema.column(described_column.purpose["describes"])
-            context.embedding_indexes[source.identity] = (index_column, table)
+        index_type = search_index_type(described_column)
+        if index_type is None:
+            continue
+        index_column = schema.column(described_column.name)
+        context.invisible_identities.add(index_column.identity)
+        source = schema.column(described_column.purpose["describes"])
+        context.search_indexes[source.identity] = (index_type, index_column, table)
 
 
 def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:

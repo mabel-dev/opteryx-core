@@ -1,8 +1,15 @@
 # Hosted service: bulk download, and leaving
 
-Status, 2026-12-30: proposal. Nothing here is built. The decisions for the architect are in section 8.
+Status, 2026-12-30: steps 1 and 1b are **written and tested locally, not committed or deployed**. Steps 2 to 4 are
+proposals. Section 11 lists what was built and what must happen before release.
 
-**Ruled 2026-12-30:** assume we cannot charge a customer to switch provider. Section 7 says what that means.
+**Rulings, 2026-12-30:**
+
+- We do not charge a customer to switch provider.
+- This is in good faith. Opteryx is not in the EU, so the EU Data Act does not apply to it.
+- Go ahead with the recommendations: steps 1 and 1b.
+
+Sections 1 to 4 describe the position before that work.
 
 ## 1. Summary
 
@@ -189,8 +196,12 @@ but every download would occupy a service that ran as at most one instance (NOV)
 
 **1. A file list on OData.** The jobs routes already live there and results are read only from there.
 
-`GET /api/v4/job/{id}/files` returns the total rows, the columns, when the result expires and, for each file, its
-name, rows, exact bytes, checksum and a link that works for 15 minutes.
+- `GET /api/v4/job/{id}/files` returns the total rows and bytes, when the result expires and, for each file, its name,
+  rows, exact bytes and checksums.
+- `GET /api/v4/job/{id}/files/{name}` returns a link to one file that works for 15 minutes.
+
+The first version of this design put every link in the list. Separate links mean a large download never outlives them,
+and carrying on after a failure uses up only the files it needs.
 
 **2. Studio.** Parquet offers every file. CSV and JSON stay at 25,000 rows, but say "first 25,000 of N rows" and point
 to Parquet. No download is ever cut short silently.
@@ -202,12 +213,13 @@ That is all. No new job type, no new storage, no SQL changes.
 ### How it behaves
 
 - **Who:** only the person who ran the query, checked on every request, as now.
-- **After access is removed:** today a person keeps their results for up to 10 days. The list should check their
-  *current* access to every table the job read; the job already records these as `scanned_relations`
-  ([worker.py:997](../../worker.opteryx/app/worker.py)). A link already issued still works for up to 15 minutes.
+- **After access is removed:** today a person keeps their results for up to 10 days. Every read now
+  checks the statement again against their *current* access, as submitting it would. It does not use the recorded
+  `scanned_relations`: those name the tables under a view, which a reader of the view may have no grant on. A link
+  already issued still works for up to 15 minutes.
 - **Links:** anyone holding one can use it until it expires (WEB). So: 15 minutes, one file each, never logged, and
-  each issue recorded with who asked. The list can be requested again until day 10.
-- **Resuming:** ask for the list again and fetch only what is missing. Files never change, so range requests work.
+  each issue recorded with who asked, in the request audit that already exists. New links are available until day 10.
+- **Resuming:** ask for links only to the files that are missing. Files never change, so range requests work.
 - **Egress protection** stops automatic copies into another workspace, not a reader taking rows out. This does not
   change that.
 
@@ -250,20 +262,16 @@ spending cap and a suspension each stop the queries they need (section 3). We mu
 - **Leaving can be cancelled.** Using it again within a year needs a person to approve it, so it cannot be used as a
   free export every month. That approval must not become a way to refuse a real leaver.
 
-**Where it goes** (CODE for what exists). One field on the account document, and one flag on the job, set when it is
-submitted. The flag must be obeyed in every place that charges or refuses:
-
-- the [suspension and cap check](../../opteryx-shared-services/opteryx_shared_services/billing/block.py) and the
-  [allowance check](../../opteryx-shared-services/opteryx_shared_services/billing/allowance.py);
-- the [estimate](../../jobs.opteryx/app/query_estimate.py) made when a job is submitted, and the
-  [worker](../../worker.opteryx/app/worker.py) that runs it. Both already tell the engine which workspaces are
-  free to read, so the engine needs no change.
+**Where it goes.** Control writes `leaving_since` on the account. The rule itself is in one place,
+[leaving.py](../../jobs.opteryx/app/leaving.py): a job that qualifies skips the suspension, cap and allowance checks and
+carries `leaving_export`. The worker reads that one workspace free, and OData lifts the download limit. The engine and
+the shared billing code do not change. A view does not count as a table: it could wrap any query and run it free.
 
 **What it costs us** (INFERRED). `pypi_large`, an extreme case, would be £19.76 of query fees not charged and about
 £4.60 of transfer paid. A full free account costs well under £1. It is too small to be a reason to delay.
 
-**Until it is built,** do it by hand: credit the export queries of anyone who says they are leaving, and lift a
-suspension for 30 days if they ask. That can start now and needs only a line in the terms or docs.
+**Until it is released,** do it by hand: credit the export queries of anyone who says they are leaving, and lift a
+suspension for 30 days if they ask.
 
 ### The other steps
 
@@ -306,32 +314,28 @@ lasts, so the limit is approximate.
 
 | # | Decision | Recommendation |
 |---|---|---|
-| 1 | Build step 1? | Yes |
-| 2 | Who can download files? | Whoever ran the query. They can already read every row |
-| 3 | Check current access when issuing links? | Yes, and apply it to all result reads, not only files |
-| 4 | How long do links last? | 15 minutes |
-| 5 | Who pays for the transfer? | **Leaving: ruled, we do.** Ordinary downloads: we do for now, with a limit of 3 full downloads per job |
-| 6 | Is leaving free? | **Ruled: yes.** Still to decide: is it whole-table exports for 30 days, as in step 1b? Recommended |
-| 7 | Can suspended accounts export? | Yes, for the same 30 days. An unpaid bill is still owed, but does not hold the data |
-| 8 | Allow OData to sign links? | Yes, on its own service account only |
+| 1 | Build step 1? | **Ruled: yes** |
+| 2 | Who can download files? | **Ruled:** whoever ran the query. They can already read every row |
+| 3 | Check current access when issuing links? | **Ruled: yes**, on all result reads, not only files |
+| 4 | How long do links last? | **Ruled:** 15 minutes |
+| 5 | Who pays for the transfer? | **Ruled: we do.** Ordinary downloads are limited to 3 links per file; leaving has no limit |
+| 6 | Is leaving free? | **Ruled: yes**, whole-table exports for 30 days, as in step 1b |
+| 7 | Can suspended accounts export? | **Ruled: yes**, for the same 30 days. An unpaid bill is still owed, but does not hold the data |
+| 8 | Allow OData to sign links? | **Yours to do:** on its own service account only |
 | 9 | A second machine for exports? | Before step 2, not before step 1 |
 | 10 | Order after step 1? | Step 1b with step 1 or straight after, then 2, then 3. Leave 4 until someone asks |
 | 11 | The home page until then? | Fix the false sentence at line 897 now (section 9). Keep "No lock-in" only if step 2 is going ahead |
 
-**A legal question.** The EU Data Act bans charges for switching provider from **12 January 2027**, and sets rules on
-notice periods, a 30-day window to retrieve data and a published list of what can be exported (WEB, from an unofficial
-copy of the text). It covers providers outside the EU with customers inside it, and I found no exemption for small
-companies. Whether it applies to Opteryx is a question for a lawyer, but the ruling above means the charging part no longer waits
-on the answer. Still to ask: the notice periods, the published list, whether 30 days is long enough, and whether
-storage may be charged while someone is leaving.
+**The EU Data Act** does not apply to Opteryx, which is not in the EU (ruled). We follow its aim, no charge for
+switching, by choice. Nothing here depends on its dates or its notice periods.
 
 ## 9. Problems found, not fixed
 
-1. **Studio cuts downloads to 25,000 rows silently.** The home page says "Export any result set straight from the
-   grid" ([index.html:897](../../web.opteryx/static/index.html)), which is untrue above that. This is worth fixing
-   without waiting for step 1: people may already be relying on incomplete files.
+1. **Studio cut downloads to 25,000 rows silently.** Fixed on 2026-12-30 by other work: it now says so. The home page says "Export any result set straight from the
+   grid" ([index.html:897](../../web.opteryx/static/index.html)), which is untrue above that. It becomes true
+   for Parquet when step 1 is released.
 2. **Copying a hosted table to an Iceberg catalog is refused with a misleading error** (section 5C).
-3. **Results stay readable for up to 10 days after access to the table is removed** (section 6).
+3. **Results stayed readable for up to 10 days after access to the table was removed.** Fixed in step 1 (section 6).
 4. **The 20-minute limit is reported, not enforced**, so a runaway query keeps the only worker.
 5. **The docs disagree about `GRANT` and `REVOKE`.** The known-limits page says they are not implemented; the statement
    pages describe them.
@@ -352,3 +356,31 @@ storage may be charged while someone is leaving.
 - [Google's exit programme](https://cloud.google.com/exit-cloud): free transfer only when *Google's* customer leaves
   Google, so it does not help when ours leaves us
 - [EU Data Act, unofficial copy](https://www.eu-data-act.com/): articles 1, 25, 29, 30 and 31
+
+## 11. What was built
+
+| Where | What |
+|---|---|
+| [odata: result_files.py](../../odata.opteryx/app/result_files.py), [jobs.py](../../odata.opteryx/app/routes/v4/jobs.py) | The file list, the links, and the check of current access |
+| [web: sql_ide.js](../../web.opteryx/static/js/sql_ide.js) | "Download as Parquet" takes every file of a result over 25,000 rows |
+| [jobs: leaving.py](../../jobs.opteryx/app/leaving.py), [interface.py](../../jobs.opteryx/app/routes/v1/interface.py), [check.py](../../jobs.opteryx/app/routes/v1/check.py) | Free exports for a leaving account, an estimate of zero for them, and the check of current access |
+| [worker: worker.py](../../worker.opteryx/app/worker.py) | Reads the exported workspace free |
+| [control: accounts.py](../../control.opteryx/app/routes/v1/accounts.py) | `POST` and `DELETE /v1/accounts/{id}/leaving` |
+| [docs: Downloading Large Results](../../docs.opteryx/docs-site/content/docs/guides/downloading-large-results.md) | The guide and the download script |
+
+**Approved by the owner, 2026-12-30:** these two routes, now in OData's
+[frozen route list](../../odata.opteryx/tests/test_route_inventory.py):
+
+- `GET /api/v4/job/{job_id}/files`
+- `GET /api/v4/job/{job_id}/files/{name}`
+
+**Before release, in this order:**
+
+1. Let OData's service account sign as itself (`iam.serviceAccounts.signBlob`), read and list the results bucket, and
+   update documents in the jobs database. Without the last, links still work but are not counted.
+2. Release the worker before jobs. The other way round, an export would be admitted as free and still be billed.
+3. Release OData before Studio and the docs page, which both use the new endpoints.
+4. Try one real export of more than 25,000 rows. **Signing has only been tested with Google's reply faked.**
+5. Regenerate the API reference pages from each service.
+
+**Left out:** a button for leaving on the billing page. It is an API call for now.

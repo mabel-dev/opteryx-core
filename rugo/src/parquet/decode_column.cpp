@@ -142,7 +142,7 @@ inline int32_t InternByteArrayToDictionary(
   if ((table.used + 1) * 4 > (table.mask + 1) * 3) {
     table.resize_to((table.mask + 1) * 2);
   }
-  const uint64_t h = StringInternTable::hash_bytes(value_ptr, (size_t)value_len);
+  const uint64_t h = table.hash_bytes(value_ptr, (size_t)value_len);
   size_t b = h & table.mask;
   while (true) {
     auto& s = table.slots[b];
@@ -182,7 +182,7 @@ inline void SeedDictionaryMapFromArena(
   for (size_t i = 0; i < lens.size(); ++i) {
     const char* ptr = reinterpret_cast<const char*>(arena.data() + offsets[i]);
     const int32_t l = lens[i];
-    const uint64_t h = StringInternTable::hash_bytes(ptr, (size_t)l);
+    const uint64_t h = table.hash_bytes(ptr, (size_t)l);
     size_t b = h & table.mask;
     while (table.slots[b].len >= 0) b = (b + 1) & table.mask;
     table.slots[b] = {h, offsets[i], l, static_cast<int32_t>(i)};

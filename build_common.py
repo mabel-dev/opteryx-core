@@ -266,7 +266,7 @@ class build_ext(build_ext_orig):
 
 arch = detect_architecture()
 CPP_FLAGS = ["-O3", "-std=c++20"]
-C_FLAGS = ["-O3", "-std=c11"]  # C11 required for xxhash _Alignas support
+C_FLAGS = ["-O3", "-std=c11"]
 
 # Optional build-time optimizations (LTO / PGO) are gated by environment
 # variables so CI/release automation can enable them without changing
@@ -720,6 +720,8 @@ def draken_rugo_extensions(parquet_created_by):
                 # <Python.h>; same .so, same RTLD_GLOBAL resolution as before.
                 # One TU on purpose — see the note at the top of the file.
                 "draken/morsels/cxx_morsel_ops.cpp",
+                # Gryponyx's process keys: draken_native is their only home.
+                "draken/ops/key_id128_keys.cpp",
                 "draken/core/vector_alloc.cpp",
                 # The process memory account (core/mem_account.h). draken_native is
                 # its ONLY home: every other extension resolves draken_mem_* from
@@ -854,6 +856,8 @@ def draken_rugo_extensions(parquet_created_by):
                 "draken/core/buffers.h",
                 "draken/core/alloc.h",
                 "draken/core/vector_alloc.h",
+                "draken/core/unicode_lowercase.h",
+                "draken/ops/kernels/utf8_ci_match.h",
                 "draken/core/trace.hpp",
                 "draken/core/trace_bridge_c.h",
                 "draken/ops/hash.h",

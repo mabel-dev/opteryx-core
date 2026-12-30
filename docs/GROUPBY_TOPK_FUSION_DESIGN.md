@@ -261,6 +261,12 @@ leftovers (full-range lane emit, double-converting selection) would be gone.
       `ORDER BY COUNT(*)` qualifies.
   - `ties` is set when the ORDER BY continues past those aggregates.
   - MEDIAN, APPROX_*, ARRAY_AGG and CIDR_AGG as ORDER BY keys leave it unarmed.
+- **COUNT(DISTINCT) cut (CORE-108, 2026-12-30).** When the ORDER BY leads with a
+  descending COUNT(DISTINCT), a group's queued pairs bound its count from above, so
+  pairs of groups bounded under the k-th best exact count are dropped before they are
+  deduplicated (`cd_lead` in `native_group_sinks.hpp`). When it leads with a
+  descending COUNT(*), the winners are known exactly beforehand, so only their pairs,
+  ties included, are deduplicated (`cd_by_rows`). Counter: `cd_cut_pairs`.
 - **Telemetry.** A new `topk_pruned` counter (partitions or buckets cut)
   appears in the query's `groupby_diagnostics` telemetry.
 - **Tests.** `tests/integration/sql_battery/test_groupby_topk_fusion.py`, 23

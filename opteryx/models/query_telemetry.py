@@ -137,6 +137,11 @@ class _QueryTelemetry:
         """
         self._reading["messages"].append(message)
 
+    def add_message_once(self, message: str):
+        """`add_message`, unless it has been said: for one a repeated expression would repeat."""
+        if message not in self._reading["messages"]:
+            self.add_message(message)
+
     def add_decision(self, label: str, detail: str):
         """Record one costed plan choice — an optimizer decision that compared
         concrete alternatives and picked one (or declined to move).

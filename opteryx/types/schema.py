@@ -21,7 +21,7 @@ Key design:
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Bound columns are rows of the query's native ColumnTable; their façade classes
 # live with it (opteryx/compiled/planner/column_table.pyx, native plan graph P1).
@@ -123,11 +123,26 @@ class NestedField:
 
 # ColumnDescriptor.purpose["type"] of an embedding column (RAG_EMBEDDING_COLUMN_DESIGN.md).
 VECTOR_INDEX_PURPOSE = "vector_index"
+# ... and of a text index column: the words of the text it describes, for BM25.
+TEXT_INDEX_PURPOSE = "text_index"
+
+_SEARCH_INDEX_TYPES = {VECTOR_INDEX_PURPOSE: "embedding", TEXT_INDEX_PURPOSE: "text"}
 
 
 def is_vector_index(column) -> bool:
     """Whether `column` (a ColumnDescriptor) is a system-filled embedding column."""
     return column.purpose is not None and column.purpose["type"] == VECTOR_INDEX_PURPOSE
+
+
+def search_index_type(column) -> Optional[str]:
+    """The index `column` (a ColumnDescriptor) is: "embedding", "text", or None. It is the
+    word its DDL uses, `CREATE <TYPE> INDEX`. Every search index column is invisible."""
+    return None if column.purpose is None else _SEARCH_INDEX_TYPES.get(column.purpose["type"])
+
+
+def text_indexes(schema) -> List[Tuple[str, str]]:
+    """(text column, index column) of each text index in `schema`: what a write must fill."""
+    return [(c.purpose["describes"], c.name) for c in schema.columns if search_index_type(c) == "text"]
 
 
 @dataclasses.dataclass
@@ -155,7 +170,7 @@ class ColumnDescriptor:
     nested: Optional[NestedField] = dataclasses.field(default=None, compare=False)
     # What the column is FOR, when the system owns it: {"type": "vector_index",
     # "describes": "<source column>"} marks an embedding column the system fills from
-    # its source on every write. A vector_index column is left out of `SELECT *`.
+    # its source on every write; "text_index" marks a text index's. Both are left out of `SELECT *`.
     purpose: Optional[Dict[str, str]] = None
 
     @property

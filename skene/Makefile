@@ -62,7 +62,9 @@ INCLUDES := -Iinclude \
 # which is why it sat undiagnosed from 2026-08-11. `make clean` fixed it; this
 # stops it coming back.
 DEPFLAGS := -MMD -MP
-CXXFLAGS := $(CXXSTD) $(OPT) $(WARN) $(INCLUDES) $(DEPFLAGS)
+# Gryponyx (draken/ops/key_id128.h) needs AES-NI on x86; the wheels' ISA floor has it.
+ARCH := $(if $(filter x86_64 amd64,$(shell uname -m)),-maes -msse4.1)
+CXXFLAGS := $(CXXSTD) $(OPT) $(ARCH) $(WARN) $(INCLUDES) $(DEPFLAGS)
 
 BUILD := build
 
@@ -78,11 +80,12 @@ LIB_SRCS := $(patsubst %,src/%.cpp,$(SKENE_SRC_NAMES)) \
             $(patsubst %,$(DRAKEN_ROOT)/draken/simd/%.cpp,$(DRAKEN_SIMD_NAMES)) \
             $(DRAKEN_ROOT)/draken/core/vector_alloc.cpp \
             $(DRAKEN_ROOT)/draken/core/mem_account.cpp \
-            $(DRAKEN_ROOT)/draken/core/slab_pool.cpp
+            $(DRAKEN_ROOT)/draken/core/slab_pool.cpp \
+            $(DRAKEN_ROOT)/draken/ops/key_id128_keys.cpp
 LIB_OBJS := $(patsubst %,$(BUILD)/%.o,$(SKENE_SRC_NAMES)) \
             $(patsubst %,$(BUILD)/draken_%.o,$(DRAKEN_SIMD_NAMES)) \
             $(BUILD)/draken_vector_alloc.o $(BUILD)/draken_mem_account.o \
-            $(BUILD)/draken_slab_pool.o $(BUILD)/lz4.o $(BUILD)/mabel_zstd.o
+            $(BUILD)/draken_slab_pool.o $(BUILD)/draken_key_id128_keys.o $(BUILD)/lz4.o $(BUILD)/mabel_zstd.o
 
 TEST_SRCS := $(wildcard tests/test_*.cpp)
 TEST_BINS := $(patsubst tests/%.cpp,$(BUILD)/%,$(TEST_SRCS))
@@ -127,7 +130,7 @@ check-draken:
 	@test -f "$(DRAKEN_ROOT)/third_party/cyan4973/xxhash.h" || { \
 	  echo "ERROR: xxhash.h not found under DRAKEN_ROOT='$(DRAKEN_ROOT)'"; \
 	  echo "       expected '$(DRAKEN_ROOT)/third_party/cyan4973/xxhash.h'"; \
-	  echo "       (draken/core/string_slot.h includes it)"; exit 1; }
+	  echo "       (src/checksum.cpp includes it)"; exit 1; }
 
 $(BUILD):
 	@mkdir -p $(BUILD)
@@ -149,6 +152,9 @@ $(BUILD)/draken_mem_account.o: $(DRAKEN_ROOT)/draken/core/mem_account.cpp | $(BU
 
 # ...and their own slab pool (draken/core/slab_pool.h), the large tier of draken_malloc.
 $(BUILD)/draken_slab_pool.o: $(DRAKEN_ROOT)/draken/core/slab_pool.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD)/draken_key_id128_keys.o: $(DRAKEN_ROOT)/draken/ops/key_id128_keys.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # lz4 is C, unlike the vendored zstd sources, which this tree carries renamed to

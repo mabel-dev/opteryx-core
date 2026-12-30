@@ -534,7 +534,8 @@ string-intern-table-test: ## Build and run the parquet string intern table looku
 	$(call print_blue,"Building and running string intern table test...")
 	@mkdir -p $(NATIVE_TEST_DIR)
 	@cd $(NATIVE_TEST_DIR) && \
-	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra \
+	  clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O2 -Wall -Wextra $(KEY_ID128_ARCH) \
+	    -I$(CURDIR)/draken -I$(CURDIR)/draken/core -I$(CURDIR)/third_party/cyan4973 \
 	    $(CURDIR)/rugo/src/parquet/string_intern_table_test.cpp \
 	    -o string_intern_table_test
 	@$(NATIVE_TEST_DIR)/string_intern_table_test
@@ -602,7 +603,7 @@ simd-find-test: ## Build and run the substring-search (simd_find.h) + parquet pa
 	$(call print_blue,"Building and running simd_find / page search oracle tests...")
 	@mkdir -p $(NATIVE_TEST_DIR)
 	@clang++ $(NATIVE_COV_FLAGS) -std=c++20 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer \
-	    -I$(CURDIR)/draken/simd -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/third_party/utf8h \
+	    -I$(CURDIR)/draken -I$(CURDIR)/draken/simd -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/third_party/utf8h \
 	    -I$(CURDIR)/third_party/ankerl \
 	    $(CURDIR)/draken/simd/simd_find_test.cpp \
 	    -o $(NATIVE_TEST_DIR)/simd_find_test

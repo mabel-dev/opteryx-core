@@ -5,27 +5,40 @@
 // codepoints do not preserve byte offsets 1:1, so byte-position comparison
 // is wrong, not just slow, once the codepoint range goes non-ASCII.
 //
-// Built on the vendored sheredom/utf8.h codepoint tables
-// (third_party/utf8h/utf8.h — see draken/docs/design/E26_utf8h_lowercase_pilot.md).
-// Iteration here is length-bounded, NOT NUL-terminated: utf8codepoint()/
-// utf8lwrcodepoint() are pure functions of the leading byte pattern /
-// codepoint value and never scan for a NUL, so no scratch-buffer copy is
-// needed — callers pass the arena slice directly (§3 zero-copy).
+// Lowercase comes from core/unicode_lowercase.h, NOT from the vendored utf8.h:
+// utf8lwrcodepoint leaves about 1,000 capitals alone and gets 8 Cyrillic ones
+// wrong. Only utf8.h's decoder and encoder are used. Iteration here is
+// length-bounded, NOT NUL-terminated: utf8codepoint() never scans for a NUL, so
+// no scratch-buffer copy is needed — callers pass the arena slice directly.
 
+#include <cstddef>
 #include <cstdint>
 
+#include "core/unicode_lowercase.h"
+#include "ops/kernels/glob_match.h"  // draken_glob::ascii_lower
 #include "utf8.h"
 
 namespace draken_utf8ci {
+
+// The NVARCHAR fold: Unicode lowercase, except that no letter folds into ASCII.
+// That leaves U+0130 (to i) and U+212A, the Kelvin sign (to k), matching only
+// themselves (user's decision, 2026-12-30): the parquet page search answers an
+// all-ASCII needle with an ASCII fold on bytes, which would miss them
+// (docs/PARQUET_PAGE_SEARCH_CI_DESIGN.md §2).
+inline constexpr int32_t fold(int32_t cp) {
+    const uint32_t lower = draken_unicode::lowercase(static_cast<uint32_t>(cp));
+    return (lower < 0x80 && cp >= 0x80) ? cp : static_cast<int32_t>(lower);
+}
 
 // Decode the codepoint at *p (caller guarantees p < end), fold it to
 // lowercase, and advance p past it. Returns the folded codepoint.
 inline int32_t next_folded(const uint8_t*& p, const uint8_t* end) {
     (void)end;  // bound already checked by every call site
+    if (*p < 0x80) return draken_glob::ascii_lower(*p++);
     utf8_int32_t cp;
     p = reinterpret_cast<const uint8_t*>(
         utf8codepoint(reinterpret_cast<const utf8_int8_t*>(p), &cp));
-    return utf8lwrcodepoint(cp);
+    return fold(cp);
 }
 
 // Step back to the start of the codepoint immediately preceding `p`.
@@ -35,25 +48,26 @@ inline const uint8_t* prev_start(const uint8_t* p, const uint8_t* lo) {
     return p;
 }
 
-// Simple-casefold a UTF-8 buffer in place: fold each codepoint to lowercase and
-// write it back over the same span. utf8lwrcodepoint is byte-width-preserving
-// across the WHOLE Unicode range (verified exhaustively — no fold changes a
-// codepoint's UTF-8 byte length), so the output is byte-for-byte the same length
-// as the input and re-encoding never overruns the source span. `src`/`dst` may
-// alias (decode reads the whole codepoint before the write, widths match).
+// The most bytes `n` bytes of UTF-8 can fold to: no letter grows by more than
+// 2 bytes -> 3 (U+023A and U+023E do).
+inline size_t max_folded(size_t n) { return n + n / 2; }
+
+// Fold UTF-8 `src` into `dst`, which must hold max_folded(n) bytes and not
+// overlap `src`. Returns the folded length: a letter's lowercase can take more
+// or fewer bytes than the letter.
 //
-// This is the SINGLE fold used on BOTH sides of the LIKE-ANY split: the plan-time
-// compiler (opteryx.compiled.vector_ops.compile_like_any) folds each needle with
-// it before bucketing/AC construction, and draken_like_any folds each subject row
-// with it at match time — one implementation, so the automaton alphabet and the
-// subject bytes are guaranteed identical (no Python/C++ fold drift). Callers with
-// ASCII-only data should keep using draken_glob::ascii_lower — this pays the
-// codepoint-decode cost only NVARCHAR needs.
-inline void casefold(const uint8_t* src, uint32_t n, uint8_t* dst) {
+// This is the SINGLE Unicode fold used on BOTH sides of the LIKE-ANY split: the
+// plan-time compiler (opteryx.compiled.vector_ops.compile_like_any) folds each
+// needle with it before bucketing/AC construction, and draken_like_any folds each
+// subject with it at match time, so the automaton alphabet and the subject bytes
+// are identical. VARCHAR and VARBINARY fold with draken_glob::ascii_lower instead,
+// also on both sides.
+inline size_t casefold(const uint8_t* src, size_t n, uint8_t* dst) {
     const uint8_t* s = src;
     const uint8_t* end = src + n;
     uint8_t* d = dst;
     while (s < end) {
+        if (*s < 0x80) { *d++ = draken_glob::ascii_lower(*s++); continue; }
         const size_t avail = static_cast<size_t>(end - s);
         const size_t w = utf8codepointcalcsize(reinterpret_cast<const utf8_int8_t*>(s));
         if (w > avail) {
@@ -65,24 +79,23 @@ inline void casefold(const uint8_t* src, uint32_t n, uint8_t* dst) {
         }
         utf8_int32_t cp;
         utf8codepoint(reinterpret_cast<const utf8_int8_t*>(s), &cp);  // full cp in buffer
-        const utf8_int32_t lo = utf8lwrcodepoint(cp);
-        if (utf8codepointsize(lo) == w) {
-            utf8catcodepoint(reinterpret_cast<utf8_int8_t*>(d), lo, w);
+        const utf8_int32_t lo = fold(cp);
+        if (lo == cp) {
+            for (size_t k = 0; k < w; ++k) *d++ = s[k];
         } else {
-            // Width would change — impossible for valid UTF-8 (fold table is
-            // width-preserving, verified), so this is malformed input; pass raw.
-            for (size_t k = 0; k < w; ++k) d[k] = s[k];
+            d = reinterpret_cast<uint8_t*>(
+                utf8catcodepoint(reinterpret_cast<utf8_int8_t*>(d), lo, 4));
         }
-        d += w;
         s += w;
     }
+    return static_cast<size_t>(d - dst);
 }
 
 // Unicode-casefolded substring search (LIKE '%needle%' → InStr rewrite).
 inline bool contains(const uint8_t* hay, uint32_t hlen,
                      const uint8_t* ndl, uint32_t nlen) {
     if (nlen == 0) return true;
-    if (nlen > hlen) return false;
+    if (nlen > max_folded(hlen)) return false;
     const uint8_t* hend = hay + hlen;
     const uint8_t* nend = ndl + nlen;
     for (const uint8_t* s = hay; s < hend; ) {
@@ -104,7 +117,7 @@ inline bool contains(const uint8_t* hay, uint32_t hlen,
 // Unicode-casefolded prefix test (ILIKE 'needle%' → _CI_STARTS_WITH).
 inline bool starts_with(const uint8_t* hay, uint32_t hlen,
                         const uint8_t* ndl, uint32_t nlen) {
-    if (nlen > hlen) return false;
+    if (nlen > max_folded(hlen)) return false;
     const uint8_t* hp = hay;
     const uint8_t* hend = hay + hlen;
     const uint8_t* np = ndl;
@@ -121,7 +134,7 @@ inline bool starts_with(const uint8_t* hay, uint32_t hlen,
 // Unicode-casefolded suffix test (ILIKE '%needle' → _CI_ENDS_WITH).
 inline bool ends_with(const uint8_t* hay, uint32_t hlen,
                       const uint8_t* ndl, uint32_t nlen) {
-    if (nlen > hlen) return false;
+    if (nlen > max_folded(hlen)) return false;
     const uint8_t* nend = ndl + nlen;
     // Walk back from hend by exactly as many codepoints as ndl has, to find
     // the candidate suffix start (folding never changes codepoint count).

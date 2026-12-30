@@ -85,7 +85,6 @@
 #include "core/vector_owner.h"
 #include "core/vector_alloc.h"  // draken_identity_sel — the shared global identity permutation
 #include "logical_type.h"        // LogicalType definition (owner only forward-declares it)
-#include "xxhash.h"              // XXH3_64bits — long-slot hash32 (same as draken's builders)
 #include "morsels/cxx_hash.h"    // cxx_hash_c — draken owns the key hash (DISTINCT/GROUP BY)
 #include "morsels/cxx_morsel_c.h"  // cxx_slice_c — HAVING copies its survivors out
 #include "carchar_set.hpp"       // opteryx::carchar::CarcharSet — hash-identity dedup set
@@ -534,6 +533,20 @@ inline uint64_t hll_avalanche(uint64_t h) noexcept {
     h *= 0x94d049bb133111ebULL;
     h ^= h >> 31;
     return h;
+}
+
+// Each row's hash for an APPROX_COUNT_DISTINCT operand: a string's Gryponyx id's `lo`, any
+// other type's draken row hash. Gryponyx's keys are random per process, so a string
+// estimate can differ slightly between processes (architect, 2026-12-30).
+inline bool approx_distinct_hashes(const MorselPtr& in, size_t col, std::vector<uint64_t>& out,
+                                   ErrCtx& err) {
+    const DrakenVector& v = in->columns[col].view;
+    if (!draken_is_string_family(v.type)) return compute_row_hashes(in, {col}, out, err);
+    out.resize(v.length);
+    if (draken_key_id128_view_lo(&v, out.data()) == 0) return true;
+    err.code = 1;
+    err.msg = "APPROX_COUNT_DISTINCT: the string operand's bytes were not materialized";
+    return false;
 }
 
 inline bool median_operand_supported(DrakenType t) {
@@ -3702,9 +3715,9 @@ struct UngroupedAggSink : Sink {
                     agg2_update_corr(c, x, y);
                 }
             } else if (specs[s].fn == AggFn::ApproxCountDistinct) {
-                std::vector<size_t> vcol{static_cast<size_t>(specs[s].col_idx)};
                 std::vector<uint64_t> vh;
-                if (!compute_row_hashes(in, vcol, vh, err)) return SinkResult::CONTINUE;
+                if (!approx_distinct_hashes(in, static_cast<size_t>(specs[s].col_idx), vh, err))
+                    return SinkResult::CONTINUE;
                 HllppSketch& sk = l.hlls[s];
                 for (uint32_t i = 0; i < v.length; ++i) {
                     if (sort_row_valid(v, i)) sk.add_hash(hll_avalanche(vh[i]));
@@ -5776,6 +5789,11 @@ struct GroupByGlobalT : GlobalSinkState {
     std::vector<uint8_t> cd_repart;
     std::vector<std::vector<int64_t>> cd_count;
     opteryx::carchar::BasicCarcharIndex<K> cd_dir;
+    // COUNT(DISTINCT) top-k cut (see cd_lead, cd_by_rows): cd_best is a min-heap of the
+    // best topk_k exact leading values settled so far (mtx); cd_floor is its least once it
+    // is full. A group that cannot reach cd_floor cannot be in the answer.
+    std::vector<int64_t> cd_best;
+    std::atomic<int64_t> cd_floor{0};
     // Spill: `queued_bytes` is what `pending` and the workers' GBPacks hold (mtx). `spilling` latches when it
     // passes the sink's budget; `pending` stays as it is and from then workers write
     // their windows to `spill`. Each
@@ -7524,11 +7542,10 @@ struct GroupBySink : GroupBySinkBase {
                 }
                 break;
             case GBKind::ApproxCountDistinct: {
-                // Same draken row hash CountDistinct uses (compute_row_hashes),
-                // fed into a HyperLogLog++ sketch instead of an exact dedup set.
+                // A HyperLogLog++ sketch instead of an exact dedup set.
                 // NULLs excluded (sort_row_valid skip), matching CountDistinct.
-                std::vector<size_t> vcol{static_cast<size_t>(specs[s].col_idx)};
-                if (!compute_row_hashes(in, vcol, l.cd_vhash, err))
+                if (!approx_distinct_hashes(in, static_cast<size_t>(specs[s].col_idx),
+                                            l.cd_vhash, err))
                     return false;
                 for (uint32_t i = 0; i < rows; ++i) {
                     if (!row_ok(i)) continue;
@@ -8890,8 +8907,16 @@ struct GroupBySink : GroupBySinkBase {
                      std::vector<uint32_t>& ge, ErrCtx& err) {
         if (!map_probe(dst, src, ge, err)) return false;
         grow_lanes(g, dst);
-        return combine_into<false>(g, dst, src, ge.data(), nullptr,
-                                   static_cast<uint32_t>(src.size()), nullptr, err);
+        const int lead = cd_lead(g);
+        const bool cut = (lead >= 0 || cd_by_rows(g)) && cd_pairs(src) != 0;
+        if (cut)
+            cd_cut_sources(g, dst.size(), 1, [&](size_t) -> GBPartData& { return src; },
+                           [&](size_t) { return ge.data(); });
+        if (!combine_into<false>(g, dst, src, ge.data(), nullptr,
+                                 static_cast<uint32_t>(src.size()), nullptr, err))
+            return false;
+        if (cut && lead >= 0) cd_raise_floor(g, dst, lead);
+        return true;
     }
 
     // Scratch for scatter_into, reused across a partition's sources.
@@ -9015,14 +9040,37 @@ struct GroupBySink : GroupBySinkBase {
             // The merged table references each new group's key values in the source
             // (R5); only the key columns of a source outlive its fold.
             std::vector<std::vector<GroupKeyColumn>> key_sources(list.size());
-            for (size_t i = 0; i < list.size(); ++i) {
-                if (!map_probe(merged, list[i], ge, err, static_cast<uint32_t>(i))) return;
+            const int lead = cd_lead(g);
+            size_t cut_from = 0;
+            if (lead >= 0 || cd_by_rows(g))
+                for (const GBPartData& P : list) cut_from += cd_pairs(P);
+            if (cut_from != 0) {
+                // The cut needs every source, so all are mapped before any folds.
+                std::vector<std::vector<uint32_t>> ges(list.size());
+                for (size_t i = 0; i < list.size(); ++i)
+                    if (!map_probe(merged, list[i], ges[i], err, static_cast<uint32_t>(i))) return;
                 grow_lanes(g, merged);
-                if (!combine_into<false>(g, merged, list[i], ge.data(), nullptr,
-                                         static_cast<uint32_t>(list[i].size()), nullptr, err))
-                    return;
-                key_sources[i] = std::move(list[i].keycols);
-                list[i] = GBPartData();
+                cd_cut_sources(g, merged.size(), list.size(),
+                               [&](size_t i) -> GBPartData& { return list[i]; },
+                               [&](size_t i) { return ges[i].data(); });
+                for (size_t i = 0; i < list.size(); ++i) {
+                    if (!combine_into<false>(g, merged, list[i], ges[i].data(), nullptr,
+                                             static_cast<uint32_t>(list[i].size()), nullptr, err))
+                        return;
+                    key_sources[i] = std::move(list[i].keycols);
+                    list[i] = GBPartData();
+                }
+                if (lead >= 0) cd_raise_floor(g, merged, lead);
+            } else {
+                for (size_t i = 0; i < list.size(); ++i) {
+                    if (!map_probe(merged, list[i], ge, err, static_cast<uint32_t>(i))) return;
+                    grow_lanes(g, merged);
+                    if (!combine_into<false>(g, merged, list[i], ge.data(), nullptr,
+                                             static_cast<uint32_t>(list[i].size()), nullptr, err))
+                        return;
+                    key_sources[i] = std::move(list[i].keycols);
+                    list[i] = GBPartData();
+                }
             }
             list.clear();
             if (prof) gb_fin_merge_ns.fetch_add(gb_prof_now() - t0, std::memory_order_relaxed);
@@ -9162,6 +9210,111 @@ struct GroupBySink : GroupBySinkBase {
         }
     }
 
+    // COUNT(DISTINCT) TOP-K CUT. When the armed top-k ranks first by a COUNT(DISTINCT),
+    // largest first, a group's queued pairs bound its count from above: repeats only
+    // inflate them. A group whose bound is under the k-th best exact count cannot win,
+    // so its pairs are dropped instead of deduplicated and its count reads 0, which
+    // ranks it below k groups that are final. Equality never cuts: a later key may
+    // decide it. Returns the leading spec, or -1 when the cut does not apply.
+    int cd_lead(const GroupByGlobal& g) const {
+        if (topk_k == 0 || topk_keys.empty() || topk_keys[0].ascending) return -1;
+        const size_t s = topk_keys[0].col_idx;
+        if (s >= specs.size() || g.kinds[s] != GBKind::CountDistinct || specs[s].distinct_operand)
+            return -1;
+        return static_cast<int>(s);
+    }
+    // The same cut when the armed top-k ranks first by COUNT(*), largest first: row counts
+    // are exact before any pair is deduplicated, so only the winners' pairs need be.
+    bool cd_by_rows(const GroupByGlobal& g) const {
+        return topk_k != 0 && !topk_keys.empty() && !topk_keys[0].ascending
+               && topk_keys[0].col_idx < specs.size()
+               && g.kinds[topk_keys[0].col_idx] == GBKind::Rows;
+    }
+    // Pairs a cut could drop from `P`.
+    size_t cd_pairs(const GBPartData& P) const {
+        size_t n = 0;
+        for (size_t s = 0; s < P.cd.size(); ++s)
+            if (!specs[s].distinct_operand) n += P.cd[s].size();
+        return n;
+    }
+    // Before the sources of `merged` fold into it (ges[i]: source i's group -> merged
+    // group; they hold ALL its rows and pairs), drop the pairs of groups that cannot win.
+    template <class Src, class Ge>
+    void cd_cut_sources(GroupByGlobal& g, size_t merged_groups, size_t n, Src&& src, Ge&& ge) {
+        const int lead = cd_lead(g);
+        std::vector<int64_t> bound;
+        if (lead < 0) {
+            bound.assign(merged_groups, 0);
+            for (size_t i = 0; i < n; ++i) {
+                const GBPartData& P = src(i);
+                for (size_t e = 0; e < P.size(); ++e) bound[ge(i)[e]] += P.grows[e];
+            }
+            cd_raise_floor(g, bound.data(), merged_groups);
+        }
+        const int64_t floor = g.cd_floor.load(std::memory_order_relaxed);
+        if (floor <= 1) return;   // every group with a pair reaches 1
+        if (lead >= 0) {
+            bound.assign(merged_groups, 0);
+            for (size_t i = 0; i < n; ++i)
+                for (uint32_t e : src(i).cd[static_cast<size_t>(lead)].pair_gid) bound[ge(i)[e]] += 1;
+        }
+        for (size_t i = 0; i < n; ++i) cd_drop(src(i), ge(i), bound, floor);
+    }
+    // Drop the pairs of `src` whose merged group (ge) is bounded under `floor`.
+    void cd_drop(GBPartData& src, const uint32_t* ge, const std::vector<int64_t>& bound,
+                 int64_t floor) {
+        size_t cut = 0;
+        for (size_t s = 0; s < src.cd.size(); ++s) {
+            if (specs[s].distinct_operand) continue;
+            GBCountDistinct& C = src.cd[s];
+            const size_t np = C.size();
+            const bool wide = !C.pair_vhi.empty();
+            size_t n = 0;
+            for (size_t i = 0; i < np; ++i) {
+                const uint32_t e = C.pair_gid[i];
+                C.pair_gid[n] = e;
+                C.pair_vhash[n] = C.pair_vhash[i];
+                if (wide) C.pair_vhi[n] = C.pair_vhi[i];
+                n += bound[ge[e]] >= floor;
+            }
+            C.pair_gid.resize(n);
+            C.pair_vhash.resize(n);
+            if (wide) C.pair_vhi.resize(n);
+            cut += np - n;
+        }
+        gb_stats.cd_cut_pairs.fetch_add(static_cast<long long>(cut), std::memory_order_relaxed);
+    }
+    // Offer settled counts to the k-th best.
+    void cd_raise_floor(GroupByGlobal& g, const int64_t* counts, size_t n) {
+        const int64_t floor = g.cd_floor.load(std::memory_order_relaxed);
+        std::vector<int64_t> up;
+        for (size_t i = 0; i < n; ++i) if (counts[i] > floor) up.push_back(counts[i]);
+        if (up.size() > topk_k) {
+            std::nth_element(up.begin(), up.begin() + static_cast<std::ptrdiff_t>(topk_k - 1),
+                             up.end(), std::greater<int64_t>());
+            up.resize(topk_k);
+        }
+        if (up.empty()) return;
+        std::lock_guard<std::mutex> lk(g.mtx);
+        auto& h = g.cd_best;
+        for (int64_t c : up) {
+            if (h.size() == topk_k) {
+                if (c <= h.front()) continue;
+                std::pop_heap(h.begin(), h.end(), std::greater<int64_t>());
+                h.back() = c;
+            } else {
+                h.push_back(c);
+            }
+            std::push_heap(h.begin(), h.end(), std::greater<int64_t>());
+        }
+        if (h.size() == topk_k) g.cd_floor.store(h.front(), std::memory_order_relaxed);
+    }
+    void cd_raise_floor(GroupByGlobal& g, GBPartData& merged, int lead) {
+        std::vector<int64_t> tmp;
+        cd_raise_floor(g, merged.lanes[static_cast<size_t>(lead)].valid.span(0, merged.size(), tmp),
+                       merged.size());
+    }
+
     // TOP-K SELECTION (armed sinks only; see topk_keys). Cuts `merged` down to its
     // top topk_k groups by the ORDER BY aggregate keys, IN PLACE:
     //   * the winners' lane state is SWAPPED into groups [0, n) — moved, never
@@ -9207,7 +9360,14 @@ struct GroupBySink : GroupBySinkBase {
         for (uint32_t i = 0; i < N; ++i) perm[i] = i;
         sort_perm(keys, perm, k, 1u);   // partial sort: perm[0, k) is the top k
         std::vector<uint32_t> win(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(k));
-        if (topk_ties) {
+        // A k-th under the COUNT(DISTINCT) floor cannot be in the answer, nor can its
+        // ties - which are every group the cut set to 0.
+        std::vector<int64_t> kth_count;
+        const int lead = cd_lead(g);
+        const bool kth_loses = lead >= 0
+            && merged.lanes[static_cast<size_t>(lead)].valid.span(perm[k - 1], 1, kth_count)[0]
+                   < g.cd_floor.load(std::memory_order_relaxed);
+        if (topk_ties && !kth_loses) {
             // The ORDER BY continues onto a group key, so the tie among groups equal
             // to the k-th on the aggregate keys is broken ABOVE — keep all of them.
             // perm[k, N) holds no row ordered before the k-th, so a row there is tied
@@ -9914,6 +10074,13 @@ struct GroupBySink : GroupBySinkBase {
     // distinct_operand specs keep the merge path (they carry values, not counts).
     static constexpr size_t kCDRepartMinPairs = 65536;
     static constexpr size_t kCDRepartMaxGroups = 65536;
+    // The top-k cut reads the pairs twice more, so it runs only when a sample of about
+    // kCDCutSample sources puts 1/kCDCutMinShare of the pairs in groups under half the
+    // k-th largest. Under half, and at least kCDCutMinKth pairs in the k-th: groups of
+    // equal size differ by chance in a sample, and must not look cuttable.
+    static constexpr int64_t kCDCutMinShare = 4;
+    static constexpr int64_t kCDCutMinKth = 64;
+    static constexpr size_t kCDCutSample = 64;
     // Measured 2026-10-17 (leave-one-out, ClickBench Q08/Q09): scattering the pairs
     // into one contiguous run per bucket instead of a per-source slice per bucket
     // earned nothing (deleted); presizing each bucket's set to its pair count (not
@@ -9963,8 +10130,10 @@ struct GroupBySink : GroupBySinkBase {
         struct ThreadDir {
             opteryx::carchar::BasicCarcharIndex<K> index;
             std::vector<K> hashes;          // hash per local id
+            std::vector<int64_t> rows;      // COUNT(*) per local id (by_rows only)
             std::vector<uint32_t> remap;    // local id -> global id (after the union)
         };
+        const bool by_rows = cd_by_rows(g);
         std::vector<ThreadDir> dirs(nt);
         std::vector<std::vector<uint32_t>> tr(srcs.size());
         std::vector<uint8_t> src_thread(srcs.size(), 0);
@@ -9982,17 +10151,26 @@ struct GroupBySink : GroupBySinkBase {
                     d.hashes.push_back(P.hashes[e]);
                 tr[i][e] = static_cast<uint32_t>(id);
             }
+            if (by_rows) {
+                d.rows.resize(d.hashes.size(), 0);
+                for (size_t e = 0; e < P.size(); ++e) d.rows[tr[i][e]] += P.grows[e];
+            }
             if (d.hashes.size() > kCDRepartMaxGroups) too_many.store(true, std::memory_order_relaxed);
         });
         if (too_many.load()) return;
         g.cd_dir = opteryx::carchar::BasicCarcharIndex<K>();
         int64_t ng = 0;
+        std::vector<int64_t> rows;   // COUNT(*) per global id (by_rows only)
         for (ThreadDir& d : dirs) {
             d.remap.resize(d.hashes.size());
             for (size_t lid = 0; lid < d.hashes.size(); ++lid) {
                 int64_t id;
                 if (g.cd_dir.find_or_insert_id(d.hashes[lid], ng, id)) ++ng;
                 d.remap[lid] = static_cast<uint32_t>(id);
+            }
+            if (by_rows) {
+                rows.resize(static_cast<size_t>(ng), 0);
+                for (size_t lid = 0; lid < d.rows.size(); ++lid) rows[d.remap[lid]] += d.rows[lid];
             }
         }
         if (static_cast<size_t>(ng) > kCDRepartMaxGroups) return;
@@ -10012,7 +10190,10 @@ struct GroupBySink : GroupBySinkBase {
             std::array<uint32_t, kGBParts + 1> off{};
         };
         std::vector<Scat> sc(srcs.size());
-        auto repart = [&](size_t s, auto id_tag) {
+        // `take`: only pairs of groups marked in it, the sources kept (release = false)
+        // for a later round; null = every pair. Counts add to cd_count[s].
+        std::atomic<long long> left_out{0};   // pairs `take` passed over
+        auto repart = [&](size_t s, auto id_tag, const std::vector<uint8_t>* take, bool release) {
             using Id = decltype(id_tag);
             auto keys_of = [](auto& o) -> auto& {
                 if constexpr (std::is_integral_v<Id>) return o.key;
@@ -10031,6 +10212,38 @@ struct GroupBySink : GroupBySinkBase {
                 GBCountDistinct& SC = srcs[i]->cd[s];
                 const size_t np = SC.size();
                 const std::vector<uint32_t>& t = tr[i];
+                if (take != nullptr) {
+                    std::vector<uint32_t> from(np), group(np);
+                    size_t n = 0;
+                    for (size_t k = 0; k < np; ++k) {
+                        const uint32_t gid = t[SC.pair_gid[k]];
+                        from[n] = static_cast<uint32_t>(k);
+                        group[n] = gid;
+                        n += (*take)[gid];
+                    }
+                    left_out.fetch_add(static_cast<long long>(np - n), std::memory_order_relaxed);
+                    std::vector<Id> keys(n);
+                    for (size_t k = 0; k < n; ++k) {
+                        if constexpr (std::is_integral_v<Id>)
+                            keys[k] = gb_mix2(group[k], SC.pair_vhash[from[k]]);
+                        else
+                            keys[k] = GBCountDistinct::key_w(group[k], SC.pair_vhash[from[k]],
+                                                             SC.pair_vhi[from[k]]);
+                        o.off[gb_part(keys[k]) + 1] += 1;
+                    }
+                    for (size_t b = 0; b < kGBParts; ++b) o.off[b + 1] += o.off[b];
+                    ko.resize(n);
+                    o.gid.resize(n);
+                    std::array<uint32_t, kGBParts> pos;
+                    std::copy(o.off.begin(), o.off.end() - 1, pos.begin());
+                    for (size_t k = 0; k < n; ++k) {
+                        const uint32_t at = pos[gb_part(keys[k])]++;
+                        ko[at] = keys[k];
+                        o.gid[at] = group[k];
+                    }
+                    if (release) SC = GBCountDistinct();
+                    return;
+                }
                 std::vector<Id> tmpw;
                 Id* tmp;
                 if constexpr (std::is_integral_v<Id>) {
@@ -10081,15 +10294,91 @@ struct GroupBySink : GroupBySinkBase {
                 }
             });
             std::vector<int64_t>& out = g.cd_count[s];
-            out.assign(static_cast<size_t>(ng), 0);
+            out.resize(static_cast<size_t>(ng), 0);
             for (const auto& c : tc)
                 for (size_t id = 0; id < c.size(); ++id) out[id] += c[id];
             g.cd_repart[s] = 1;
         };
-        for (size_t s : rs) {
-            if (specs[s].value_wide) repart(s, draken::ops::KeyId128{});
-            else repart(s, uint64_t{});
+        auto run = [&](size_t s, const std::vector<uint8_t>* take, bool release) {
+            if (specs[s].value_wide) repart(s, draken::ops::KeyId128{}, take, release);
+            else repart(s, uint64_t{}, take, release);
+        };
+        // Top-k cut (cd_lead): settle the k groups with the largest bounds, whose least
+        // count is the floor; then only the groups whose bound reaches it.
+        std::vector<uint8_t> take;
+        const int lead = cd_lead(g);
+        if (lead >= 0 && static_cast<size_t>(ng) > topk_k) {
+            const size_t ls = static_cast<size_t>(lead);
+            // Pairs per group in every `step`-th source, on one thread.
+            std::vector<int64_t> bound(static_cast<size_t>(ng), 0);
+            const size_t step = std::max<size_t>(1, srcs.size() / kCDCutSample);
+            for (size_t i = 0; i < srcs.size(); i += step)
+                if (ls < srcs[i]->cd.size())
+                    for (uint32_t e : srcs[i]->cd[ls].pair_gid) bound[tr[i][e]] += 1;
+            std::vector<uint32_t> ord(static_cast<size_t>(ng));
+            for (uint32_t i = 0; i < ord.size(); ++i) ord[i] = i;
+            // Moves the k largest bounds to the front of `ord`; returns the least of them.
+            auto rank = [&] {
+                std::nth_element(ord.begin(), ord.begin() + static_cast<std::ptrdiff_t>(topk_k - 1),
+                                 ord.end(),
+                                 [&](uint32_t a, uint32_t b) { return bound[a] > bound[b]; });
+                return bound[ord[topk_k - 1]];
+            };
+            const int64_t kth = rank();
+            int64_t all = 0, under = 0;   // under: groups that are clearly not in the top k
+            for (int64_t b : bound) { all += b; if (b < kth / 2) under += b; }
+            if (kth >= kCDCutMinKth && under * kCDCutMinShare >= all) {
+                for (auto& c : tc) c.assign(static_cast<size_t>(ng), 0);
+                par(srcs.size(), [&](unsigned t, size_t i) {
+                    if (ls >= srcs[i]->cd.size()) return;
+                    for (uint32_t e : srcs[i]->cd[ls].pair_gid) tc[t][tr[i][e]] += 1;
+                });
+                std::fill(bound.begin(), bound.end(), 0);
+                for (const auto& c : tc)
+                    for (size_t id = 0; id < c.size(); ++id) bound[id] += c[id];
+                rank();
+                take.assign(static_cast<size_t>(ng), 0);
+                for (size_t i = 0; i < topk_k; ++i) take[ord[i]] = 1;
+                run(ls, &take, false);
+                int64_t floor = INT64_MAX;
+                for (size_t i = 0; i < topk_k; ++i) floor = std::min(floor, g.cd_count[ls][ord[i]]);
+                g.cd_floor.store(floor, std::memory_order_relaxed);
+                std::vector<uint8_t> live(static_cast<size_t>(ng));
+                long long cut_pairs = 0;
+                for (size_t id = 0; id < live.size(); ++id) {
+                    live[id] = bound[id] >= floor;
+                    if (!live[id]) cut_pairs += bound[id];
+                    take[id] = live[id] && !take[id];
+                }
+                run(ls, &take, true);
+                for (size_t s : rs) if (s != ls) run(s, &live, true);
+                gb_stats.cd_cut_pairs.fetch_add(cut_pairs, std::memory_order_relaxed);
+            }
         }
+        // Ranked by COUNT(*): the winners are known, so one round of theirs, ties included.
+        if (by_rows && static_cast<size_t>(ng) > topk_k) {
+            std::vector<int64_t> ord = rows;
+            std::nth_element(ord.begin(), ord.begin() + static_cast<std::ptrdiff_t>(topk_k - 1),
+                             ord.end(), std::greater<int64_t>());
+            const int64_t kth = ord[topk_k - 1];
+            // Whether enough pairs are outside them, from the same sample as above.
+            size_t all = 0, under = 0;
+            const size_t step = std::max<size_t>(1, srcs.size() / kCDCutSample);
+            for (size_t i = 0; i < srcs.size(); i += step)
+                for (size_t s : rs) {
+                    if (s >= srcs[i]->cd.size()) continue;
+                    for (uint32_t e : srcs[i]->cd[s].pair_gid) under += rows[tr[i][e]] < kth;
+                    all += srcs[i]->cd[s].size();
+                }
+            if (under * static_cast<size_t>(kCDCutMinShare) >= all) {
+                take.resize(rows.size());
+                for (size_t id = 0; id < rows.size(); ++id) take[id] = rows[id] >= kth;
+                for (size_t s : rs) run(s, &take, true);
+                gb_stats.cd_cut_pairs.fetch_add(left_out.load(), std::memory_order_relaxed);
+            }
+        }
+        if (take.empty())
+            for (size_t s : rs) run(s, nullptr, true);
         if (prof) {
             size_t distinct = 0;
             for (size_t s : rs)

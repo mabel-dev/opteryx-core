@@ -74,6 +74,7 @@ struct Str { const uint8_t* p; uint32_t n; };
 struct Matcher {
     bool ci = false, negate = false, always = false, has_null = false;
     bool require_all = false;   // flags bit2 — LIKE ALL (conjunction over patterns)
+    bool utf8 = false;          // flags bit3 — ci folds Unicode (NVARCHAR), not ASCII
     std::vector<Str> exact, prefix, suffix, glob;
     uint32_t ac_n = 0;
     const uint8_t* accept = nullptr;      // accept bitmap (ac_n bits)
@@ -88,6 +89,7 @@ struct Matcher {
         ci = (flags & 1) != 0;
         negate = (flags & 2) != 0;
         require_all = (flags & 4) != 0;
+        utf8 = (flags & 8) != 0;
         // require_all is a conjunction, so it cannot ride the ANY fast structures:
         // `always` short-circuits the disjunction to true (meaningless in a
         // conjunction — compile_like_any drops those patterns instead), and the
@@ -231,22 +233,21 @@ inline void la_resolve(const Matcher& m, bool hit, bool& set_bit, bool& is_null)
     is_null = like_null;
 }
 
-// Fold a subject into `scratch` when ci; return the (ptr,len) to match against.
-// `utf8` selects Unicode simple-fold (NVARCHAR) vs ASCII fold (VARCHAR); it MUST
-// match the fold the plan-time compiler applied to the needles (compile_like_any
-// always Unicode-folds, which equals ASCII fold on the ASCII bytes a VARCHAR
-// holds — so ASCII fold here is the same bytes, just cheaper). Both folds are
-// byte-length-preserving, so scratch stays size n.
-inline const uint8_t* la_fold(const Matcher& m, bool utf8, const uint8_t* s, uint32_t n,
-                              std::vector<uint8_t>& scratch) {
-    if (!m.ci) return s;
-    scratch.resize(n);
-    if (utf8) {
-        draken_utf8ci::casefold(s, n, scratch.data());
-    } else {
-        for (uint32_t i = 0; i < n; ++i) scratch[i] = draken_glob::ascii_lower(s[i]);
+// Fold a subject into `scratch` when ci; return what to match against. The blob
+// says which fold compile_like_any applied to the needles — Unicode for NVARCHAR,
+// ASCII for VARCHAR/VARBINARY — so the subject always gets the same one. The
+// Unicode fold can change the byte length.
+inline Str la_fold(const Matcher& m, const uint8_t* s, uint32_t n, std::vector<uint8_t>& scratch) {
+    if (!m.ci || n == 0) return Str{s, n};
+    if (m.utf8) {
+        const size_t most = draken_utf8ci::max_folded(n);
+        if (scratch.size() < most) scratch.resize(most);
+        return Str{scratch.data(), static_cast<uint32_t>(draken_utf8ci::casefold(s, n, scratch.data()))};
     }
-    return scratch.empty() ? s : scratch.data();
+    if (scratch.size() < n) scratch.resize(n);
+    uint8_t* d = scratch.data();   // a local, so the byte stores cannot alias it and the loop vectorises
+    for (uint32_t i = 0; i < n; ++i) d[i] = draken_glob::ascii_lower(s[i]);
+    return Str{d, n};
 }
 
 }  // namespace
@@ -299,8 +300,8 @@ VecResult draken_like_any(void* ctx, const DrakenVector* const* args, uint32_t n
         if (!la_is_string(child->type))
             { draken_free(out); if (validity) draken_free(validity);
               return draken_error_sentinel("draken_like_any: ARRAY elements must be string-typed"); }
-        // VARBINARY elements are a legal ILIKE ANY subject: la_fold with utf8=false
-        // is the ASCII fold VARCHAR already gets. See draken_like for the ruling.
+        // VARBINARY elements are a legal ILIKE ANY subject, folded ASCII as VARCHAR
+        // is. See draken_like for the ruling.
         const bool child_utf8 = child->type == DRAKEN_NVARCHAR;
         if (child_utf8 && m.glob_has_byte('_'))
             { draken_free(out); if (validity) draken_free(validity);
@@ -321,8 +322,8 @@ VecResult draken_like_any(void* ctx, const DrakenVector* const* args, uint32_t n
                 const DrakenStringSlot* es = &csa->slots[child->selection[jj]];
                 const uint8_t* ed = reinterpret_cast<const uint8_t*>(str_data(es, csa->arena));
                 const uint32_t el = str_length(es);
-                const uint8_t* ef = la_fold(m, child_utf8, ed, el, scratch);
-                if (m.probe(ef, el)) hit = true;
+                const Str ef = la_fold(m, ed, el, scratch);
+                if (m.probe(ef.p, ef.n)) hit = true;
             }
             bool set_bit, is_null;
             la_resolve(m, hit, set_bit, is_null);
@@ -346,8 +347,8 @@ VecResult draken_like_any(void* ctx, const DrakenVector* const* args, uint32_t n
             const DrakenStringSlot* vs = &vsa->slots[j];
             const uint8_t* vd = reinterpret_cast<const uint8_t*>(str_data(vs, vsa->arena));
             const uint32_t vl = str_length(vs);
-            const uint8_t* vf = la_fold(m, subj_utf8, vd, vl, scratch);
-            uhit[j] = m.probe(vf, vl) ? 1 : 0;
+            const Str vf = la_fold(m, vd, vl, scratch);
+            uhit[j] = m.probe(vf.p, vf.n) ? 1 : 0;
         }
         for (uint32_t i = 0; i < n; ++i) {
             if (!la_row_valid(subject, i)) {

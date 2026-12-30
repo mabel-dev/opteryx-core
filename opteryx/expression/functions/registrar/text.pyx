@@ -928,30 +928,107 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             ),
         ),
         FunctionDefinition(
+            name="BM25",
+            aliases=(),
+            category="text",
+            volatility="stable",
+            deterministic=False,
+            lifecycle=LifecycleSpec(status="active"),
+            summary="Rank rows by how well a column matches some words, by its text index.",
+            documentation=(
+                "The column must have a text index (CREATE TEXT INDEX). A higher score is a "
+                "better match: rarer words count for more, repeats add less each time, and a "
+                "word in a short text counts for more than in a long one. A row with none of "
+                "the words scores 0, and a row with no text is NULL. Rarity and length are "
+                "measured over the whole table, whatever the query filters. Only the first "
+                "16 characters of a word are indexed and searched."
+            ),
+            overloads=(
+                # The binder makes it the sum of a `_BM25_TERM` for each word.
+                FunctionOverload(
+                    id="BM25",
+                    parameters=(
+                        _string,
+                        ParameterSpec(name="words", type_family="string", constant_only=True),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_FLOAT64),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="default",
+                        cost_us_per_million=1_000.0,
+                    ),
+                ),
+            ),
+        ),
+        FunctionDefinition(
+            name="_BM25_TERM",
+            aliases=(),
+            category="text",
+            volatility="immutable",
+            deterministic=True,
+            lifecycle=LifecycleSpec(status="active"),
+            summary="One word's part of a BM25 score.",
+            documentation=(
+                "Internal. A row's words, the word, the rows holding it, the rows indexed and "
+                "the words indexed."
+            ),
+            overloads=(
+                FunctionOverload(
+                    id="_BM25_TERM",
+                    parameters=(
+                        ParameterSpec(name="row_words", type_family="array"),
+                        ParameterSpec(name="term", type_family="string"),
+                        ParameterSpec(name="rows_with_term", type_family="integer"),
+                        ParameterSpec(name="rows", type_family="integer"),
+                        ParameterSpec(name="words", type_family="integer"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_FLOAT64),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="default",
+                        cost_us_per_million=1_000.0,
+                    ),
+                ),
+            ),
+        ),
+        FunctionDefinition(
             name="_MATCH_AGAINST",
             aliases=(),
             category="text",
             volatility="stable",
             deterministic=False,
             lifecycle=LifecycleSpec(status="active"),
-            summary="Text matching by embedding cosine similarity.",
+            summary="Search a column by its text index or its embedding index.",
             documentation=(
-                "True when the cosine similarity of the column's stored embeddings and "
-                "the query's >= the `match_threshold` session variable (default 0.5). "
-                "The column must have an embedding index (CREATE EMBEDDING INDEX); its "
-                "vectors are read, and only the query is embedded, by the installed "
-                "embedder, which must be the one the index was built with. A row with no "
-                "vector (NULL or empty text) never matches."
+                "The column must have a search index. Over a text index (CREATE TEXT INDEX), "
+                "true when the row holds any of the words; IN BOOLEAN MODE takes `+word` "
+                "(must be there) and `-word` (must not be). Only the first 16 characters of "
+                "a word are indexed and searched. Over an embedding index (CREATE EMBEDDING "
+                "INDEX), true when the cosine similarity of the stored embedding and the "
+                "query's >= the `match_threshold` session variable (default 0.5); only the "
+                "query is embedded, by the installed embedder, which must be the one the "
+                "index was built with. A row with no text never matches."
             ),
             overloads=(
-                # MATCH has only this form: the binder puts the column's embedding index
-                # in place of the column and refuses a column without one (RAG design D-10).
+                # The binder puts the column's index in place of the column and refuses a
+                # column without one (RAG design D-10).
                 FunctionOverload(
                     id="_MATCH_AGAINST_INDEX",
                     parameters=(
                         ParameterSpec(name="index", type_family="vector"),
                         ParameterSpec(name="query", type_family="string"),
                     ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_BOOLEAN),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="default",
+                        cost_us_per_million=1_000.0,
+                    ),
+                ),
+                # Over a text index: the search as an expression, compiled in its place.
+                FunctionOverload(
+                    id="_MATCH_AGAINST_WORDS",
+                    parameters=(ParameterSpec(name="found", type_family="boolean"),),
                     return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_BOOLEAN),
                     kernel=KernelSpec(
                         engine="draken",

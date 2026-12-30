@@ -23,9 +23,11 @@ namespace nb = nanobind;
 void register_vector_json(nb::module_ &m);
 void register_vector_sketch_reduce(nb::module_ &m);
 void register_disk_reader(nb::module_ &m);  // src/cpp/disk_reader_native.cpp
+void register_word_splitter(nb::module_ &m);  // src/cpp/word_splitter_native.cpp
 
 NB_MODULE(vectors, m) {
     register_vector_json(m);
     register_vector_sketch_reduce(m);
     register_disk_reader(m);
+    register_word_splitter(m);
 }

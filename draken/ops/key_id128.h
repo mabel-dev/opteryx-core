@@ -32,8 +32,8 @@
 // The keys are secret, drawn at random once per process (draken_key_id128_keys, one
 // home in draken_native): with public keys the rounds invert and anyone could solve
 // for a collision on a key of 16 bytes or more. OPTERYX_KEY_SEED pins them for tests.
-// The ids never leave the process; the 64-bit draken_hash, Morsel.hash and every
-// persisted sketch are unchanged.
+// The ids never leave the process; the 64-bit draken_hash and every persisted sketch
+// are unchanged.
 
 #include <cstdint>
 #include <cstring>
@@ -48,7 +48,7 @@ typedef struct {
     uint64_t k[4][2];
     uint64_t null_id[2];
 } DrakenKeyId128Keys;
-// The process's keys (defined in draken/morsels/cxx_morsel_ops.cpp only).
+// The process's keys (defined in draken/ops/key_id128_keys.cpp only).
 const DrakenKeyId128Keys* draken_key_id128_keys(void);
 }
 
@@ -180,11 +180,36 @@ struct KeyId128Ctx {
     // > 12 B: out of line, so the long tiers do not bloat every loop.
     __attribute__((noinline)) KeyId128 string_id_ext(const DrakenStringSlot* s,
                                                      const uint8_t* arena) const {
-        const uint32_t len = s->inl.length;
-        const uint8_t* p = arena + s->ext.arena_offset;
-        if (len <= 16) return out(grypM(p, len));
-        if (len < 64) return out(grypS(p, len));
-        return out(grypL(p, len));
+        return out(gryp_long(arena + s->ext.arena_offset, s->inl.length));
+    }
+    __attribute__((always_inline)) aes::v128 gryp_long(const uint8_t* p, uint32_t len) const {
+        if (len <= 16) return grypM(p, len);
+        if (len < 64) return grypS(p, len);
+        return grypL(p, len);
+    }
+
+    // The id of a value held as bytes, not a slot: string_id of the slot those bytes make.
+    __attribute__((always_inline)) KeyId128 bytes_id(const uint8_t* p, uint32_t len) const {
+        if (len > STR_INLINE_MAX) return bytes_id_ext(p, len);
+        uint64_t d0 = 0, d1 = 0;   // bytes 0-7 and 8-11, zero-padded; loads stay in [p, p + len)
+        if (len >= 8) {
+            std::memcpy(&d0, p, 8);
+            uint32_t t;
+            std::memcpy(&t, p + len - 4, 4);
+            d1 = static_cast<uint64_t>(t) >> (8u * (12u - len));
+        } else if (len >= 4) {
+            uint32_t a, t;
+            std::memcpy(&a, p, 4);
+            std::memcpy(&t, p + len - 4, 4);
+            d0 = a | (static_cast<uint64_t>(t) << (8u * (len - 4u)));
+        } else if (len != 0) {
+            d0 = p[0] | (static_cast<uint64_t>(p[len >> 1]) << (8u * (len >> 1)))
+               | (static_cast<uint64_t>(p[len - 1]) << (8u * (len - 1u)));
+        }
+        return out(gryp4(aes::words(len | (d0 << 32), (d0 >> 32) | (d1 << 32))));
+    }
+    __attribute__((noinline)) KeyId128 bytes_id_ext(const uint8_t* p, uint32_t len) const {
+        return out(gryp_long(p, len));
     }
 
     // The whitening of column `position`'s combine, hoisted out of a row loop.

@@ -41,6 +41,8 @@ SAN      ?= -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-fra
 # -w because the code under test is not this harness's to warn about; the
 # harness sources themselves are small enough to keep clean by inspection.
 BASE     := $(CXXSTD) $(OPT) -g $(SAN) -w
+# Gryponyx (draken/ops/key_id128.h) needs AES-NI on x86; the wheels' ISA floor has it.
+BASE     += $(if $(filter x86_64 amd64,$(shell uname -m)),-maes -msse4.1)
 # UBSan's check on a signed __int128 multiply calls __muloti4, which only compiler-rt provides (libgcc does not).
 ifneq ($(shell uname),Darwin)
 BASE     += --rtlib=compiler-rt
@@ -79,6 +81,7 @@ SKENE_SRCS := $(wildcard $(ROOT)/skene/src/*.cpp) \
               $(ROOT)/draken/core/vector_alloc.cpp \
               $(ROOT)/draken/core/mem_account.cpp \
               $(ROOT)/draken/core/slab_pool.cpp \
+              $(ROOT)/draken/ops/key_id128_keys.cpp \
               $(ROOT)/draken/simd/simd_hash.cpp \
               $(ROOT)/draken/simd/simd_env.cpp \
               $(ROOT)/draken/simd/cpu_features.cpp \

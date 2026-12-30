@@ -113,6 +113,7 @@ class MergeNode(BasePlanNode):
         # (merge_desugar); the stream carries the vector where the text is unchanged and
         # embeds the rest. A DELETE appends nothing.
         from opteryx.planner.logical_planner.merge_desugar import MERGE_EMBEDDING_TEXT_COLUMN
+        from opteryx.types.schema import text_indexes
 
         embedder = None
         if step.embedding_fill is not None and self.target_column_names:
@@ -129,7 +130,12 @@ class MergeNode(BasePlanNode):
             embedder=embedder,
             column_order=list(self.target_column_names),
             carry_text_column=MERGE_EMBEDDING_TEXT_COLUMN if embedder is not None else None,
+            text_indexes=text_indexes(self.target_schema),
         )
+        # NULL in the projection; the stream fills them, so they are never buffered.
+        self._text_index_columns = {
+            column.encode() for _, column in text_indexes(self.target_schema)
+        }
         self._embedding_text = (
             None if embedder is None else MERGE_EMBEDDING_TEXT_COLUMN.encode()
         )
@@ -248,7 +254,9 @@ class MergeNode(BasePlanNode):
         # `take` gathers natively off an int32 array without leaving the
         # substrate; `select` narrows to the target's own columns, dropping the
         # three control columns the sink has now consumed.
-        kept = morsel.column_names[:n_target]
+        kept = [
+            n for n in morsel.column_names[:n_target] if n not in self._text_index_columns
+        ]
         if self._embedding_text is not None:
             kept = kept + [self._embedding_text]
         rows = morsel.take(indices).select(kept)

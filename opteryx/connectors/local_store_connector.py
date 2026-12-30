@@ -29,6 +29,7 @@ from opteryx.exceptions import ColumnNotFoundError, ConcurrentModificationError,
 from opteryx.exceptions import ExecutionError
 from opteryx.models.dataset_descriptor import DatasetDescriptor
 from opteryx.models.manifest import Manifest
+from opteryx.types.schema import TEXT_INDEX_PURPOSE
 from opteryx.types.schema import ColumnDescriptor
 from opteryx.types.schema import RelationDescriptor
 from opteryx.types.schema import VECTOR_INDEX_PURPOSE
@@ -1612,8 +1613,18 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         for path in ([] if current is None else current.file_paths()):
             source_path = os.path.join(relation_dir, path)
             with open(source_path, "rb") as f:
+                patched = f.read()
+            # A file written before an index was declared has no such column to drop.
+            held = {
+                column.name
+                for column in _rugo_parquet.read_metadata_from_memoryview(
+                    memoryview(patched)
+                ).schema_columns
+            }
+            file_drop = [name for name in drop or [] if name in held]
+            if file_drop or rename or add or retype:
                 patched = _rugo_parquet.patch_columns(
-                    f.read(), drop=drop, rename=rename, add=add, retype=retype
+                    patched, drop=file_drop or None, rename=rename, add=add, retype=retype
                 )
 
             file_name = f"data-{unique_id()}.parquet"
@@ -1748,8 +1759,41 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         author: Optional[str] = None,
     ) -> None:
         """Add the embedding column and its properties in ONE snapshot - see
-        Writable.declare_embedding_column. Schema only: no file is touched, so the
-        files already written have no such column and read it as NULL."""
+        Writable.declare_embedding_column."""
+        self._declare_index_column(
+            relation_name,
+            column_name,
+            column_type,
+            {"type": VECTOR_INDEX_PURPOSE, "describes": source_column},
+            properties={"embedding_column": source_column, "embedding_identity": identity},
+        )
+
+    def declare_text_index(
+        self,
+        relation_name: str,
+        source_column: str,
+        column_name: str,
+        column_type,
+        author: Optional[str] = None,
+    ) -> None:
+        """Add a text index column - see Writable.declare_text_index."""
+        self._declare_index_column(
+            relation_name,
+            column_name,
+            column_type,
+            {"type": TEXT_INDEX_PURPOSE, "describes": source_column},
+        )
+
+    def _declare_index_column(
+        self,
+        relation_name: str,
+        column_name: str,
+        column_type,
+        purpose: Dict[str, str],
+        properties: Optional[Dict[str, str]] = None,
+    ) -> None:
+        """Schema only: no file is touched, so the files already written have no such
+        column and read it as NULL."""
         self._validate_relation_name(relation_name)
         relation_dir = self._relation_dir(relation_name)
         with _commit_lock(relation_dir):
@@ -1769,7 +1813,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
                     name=column_name,
                     column_type=column_type,
                     nullable=True,
-                    purpose={"type": VECTOR_INDEX_PURPOSE, "describes": source_column},
+                    purpose=purpose,
                 )
             )
             new_schema = RelationDescriptor(name=relation_name, columns=columns)
@@ -1783,7 +1827,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
                     carried_positions=[k if k < carried_width else None for k in range(len(columns))],
                 ),
                 schema=new_schema,
-                properties={"embedding_column": source_column, "embedding_identity": identity},
+                properties=properties,
             )
 
     def drop_embedding_column(

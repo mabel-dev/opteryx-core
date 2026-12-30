@@ -38,7 +38,7 @@ AGGREGATE_EXAMPLES: dict[str, tuple[Example, ...]] = {
         ),
     ),
     "APPROX_COUNT_DISTINCT": (
-        Example(sql="SELECT APPROX_COUNT_DISTINCT(name) FROM $planets;", result=("9",)),
+        Example(sql="SELECT APPROX_COUNT_DISTINCT(id) FROM $planets;", result=("9",)),
     ),
     "APPROX_PERCENTILE": (
         Example(sql="SELECT APPROX_PERCENTILE(number_of_moons, 0.5) FROM $planets;", result=("5.0",)),

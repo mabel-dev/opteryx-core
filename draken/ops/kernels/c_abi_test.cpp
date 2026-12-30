@@ -3432,6 +3432,34 @@ void test_draken_sort() {
     expect_error(call(fn, nullptr, {a}));           // the child operand is mandatory
     expect_error(call(fn, nullptr, {child, child}));
 }
+// One term's BM25: idf * tf / (tf + 1.2 * (0.25 + 0.75 * length / average length)).
+void test_draken__bm25_term() {
+    func_fn fn = reg("draken__bm25_term");
+    Pool p;
+    DrakenVector* child = p.s(with_nulls(strs({"red", "planet", "red", "sky", "red"}), {1, 1, 1, 1, 0}));
+    DrakenVector* a = p.f(with_nulls(make_array_parent({0, 3, 3, 3, 5}, kIdent, 4), {1, 0, 1, 1}));
+    DrakenVector* term = p.s(make_string_constant("red", 4, DRAKEN_VARCHAR));
+    DrakenVector* holding = p.f(konst<int64_t>(1, 4, DRAKEN_INT64));
+    DrakenVector* rows = p.f(konst<int64_t>(3, 4, DRAKEN_INT64));
+    DrakenVector* words = p.f(konst<int64_t>(6, 4, DRAKEN_INT64));
+    const double first = std::log(1.0 + 2.5 / 1.5) * 2.0 / (2.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.0));
+    // Twice in row 0; row 1 is a NULL list; row 2 is empty; a NULL element is no word.
+    expect_f64(call(fn, nullptr, {a, term, holding, rows, words, child}), {first, NUL, 0.0, 0.0});
+    // The counts are read per row, and a NULL one makes the score NULL.
+    DrakenVector* two = p.f(make_array_parent({0, 3, 6}, kIdent, 2));
+    DrakenVector* twice = p.s(strs({"red", "planet", "red", "red", "planet", "red"}));
+    DrakenVector* term2 = p.s(make_string_constant("red", 2, DRAKEN_VARCHAR));
+    DrakenVector* rows2 = p.f(konst<int64_t>(3, 2, DRAKEN_INT64));
+    DrakenVector* words2 = p.f(konst<int64_t>(6, 2, DRAKEN_INT64));
+    DrakenVector* varied = p.f(dense<int64_t>({1, 3}, DRAKEN_INT64));
+    const double second = first / std::log(1.0 + 2.5 / 1.5) * std::log(1.0 + 0.5 / 3.5);
+    expect_f64(call(fn, nullptr, {two, term2, varied, rows2, words2, twice}), {first, second});
+    DrakenVector* missing = p.f(with_nulls(dense<int64_t>({1, 1}, DRAKEN_INT64), {1, 0}));
+    expect_f64(call(fn, nullptr, {two, term2, missing, rows2, words2, twice}), {first, NUL});
+    expect_error(call(fn, nullptr, {a, term, holding, rows, words}));          // no elements
+    expect_error(call(fn, nullptr, {a, term, holding, rows, words, holding})); // not strings
+    expect_error(call(fn, nullptr, {two, term, varied, rows2, words2, twice})); // lengths differ
+}
 // `@>` any / `@>>` all against a bind-time needle set; a NULL array row is NULL.
 void test_draken_array_contains_any() {
     func_fn fn = reg("draken_array_contains_any");
@@ -4275,6 +4303,7 @@ int main() {
         {"draken_date_format", test_draken_date_format},
         {"draken_length_array", test_draken_length_array},
         {"draken_sort", test_draken_sort},
+        {"draken__bm25_term", test_draken__bm25_term},
         {"draken_array_contains_any", test_draken_array_contains_any},
         {"draken_array_contains_all", test_draken_array_contains_all},
         {"draken_array_compare", test_draken_array_compare},

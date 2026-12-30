@@ -4,8 +4,11 @@ Status, 2026-12-30: step 1 is under way; steps 2 and 3 are proposals.
 
 - **On:** daily catalog backups kept 28 days (running since 22 November), and deleted files on `opteryx_data`
   kept 35 days (raised from 7 on 30 December). The full 28-day window is reached on **27 January 2027**.
-- **Written, not deployed:** the restore tool, the maintenance pause and the daily check.
-- **Not done:** the drill.
+- **Live:** the maintenance pause and the daily check (08:00 UTC).
+- **Drilled on 30 December:** a dropped table and a dropped workspace both came back identical from point-in-time
+  recovery. Copying the catalog took 10 minutes, the restores 10 and 18 seconds, on very small tables
+  ([results](../../opteryx-catalog/docs/RESTORE_RUNBOOK.md)).
+- **Not done:** a drill from a daily backup, and one on a large table.
 
 Sections 1 to 4 describe the position before that change, except where they say otherwise.
 The decisions for the architect are in section 7.
@@ -67,8 +70,9 @@ Everything is in Google project `mabeldev`, and in region us-east1 unless stated
 Not ours to back up: tables in a customer's own catalog, database or bucket. We hold only the connection,
 which is in `catalogs`.
 
-A separate Firestore database, `(default)` in europe-west2, is the pre-November copy of accounts and jobs.
-It should not be counted as a backup, because live writes no longer go there (NOTE).
+A separate Firestore database, `(default)` in europe-west2, is what remains of the pre-November store. Its account
+and job records are gone (read 2026-12-30). An export from 7 December, `gs://mabeldev-firestore-backups-euw2`,
+and daily backups that expire by early January may still hold them. None of it counts as a backup.
 
 ## 3. What protects it today
 

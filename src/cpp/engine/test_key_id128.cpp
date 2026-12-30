@@ -127,6 +127,8 @@ int main(int argc, char** argv) {
     for (const std::string& s : strs) {
         const KeyId128 id = id_of(ctx, s);
         check(id != ctx.null_id, "a string has NULL_ID");
+        check(ctx.bytes_id(reinterpret_cast<const uint8_t*>(s.data()), static_cast<uint32_t>(s.size())) == id,
+              "bytes_id differs from the slot's string_id");
         if (!seen.insert(id).second) {
             check(false, "two strings share an id");
             break;

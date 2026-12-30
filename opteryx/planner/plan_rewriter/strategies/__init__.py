@@ -9,6 +9,7 @@
 from opteryx.planner.plan_rewriter.strategies.intersect_except_all_to_window_join import (
     IntersectExceptAllToWindowJoinStrategy,
 )
+from opteryx.planner.plan_rewriter.strategies.text_ranking import TextRankingStrategy
 from opteryx.planner.plan_rewriter.strategies.window_to_join import WindowToJoinStrategy
 
 # FULL OUTER no longer needs a rewrite: the native engine implements it directly
@@ -24,5 +25,6 @@ from opteryx.planner.plan_rewriter.strategies.window_to_join import WindowToJoin
 # which was only ever correct for a leg over exactly one relation.
 STRATEGIES: list = [
     WindowToJoinStrategy,          # runs first — aggregate Window nodes must be eliminated before join planning
+    TextRankingStrategy,           # after windows: a window copies the plan under it
     IntersectExceptAllToWindowJoinStrategy,  # INTERSECT/EXCEPT ALL -> ROW_NUMBER + semi/anti join
 ]

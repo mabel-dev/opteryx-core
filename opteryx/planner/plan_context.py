@@ -18,10 +18,20 @@ The estimated statistics are native (`StatisticsStore`, native plan graph P5):
 keyed by the plan's integer node ids, read through typed accessors.
 """
 
+from typing import NamedTuple
+
 from opteryx.compiled.planner.column_table import ColumnTable
 from opteryx.compiled.planner.plan_graph import NodeIds
 from opteryx.compiled.planner.statistics import StatisticsStore
 from opteryx.compiled.structures.expressions import ExprArena
+
+
+class TextRanking(NamedTuple):
+    """The counts one BM25(column, 'words') scores with, joined on as a one-row relation."""
+
+    key: tuple  # (relation, column, query), names folded
+    terms: tuple  # the index terms searched for, one `$rows_<i>` count each
+    cut: list  # (word, its terms) of each query word longer than the index holds
 
 
 class PlanContext:
@@ -43,6 +53,8 @@ class PlanContext:
         "collision_qualified_outputs",
         "folded_scans",
         "written_names",
+        "ranks_text",
+        "text_rankings",
     )
 
     def __init__(self) -> None:
@@ -111,3 +123,8 @@ class PlanContext:
         # renamed relation -> the name the reader wrote, None if they wrote none. Filled by
         # relation_resolver.rename_relations, read by planner/reader_names.py.
         self.written_names: dict = {}
+        # The statement calls BM25 (set as the call is built), and the counts the Plan
+        # Rewriter joined on for it (strategies/text_ranking.py): relation alias ->
+        # TextRanking, which the binder makes the score from.
+        self.ranks_text: bool = False
+        self.text_rankings: dict = {}

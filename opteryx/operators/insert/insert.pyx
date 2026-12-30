@@ -30,6 +30,7 @@ from opteryx.models import NonTabularResult
 from opteryx.models import QueryProperties
 from opteryx.models import row_count_phrase
 from opteryx.models import rows_message
+from opteryx.types.schema import text_indexes
 
 # BasePlanNode and Morsel in scope via _operators.pyx include (the latter
 # cimported there from draken.morsels.morsel).
@@ -111,6 +112,7 @@ class InsertNode(BasePlanNode):
                 None if self.target_schema is None
                 else [c.name for c in self.target_schema.columns]
             ),
+            text_indexes=() if self.target_schema is None else text_indexes(self.target_schema),
         )
 
     def carry(self, morsel):

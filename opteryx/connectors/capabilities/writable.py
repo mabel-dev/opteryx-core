@@ -745,6 +745,21 @@ class Writable:
             f"{self.__class__.__name__} does not support an embedding column"
         )
 
+    def declare_text_index(
+        self,
+        relation_name: str,
+        source_column: str,
+        column_name: str,
+        column_type: "ColumnType",
+        author: Optional[str] = None,
+    ) -> None:
+        """Declare a text index (``CREATE TEXT INDEX <column_name> ON t (<source_column>)``):
+        add `column_name` (a list of words) with purpose
+        ``{"type": "text_index", "describes": source_column}``. Schema only: no data file is
+        rewritten, and files written before read the column as NULL. `drop_column` removes it.
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} does not support a text index")
+
     def drop_embedding_column(
         self, relation_name: str, column_name: str, author: Optional[str] = None
     ) -> None:

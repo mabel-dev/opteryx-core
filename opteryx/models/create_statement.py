@@ -114,15 +114,15 @@ def render_create_table(
     One statement, then an ALTER when the table is clustered - see the module
     docstring for why clustering cannot ride along in the CREATE - an ALTER per
     settable table property (`SET TBLPROPERTIES`, which CREATE TABLE has no clause
-    for either), and a CREATE EMBEDDING INDEX for the embedding column, which the
+    for either), and a CREATE INDEX for each search index column, which the
     system fills and so is never declared as a column. The embedding properties are
     the index's, so its statement carries them.
     """
-    from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
 
     name = quote_qualified_name(relation_name)
 
-    body = [_render_column(column) for column in schema.columns if not is_vector_index(column)]
+    body = [_render_column(column) for column in schema.columns if not search_index_type(column)]
     body.extend(_render_constraint(relationship) for relationship in relationships or [])
 
     statements = ["CREATE TABLE {} (\n{}\n)".format(name, ",\n".join(body))]
@@ -137,21 +137,21 @@ def render_create_table(
             quoted = str(value).replace("'", "''")
             statements.append(f"ALTER TABLE {name} SET TBLPROPERTIES ('{key}' = '{quoted}')")
 
-    statements.extend(_embedding_index_statements(name, schema))
+    statements.extend(_index_statements(name, schema))
 
     return ";\n\n".join(statements) + ";"
 
 
-def _embedding_index_statements(name: str, schema) -> List[str]:
-    """A CREATE EMBEDDING INDEX per embedding index column: the system fills the column, so
+def _index_statements(name: str, schema) -> List[str]:
+    """A CREATE EMBEDDING|TEXT INDEX per search index column: the system fills the column, so
     it is never declared as one."""
-    from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
 
     return [
-        f"CREATE EMBEDDING INDEX {quote_identifier(column.name)} ON {name} "
+        f"CREATE {search_index_type(column).upper()} INDEX {quote_identifier(column.name)} ON {name} "
         f"({quote_identifier(column.purpose['describes'])})"
         for column in schema.columns
-        if is_vector_index(column)
+        if search_index_type(column)
     ]
 
 
@@ -166,16 +166,16 @@ def render_create_view(view_name: str, statement: str) -> str:
 
 
 def render_create_materialized_view(relation_name: str, statement: str, schema) -> str:
-    """The stored defining SELECT, in the statement that defines it, then its embedding indexes.
+    """The stored defining SELECT, in the statement that defines it, then its search indexes.
 
     Unlike a table's, this really was kept: CREATE MATERIALIZED VIEW is CTAS
     plus registration, and the registration records the defining query so a
-    refresh can re-run it. An embedding index is not part of that query, so it
+    refresh can re-run it. A search index is not part of that query, so it
     follows as its own statement, as on a table.
     """
     name = quote_qualified_name(relation_name)
     statements = [f"CREATE MATERIALIZED VIEW {name} AS\n{statement.strip().rstrip(';')}"]
-    statements.extend(_embedding_index_statements(name, schema))
+    statements.extend(_index_statements(name, schema))
     return ";\n\n".join(statements) + ";"
 
 

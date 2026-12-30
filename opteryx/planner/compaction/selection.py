@@ -24,8 +24,9 @@ Three rule families, tried in the order ``compact()`` used:
   D  layout debt      one file rewritten purely because of how it was written:
                       without the per-column layout the engine now writes
                       (PARQUET_WRITE_NARROW_CHUNK_BYTES, when that knob is on),
-                      or, in a relation with float columns, without the current
-                      "storage" profile (rugo.write_profile). Last: without it
+                      in a relation with float columns, without the current
+                      "storage" profile (rugo.write_profile), or before the
+                      relation had a text index it has now. Last: without it
                       existing data never moves, because A-C (and FINAL on
                       compacted files) select nothing.
 
@@ -76,9 +77,13 @@ class CompactionFile:
     layout_stale: bool = False
     """Not written the way compaction writes now — its footer does not carry the
     current ``rugo.narrow_chunk_bytes`` (layout on) or ``rugo.write_profile``
-    (relation with float columns). Not a manifest fact: the planning strategy
-    reads it off the footers, and only when one of the two applies, so it is
-    False whenever it was not looked at."""
+    (relation with float columns), or it does not hold a text index the relation
+    has. Not a manifest fact: the planning strategy reads it off the footers, and
+    only when one of these applies, so it is False whenever it was not looked at."""
+
+    text_indexes_held: Tuple[str, ...] = ()
+    """The relation's text index columns this file holds, read off the footer with
+    ``layout_stale``. Empty when it was not looked at: the rewrite then fills them."""
 
 
 def compaction_files(manifest) -> List[CompactionFile]:
@@ -548,7 +553,7 @@ def select_compaction_plan(
         return SelectionResult(
             SelectionOutcome.NOTHING_TO_DO,
             detail="no rule selected files: nothing small, overlapping, heavily deleted "
-            "or written without the current layout",
+            "or written without the current layout or a text index",
         )
 
     return SelectionResult(SelectionOutcome.PLANNED, plan=plan, detail=plan.reason)

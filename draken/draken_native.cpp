@@ -320,7 +320,7 @@ static VectorOwner make_int64_dict(
 //
 // Slot format (see core/string_slot.h):
 //   short (len ≤ 12): inline bytes, zero-padded.
-//   long  (len > 12): big-endian prefix + XXH3 hash32 + u32 arena_offset.
+//   long  (len > 12): big-endian prefix + 0 (dead hash32) + u32 arena_offset.
 // ---------------------------------------------------------------------------
 
 static VectorOwner make_string_from_sequence(nb::list seq) {
@@ -596,7 +596,7 @@ static VectorOwner make_constant_view(const VectorOwner& src, uint32_t length) {
 //
 // Deduplicates the input sequence into unique slots (in first-appearance order).
 // Equal values share one slot; dedup uses exact sg_eq_slots semantics, with
-// length/prefix/hash32 as fast negative filters before arena-byte verification.
+// length/prefix as fast negative filters before arena-byte verification.
 //
 // Ownership:
 //   data_buf   = single block [DrakenStringArena | unique_slots | arena_bytes].
@@ -7295,8 +7295,8 @@ NB_MODULE(draken_native, m) {
         //   INT64 vectors: scalar is int (int64_t).
         //   STRING vectors: scalar is str (Python unicode).
         //     The literal's slot is built at the edge using the same D.1 path
-        //     (str_init_inline / str_init_extern + XXH3_64bits) so that
-        //     equality can fast-reject on length/prefix/hash32 before exact
+        //     (str_init_inline / str_init_extern) so that
+        //     equality can fast-reject on length/prefix before exact
         //     arena-byte verification.
         //     For long literals arena_offset is set to 0; str_data(slot, bytes)
         //     returns bytes directly.
@@ -8462,18 +8462,6 @@ NB_MODULE(draken_native, m) {
         .def("slice", [](const CxxMorsel& cm, uint32_t start, uint32_t length) -> CxxMorsel {
             return cxx_slice(cm, start, length);
         })
-        // Row-routing scatter → list of W disjoint sub-morsels by hash(key) % W
-        // (parallel grouped-agg producer side; also the test surface for the kernel).
-        .def("scatter", [](const CxxMorsel& cm, nb::list key_cols, uint32_t W) -> nb::list {
-            const uint32_t nc = static_cast<uint32_t>(nb::len(key_cols));
-            std::vector<int32_t> cols(nc > 0u ? nc : 1u);
-            for (uint32_t i = 0; i < nc; ++i) cols[i] = nb::cast<int32_t>(key_cols[i]);
-            std::vector<CxxMorsel> bins =
-                cxx_scatter(cm, nc > 0u ? cols.data() : nullptr, nc, W);
-            nb::list out;
-            for (CxxMorsel& b : bins) out.append(nb::cast(std::move(b)));
-            return out;
-        })
         .def("mask", [](const CxxMorsel& cm, const VectorOwner& mask) -> CxxMorsel {
             return cxx_mask(cm, mask.vec);
         })
@@ -8544,7 +8532,7 @@ NB_MODULE(draken_native, m) {
         "rejected with ValueError. Unlike the dense VARCHAR builder this one is NOT\n"
         "routed by draken.vector_from_sequence — encode str before calling it.\n"
         "Deduplicates values: equal strings share one slot; long strings use\n"
-        "length/prefix/hash32 fast-reject before exact byte verification.\n"
+        "length/prefix fast-reject before exact byte verification.\n"
         "None elements become null rows.\n"
         "is_dict == True; data_length == # unique non-null values.\n"
         "All-null input returns a constant-shape vector (data_length=1).");

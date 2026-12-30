@@ -11,10 +11,8 @@
 //   prefix       = first 4 payload bytes stored as a big-endian uint32_t so that
 //                  unsigned-integer comparison of prefix values gives lexicographic
 //                  order: prefix_a < prefix_b ↔ first_4_bytes(a) < first_4_bytes(b).
-//   hash32       = DEAD FIELD (E37). Was a full-content XXH3 32-bit hash used for
-//                  equality fast-reject; that reject was removed (dead in every
-//                  hash-bucketed caller, negligible on filters), so builders now
-//                  leave this 0 and compute NO XXH3. The 4 bytes are reserved (the
+//   hash32       = DEAD FIELD (E37): always 0, and nothing reads it. The 4 bytes are
+//                  reserved (the
 //                  16-byte slot floor is set by the short form, so reclaiming them
 //                  buys nothing). Keyed operators identify a string by its E39
 //                  128-bit key id (draken/ops/key_id128.h), computed from the bytes.
@@ -33,9 +31,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#define XXH_INLINE_ALL
-#include "xxhash.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,7 +46,7 @@ typedef union {
     struct {
         uint32_t length;
         uint32_t prefix;        // first 4 bytes as big-endian uint32 for lex comparison
-        uint32_t hash32;        // full-content XXH3 hash (lower 32 bits)
+        uint32_t hash32;        // dead field: always 0 (see above)
         uint32_t arena_offset;  // byte offset into the enclosing arena (u32, max 4 GB)
     } ext;
     // Raw 16-byte view for bulk equality checks.

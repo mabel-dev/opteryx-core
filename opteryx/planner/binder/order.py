@@ -12,6 +12,8 @@ from opteryx.expression import NodeType
 from opteryx.models import LogicalColumn
 from opteryx.planner.binder.binder import inner_binder
 from opteryx.planner.binder.binding_context import BindingContext
+from opteryx.planner.logical_planner import LogicalPlanStepType
+from opteryx.planner.logical_planner.logical_planner import set_operation_sort_position
 
 
 def _resolve_wildcard_order_position(node: Expression, context: BindingContext) -> Expression:
@@ -55,7 +57,36 @@ def _resolve_wildcard_order_position(node: Expression, context: BindingContext) 
     )
 
 
+def _set_operation_below(graph, node: PlanStep) -> PlanStep:
+    """The bound step producing the result `node` sorts: the set operation, or what it was
+    rewritten to. A DISTINCT between them carries no columns of its own."""
+    nid = next(nid for nid, step in graph.nodes(True) if step is node)
+    while True:
+        nid = graph.ingoing_edges(nid)[0][0]
+        if graph[nid].node_type != LogicalPlanStepType.Distinct:
+            return graph[nid]
+
+
 def visit_order(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    if node.set_operation_columns is not None:
+        set_operation = _set_operation_below(self.graph, node)
+        if set_operation.node_type == LogicalPlanStepType.Union:
+            # Settled by visit_union: coerced types, one identity per output position.
+            output = set_operation.columns
+        else:
+            # INTERSECT and EXCEPT are joins by now; expand the output as the EXIT will.
+            from opteryx.planner.binder.project import visit_exit
+
+            node.columns = node.set_operation_columns
+            node, context = visit_exit(self, node, context)
+            output = node.columns
+        names = [column.alias for column in output]
+        node.order_by = [
+            (output[set_operation_sort_position(key, names) - 1], ascending, nulls_first)
+            for key, ascending, nulls_first in node.order_by
+        ]
+        node.set_operation_columns = None
+
     order_by = []
     columns = []
     for column, ascending, nulls_first in node.order_by:

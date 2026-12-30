@@ -58,8 +58,8 @@ from opteryx.planner.binder.relation import (
     visit_drop_tag,
     visit_set_property,
     visit_unset_property,
-    visit_create_embedding_index,
-    visit_drop_embedding_index,
+    visit_create_index,
+    visit_drop_index,
     visit_rollback_relation,
     visit_drop_trigger,
     visit_create_task,
@@ -146,8 +146,8 @@ WRITE_TARGETS = {
     "DropRelationship": "relation_name",
     "SetProperty": "relation_name",
     "UnsetProperty": "relation_name",
-    "CreateEmbeddingIndex": "relation_name",
-    "DropEmbeddingIndex": "relation_name",
+    "CreateIndex": "relation_name",
+    "DropIndex": "relation_name",
     "CompactionCommit": "relation_name",
     "Insert": "relation_name",
     "Merge": "relation_name",
@@ -452,15 +452,15 @@ class BinderVisitor:
     ) -> Tuple[PlanStep, BindingContext]:
         return visit_rollback_relation(self, node, context)
 
-    def visit_create_embedding_index(
+    def visit_create_index(
         self, node: PlanStep, context: BindingContext
     ) -> Tuple[PlanStep, BindingContext]:
-        return visit_create_embedding_index(self, node, context)
+        return visit_create_index(self, node, context)
 
-    def visit_drop_embedding_index(
+    def visit_drop_index(
         self, node: PlanStep, context: BindingContext
     ) -> Tuple[PlanStep, BindingContext]:
-        return visit_drop_embedding_index(self, node, context)
+        return visit_drop_index(self, node, context)
 
     def visit_alter_materialized_view_owner(
         self, node: PlanStep, context: BindingContext

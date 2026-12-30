@@ -1,7 +1,6 @@
 #include "skene/checksum.h"
 
-// Header-only build of the vendored xxhash, matching how draken's string_slot.h
-// pulls it in. Defined here, in exactly one translation unit.
+// Header-only build of the vendored xxhash. Defined here, in exactly one translation unit.
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 

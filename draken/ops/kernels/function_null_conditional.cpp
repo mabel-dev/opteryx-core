@@ -64,7 +64,6 @@
 #include "ops/kernels/result_helpers.h"
 #include "ops/kernels/compressed_helpers.h"   // kernel_blend_* — code-space blend
 #include "ops/kernels/error_handling.h"
-#include "xxhash.h"                // XXH3_64bits — long-slot hash32, as every builder
 
 namespace {
 

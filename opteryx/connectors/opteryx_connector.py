@@ -41,6 +41,7 @@ from opteryx.models.dataset_format import AVRO
 from opteryx.models.dataset_format import ORC
 from opteryx.models.dataset_format import manifest_format
 from opteryx.types.logical_type import LogicalCategory
+from opteryx.types.schema import TEXT_INDEX_PURPOSE
 from opteryx.types.schema import SchemaColumn, RelationSchema, ColumnDescriptor, RelationDescriptor, NestedField
 
 
@@ -193,6 +194,7 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         self.manifest = None
         # Not set by BaseTable.__init__, which this class does not run: see BaseTable.
         self.searched_embedding_indexes: set = set()
+        self.searched_text_indexes: set = set()
 
         # Load table from catalog
         from opteryx_catalog.exceptions import DatasetNotFound
@@ -2509,6 +2511,19 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog.declare_embedding_column(
             relative_id, source_column, column_name, column_type, identity, author=author
         )
+
+    def declare_text_index(
+        self,
+        relation_name: str,
+        source_column: str,
+        column_name: str,
+        column_type,
+        author: Optional[str] = None,
+    ) -> None:
+        """Add a text index column - see Writable.declare_text_index."""
+        purpose = {"type": TEXT_INDEX_PURPOSE, "describes": source_column}
+        column = {"name": column_name, "column_type": column_type, "purpose": purpose}
+        self._alter_columns(relation_name, author, add=[column])
 
     def drop_embedding_column(
         self, relation_name: str, column_name: str, author: Optional[str] = None

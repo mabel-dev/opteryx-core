@@ -15,9 +15,8 @@
 #include "core/kmv_sketch.h"
 #include "core/string_slot.h"
 
-#define XXH_INLINE_ALL
-#include "xxhash.h"
 #include "ops/interval_ops.h"
+#include "ops/key_id128.h"
 
 namespace skene {
 namespace {
@@ -129,10 +128,11 @@ CompareFn comparator_for(DrakenType type) {
 // decisions it feeds — the string-family decline and the per-row-group `ndv`
 // estimate. It is NOT the stored sketch: v3 stores a per-file sketch in
 // draken's Vector.hash() family, built by the writer (sketch.cpp), because only
-// that family unions with catalog and ANALYZE sketches. These hashes are XXH3
-// over value bytes (ValueKey below), so the two must never be mixed — the family
-// tag makes that a compile error (kmv_sketch.h).
-using KmvSketch = draken::KmvSketch<1024u, draken::KmvHashFamily::kXxh3ValueBytes>;
+// that family unions with catalog and ANALYZE sketches. These hashes are Gryponyx
+// over value bytes (ValueKey below), whose keys are random per process, so the two
+// must never be mixed — the family tag makes that a compile error (kmv_sketch.h).
+// It also means the estimate, and a layout decided on it, can vary between runs.
+using KmvSketch = draken::KmvSketch<1024u, draken::KmvHashFamily::kSkeneWriterDecision>;
 
 }  // namespace
 
@@ -216,28 +216,23 @@ Status order_column(const DrakenVector& vector, const LogicalType* logical,
         size_t                   width;
         const DrakenStringArena* arena;
         bool                     is_string;
+        draken::ops::KeyId128Ctx ids;
 
         size_t hash(uint32_t index) const {
             if (is_string) {
                 const DrakenStringSlot* slot = &arena->slots[index];
-                return static_cast<size_t>(
-                    XXH3_64bits(str_data(slot, arena->arena), str_length(slot)));
+                return static_cast<size_t>(ids.string_id(slot, arena->arena).lo);
             }
             const uint8_t* const p = raw + index * width;
-            // IDENTICAL HASHES — same function, same bytes. Only the LENGTH
-            // becomes a compile-time constant, which lets XXH3 inline its
-            // small-key path instead of walking its generic length ladder and
-            // paying a call on every value in the column. format.h's HASH
-            // IDENTITY rule is about which function and which bytes; both are
-            // untouched here, and the sketches stay unionable with every file
-            // already written.
+            // Only the LENGTH differs per case: a compile-time constant folds
+            // bytes_id's length ladder away.
             switch (width) {
-                case 1:  return static_cast<size_t>(XXH3_64bits(p, 1));
-                case 2:  return static_cast<size_t>(XXH3_64bits(p, 2));
-                case 4:  return static_cast<size_t>(XXH3_64bits(p, 4));
-                case 8:  return static_cast<size_t>(XXH3_64bits(p, 8));
-                case 16: return static_cast<size_t>(XXH3_64bits(p, 16));
-                default: return static_cast<size_t>(XXH3_64bits(p, width));
+                case 1:  return static_cast<size_t>(ids.bytes_id(p, 1).lo);
+                case 2:  return static_cast<size_t>(ids.bytes_id(p, 2).lo);
+                case 4:  return static_cast<size_t>(ids.bytes_id(p, 4).lo);
+                case 8:  return static_cast<size_t>(ids.bytes_id(p, 8).lo);
+                case 16: return static_cast<size_t>(ids.bytes_id(p, 16).lo);
+                default: return static_cast<size_t>(ids.bytes_id(p, static_cast<uint32_t>(width)).lo);
             }
         }
         bool equal(uint32_t a, uint32_t b) const {
@@ -247,7 +242,7 @@ Status order_column(const DrakenVector& vector, const LogicalType* logical,
             return std::memcmp(raw + a * width, raw + b * width, width) == 0;
         }
     };
-    const ValueKey key{raw, width, arena, is_string};
+    const ValueKey key{raw, width, arena, is_string, {}};
 
     struct Hasher {
         const ValueKey* k;

@@ -156,6 +156,49 @@ def test_radix_merge_path_armed(sql):
     assert armed_rows == plain_rows
 
 
+# COUNT(DISTINCT) leading the ORDER BY, largest first: pairs of groups that cannot reach
+# the k-th best count are dropped before they are deduplicated. Each source has some big
+# groups among many small ones. The partition merges learn the k-th best as they go, so
+# theirs have enough big groups for every partition to hold several.
+_FEW = f"(SELECT g, CASE WHEN g % 2 = 0 THEN g % 12 ELSE 100 + g % 5000 END AS k FROM {SERIES}) AS t"
+_MANY = f"(SELECT g, CASE WHEN g % 2 = 0 THEN g % 1200 ELSE 2000 + g % 200000 END AS k FROM {SERIES}) AS t"
+_HUGE = f"(SELECT g, CASE WHEN g % 6 = 0 THEN g % 7200 ELSE 8000 + g END AS k FROM {BIG_SERIES}) AS t"
+
+
+@pytest.mark.parametrize("operand", ["g", "CAST(g AS VARCHAR)", "g % 60000"])
+@pytest.mark.parametrize("source", [_FEW, _MANY, _HUGE], ids=["repartition", "leaf", "radix"])
+@pytest.mark.parametrize(
+    "order",
+    ["u DESC, k", "u DESC, k DESC", "u DESC, n, k", "n DESC, k", "n DESC, k DESC", "n DESC, u DESC, k"],
+)
+def test_count_distinct_cut(source, operand, order):
+    """The big groups are equal or nearly so, so LIMIT 4 cuts between ties."""
+    sql = (
+        f"SELECT k, COUNT(DISTINCT {operand}) AS u, COUNT(*) AS n, COUNT(DISTINCT g % 1000) AS v "
+        f"FROM {source} GROUP BY k ORDER BY {order} LIMIT 4"
+    )
+    armed_rows, cut = _run(sql, armed=True, counter="cd_cut_pairs")
+    plain_rows, plain_cut = _run(sql, armed=False, counter="cd_cut_pairs")
+    assert cut > 0, f"expected pairs to be cut:\n{sql}"
+    assert plain_cut == 0
+    assert armed_rows == plain_rows
+    if source is _HUGE:
+        assert _run(sql, armed=True, counter="merge_bucketed")[1] > 0
+
+
+@pytest.mark.parametrize("source", [_FEW, _MANY], ids=["repartition", "leaf"])
+@pytest.mark.parametrize("order", ["u, k", "n, k", "s DESC, u DESC, k"])
+def test_count_distinct_not_cut(source, order):
+    """Smallest first, or ranked by anything but COUNT(*) or COUNT(DISTINCT): never cut."""
+    sql = (
+        f"SELECT k, COUNT(DISTINCT g) AS u, COUNT(*) AS n, SUM(g) AS s FROM {source} GROUP BY k "
+        f"ORDER BY {order} LIMIT 4"
+    )
+    armed_rows, cut = _run(sql, armed=True, counter="cd_cut_pairs")
+    assert cut == 0
+    assert armed_rows == _run(sql, armed=False)[0]
+
+
 def test_limit_without_order_by_not_armed():
     """No ORDER BY, no HeapSort: nothing to arm. Which 10 groups come back is
     unspecified (unordered LIMIT), so only the count is compared."""

@@ -56,6 +56,7 @@ class DataFileStream:
         embedder=None,
         column_order=None,
         carry_text_column=None,
+        text_indexes=(),
     ):
         self.connector = connector
         # A table with an embedding column (RAG_EMBEDDING_COLUMN_DESIGN.md): `embedding`
@@ -70,6 +71,10 @@ class DataFileStream:
         self._embedder = embedder
         self._column_order = column_order
         self._carry_text_column = carry_text_column
+        # (text column, index column) pairs: each index column is filled with the words of
+        # its text, for every row written. Empty for compaction, which
+        # carries the column and fills only what lacks it.
+        self._text_indexes = text_indexes
         self._embedding_source = None
         self._embedding_column = None
         if embedding is not None:
@@ -148,19 +153,25 @@ class DataFileStream:
         self.rows = []
 
     def _write_batch(self, batch):
-        if self._embedder is not None:
+        if self._embedder is not None or self._text_indexes:
+            from opteryx.compiled.vector_ops.vector_ops import index_terms
+
             if self._carry_text_column is not None:
                 self._embedder.carry(
                     batch._cxx_column(self._carry_text_column),
                     batch._cxx_column(self._embedding_column),
                 )
-                batch = batch.select(
-                    [n for n in self._column_order if n != self._embedding_column]
+            filled = [column for _, column in self._text_indexes]
+            if self._embedder is not None:
+                filled.append(self._embedding_column)
+            batch = batch.select([n for n in self._column_order if n not in filled])
+            if self._embedder is not None:
+                batch.append_vector(
+                    self._embedding_column,
+                    self._embedder.fill(batch._cxx_column(self._embedding_source)),
                 )
-            batch.append_vector(
-                self._embedding_column,
-                self._embedder.fill(batch._cxx_column(self._embedding_source)),
-            )
+            for source, column in self._text_indexes:
+                batch.append_vector(column, index_terms(batch._cxx_column(source)))
             batch = batch.select(self._column_order)
         if self._writer is None:
             # Only sent once a writer has reported one: a connector written

@@ -161,6 +161,7 @@ VecResult draken_jsonb_object_keys(void* ctx, const DrakenVector* const* args, u
 VecResult draken_json_path_exists(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_length_array(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_sort(void* ctx, const DrakenVector* const* args, uint32_t nargs);
+VecResult draken__bm25_term(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_array_contains_any(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_array_contains_all(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_greatest(void* ctx, const DrakenVector* const* args, uint32_t nargs);
@@ -664,6 +665,7 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     // a JSON `null` at the path is TRUE here and NULL through `->`.
     {"draken_json_path_exists", (kernel_fn_t)&draken_json_path_exists},
     {"draken_sort", (kernel_fn_t)&draken_sort},
+    {"draken__bm25_term", (kernel_fn_t)&draken__bm25_term},
     {"draken_array_contains_any", (kernel_fn_t)&draken_array_contains_any},
     {"draken_array_contains_all", (kernel_fn_t)&draken_array_contains_all},
     {"draken_array_compare", (kernel_fn_t)&draken_array_compare},

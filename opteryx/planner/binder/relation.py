@@ -538,7 +538,7 @@ def visit_drop_column(self, node: PlanStep, context: BindingContext) -> Tuple[Pl
         )
 
     _reject_materialized_view_target(node, "**ALTER TABLE ... DROP COLUMN**")
-    _guard_embedding_source(node, "drop")
+    _guard_indexed_column(node, "drop")
     _guard_relationships_through_dropped_column(node, context)
 
     node.columns = []
@@ -567,7 +567,7 @@ def visit_rename_column(self, node: PlanStep, context: BindingContext) -> Tuple[
         )
 
     _reject_materialized_view_target(node, "**ALTER TABLE ... RENAME COLUMN**")
-    _guard_embedding_source(node, "rename")
+    _guard_indexed_column(node, "rename")
 
     node.columns = []
     return node, context
@@ -718,7 +718,7 @@ def visit_alter_column_type(
         )
 
     _reject_materialized_view_target(node, "**ALTER TABLE ... ALTER COLUMN ... TYPE**")
-    _guard_embedding_source(node, "change the type of")
+    _guard_indexed_column(node, "change the type of")
 
     current_types = node.connector.relation_column_types(node.relation_name)
     if node.column_name not in current_types:
@@ -1732,7 +1732,7 @@ def _text_column(node: PlanStep, schema, name: str, purpose: str):
         raise UnsupportedSyntaxError(f"{node.relation_name} has no column `{name}` to {purpose}.")
     if column.column_type.category not in (LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR):
         raise UnsupportedSyntaxError(
-            f"A {purpose} column holds text: `{column.name}` is {column.column_type}, not VARCHAR."
+            f"Only text can be used to {purpose}: `{column.name}` is {column.column_type}, not VARCHAR."
         )
     return column
 
@@ -1756,8 +1756,8 @@ def visit_unset_property(self, node: PlanStep, context: BindingContext) -> Tuple
     return node, context
 
 
-def _bind_embedding_index(node: PlanStep, context: BindingContext, statement: str):
-    """Shared tier for CREATE / DROP EMBEDDING INDEX: the table's own ALTER permission, as
+def _bind_index_ddl(node: PlanStep, context: BindingContext, statement: str):
+    """Shared tier for CREATE / DROP INDEX: the table's own ALTER permission, as
     for every other schema change. Returns the table's schema."""
     from opteryx.connectors import connector_factory
     from opteryx.connectors.capabilities import Writable
@@ -1777,57 +1777,69 @@ def _bind_embedding_index(node: PlanStep, context: BindingContext, statement: st
     return node.connector.relation_schema(node.relation_name)
 
 
-def visit_create_embedding_index(
+def visit_create_index(
     self, node: PlanStep, context: BindingContext
 ) -> Tuple[PlanStep, BindingContext]:
-    """Bind CREATE EMBEDDING INDEX <name> ON <table> (<text column>)
+    """Bind CREATE EMBEDDING|TEXT INDEX <name> ON <table> (<text column>)
     (docs/RAG_EMBEDDING_COLUMN_DESIGN.md §5.1). The index IS a column named <name>."""
-    schema = _bind_embedding_index(node, context, "**CREATE EMBEDDING INDEX**")
-    node.column_name = _text_column(node, schema, node.column_name, "embed").name
-    _check_embedding_declaration(node, schema, node.index_name)
+    schema = _bind_index_ddl(node, context, f"**CREATE {node.index_type.upper()} INDEX**")
+    verb = "embed" if node.index_type == "embedding" else "index"
+    node.column_name = _text_column(node, schema, node.column_name, verb).name
+    _check_index_declaration(node, schema)
     return node, context
 
 
-def visit_drop_embedding_index(
-    self, node: PlanStep, context: BindingContext
-) -> Tuple[PlanStep, BindingContext]:
-    """Bind DROP [EMBEDDING] INDEX <name> ON <table>: <name> must be the table's embedding
-    index; the operator drops its column and properties in one step."""
+def visit_drop_index(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    """Bind DROP [EMBEDDING|TEXT] INDEX <name> ON <table>: <name> must be a search index of
+    the table, of the type named if one is; the operator drops all of it in one step."""
     from opteryx.exceptions import UnsupportedSyntaxError
-    from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
 
-    schema = _bind_embedding_index(node, context, "**DROP INDEX**")
+    schema = _bind_index_ddl(node, context, "**DROP INDEX**")
     index = next(
-        (c for c in schema.columns if is_vector_index(c) and c.name.lower() == node.index_name.lower()),
+        (c for c in schema.columns if search_index_type(c) and c.name.lower() == node.index_name.lower()),
         None,
     )
-    if index is None:
-        raise UnsupportedSyntaxError(f"{node.relation_name} has no embedding index `{node.index_name}`.")
+    if index is None or node.index_type not in (None, search_index_type(index)):
+        wanted = "index" if node.index_type is None else f"{node.index_type} index"
+        raise UnsupportedSyntaxError(f"{node.relation_name} has no {wanted} `{node.index_name}`.")
     node.index_name = index.name
+    node.index_type = search_index_type(index)
     return node, context
 
 
-def _check_embedding_declaration(node: PlanStep, schema, column_name: str) -> None:
-    """CREATE EMBEDDING INDEX (docs/RAG_EMBEDDING_COLUMN_DESIGN.md §5.1): the index pins the
-    embedder installed NOW, so it must be a real one, and the table must not already have one."""
+def _check_index_declaration(node: PlanStep, schema) -> None:
+    """CREATE EMBEDDING|TEXT INDEX: a text column has one search index, of either type, and a
+    table has one embedding index. An embedding index pins the embedder installed NOW, so it
+    must be a real one (docs/RAG_EMBEDDING_COLUMN_DESIGN.md §5.1)."""
     from opteryx.exceptions import MissingDependencyError
     from opteryx.exceptions import UnsupportedSyntaxError
     from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
     from opteryx.types.vectors.embedding_capability import CORE_EMBEDDING_IDENTITY
     from opteryx.types.vectors.embedding_capability import active_embedding_capability
 
+    embedding = node.index_type == "embedding"
     declared = [c for c in schema.columns if is_vector_index(c)]
-    if declared:
+    if embedding and declared:
         raise UnsupportedSyntaxError(
             f"{node.relation_name} already has an embedding index, `{declared[0].name}` "
             f"(of `{declared[0].purpose['describes']}`); a table has one."
         )
-    if any(c.name.lower() == column_name.lower() for c in schema.columns):
+    for column in schema.columns:
+        index_type = search_index_type(column)
+        if index_type and column.purpose["describes"] == node.column_name:
+            raise UnsupportedSyntaxError(
+                f"`{node.column_name}` of {node.relation_name} already has the {index_type} index "
+                f"`{column.name}`; a column has one search index. Drop it first with "
+                f"`DROP {index_type.upper()} INDEX {column.name} ON {node.relation_name}`."
+            )
+    if any(c.name.lower() == node.index_name.lower() for c in schema.columns):
         raise UnsupportedSyntaxError(
-            f"{node.relation_name} already has a column `{column_name}`; an embedding index "
+            f"{node.relation_name} already has a column `{node.index_name}`; an index "
             "is a column, so its name must be free."
         )
-    if active_embedding_capability().identity == CORE_EMBEDDING_IDENTITY:
+    if embedding and active_embedding_capability().identity == CORE_EMBEDDING_IDENTITY:
         raise MissingDependencyError(
             "Qwen3-Embedding-0.6B",
             hint="creating an embedding index pins the embedder loaded in this "
@@ -1837,27 +1849,27 @@ def _check_embedding_declaration(node: PlanStep, schema, column_name: str) -> No
         )
 
 
-def _guard_embedding_source(node: PlanStep, verb: str) -> None:
-    """Refuse DROP / RENAME / ALTER TYPE of the text an embedding index describes (RESTRICT),
-    and of the index's own column: the index owns that column and its properties, and only
-    DROP INDEX removes all of them together."""
+def _guard_indexed_column(node: PlanStep, verb: str) -> None:
+    """Refuse DROP / RENAME / ALTER TYPE of the text a search index describes (RESTRICT),
+    and of the index's own column: only DROP INDEX removes all of an index together."""
     from opteryx.exceptions import UnsupportedSyntaxError
-    from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
 
     if not node.connector.relation_exists(node.relation_name):
         return  # IF EXISTS / not-found is the operator's to answer
     for column in node.connector.relation_schema(node.relation_name).columns:
-        if not is_vector_index(column):
+        index_type = search_index_type(column)
+        if index_type is None:
             continue
-        drop_index = f"`DROP EMBEDDING INDEX {column.name} ON {node.relation_name}`"
+        drop_index = f"`DROP {index_type.upper()} INDEX {column.name} ON {node.relation_name}`"
         if column.name.lower() == node.column_name.lower():
             raise UnsupportedSyntaxError(
-                f"cannot {verb} `{node.column_name}` of {node.relation_name}: it is an embedding "
-                f"index. Remove it with {drop_index}."
+                f"cannot {verb} `{node.column_name}` of {node.relation_name}: it is the column of "
+                f"the {index_type} index. Remove it with {drop_index}."
             )
         if column.purpose["describes"].lower() == node.column_name.lower():
             raise UnsupportedSyntaxError(
-                f"cannot {verb} `{node.column_name}` of {node.relation_name}: the embedding "
+                f"cannot {verb} `{node.column_name}` of {node.relation_name}: the {index_type} "
                 f"index `{column.name}` describes it. Drop it first with {drop_index}."
             )
 
@@ -2096,9 +2108,11 @@ def visit_compaction_commit(self, node: PlanStep, context: BindingContext) -> Tu
     # Bind-time capture, as visit_insert does: the sink reads it from its own
     # parameters rather than touching session variables mid-execution.
     node.write_coalesce_rows = context.execution_context.variables["write_coalesce_rows"]
-    node.embedding_fill = _embedding_fill(
-        node, node.connector.relation_schema(node.relation_name), context, carry=False, embeds=False
-    )
+    from opteryx.types.schema import text_indexes
+
+    schema = node.connector.relation_schema(node.relation_name)
+    node.embedding_fill = _embedding_fill(node, schema, context, carry=False, embeds=False)
+    node.text_indexes = text_indexes(schema)
 
     node.columns = []
     return node, context
@@ -2684,7 +2698,7 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
     if create_target:
         node.is_replace = False
         existing_column_names = None
-        kept_embedding_columns = []
+        kept_index_columns = []
         if node.connector.relation_exists(node.relation_name):
             if if_not_exists:
                 node.is_noop = True
@@ -2724,15 +2738,15 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                     f"User does not have permission to replace table {node.relation_name}"
                 )
             node.is_replace = True
-            # The embedding columns are the table's, not the SELECT's: a replace
+            # The index columns are the table's, not the SELECT's: a replace
             # keeps them, filled again from their source (RAG design §5.2).
-            from opteryx.types.schema import is_vector_index
+            from opteryx.types.schema import search_index_type
 
             existing_schema = node.connector.relation_schema(node.relation_name)
             existing_column_names = [
-                c.name for c in existing_schema.columns if not is_vector_index(c)
+                c.name for c in existing_schema.columns if not search_index_type(c)
             ]
-            kept_embedding_columns = [c for c in existing_schema.columns if is_vector_index(c)]
+            kept_index_columns = [c for c in existing_schema.columns if search_index_type(c)]
         elif not is_materialized_view and not can_perform_action(
             context.execution_context, node.relation_name, action="CREATE"
         ):
@@ -2823,22 +2837,22 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                 )
 
         written_names = [c.name for c in target_columns]
-        for embedding in kept_embedding_columns:
-            if embedding.purpose["describes"] not in written_names:
+        for index in kept_index_columns:
+            if index.purpose["describes"] not in written_names:
                 raise UnsupportedSyntaxError(
                     f"**CREATE OR REPLACE** {node.relation_name}: the **SELECT** has no column "
-                    f"`{embedding.purpose['describes']}`, the source of the embedding column "
-                    f"`{embedding.name}`."
+                    f"`{index.purpose['describes']}`, the source of the {search_index_type(index)} "
+                    f"index `{index.name}`."
                 )
-            if embedding.name in written_names:
+            if index.name in written_names:
                 raise UnsupportedSyntaxError(
-                    f"**CREATE OR REPLACE** {node.relation_name}: `{embedding.name}` is the "
-                    "embedding column; it is filled on every write and takes no value from "
+                    f"**CREATE OR REPLACE** {node.relation_name}: `{index.name}` is the column of "
+                    f"the {search_index_type(index)} index; it is filled on every write and takes no value from "
                     "the **SELECT**."
                 )
         target_schema = RelationDescriptor(
             name=node.relation_name,
-            columns=target_columns + kept_embedding_columns,
+            columns=target_columns + kept_index_columns,
         )
         node.target_schema = target_schema
         node.column_mapping = list(range(len(target_columns)))
@@ -2911,11 +2925,11 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
         source_types = [c.schema_column.column_type for c in feeder.columns]
 
     # ---- 2. Target column order (schema order, or explicit list order) ----
-    # A table's embedding columns are the system's to fill (RAG design §9): they take
+    # A table's index columns are the system's to fill (RAG design §9): they take
     # no value from the statement, and naming one is refused.
-    from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
 
-    written_columns = [c for c in target_schema.columns if not is_vector_index(c)]
+    written_columns = [c for c in target_schema.columns if not search_index_type(c)]
     explicit_columns = node.explicit_columns
     if explicit_columns is None:
         target_columns_in_order = list(written_columns)
@@ -2923,12 +2937,12 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
         schema_by_name = {c.name: c for c in written_columns}
         target_columns_in_order = []
         for cname in explicit_columns:
-            embedding = next(
-                (c for c in target_schema.columns if is_vector_index(c) and c.name == cname), None
+            index = next(
+                (c for c in target_schema.columns if search_index_type(c) and c.name == cname), None
             )
-            if embedding is not None:
+            if index is not None:
                 raise UnsupportedSyntaxError(
-                    f"`{cname}` is the embedding column of `{embedding.purpose['describes']}`; "
+                    f"`{cname}` is the {search_index_type(index)} index of `{index.purpose['describes']}`; "
                     "it is filled on every write and takes no value from **INSERT**."
                 )
             if cname not in schema_by_name:

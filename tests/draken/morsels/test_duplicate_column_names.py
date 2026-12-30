@@ -57,11 +57,6 @@ def test_native_select_seam(dup):
         _select_for_test(dup, [b"id"])
 
 
-def test_hash_by_name(dup):
-    with pytest.raises(ValueError, match=DUP):
-        dup.hash(col_names=["id"])
-
-
 def test_schema(dup):
     with pytest.raises(ValueError, match=DUP):
         dup.schema

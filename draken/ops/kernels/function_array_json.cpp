@@ -1694,6 +1694,88 @@ VecResult draken_sort(void* ctx, const DrakenVector* const* args, uint32_t nargs
     }
 }
 
+// _BM25_TERM(words, term, rows_with_term, rows, total_words) -> FLOAT64: one term's part of
+// a row's BM25 score (Lucene's formula, k1 = 1.2, b = 0.75). args[5] is the words' elements.
+// The three counts are the same on every row of a query, but are read per row like any
+// operand; what depends on them alone is recomputed only when one changes.
+VecResult draken__bm25_term(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
+    if (nargs != 6u) return draken_error_sentinel("draken__bm25_term: expects 5 arguments and the array's elements");
+    const DrakenVector* words = args[0];
+    const DrakenVector* term  = args[1];
+    const DrakenVector* child = args[5];
+    if (words->type != DRAKEN_ARRAY || !aj_is_string_family(child->type) || !aj_is_string_family(term->type))
+        return draken_error_sentinel("draken__bm25_term: expects an array of strings and a string");
+    for (uint32_t a = 1u; a < 5u; ++a)
+        if (args[a]->length != words->length || (a > 1u && args[a]->type != DRAKEN_INT64))
+            return draken_error_sentinel("draken__bm25_term: expects three INT64 counts, a value for each row");
+
+    constexpr double k1 = 1.2;
+    constexpr double b = 0.75;
+    const uint32_t n = words->length;
+    const auto* offsets = static_cast<const int32_t*>(words->data);
+    const auto* elements = static_cast<const DrakenStringArena*>(child->data);
+    const auto* terms = static_cast<const DrakenStringArena*>(term->data);
+    const DrakenVector* counts[3] = {args[2], args[3], args[4]};
+
+    auto* out = static_cast<double*>(draken_malloc((n > 0u ? n : 1u) * sizeof(double)));
+    if (out == nullptr) return draken_error_sentinel("draken__bm25_term: allocation failed");
+    uint8_t* validity = nullptr;
+    int64_t now[3] = {-1, -1, -1};
+    double idf = 0.0;
+    double average = 0.0;
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        out[i] = 0.0;
+        bool valid = aj_row_valid(words, i) && aj_row_valid(term, i);
+        bool changed = false;
+        for (uint32_t c = 0u; c < 3u; ++c) {
+            valid = valid && aj_row_valid(counts[c], i);
+            const int64_t count = static_cast<const int64_t*>(counts[c]->data)[counts[c]->selection[i]];
+            changed |= count != now[c];
+            now[c] = count;
+        }
+        if (!valid) {
+            if (validity == nullptr) {
+                try {
+                    validity = ar_alloc_validity(n);
+                } catch (const std::exception& e) {
+                    draken_free(out);
+                    return draken_error_sentinel(e.what());
+                }
+            }
+            validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7u)));
+            continue;
+        }
+        if (changed) {
+            const double holding = static_cast<double>(now[0]);
+            const double rows = static_cast<double>(now[1]);
+            idf = std::log(1.0 + (rows - holding + 0.5) / (holding + 0.5));
+            average = static_cast<double>(now[2]) / rows;
+        }
+        const uint32_t row = words->selection[i];
+        const DrakenStringSlot* wanted = &terms->slots[term->selection[i]];
+        uint32_t found = 0u;
+        for (int32_t j = offsets[row]; j < offsets[row + 1u]; ++j)
+            found += draken::ops::str_eq_slots(&elements->slots[child->selection[j]], elements->arena, wanted, terms->arena) != 0
+                && aj_row_valid(child, static_cast<uint32_t>(j));
+        if (found == 0u) continue;
+        const double length = static_cast<double>(offsets[row + 1u] - offsets[row]);
+        const double times = static_cast<double>(found);
+        out[i] = idf * times / (times + k1 * (1.0 - b + b * length / average));
+    }
+
+    VecResult r{};
+    r.data           = out;
+    r.validity       = validity;
+    r.selection      = draken_identity_sel(n);
+    r.owns_selection = false;
+    r.data_length    = n;
+    r.length         = n;
+    r.type           = DRAKEN_FLOAT64;
+    r.flags          = DRAKEN_SEL_IDENTITY;
+    return r;
+}
+
 // `arr @> needles` -> BOOL. True iff the row shares at least one
 // element with the bind-time needle set. See acm_run for null semantics.
 VecResult draken_array_contains_any(void* ctx, const DrakenVector* const* args, uint32_t nargs) {

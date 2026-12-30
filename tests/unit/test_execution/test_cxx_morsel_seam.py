@@ -81,9 +81,8 @@ def test_dual_morsel_from_cxx_and_cxx_native_ops():
 
     # Substrate column read (_cxx_column — the converted-operator accessor that
     # reads through a Cxx-backed morsel without materializing; `column` fails loud
-    # there), and the keying hash, match the PyObject path.
+    # there) matches the PyObject path.
     assert fresh()._cxx_column(b"name").to_pylist() == ref.column(b"name").to_pylist()
-    assert list(fresh().hash()) == list(ref.hash())
 
 
 def test_scan_emits_cxx_morsel():

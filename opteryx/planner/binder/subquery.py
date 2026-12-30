@@ -238,6 +238,9 @@ def visit_subquery(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
     # of a SIBLING derived table and raised a false AmbiguousDatasetError.
     context.schemas = {"$derived": derived.schema(), node.alias: schema}
     context.relations = {node.alias: "subquery"}
+    if node.alias in context.plan_context.text_rankings:
+        # BM25's counts, joined on by the Plan Rewriter: no part of the query's `*`.
+        context.invisible_identities.update(column.identity for column in columns)
     node.schema = schema
     if context.schema_only:
         # What this boundary EXPOSES, before an enclosing projection narrows it. The

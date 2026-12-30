@@ -41,7 +41,6 @@
 #include "ops/temporal_arith.h"       // ta_with_ticks_per_second — compile-time unit divisor
 #include "ops/kernels/glob_match.h"      // draken_glob::like_match — shared with draken_like_any
 #include "ops/kernels/utf8_ci_match.h"   // draken_utf8ci::* — Unicode casefold match for ci+NVARCHAR
-#include "xxhash.h"                // XXH3_64bits — long-slot hash32, same as every builder
 #include "simd_find.h"             // simd_contains_cs — draken/simd shared search
 
 namespace {
@@ -1388,14 +1387,14 @@ VecResult fk_affix(void* ctx, const DrakenVector* const* args, uint32_t nargs,
         const uint8_t* hay = str_data(vs, vsa->arena);
         const uint8_t* aff = str_data(ps, psa->arena);
         const uint32_t hlen = str_length(vs), alen = str_length(ps);
-        if (alen > hlen) return false;
         if (ci_utf8) {
-            // Codepoint-based: folded byte length isn't guaranteed equal to
-            // the source, so this can't reuse the fixed byte-offset `base`
-            // the ASCII/binary paths below rely on.
+            // Codepoint-based: a letter and its lowercase can differ in byte
+            // length, so neither the length test nor the fixed byte-offset
+            // `base` the ASCII/binary paths below rely on holds here.
             return suffix ? draken_utf8ci::ends_with(hay, hlen, aff, alen)
                           : draken_utf8ci::starts_with(hay, hlen, aff, alen);
         }
+        if (alen > hlen) return false;
         const uint8_t* base = suffix ? hay + (hlen - alen) : hay;
         if (!ci) return std::memcmp(base, aff, alen) == 0;
         for (uint32_t k = 0; k < alen; ++k)
@@ -1494,8 +1493,8 @@ static inline bool fk_contains_hit(const uint8_t* hay, uint32_t hlen,
                                    const uint8_t* ndl, uint32_t nlen, bool ci,
                                    bool ci_utf8) {
     if (nlen == 0) return true;
-    if (nlen > hlen) return false;
     if (ci_utf8) return draken_utf8ci::contains(hay, hlen, ndl, nlen);
+    if (nlen > hlen) return false;
     if (!ci) return simd_contains_cs(hay, hlen, ndl, nlen);
     return simd_contains_ci(hay, hlen, ndl, nlen);
 }

@@ -5,7 +5,7 @@
 // nogil-safe function (no PyObject / nanobind in its body). Until now it was
 // declared ONLY in the Cython .pxd, so C++ translation units in src/cpp/engine/
 // could not call it without a local forward declaration. This header is the one
-// shared C++ declaration: it is the `morsel.hash(columns)` surface the execution
+// shared C++ declaration: it is the row-hash surface the execution
 // operators (GROUP BY / DISTINCT / JOIN) key on.
 //
 // Contract (see cxx_morsel_ops.cpp:cxx_hash / hash_shaped_impl):

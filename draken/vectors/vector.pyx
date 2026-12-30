@@ -11,7 +11,7 @@ from libcpp.vector cimport vector
 
 from draken.core.buffers cimport DrakenVector, DrakenType
 from draken.core.buffers cimport (
-    DRAKEN_ARRAY, DRAKEN_NULL, DRAKEN_VECTOR_FP16,
+    DRAKEN_ARRAY,
     DRAKEN_TIME32, DRAKEN_TIME64, DRAKEN_DECIMAL, DRAKEN_DECIMAL128,
     DRAKEN_UINT32, DRAKEN_UUID, DRAKEN_TIMESTAMP64,
 )
@@ -120,12 +120,6 @@ cdef inline void _fill_logical_desc(LogicalDesc* d, object nb) except *:
     dim = nb.logical_type_dimension
     if dim is not None:
         d.dim = <int>dim
-
-# Native row-hash kernel (header-only static inline in ops/hash.h). Used by
-# c_hash_single to fill a caller buffer with zero Python object creation.
-cdef extern from "ops/hash.h" nogil:
-    void draken_hash(const DrakenVector& v, uint64_t* out, uint32_t n)
-    void draken_hash_distinct(const DrakenVector& v, uint64_t* out)
 
 cdef extern from "vectors/_vector_bridge.h":
     const DrakenVector* draken_vector_unwrap(PyObject* obj)
@@ -602,37 +596,6 @@ cdef class Vector:
 
     cdef uint8_t* null_bitmap_ptr(self) noexcept:
         return self._dv.validity
-
-    cdef bint c_hash_single(self, uint64_t* out, int32_t n) except -1 nogil:
-        # Hash directly into the caller buffer via the C++ kernel — fully nogil,
-        # zero Python object creation. Unsupported key types (array/null/fp16)
-        # fail loudly rather than degrading to a per-row Python hash path.
-        cdef DrakenVector* dv = <DrakenVector*>self._dv
-        if (dv.type == DRAKEN_ARRAY or dv.type == DRAKEN_NULL
-                or dv.type == DRAKEN_VECTOR_FP16):
-            with gil:
-                raise TypeError(
-                    "c_hash_single: unsupported key vector type %d "
-                    "(array/null/fp16 cannot be row-hashed)" % <int>dv.type)
-        draken_hash(dv[0], out, <uint32_t>n)
-        return 0
-
-    cdef bint c_hash_distinct(self, uint64_t* out) except -1 nogil:
-        # Hash the data_length DISTINCT values of this vector into out[0..data_length).
-        # Reuses the same per-type kernel as c_hash_single via a dense view, so a
-        # value's hash is byte-identical whether it arrives dense or dict-shaped —
-        # the cross-shape invariant COUNT(DISTINCT) relies on to dedup across
-        # morsels. Caller reads data_length from the DrakenVector. Same type guard
-        # as c_hash_single: array/null/fp16 cannot be row-hashed.
-        cdef DrakenVector* dv = <DrakenVector*>self._dv
-        if (dv.type == DRAKEN_ARRAY or dv.type == DRAKEN_NULL
-                or dv.type == DRAKEN_VECTOR_FP16):
-            with gil:
-                raise TypeError(
-                    "c_hash_distinct: unsupported key vector type %d "
-                    "(array/null/fp16 cannot be row-hashed)" % <int>dv.type)
-        draken_hash_distinct(dv[0], out)
-        return 0
 
     @property
     def array_child(self):

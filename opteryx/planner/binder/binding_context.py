@@ -129,17 +129,18 @@ class BindingContext:
     # and a step that holds the schema being replaced is re-bound with it - see
     # rebind_schema.
     schema_steps: List[Any] = field(default_factory=list)
-    # Identities of INVISIBLE columns: a table's vector_index (embedding) columns,
+    # Identities of INVISIBLE columns: a table's search index columns,
     # which a wildcard does not expand into but a name selects (RAG design §6.2).
     # Added by the scan that binds one; removed by a subquery whose output names it,
     # since a derived relation that selected it by name holds it as an ordinary
     # column. Shared by reference with every context derived from this one.
     invisible_identities: Set[bytes] = field(default_factory=set)
-    # A text column's embedding index, by the TEXT column's identity: the index column
-    # (bound) and the scan's table reader, which names the embedder the index was built
-    # with. COSINE / MATCH over the text column bind to the index (RAG design §6.2).
+    # A text column's search index, by the TEXT column's identity: its type ("embedding" or
+    # "text"), the index column (bound) and the scan's table reader, which names the
+    # embedder an embedding was built with. MATCH over the text column binds to either
+    # index, COSINE to an embedding (RAG design §6.2).
     # Added by the scan that binds one. Shared by reference like invisible_identities.
-    embedding_indexes: Dict[bytes, Tuple[Any, Any]] = field(default_factory=dict)
+    search_indexes: Dict[bytes, Tuple[str, Any, Any]] = field(default_factory=dict)
     # Inside a LAMBDA body: the identities of the parameters in scope (every nesting
     # level), and the enclosing row scope's `$derived` / `$project`. A body
     # sub-expression that reads no parameter is a row value, and reuses the row's
@@ -250,7 +251,7 @@ class BindingContext:
             retained_columns=set(self.retained_columns),
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
-            embedding_indexes=self.embedding_indexes,
+            search_indexes=self.search_indexes,
             lambda_parameters=self.lambda_parameters,
             lambda_outer_schemas=self.lambda_outer_schemas,
         )
@@ -292,7 +293,7 @@ class BindingContext:
             retained_columns=self.retained_columns,
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
-            embedding_indexes=self.embedding_indexes,
+            search_indexes=self.search_indexes,
             lambda_parameters=self.lambda_parameters | {parameter_identity},
             # A nested lambda keeps the ROW scope: its parent's own `$derived` is
             # per-element, not a row value.
@@ -331,5 +332,5 @@ class BindingContext:
             schema_only=self.schema_only,
             schema_steps=self.schema_steps,
             invisible_identities=self.invisible_identities,
-            embedding_indexes=self.embedding_indexes,
+            search_indexes=self.search_indexes,
         )

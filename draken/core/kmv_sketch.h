@@ -73,9 +73,7 @@ namespace draken {
 // correctness discriminant, not a label.
 enum class KmvHashFamily : uint8_t {
     // XXH3_64bits over string CONTENT bytes, or over the raw BIT PATTERN for
-    // fixed width — skene's own dedup hash (ValueKey in value_order.cpp),
-    // chosen so the sketch and the deduplication it gates cannot disagree
-    // about what "distinct" means. STORED in skene footers.
+    // fixed width. STORED in skene v2 footers; read, never written.
     kXxh3ValueBytes = 1,
     // draken's Vector.hash() (draken_hash / simd_hash_i64). STORED in opteryx
     // manifests by ANALYZE and by the canonical catalog stats engine.
@@ -84,6 +82,9 @@ enum class KmvHashFamily : uint8_t {
     // at the end of the column and is never written anywhere, so it is bound
     // by nothing except being consistent with itself for one column.
     kRugoWriterDecision = 3,
+    // skene's value-ordering dedup hash (ValueKey in value_order.cpp): Gryponyx, whose
+    // keys are random per process. DECISION-ONLY and never written, as above.
+    kSkeneWriterDecision = 4,
 };
 
 // 2^64 as a double. The K-th smallest hash divided by this is the fraction of

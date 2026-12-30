@@ -63,7 +63,5 @@ CxxMorsel cxx_take(const CxxMorsel& m, const int32_t* idx, uint32_t n);
 CxxMorsel cxx_slice(const CxxMorsel& m, uint32_t start, uint32_t length);
 CxxMorsel cxx_mask(const CxxMorsel& m, const DrakenVector& mask);
 CxxMorsel cxx_hash(const CxxMorsel& m, const int32_t* col_idxs, uint32_t n_cols);
-std::vector<CxxMorsel> cxx_scatter(const CxxMorsel& m, const int32_t* col_idxs,
-                                   uint32_t n_cols, uint32_t W);
 
 }  // namespace draken::morsel_ops

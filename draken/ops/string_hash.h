@@ -28,6 +28,10 @@
 #include "core/alloc.h"
 #include "core/buffers.h"
 #include "core/string_slot.h"
+#ifndef XXH_INLINE_ALL
+#define XXH_INLINE_ALL
+#endif
+#include "xxhash.h"      // XXH3_64bits
 #include "simd_hash.h"   // simd_hash_i64, NULL_HASH, MIX_HASH_CONSTANT
 
 namespace draken { namespace ops {

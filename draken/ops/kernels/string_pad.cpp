@@ -39,7 +39,6 @@
 #include "ops/vec_result.h"
 #include "ops/kernels/result_helpers.h"
 #include "ops/kernels/error_handling.h"
-#include "xxhash.h"                // XXH3_64bits — long-slot hash32, same as every builder
 
 namespace {
 

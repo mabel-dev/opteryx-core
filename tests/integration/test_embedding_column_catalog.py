@@ -118,3 +118,83 @@ def test_drop_index_removes_column_and_properties_in_one_step(merge_env, embedde
     properties = connector.relation_properties(DOCS)
     assert "embedding_column" not in properties and "embedding_identity" not in properties
     assert [c.name for c in connector.relation_schema(DOCS).columns] == ["id", "body"]
+
+
+def test_a_text_index_through_the_catalog(merge_env, embedder):
+    _declared()
+    with pytest.raises(Exception, match="one search index"):
+        _run(f"CREATE TEXT INDEX body_words ON {DOCS} (body)")
+    _run(f"DROP EMBEDDING INDEX body_embedding ON {DOCS}")
+    _run(f"CREATE TEXT INDEX body_words ON {DOCS} (body)")
+
+    from opteryx.connectors import connector_factory
+
+    def _column():
+        schema = connector_factory(DOCS, telemetry=None).relation_schema(DOCS)
+        return next((c for c in schema.columns if c.name == "body_words"), None)
+
+    assert _column().purpose == {"type": "text_index", "describes": "body"}
+    assert str(_column().column_type) == "ARRAY<NVARCHAR>"
+    [morsel] = _run(f"SELECT * FROM {DOCS} LIMIT 1")
+    assert morsel.column_names == [b"id", b"body"]
+
+    def _words():
+        out = {}
+        for morsel in _run(f"SELECT id, body_words FROM {DOCS}"):
+            out.update(zip(*(morsel.column(n).to_pylist() for n in morsel.column_names)))
+        return out
+
+    assert set(_words().values()) == {None}
+    _run(f"INSERT INTO {DOCS} VALUES (10, 'Alpha one'), (11, 'beta')")
+    _run(f"UPDATE {DOCS} SET body = 'Gamma two' WHERE id = 10")
+    _run(f"UPDATE {DOCS} SET id = 12 WHERE id = 11")
+    _run(
+        f"MERGE INTO {DOCS} AS d USING (SELECT 2 AS id, 'CVE-1' AS body UNION ALL "
+        "SELECT 20 AS id, 'new row' AS body) AS s ON d.id = s.id "
+        "WHEN MATCHED THEN UPDATE SET body = s.body "
+        "WHEN NOT MATCHED THEN INSERT (id, body) VALUES (s.id, s.body)"
+    )
+    words = _words()
+    assert words[10] == ["gamma", "two"]
+    assert words[12] == ["beta"]  # its text did not change
+    assert words[2] == ["cve-1", "cve", "1"]
+    assert words[20] == ["new", "row"]
+    [morsel] = _run(f"SELECT id FROM {DOCS} WHERE MATCH (body) AGAINST ('cve-1 GAMMA') ORDER BY id")
+    assert morsel.column(b"id").to_pylist() == [2, 10]
+    _run(f"DELETE FROM {DOCS} WHERE MATCH (body) AGAINST ('+new +row' IN BOOLEAN MODE)")
+    assert 20 not in _words()
+    with pytest.raises(Exception, match="text index column of `body`"):
+        _run(f"UPDATE {DOCS} SET body_words = NULL WHERE id = 2")
+    _run(f"DELETE FROM {DOCS} WHERE id = 2")
+    assert 2 not in _words()
+    _run(f"DROP TEXT INDEX body_words ON {DOCS}")
+    assert _column() is None
+
+
+def test_optimize_fills_a_text_index_in_a_clustered_table(merge_env):
+    """The rows are sorted on their way to the file, and each gets its own words, beside
+    rows that already had them. The next OPTIMIZE finds nothing to do."""
+    _run(f"CREATE TABLE {DOCS} AS SELECT 5 AS id, 'five' AS body UNION ALL SELECT 1 AS id, 'one' AS body")
+    _metadata().sort_orders = ["id"]  # CLUSTER BY: the local catalog has no DDL for it
+    _run(f"CREATE TEXT INDEX body_words ON {DOCS} (body)")
+    _run(f"INSERT INTO {DOCS} VALUES (3, 'three')")
+    plan = "\n".join(str(row) for m in _run(f"EXPLAIN OPTIMIZE TABLE {DOCS} FINAL") for row in m)
+    assert "Sort" in plan, plan
+    _run(f"OPTIMIZE TABLE {DOCS} FINAL")
+
+    def _rows():
+        [morsel] = _run(f"SELECT id, body_words FROM {DOCS}")
+        return list(zip(*(morsel.column(n).to_pylist() for n in morsel.column_names)))
+
+    assert _rows() == [(1, ["one"]), (3, ["three"]), (5, ["five"])]
+    snapshot = _metadata().current_snapshot_id
+    _run(f"OPTIMIZE TABLE {DOCS}")
+    assert _metadata().current_snapshot_id == snapshot
+
+
+def _metadata():
+    from opteryx.connectors import connector_factory
+
+    return connector_factory(DOCS, telemetry=None)._get_catalog(WORKSPACE).load_dataset(
+        DOCS.split(".", 1)[1]
+    ).metadata

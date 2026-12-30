@@ -211,7 +211,6 @@ PyObject* draken_vector_own_dict(
 //                 short (len <= 12): str_init_inline / draken_build_string_slot.
 //                 long  (len > 12):  str_init_extern / draken_build_string_slot +
 //                                    bytes written to arena at the matching arena_offset.
-//               hash32 MUST be the lower 32 bits of XXH3_64bits(bytes, len).
 //               Null rows: slot must be zeroed (str_init_null); set validity bit to 0.
 //   arena     — arena bytes backing long-form slots. May be NULL when all strings are
 //               inline (arena_len == 0 implies arena may be NULL).
@@ -223,8 +222,8 @@ PyObject* draken_vector_own_dict(
 //               Raises ValueError if any other type is passed.
 //
 // Slot format note: consumers MUST use draken_build_string_slot (or str_init_inline /
-// str_init_extern) to populate slots. The prefix must be big-endian, hash32 must be
-// XXH3-lower-32. Malformed slots produce incorrect equality/hash results downstream.
+// str_init_extern) to populate slots. The prefix must be big-endian and hash32 0.
+// Malformed slots produce incorrect equality/hash results downstream.
 //
 // Storage is identical across VARCHAR/NVARCHAR/VARBINARY (slot+arena layout). The type
 // tag drives op semantics (e.g. LENGTH returns codepoints for NVARCHAR, bytes for the

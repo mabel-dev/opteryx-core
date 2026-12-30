@@ -12,6 +12,7 @@
 
 #include "string_slot.h"    // DrakenStringSlot, draken_build_string_slot, str_init_null
 #include "alloc.h"          // draken_malloc
+#include "ops/key_id128.h"  // KeyId128Ctx: Gryponyx, for TextInterner
 #include "buffers.h"        // DrakenType, DRAKEN_VARCHAR
 #include "BS_thread_pool.hpp"
 #include "json_array_walker.hpp"  // per-row array element parsing (parse_array_column)
@@ -1174,7 +1175,7 @@ static ParsedColumn parse_column_explicit(
 // container is not parsed (architect ruling 2026-10-01).
 //
 // Intern table of rendered `->>` values for one row range: open-addressed, linear probe,
-// keyed by XXH3-64 with the bytes compared on every hash match (a collision must never
+// keyed by 64 bits of Gryponyx with the bytes compared on every hash match (a collision must never
 // merge two values). Codes are dense first-seen order.
 struct TextInterner {
     std::vector<uint32_t> table;    // code + 1; 0 = empty. Power-of-two size.
@@ -1183,12 +1184,13 @@ struct TextInterner {
     std::vector<uint32_t> len;      // per code
     std::vector<uint8_t>  bytes;    // distinct values, back to back
     uint32_t mask = 255;
+    draken::ops::KeyId128Ctx ids;
 
     TextInterner() : table(256, 0) {}
     uint32_t size() const noexcept { return static_cast<uint32_t>(hash.size()); }
 
     uint32_t intern(const uint8_t* d, uint32_t dn) {
-        const uint64_t h = XXH3_64bits(d, dn);
+        const uint64_t h = ids.bytes_id(d, dn).lo;
         uint32_t i = static_cast<uint32_t>(h) & mask;
         for (uint32_t e; (e = table[i]) != 0; i = (i + 1) & mask) {
             const uint32_t c = e - 1;

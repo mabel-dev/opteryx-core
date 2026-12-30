@@ -37,6 +37,7 @@ namespace opteryx::engine::groupby_tel {
     X(merge_cpu_ns, 0)       /* GroupBySink finalize CPU, summed over its threads */      \
     /* GROUP BY -> ORDER BY <aggregate> LIMIT k (docs/GROUPBY_TOPK_FUSION_DESIGN.md). */   \
     X(topk_pruned, 0)        /* merged partitions/buckets cut to their top k */           \
+    X(cd_cut_pairs, 0)       /* COUNT(DISTINCT) pairs dropped: their group cannot win */  \
     X(da_morsels, 0)         /* morsels aggregated by the direct-array path */            \
     X(da_layouts_stats, 0)   /* direct-array layouts fixed from planner bounds */         \
     X(da_layouts_prescan, 0) /* ...fixed from a first-morsel prescan */                   \

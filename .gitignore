@@ -287,6 +287,7 @@ draken/poc/*.h
 draken/morsels/morsel.cpp
 **.so
 opteryx/types/vectors/vector_math.cpp
+opteryx/_read_ahead.cpp
 opteryx/operators/_operators.cpp
 opteryx/connectors/parquet_io/pool_reader.cpp
 draken/ops/kernels/_kernel_registry.cpp

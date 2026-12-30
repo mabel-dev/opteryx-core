@@ -41,7 +41,10 @@
 #include "ops/vec_result.h"
 #include "ops/kernels/result_helpers.h"
 #include "ops/kernels/error_handling.h"
-#include "xxhash.h"  // XXH3_64bits — long-slot hash32, via draken_build_string_slot
+#ifndef XXH_INLINE_ALL
+#define XXH_INLINE_ALL
+#endif
+#include "xxhash.h"  // XXH3_64bits — HASH()
 
 // _base16.h uses C99 `restrict`, invalid in C++ even inside extern "C". Map it
 // to the GCC/Clang extension `__restrict__` before including (same shim as
@@ -183,16 +186,12 @@ VecResult digest_kernel(const DrakenVector* v, DigestFn fn,
 // HASH — XXH3-64 of the raw slot bytes, rendered as minimal-width lowercase hex.
 // ---------------------------------------------------------------------------
 //
-// Semantics are pinned to the Python kernel this replaces (registrar's
-// hash_encoding.pyx::_hash_kernel):
-//     hex(hash_bytes(str(x).encode()))[2:].encode()   -> VARBINARY
-// where hash_bytes is XXH3_64bits (opteryx/third_party/cyan4973/xxhash.pyx).
+// The output is documented as deterministic, so the hash never changes (architect,
+// 2026-12-30). Equivalent Python:
+//     hex(xxh3_64(x))[2:].encode()   -> VARBINARY
 //
-// The `str(x)` there looks like it demands CPython repr semantics for arbitrary
-// types — but HASH is string-family-only (VARCHAR/NVARCHAR/VARBINARY; every
-// other type fails loud, matching the digest kernels), and for a string `str(x)`
-// is the identity. So the native form is exactly XXH3_64bits over the slot's
-// raw bytes: no Python formatting to reproduce.
+// String-family-only (VARCHAR/NVARCHAR/VARBINARY); every other type fails loud,
+// matching the digest kernels.
 //
 // Rendering: printf "%llx" is byte-identical to Python's hex(v)[2:] — lowercase,
 // minimal digits, leading zeros stripped, and "0" for zero. So output is

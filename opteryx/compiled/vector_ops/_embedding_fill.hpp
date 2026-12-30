@@ -21,6 +21,7 @@
 #include "core/buffers.h"
 #include "core/string_slot.h"
 #include "ops/kernels/kernel_context.h"
+#include "ops/key_id128.h"
 #include "ops/vec_result.h"
 
 namespace opteryx_embedding {
@@ -66,7 +67,7 @@ public:
             const uint32_t len = str_length(slot);
             if (len == 0u) continue;
             const uint8_t* bytes = str_data(slot, sa->arena);
-            const uint64_t h = XXH3_64bits(bytes, len);
+            const uint64_t h = ids_.bytes_id(bytes, len).lo;
             if (find(bytes, len, h) != nullptr) continue;
             put(bytes, len, h, data + static_cast<size_t>(vectors->selection[i]) * dims_);
         }
@@ -99,7 +100,7 @@ public:
                 continue;
             }
             const uint8_t* bytes = str_data(slot, sa->arena);
-            const uint64_t h = XXH3_64bits(bytes, len);
+            const uint64_t h = ids_.bytes_id(bytes, len).lo;
             const uint16_t* carried = find(bytes, len, h);
             if (carried != nullptr) {
                 std::memcpy(out + static_cast<size_t>(i) * dims_, carried, row_bytes);
@@ -217,6 +218,7 @@ private:
     }
 
     uint32_t dims_;
+    draken::ops::KeyId128Ctx ids_;   // Gryponyx: the map never outlives the process
     std::unordered_multimap<uint64_t, uint32_t> index_;
     std::vector<size_t> text_off_;
     std::vector<uint32_t> text_len_;

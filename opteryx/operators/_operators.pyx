@@ -231,6 +231,7 @@ cdef extern from "engine/groupby_tel.hpp" namespace "opteryx::engine::groupby_te
         long long merge_width
         long long merge_cpu_ns
         long long topk_pruned
+        long long cd_cut_pairs
         long long da_morsels
         long long da_layouts_stats
         long long da_layouts_prescan

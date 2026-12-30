@@ -482,7 +482,7 @@ struct OpsTable {
         entries[DRAKEN_DECIMAL128].slice       = draken::ops::i128_slice;
         entries[DRAKEN_DECIMAL128].materialize = draken::ops::i128_materialize;
         entries[DRAKEN_DECIMAL128].dictionary_encode     = draken::ops::i128_dictionary_encode;
-        // hash slot: needed by the multi-column key-hash path (c_hash → draken_hash)
+        // hash slot: needed by the multi-column key-hash path (cxx_hash → draken_hash)
         // and group-by/join keying. Cross-tier consistent with the int64 hash.
         entries[DRAKEN_DECIMAL128].hash        = hash_decimal128;
         // .ordinalize deliberately left unregistered -- see ops/ordinalize.h.

@@ -25,6 +25,7 @@ from opteryx.planner.binder.operator_map import null_operand_adopts
 from opteryx.planner.binder.pattern_compile import TYRAN_FUNCTIONS
 from opteryx.planner.binder.pattern_compile import compile_regexp_call
 from opteryx.planner.binder.pattern_compile import compile_rlike_pattern
+from opteryx.planner.binder.text_search import text_index_score, text_index_search
 from opteryx.types import logical_type as _lt
 from opteryx.types.logical_type import (
     FLOAT64 as _CT_FLOAT64,
@@ -361,13 +362,94 @@ def _aggregate_return_type(node: Expression) -> Optional[_ColumnType]:
     return None
 
 
+def _search_index(column: Expression, context: Any) -> Tuple:
+    """(type, index column, table) of the search index on `column`; Nones without one."""
+    if column.node_type != NodeType.IDENTIFIER or column.schema_column is None:
+        return None, None, None
+    return context.search_indexes.get(column.schema_column.identity, (None, None, None))
+
+
+def _index_operand(column: Expression, index_column: Any) -> Expression:
+    """A reference to `column`'s search index, to read in place of `column`."""
+    return LogicalColumn(
+        NodeType.IDENTIFIER,
+        index_column.name,
+        source=column.source,
+        schema_column=index_column,
+        query_column=index_column.name,
+        arena=column.arena,
+    )
+
+
+def _bind_text_index(node: Expression, index: Tuple, context: Any) -> None:
+    """Turn MATCH over a text index into the search it is, as its one parameter.
+
+    The node itself stays: plan steps share it, so replacing it would leave the others
+    holding an unbound MATCH."""
+    column = node.parameters[0]
+    _, index_column, table = index
+    table.searched_text_indexes.add(index_column.name)
+    search, cut = text_index_search(node, lambda: _index_operand(column, index_column), context)
+    _tell_of_cut_words(cut, context)
+    node.parameters = [inner_binder(search, context)[0]]
+
+
+def _tell_of_cut_words(cut: list, context: Any) -> None:
+    for word, terms in cut:
+        context.telemetry.add_message_once(
+            "A text index holds only the first 16 characters of each word, so "
+            f"`{word}` was searched for as {' and '.join(f'`{term.decode()}`' for term in terms)}."
+        )
+
+
+def _ranked_index(column: Expression, context: Any) -> Expression:
+    """BM25's column read as its text index, which it must have."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    index_type, index_column, table = _search_index(column, context)
+    if index_type != "text":
+        raise UnsupportedSyntaxError(
+            f"BM25 needs a text index on `{column.source_column}`. Create one with "
+            f"`CREATE TEXT INDEX <name> ON <table> ({column.source_column})`."
+        )
+    table.searched_text_indexes.add(index_column.name)
+    return _index_operand(column, index_column)
+
+
+def _bind_text_ranking(node: Expression, context: Any) -> None:
+    """Turn BM25 into the score it is, as its one parameter; the node stays, as MATCH's does."""
+    from opteryx.exceptions import UnsupportedSyntaxError
+
+    column, query = node.parameters
+    index = _ranked_index(column, context)
+    relations = [name.lower() for name in column.schema_column.origin or []]
+    for alias, schema in context.schemas.items():
+        ranking = context.plan_context.text_rankings.get(alias)
+        if ranking is None or ranking.key[1:] != (column.source_column.lower(), query.value):
+            continue
+        if ranking.key[0] in relations:
+            break
+    else:
+        raise UnsupportedSyntaxError(
+            "BM25 cannot be used here. Compute it in a subquery that only reads the table, "
+            "such as `(SELECT id, BM25(column, 'words') AS score FROM table)`."
+        )
+    _tell_of_cut_words(ranking.cut, context)
+    counts = {count.name: count for count in schema.columns}
+    score = text_index_score(
+        index.copy, lambda name: _index_operand(index, counts[name]), ranking.terms, node.arena
+    )
+    node.parameters = [inner_binder(score, context)[0]]
+
+
 # The functions that compare a text column with a query by embedding. Over a column with an
-# embedding index they read the index (RAG design §6.2); MATCH needs one (D-10).
+# embedding index they read the index (RAG design §6.2); MATCH needs one (D-10) or a text index.
 _EMBEDDING_FUNCTIONS = ("_MATCH_AGAINST", "COSINE_SIMILARITY", "COSINE_DISTANCE")
 
 
-def _bind_embedding_index(node: Expression, context: Any) -> None:
-    """Point COSINE / MATCH over a text column at the column's embedding index.
+def _bind_search_index(node: Expression, context: Any) -> None:
+    """Point COSINE / MATCH over a text column at the column's search index. Only MATCH
+    reads a text index (`_bind_text_index`); the rest is an embedding index.
 
     The stored vectors are read in place of the text, and only the query is embedded.
     MATCH over anything without an index is refused: the index is what makes a column
@@ -378,31 +460,32 @@ def _bind_embedding_index(node: Expression, context: Any) -> None:
     from opteryx.exceptions import UnsupportedSyntaxError
 
     column = node.parameters[0]
-    index = None
-    if column.node_type == NodeType.IDENTIFIER and column.schema_column is not None:
-        index = context.embedding_indexes.get(column.schema_column.identity)
-    if index is None:
+    index = _search_index(column, context)
+    index_type, index_column, table = index
+    if index_type == "text" and node.value == "_MATCH_AGAINST":
+        _bind_text_index(node, index, context)
+        return
+    if index_type != "embedding":
         if node.value == "_MATCH_AGAINST":
             if column.node_type != NodeType.IDENTIFIER:
                 raise UnsupportedSyntaxError(
-                    "MATCH searches a column's embedding index, so it takes a column."
+                    "MATCH searches a column's index, so it takes a column."
                 )
             raise UnsupportedSyntaxError(
-                f"MATCH needs an embedding index on `{column.query_column}`. Create one with "
-                f"`CREATE EMBEDDING INDEX <name> ON <table> ({column.query_column})`."
+                f"MATCH needs a search index on `{column.query_column}`. Create one with "
+                f"`CREATE TEXT INDEX <name> ON <table> ({column.query_column})` to find words, or "
+                f"`CREATE EMBEDDING INDEX <name> ON <table> ({column.query_column})` to find meaning."
             )
         return
-    index_column, table = index
+    if node.value == "_MATCH_AGAINST" and len(node.parameters) > 2:
+        raise UnsupportedSyntaxError(
+            f"MATCH `{node.parameters[2].text()}` needs a text index, and `{column.query_column}` "
+            "has an embedding index, which is searched by similarity. Leave the mode out, and "
+            "tune the search with `SET match_threshold`."
+        )
     table.searched_embedding_indexes.add(index_column.name)
     parameters = list(node.parameters)
-    parameters[0] = LogicalColumn(
-        NodeType.IDENTIFIER,
-        index_column.name,
-        source=column.source,
-        schema_column=index_column,
-        query_column=index_column.name,
-        arena=column.arena,
-    )
+    parameters[0] = _index_operand(column, index_column)
     node.parameters = parameters
 
 
@@ -417,7 +500,9 @@ def _bind_function_reference(node: Expression, context: Any):
     the catalog does not know the name, e.g. an AGGREGATOR).
     """
     if node.value in _EMBEDDING_FUNCTIONS:
-        _bind_embedding_index(node, context)
+        _bind_search_index(node, context)
+    if node.value == "BM25" and node.function_ref is not None:
+        return node.function_ref  # its parameter is already the score
     try:
         resolved = _get_function_catalog().resolve(node.value, list(node.parameters))
     except TypeError as type_err:
@@ -439,6 +524,8 @@ def _bind_function_reference(node: Expression, context: Any):
     # session's variables are in scope.
     if resolved.function_definition.name == "_MATCH_AGAINST":
         node.match_threshold = context.execution_context.variables["match_threshold"]
+    if resolved.function_definition.name == "BM25":
+        _bind_text_ranking(node, context)
     return resolved
 
 
@@ -645,6 +732,9 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
     (`schemas`, the scope as it was before the children bound). Returns the node,
     which a fixed-value function replaces by its LITERAL. Called by the compiled
     core (binder_core.inner_binder)."""
+    if node_type == NodeType.FUNCTION and node.value == "_INDEX_WORDS":
+        # Written by the Plan Rewriter, which cannot know the index's name: it IS the index.
+        return _ranked_index(node.parameters[0], context)
     if node_type in (NodeType.FUNCTION, NodeType.AGGREGATOR):
         # we need to add this new column to the schema
         aliases = [node.alias] if node.alias else []

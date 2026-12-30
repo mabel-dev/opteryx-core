@@ -546,22 +546,24 @@ fn parse_unset_property(
     }))
 }
 
-const EMBEDDING_INDEX_ACTION_KEY: &str = "__opteryx.embedding_index.action";
-const EMBEDDING_INDEX_NAME_KEY: &str = "__opteryx.embedding_index.name";
-const EMBEDDING_INDEX_COLUMN_KEY: &str = "__opteryx.embedding_index.column";
+const INDEX_ACTION_KEY: &str = "__opteryx.index.action";
+const INDEX_NAME_KEY: &str = "__opteryx.index.name";
+const INDEX_COLUMN_KEY: &str = "__opteryx.index.column";
+const INDEX_TYPE_KEY: &str = "__opteryx.index.type";
 
-/// `CREATE EMBEDDING INDEX` / `DROP [EMBEDDING] INDEX <name> ON`, or nothing.
-/// EMBEDDING is not a keyword, so it is matched as a word.
-struct EmbeddingIndexDdl {
+/// `CREATE EMBEDDING|TEXT INDEX` / `DROP [EMBEDDING|TEXT] INDEX <name> ON`, or nothing.
+/// EMBEDDING is not a keyword, so both are matched as words.
+struct IndexDdl {
     create: bool,
+    index_type: Option<&'static str>,
     index: Ident,
 }
 
 /// Errors mean "this is not that statement" and are discarded by the caller's
 /// `maybe_parse`, which rewinds the parser. Nothing here is a diagnostic. A bare
 /// `DROP INDEX x` (no ON) is not ours and rewinds to upstream.
-fn parse_embedding_index_prefix(parser: &mut Parser) -> Result<EmbeddingIndexDdl, ParserError> {
-    let not_ours = || ParserError::ParserError("not embedding index DDL".to_string());
+fn parse_index_ddl_prefix(parser: &mut Parser) -> Result<IndexDdl, ParserError> {
+    let not_ours = || ParserError::ParserError("not index DDL".to_string());
     let create = if parser.parse_keyword(Keyword::CREATE) {
         true
     } else if parser.parse_keyword(Keyword::DROP) {
@@ -569,48 +571,53 @@ fn parse_embedding_index_prefix(parser: &mut Parser) -> Result<EmbeddingIndexDdl
     } else {
         return Err(not_ours());
     };
-    let embedding = match &parser.peek_token_ref().token {
-        Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("EMBEDDING") => {
-            parser.next_token();
-            true
-        }
-        _ => false,
+    let index_type = match &parser.peek_token_ref().token {
+        Token::Word(word) if word.quote_style.is_none() => ["embedding", "text"]
+            .into_iter()
+            .find(|index_type| word.value.eq_ignore_ascii_case(index_type)),
+        _ => None,
     };
-    if (create && !embedding) || !parser.parse_keyword(Keyword::INDEX) {
+    if index_type.is_some() {
+        parser.next_token();
+    }
+    if (create && index_type.is_none()) || !parser.parse_keyword(Keyword::INDEX) {
         return Err(not_ours());
     }
     let index = parser.parse_identifier()?;
     if !parser.parse_keyword(Keyword::ON) {
         return Err(not_ours());
     }
-    Ok(EmbeddingIndexDdl { create, index })
+    Ok(IndexDdl { create, index_type, index })
 }
 
-/// The rest of `CREATE EMBEDDING INDEX <name> ON <table> (<text column>)` or
-/// `DROP [EMBEDDING] INDEX <name> ON <table>`, once `ON` has been seen. Errors from
+/// The rest of `CREATE EMBEDDING|TEXT INDEX <name> ON <table> (<text column>)` or
+/// `DROP [EMBEDDING|TEXT] INDEX <name> ON <table>`, once `ON` has been seen. Errors from
 /// here ARE diagnostics. Travels on the transport tag DDL uses - see `parse_tag_ddl`.
-fn parse_embedding_index(
+fn parse_index_ddl(
     parser: &mut Parser,
-    prefix: EmbeddingIndexDdl,
+    prefix: IndexDdl,
 ) -> Result<Statement, ParserError> {
     let name = parser.parse_object_name(false)?;
     let mut properties = vec![
         property(
-            EMBEDDING_INDEX_ACTION_KEY,
+            INDEX_ACTION_KEY,
             if prefix.create { "create" } else { "drop" },
         ),
-        property(EMBEDDING_INDEX_NAME_KEY, &prefix.index.value),
+        property(INDEX_NAME_KEY, &prefix.index.value),
     ];
+    if let Some(index_type) = prefix.index_type {
+        properties.push(property(INDEX_TYPE_KEY, index_type));
+    }
     if prefix.create {
         parser.expect_token(&Token::LParen)?;
         let column = parser.parse_identifier()?;
         if parser.peek_token_ref().token == Token::Comma {
             return Err(ParserError::ParserError(
-                "CREATE EMBEDDING INDEX embeds one text column".to_string(),
+                "CREATE INDEX takes one text column".to_string(),
             ));
         }
         parser.expect_token(&Token::RParen)?;
-        properties.push(property(EMBEDDING_INDEX_COLUMN_KEY, &column.value));
+        properties.push(property(INDEX_COLUMN_KEY, &column.value));
     }
 
     let end_token = if parser.peek_token_ref().token == Token::SemiColon {
@@ -648,8 +655,8 @@ impl Dialect for OpteryxDialect {
     /// Opteryx owns four `ALTER TABLE` productions: snapshot tag DDL, `ROLLBACK TO
     /// VERSION` and `UNSET TBLPROPERTIES`, which upstream has no grammar for at all
     /// (see `parse_tag_ddl`, `parse_rollback_ddl`, `parse_unset_property`), and `ADD COLUMN IF NOT
-    /// EXISTS` - see `parse_guarded_add_column_prefix`. It also owns `CREATE EMBEDDING
-    /// INDEX` and `DROP [EMBEDDING] INDEX ... ON`, see `parse_embedding_index`.
+    /// EXISTS` - see `parse_guarded_add_column_prefix`. It also owns `CREATE
+    /// EMBEDDING|TEXT INDEX` and `DROP [EMBEDDING|TEXT] INDEX ... ON`, see `parse_index_ddl`.
     ///
     /// Upstream gates the column-level guard on `dialect_of!(self is PostgreSql |
     /// BigQuery | DuckDb | Generic)` with no trait flag to opt into, so a custom
@@ -677,8 +684,8 @@ impl Dialect for OpteryxDialect {
         match &parser.peek_token_ref().token {
             Token::Word(word) if word.keyword == Keyword::ALTER => {}
             Token::Word(word) if word.keyword == Keyword::CREATE || word.keyword == Keyword::DROP => {
-                return match parser.maybe_parse(parse_embedding_index_prefix) {
-                    Ok(Some(prefix)) => Some(parse_embedding_index(parser, prefix)),
+                return match parser.maybe_parse(parse_index_ddl_prefix) {
+                    Ok(Some(prefix)) => Some(parse_index_ddl(parser, prefix)),
                     Ok(None) => None,
                     Err(err) => Some(Err(err)),
                 };

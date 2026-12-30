@@ -348,7 +348,7 @@ Otherwise our reading of the spec is only being checked against itself.
   - synthetic v3 delete manifests, extending `_synthetic_deletes.py`
   - DV applies; seq equal (same commit) applies; seq lower does not apply
   - DV + stale position delete for the same file → the DV wins, no refusal
-  - position delete without DV → refusal stands
+  - position delete without DV → applied (D5, lifted 2026-12-30)
   - two DVs → raise; partition mismatch → raise
   - **To verify before relying on it:** whether pyiceberg's manifest writer can write v3 entries
     with fields 143–145. If it can't, the fixture writer writes them itself or the golden tables cover it.
@@ -372,7 +372,7 @@ Otherwise our reading of the spec is only being checked against itself.
 | **D2** | DV path: read blobs by manifest offset/length with blob self-checks, or also read each Puffin footer to cross-check | **RULED 2026-10-23: the fastest option.** Direct read by manifest offset/length, no footer read on the DV path |
 | **D3** | Puffin coordinates across `delete_vectors_for`: side map / manifest columns / string | **RULED 2026-12-26: (b) manifest columns.** The side map is wrong across snapshots |
 | **D4** | Position transport: boxed Python ints / native buffer | **RULED 2026-12-26: (b) native buffer** |
-| **D5** | v2 position-delete files (no DV) in upgraded tables | **RULED 2026-12-26: keep refusing.** Separate doc if ever needed |
+| **D5** | v2 position-delete files (no DV) | **LIFTED 2026-12-30: read them** (was: keep refusing, 2026-12-26). Planning reads the Parquet delete files that apply, for an exact deleted-row count; `delete_file_path` then holds JSON naming the data file and its delete files (`opteryx_iceberg/dataset.py` `_deleted_rows`), and the rows reach `DeleteAdmission` as D4's uint32 buffer (`src/cpp/planner/iceberg_position_deletes.hpp`). DELETE/UPDATE/MERGE fold a changed data file's old position deletes into its new vector (`opteryx_iceberg/writes.py` `merge_files`). Equality deletes are still refused, and so is replacing or truncating a table with v2 delete files |
 | **D6** | Positions ≥ 2³²: refuse / widen `DeleteAdmission` | **RULED 2026-12-26: refuse** |
 | **D7** | Strictness: raise on >1 DV and on path-match/partition-mismatch | **RULED 2026-12-26: raise on both;** seq rule spec-literal |
 | **D8** | Golden fixtures from Iceberg Java/Spark checked into tests: who generates them, and where they live | Checked-in fixtures, generated once by a `dev/` script that runs Spark locally |
@@ -394,5 +394,5 @@ Otherwise our reading of the spec is only being checked against itself.
    misreads, it is a correctness bug in what ships now, independent of this doc.
 2. **v2 `referenced_data_file` is ignored.** v2 position-delete files may set
    `referenced_data_file` (spec field 143), but `_DeleteIndex` matches only on `file_path` bounds or
-   on partition. Today that only makes refusals broader than necessary, so it is still correct. It
-   becomes relevant only if D5 ever changes.
+   on partition. Now that D5 is lifted this only costs reading a delete file that turns out to hold
+   no row of the data file: the rows themselves say which file they delete from.

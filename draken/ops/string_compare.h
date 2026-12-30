@@ -8,8 +8,8 @@
 // EQ / NE:
 //   Short (len ≤ 12): EXACT comparison using raw slot words (raw.lo + raw.hi).
 //     Zero-padding is guaranteed by str_init_inline, so byte-identity is correct.
-//   Long  (len > 12): length/prefix/hash32 are fast negative filters. If all
-//     three match, arena bytes are fetched and compared exactly.
+//   Long  (len > 12): length/prefix are fast negative filters. If both
+//     match, arena bytes are fetched and compared exactly.
 //
 // GT / GE / LT / LE — NOT hash-only:
 //   Uses str_compare (string_slot.h) which calls memcmp on actual bytes.
@@ -25,7 +25,7 @@
 //                    scalars str_compare reads arena_base+0 = scalar_bytes.
 //                    Must remain valid for the duration of the call.
 //     The caller MUST build scalar_slot using the same path as D.1 ingestion
-//     (str_init_inline / str_init_extern + XXH3_64bits) so that eq against
+//     (str_init_inline / str_init_extern) so that eq against
 //     a stored long string matches — determinism dependency honored.
 //
 // NULL SEMANTICS (three-valued logic, SQL-correct):
@@ -104,8 +104,8 @@ static inline uint8_t* str_and_validity(
 //
 // SHORT (≤12): exact — raw.lo (length||first4) and raw.hi (bytes 4-11, zero-
 //   padded) cover all content; no arena needed.
-// LONG (>12): fast-reject on length/prefix/hash32, then verify the candidate by
-//   comparing arena bytes. raw.hi for long is [hash32 || arena_offset], so do
+// LONG (>12): fast-reject on length/prefix, then verify the candidate by
+//   comparing arena bytes. raw.hi for long is [0 || arena_offset], so do
 //   not compare raw.hi directly: arena_offset is not part of value identity.
 // ---------------------------------------------------------------------------
 static inline int str_eq_slots(const DrakenStringSlot* a,
@@ -287,7 +287,7 @@ static inline void str_dict_cross_scatter(
 // compare_scalar inner kernels.
 //
 // Two specializations selected at call-site (no per-row branch on path):
-//   EQ / NE path: exact; hash32 is a fast negative filter before arena compare.
+//   EQ / NE path: exact; length/prefix reject before the arena compare.
 //   ORDERING path: delegates to str_compare (reads arena on prefix tie for long).
 //
 // Equality results are packed 8 rows per output byte. dst must be pre-zeroed
@@ -531,7 +531,7 @@ static inline VecResult str_compare_scalar(
 
 // ---------------------------------------------------------------------------
 // compare_vector inner kernels (string × string).
-// EQ/NE: exact equality; length/prefix/hash32 fast-reject before arena compare.
+// EQ/NE: exact equality; length/prefix fast-reject before arena compare.
 // Ordering: str_compare with each vector's own arena.
 // ---------------------------------------------------------------------------
 

@@ -20,6 +20,8 @@ from opteryx.compiled.planner.plan_graph import EdgeRole
 from opteryx.compiled.structures.expressions import Expression
 from opteryx.compiled.structures.expressions import expressions_with
 from opteryx.exceptions import (
+    AmbiguousIdentifierError,
+    ColumnNotFoundError,
     InvalidInternalStateError,
     NotSupportedError,
     PermissionsError,
@@ -94,8 +96,8 @@ from opteryx.compiled.structures.plan_steps import DropSecretStep
 from opteryx.compiled.structures.plan_steps import ServiceAccountStep
 from opteryx.compiled.structures.plan_steps import DropTagStep
 from opteryx.compiled.structures.plan_steps import SetPropertyStep
-from opteryx.compiled.structures.plan_steps import CreateEmbeddingIndexStep
-from opteryx.compiled.structures.plan_steps import DropEmbeddingIndexStep
+from opteryx.compiled.structures.plan_steps import CreateIndexStep
+from opteryx.compiled.structures.plan_steps import DropIndexStep
 from opteryx.compiled.structures.plan_steps import UnsetPropertyStep
 from opteryx.compiled.structures.plan_steps import DropTaskStep
 from opteryx.compiled.structures.plan_steps import DropTriggerStep
@@ -237,8 +239,8 @@ class LogicalPlanStepType(int, Enum):
     DropSecret = auto()  # DROP SECRET [IF EXISTS] <name> IN <workspace>
     SetProperty = auto()  # ALTER TABLE <t> SET TBLPROPERTIES ('<settable property>' = '<value>')
     UnsetProperty = auto()  # ALTER TABLE <t> UNSET TBLPROPERTIES [IF EXISTS] ('<settable property>')
-    CreateEmbeddingIndex = auto()  # CREATE EMBEDDING INDEX <name> ON <t> (<text column>)
-    DropEmbeddingIndex = auto()  # DROP [EMBEDDING] INDEX <name> ON <t>
+    CreateIndex = auto()  # CREATE EMBEDDING|TEXT INDEX <name> ON <t> (<text column>)
+    DropIndex = auto()  # DROP [EMBEDDING|TEXT] INDEX <name> ON <t>
     ServiceAccount = auto()  # CREATE/DROP/ALTER/COMMENT ON SERVICE ACCOUNT, SHOW SERVICE ACCOUNTS, SHOW CREDENTIALS FOR
 
 
@@ -456,11 +458,12 @@ def _query_body(branch):
 
 
 def _apply_column_aliases(column_aliases: list, columns: list, relation: str) -> None:
-    """Apply a relation's column-alias list — the `(a, b)` in `WITH t(a, b) AS (...)`.
+    """Apply a relation's column-alias list — the `(a, b)` in `WITH t(a, b) AS (...)` and in
+    `FROM (SELECT ...) AS t(a, b)`.
 
     The names rename the relation's OUTPUT columns positionally.
 
-    Applied HERE, at the point the CTE's plan is built, and not later at the splice: the
+    Applied HERE, at the point the relation's plan is built, and not later at the splice: the
     Relation Resolver copies a CTE's plan per reference, and `LogicalColumn.copy()` takes
     no memo, so after a copy the head's view of the projection is a set of DISTINCT
     objects from the Project node's. Renaming those renamed nothing the query could see.
@@ -2279,6 +2282,156 @@ def _limit_value(ast, clause: str, *, plan_context):
     return node.value
 
 
+def _build_order_by(order_by: dict, *, plan_context) -> list:
+    """ORDER BY items from their AST as (expression, ascending, nulls_first).
+
+    The null placement is resolved to an explicit bool here (the default when no NULLS
+    clause is written), never left for a later stage to infer from the direction."""
+    items = []
+    for item in order_by["kind"]["Expressions"]:
+        ascending = logical_planner_builders.sort_is_ascending(item["options"])
+        items.append(
+            (
+                _strip_outer_nesting(logical_planner_builders.build(item["expr"], plan_context=plan_context)),
+                ascending,
+                logical_planner_builders.sort_nulls_first(item["options"], ascending),
+            )
+        )
+    return items
+
+
+def set_operation_sort_position(key, names: List[str]) -> int:
+    """The 1-based output column of a set operation that an ORDER BY key names or counts to."""
+    if key.node_type == NodeType.LITERAL:
+        position = int(key.value)
+        if not 1 <= position <= len(names):
+            raise UnsupportedSyntaxError(
+                f"**ORDER BY** position {position} is out of range — the set operation returns "
+                f"{len(names)} column(s). Positions count those columns and start at 1."
+            )
+        return position
+
+    wanted = key.source_column
+    matches = [i for i, name in enumerate(names, start=1) if name.lower() == wanted.lower()]
+    if not matches:
+        raise ColumnNotFoundError(
+            message=f"Cannot **ORDER BY** `{wanted}`: it is not an output column of the set operation. "
+            "The result of a **UNION**, **INTERSECT** or **EXCEPT** can only be ordered by the "
+            "columns it returns, named by its first **SELECT**: "
+            f"{', '.join(f'`{name}`' for name in names)}."
+        )
+    if len(matches) > 1:
+        raise AmbiguousIdentifierError(
+            message=f"Cannot **ORDER BY** `{wanted}`: the set operation returns more than one column "
+            "of that name. Use the column's position, or give each a distinct name with **AS**."
+        )
+    return matches[0]
+
+
+def _set_operation_order_step(order_by: dict, output_columns, *, plan_context) -> OrderStep:
+    """The sort over a set operation's result.
+
+    Only the result's own columns are in scope, by name or by position. The keys become
+    positions here, while the columns still have the names this query gave them (a CTE's
+    column list renames them next). The binder turns a position into its column
+    (binder/order.py), and a name too when a `SELECT *` leg leaves the list unknown."""
+    names = None
+    if not any(column.node_type == NodeType.WILDCARD for column in output_columns):
+        names = [
+            column.alias
+            or (column.source_column if column.node_type == NodeType.IDENTIFIER else format_expression(column))
+            for column in output_columns
+        ]
+    keys = []
+    for key, ascending, nulls_first in _build_order_by(order_by, plan_context=plan_context):
+        is_name = key.node_type == NodeType.IDENTIFIER and key.source is None
+        is_position = (
+            key.node_type == NodeType.LITERAL
+            and key.type is not None
+            and key.type.category == LogicalCategory.INTEGER
+        )
+        if not (is_name or is_position):
+            written = key.query_column or format_expression(key)
+            raise UnsupportedSyntaxError(
+                f"Cannot **ORDER BY** `{written}` here. The result of a **UNION**, "
+                "**INTERSECT** or **EXCEPT** can only be ordered by one of its output columns, by "
+                "name or by position. Add the expression to every **SELECT** with an alias, or put "
+                "the set operation in a subquery and order that."
+            )
+        if names is not None:
+            position = set_operation_sort_position(key, names)
+            key = Literal(value=position, type=_plt.INT64, arena=plan_context.expressions)
+        keys.append((key, ascending, nulls_first))
+    order_step = OrderStep()
+    order_step.order_by = keys
+    order_step.set_operation_columns = output_columns
+    return order_step
+
+
+def _unwrap_parenthesised_query(root_node: dict) -> dict:
+    """`(SELECT ...) ORDER BY x LIMIT n` as `SELECT ... ORDER BY x LIMIT n`, and the same
+    for a parenthesised set operation.
+
+    The clauses written outside the parentheses sit on the outer query, whose body is the
+    inner query and not the SELECT or set operation itself. FETCH is refused here because
+    this sees every nesting level, and merging the levels would lose it."""
+    if root_node.get("fetch") is not None:
+        raise UnsupportedSyntaxError(
+            "**FETCH** to limit number of returned records not supported, use **LIMIT** instead."
+        )
+    inner = root_node["body"].get("Query")
+    if inner is None:
+        return root_node
+    inner = _unwrap_parenthesised_query(inner)
+    order_by, limit_clause = root_node.get("order_by"), root_node.get("limit_clause")
+    if (order_by or limit_clause) and inner.get("limit_clause"):
+        raise UnsupportedSyntaxError(
+            "Cannot apply **ORDER BY**, **LIMIT** or **OFFSET** to a parenthesised query that has "
+            "its own **LIMIT** or **OFFSET**. Put the parenthesised query in a subquery: "
+            "`SELECT * FROM (...) AS s`."
+        )
+    return {
+        **inner,
+        "order_by": order_by or inner.get("order_by"),
+        "limit_clause": limit_clause or inner.get("limit_clause"),
+    }
+
+
+def _is_plain_values(query: dict) -> bool:
+    """A VALUES list with nothing else on the query, which a VALUES step holds whole. With a
+    clause on it, it is planned as a query (`_values_as_select`) so the clause is applied."""
+    return "Values" in query["body"] and not (
+        query.get("with") or query.get("order_by") or query.get("limit_clause") or query.get("fetch")
+    )
+
+
+def _values_as_select(ast_branch: dict) -> dict:
+    """`VALUES (1, 2)` as `SELECT column_1, column_2 FROM (VALUES (1, 2))`.
+
+    The columns are named, not `*`, so ORDER BY can take a position and a set operation can
+    count them."""
+    values = ast_branch["Values"]
+    width = len(values["rows"][0]["content"])
+    return {
+        **{key: clause for key, clause in ast_branch.items() if key != "Values"},
+        "Select": {
+            "projection": [
+                {"UnnamedExpr": {"Identifier": {"value": f"column_{i}", "quote_style": None}}}
+                for i in range(1, width + 1)
+            ],
+            "from": [
+                {
+                    "relation": {
+                        "Derived": {"subquery": {"body": {"Values": values}}, "alias": None}
+                    },
+                    "joins": [],
+                }
+            ],
+            "group_by": {"Expressions": ([], [])},
+        },
+    }
+
+
 def _projection_except_columns(projection):
     """`SELECT * EXCEPT (...)`: the EXCEPT list rides on a leading WILDCARD, the only
     expression that has one."""
@@ -2298,6 +2451,9 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
     if "SetOperation" in ast_branch:
         # Recursively call plan_query to handle the nested set operation
         return plan_query({"Query": {"body": ast_branch}}, plan_context=plan_context)
+
+    if "Values" in ast_branch:
+        ast_branch = _values_as_select(ast_branch)
 
     inner_plan = LogicalPlan(plan_context)
     step_id = None
@@ -2528,20 +2684,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
     _order_by_columns_not_in_projection: list = []
     _order_by_columns: list = []
     if _order_by and _order_by.get("kind") and _order_by["kind"].get("Expressions"):
-        # (expression, ascending, nulls_first) — the null placement is resolved to an
-        # explicit bool here (the default when no NULLS clause is written), never
-        # left for a later stage to infer from the direction.
-        _order_by_items = _order_by["kind"]["Expressions"]
-        _order_by = []
-        for item in _order_by_items:
-            _ascending = logical_planner_builders.sort_is_ascending(item["options"])
-            _order_by.append(
-                (
-                    _strip_outer_nesting(logical_planner_builders.build(item["expr"], plan_context=plan_context)),
-                    _ascending,
-                    logical_planner_builders.sort_nulls_first(item["options"], _ascending),
-                )
-            )
+        _order_by = _build_order_by(_order_by, plan_context=plan_context)
         # Resolve positional ORDER BY (SQL-92): an integer literal refers to the
         # 1-based position in the SELECT list. Replace it with the projection
         # expression so downstream stages see a normal column reference.
@@ -3766,7 +3909,8 @@ def create_node_relation(relation: dict, *, plan_context):
     if "Derived" in relation["relation"]:
         if relation["relation"]["Derived"]["subquery"]:
             subquery = relation["relation"]["Derived"]
-            if "Values" not in subquery["subquery"]["body"]:
+            derived_query = _unwrap_parenthesised_query(subquery["subquery"])
+            if not _is_plain_values(derived_query):
                 # SUBQUERY nodes wrap other queries and the result is available as a relation in
                 # the parent query.
                 subquery_step = SubqueryStep()
@@ -3779,6 +3923,12 @@ def create_node_relation(relation: dict, *, plan_context):
                 subquery_plan = plan_query(subquery["subquery"], plan_context=plan_context)
                 exit_node = subquery_plan.exit_point()
                 subquery_step.columns = subquery_plan[exit_node].columns
+                if subquery["alias"] is not None:
+                    _apply_column_aliases(
+                        [col["name"]["value"] for col in subquery["alias"]["columns"]],
+                        subquery_step.columns,
+                        subquery_step.alias,
+                    )
                 subquery_plan.remove_node(exit_node, heal=True)
 
                 sub_plan.absorb(subquery_plan)
@@ -3802,7 +3952,7 @@ def create_node_relation(relation: dict, *, plan_context):
                 )
                 values_step.values = [
                     tuple(logical_planner_builders.build(value, plan_context=plan_context) for value in row["content"])
-                    for row in subquery["subquery"]["body"]["Values"]["rows"]
+                    for row in derived_query["body"]["Values"]["rows"]
                 ]
                 # Either every column is named or none is. With no column list the
                 # columns are `column_1` .. `column_n`, n from the first row; the
@@ -4062,6 +4212,10 @@ def plan_query(statement: dict, *, plan_context) -> LogicalPlan:
     if with_clause and with_clause is not plan_context.statement_with:
         return _plan_scoped_query(root_node, with_clause, plan_context=plan_context)
 
+    unwrapped = _unwrap_parenthesised_query(root_node)
+    if unwrapped is not root_node:
+        return plan_query(unwrapped, plan_context=plan_context)
+
     # set operations (UNION, INTERSECT, EXCEPT)
     if "SetOperation" in root_node["body"]:
         set_operation = root_node["body"]["SetOperation"]
@@ -4134,6 +4288,30 @@ def plan_query(statement: dict, *, plan_context) -> LogicalPlan:
             head_nid, step_id = step_id, plan.add_node(distinct)
             plan.add_edge(head_nid, step_id)
 
+        # A set operation's output shape is its LEFT leg's — taken from that leg's own
+        # EXIT node, which is what the leg declares it projects. This used to take the
+        # first Project node found in the leg's GRAPH, which is a different node as
+        # soon as the leg contains a subquery: `SELECT id FROM (SELECT id, name FROM
+        # $planets) AS x UNION ALL ...` picked the subquery's two columns for a leg
+        # that projects one, and the query died at compile time with "a UNION leg
+        # narrower than the union schema" — the union's own declaration blamed on the
+        # leg. See `_set_operation_leg_columns`.
+        #
+        # A BARE wildcard: `value` MUST be None. A non-None `value` marks a QUALIFIED
+        # wildcard (`rel.*`) and binder.visit_exit then expands only columns whose
+        # origin matches `value[0]` — `(None,)` matches no relation, so the EXIT bound
+        # to zero columns and the set operation failed with that same misleading error.
+        # Reached when the left leg declares no columns at all.
+        columns = _set_operation_leg_columns(left_plan) or [Wildcard(arena=plan_context.expressions)]
+
+        # order
+        if root_node.get("order_by"):
+            order_step = _set_operation_order_step(
+                root_node["order_by"], columns, plan_context=plan_context
+            )
+            head_nid, step_id = step_id, plan.add_node(order_step)
+            plan.add_edge(head_nid, step_id)
+
         # limit/offset
         if root_node.get("limit_clause"):
             _limit = root_node["limit_clause"].get("LimitOffset", {}).get("limit")
@@ -4151,21 +4329,6 @@ def plan_query(statement: dict, *, plan_context) -> LogicalPlan:
 
         # add the exit node
         exit_node = ExitStep()
-        # A set operation's output shape is its LEFT leg's — taken from that leg's own
-        # EXIT node, which is what the leg declares it projects. This used to take the
-        # first Project node found in the leg's GRAPH, which is a different node as
-        # soon as the leg contains a subquery: `SELECT id FROM (SELECT id, name FROM
-        # $planets) AS x UNION ALL ...` picked the subquery's two columns for a leg
-        # that projects one, and the query died at compile time with "a UNION leg
-        # narrower than the union schema" — the union's own declaration blamed on the
-        # leg. See `_set_operation_leg_columns`.
-        #
-        # A BARE wildcard: `value` MUST be None. A non-None `value` marks a QUALIFIED
-        # wildcard (`rel.*`) and binder.visit_exit then expands only columns whose
-        # origin matches `value[0]` — `(None,)` matches no relation, so the EXIT bound
-        # to zero columns and the set operation failed with that same misleading error.
-        # Reached when the left leg declares no columns at all.
-        columns = _set_operation_leg_columns(left_plan) or [Wildcard(arena=plan_context.expressions)]
         exit_node.columns = columns
         head_nid, step_id = step_id, plan.add_node(exit_node)
         if head_nid is not None:
@@ -5420,9 +5583,10 @@ _TAG_VERSION_KEY = "__opteryx.tag.version"
 _ROLLBACK_VERSION_KEY = "__opteryx.rollback.version"
 _UNSET_PROPERTY_KEY = "__opteryx.unset.property"
 _UNSET_IF_EXISTS_KEY = "__opteryx.unset.if_exists"
-_EMBEDDING_INDEX_ACTION_KEY = "__opteryx.embedding_index.action"
-_EMBEDDING_INDEX_NAME_KEY = "__opteryx.embedding_index.name"
-_EMBEDDING_INDEX_COLUMN_KEY = "__opteryx.embedding_index.column"
+_INDEX_ACTION_KEY = "__opteryx.index.action"
+_INDEX_NAME_KEY = "__opteryx.index.name"
+_INDEX_COLUMN_KEY = "__opteryx.index.column"
+_INDEX_TYPE_KEY = "__opteryx.index.type"
 # The table properties a reader may set, each named here on purpose: a property
 # store that took any key would be one nothing reads and every typo lands in.
 # `embedding_column` / `embedding_identity` are written only by CREATE EMBEDDING INDEX.
@@ -5540,14 +5704,15 @@ def _plan_reserved_property_ddl(properties, relation_name: str, if_exists: bool,
         plan.add_node(node)
         return plan
 
-    if _EMBEDDING_INDEX_ACTION_KEY in values:
-        if values[_EMBEDDING_INDEX_ACTION_KEY] == "create":
-            node = CreateEmbeddingIndexStep()
-            node.column_name = values[_EMBEDDING_INDEX_COLUMN_KEY]
+    if _INDEX_ACTION_KEY in values:
+        if values[_INDEX_ACTION_KEY] == "create":
+            node = CreateIndexStep()
+            node.column_name = values[_INDEX_COLUMN_KEY]
         else:
-            node = DropEmbeddingIndexStep()
+            node = DropIndexStep()
         node.relation_name = relation_name
-        node.index_name = values[_EMBEDDING_INDEX_NAME_KEY]
+        node.index_name = values[_INDEX_NAME_KEY]
+        node.index_type = values.get(_INDEX_TYPE_KEY)  # a plain DROP INDEX names no type
         plan.add_node(node)
         return plan
 
@@ -6794,12 +6959,12 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
 
     target = _writable_target(relation_name, "OPTIMIZE", kwargs.get("telemetry"))
 
-    # A table's embedding column is invisible to `*`, and compaction must carry it: so a
+    # A table's index column is invisible to `*`, and compaction must carry it: so a
     # table that has one names every column, in schema order (RAG design §5.2).
-    from opteryx.types.schema import is_vector_index
+    from opteryx.types.schema import search_index_type
 
     _columns = target.relation_schema(relation_name).columns
-    if any(is_vector_index(c) for c in _columns):
+    if any(search_index_type(c) for c in _columns):
         projection = [
             {"UnnamedExpr": {"Identifier": {"value": c.name}}}
             for c in _columns
@@ -6882,7 +7047,7 @@ def plan_insert(statement, *, plan_context, **kwargs):
 
     plan = LogicalPlan(plan_context)
 
-    if "Values" in body:
+    if _is_plain_values(insert_stmt["source"]):
         # VALUES source — mirror the existing FromClause VALUES path.
         values_step = FunctionDatasetStep(
             function="VALUES"

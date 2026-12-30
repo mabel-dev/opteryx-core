@@ -2062,8 +2062,15 @@ cdef Py_ssize_t _linearize(
                 # through to the generic path.
                 if not (_la_is_array and node.left.node_type != _NT_IDENTIFIER):
                     from opteryx.compiled import vector_ops as _la_vops
+                    # The fold follows the string's type: the elements' for an ARRAY.
+                    _la_string = left_type.element if _la_is_array else left_type
+                    if _la_modes[0] and _la_string is None:
+                        raise ValueError(
+                            f"compiled_expression: {op_str} subject has no planned string type")
                     _la_blob = _la_vops.compile_like_any(
-                        tuple(_la_patterns), _la_modes[0], _la_modes[1], _la_modes[2])
+                        tuple(_la_patterns), _la_modes[0], _la_modes[1], _la_modes[2],
+                        _la_string is not None
+                        and _la_string.physical == _draken_native.DrakenType.NVARCHAR)
                     from draken.ops.kernels._kernel_registry import alloc_like_any_ctx as _la_alloc
                     _la_fn, _la_ctx = _resolve_kernel_and_context(
                         "draken_like_any", _la_alloc, _la_blob)
@@ -2804,6 +2811,11 @@ cdef Py_ssize_t _linearize(
         # resolution; take it from there.
         func_val = func_ref_meta.function_definition.name
 
+        # MATCH over a text index IS its one parameter, the `@>` search the binder made;
+        # BM25 is its score.
+        if (func_val == "_MATCH_AGAINST" or func_val == "BM25") and n == 1:
+            return _linearize(node.parameters[0], bc, depth)
+
         # `constant_only` is ENFORCED, for every function that declares it.
         #
         # It was declaration-only: exported to reference/function_signatures.json,
@@ -3537,6 +3549,11 @@ cdef Py_ssize_t _linearize(
                          and (<object>node.parameters[0].source_node).type.element.physical
                              in _LITERAL_ARRAY_LEAVES))
             )
+            if func_name == "_BM25_TERM":
+                # The binder writes it over a column, a literal and three columns, one load each.
+                if bc.count < 6 or bc.instrs[bc.count - 6].opcode != BC_LOAD_COL:
+                    raise InvalidInternalStateError("BM25 reached the compiler without its index column")
+                _reduce_child_eligible = True
             if func_name in ("SORT", "GREATEST", "LEAST") and not _reduce_child_eligible:
                 _fn_skip_lookup = True
             # Reducer over ARRAY<TIMESTAMP>: the result (SORT's child, or GREATEST/
@@ -3546,7 +3563,7 @@ cdef Py_ssize_t _linearize(
             # hand it over at bind time in binary_op_ctx.left_unit, the same vehicle
             # the temporal binops use. Element type comes from the schema
             # (ARRAY<TIMESTAMP> since the _rugo_schema container fix).
-            if _reduce_child_eligible and node.parameters[0].schema_column != NULL:
+            if _reduce_child_eligible and n == 1 and node.parameters[0].schema_column != NULL:
                 _sort_p0_ct = (<object>node.parameters[0].schema_column).column_type
                 _sort_el = getattr(_sort_p0_ct, "element", None) if _sort_p0_ct is not None else None
                 if (_sort_el is not None
@@ -3697,7 +3714,9 @@ cdef Py_ssize_t _linearize(
                     # func_fn_t(ctx, args[], nargs) shape, reading args[0]=parent
                     # (offsets) / args[1]=child (elements).
                     slot.flags |= BC_C_NATIVE_CHILD
-                    if bc.instrs[bc.count - 2].opcode == BC_LOAD_LIT_CONST:
+                    if func_name == "_BM25_TERM":
+                        slot.column_identity = bc.instrs[bc.count - 6].column_identity
+                    elif bc.instrs[bc.count - 2].opcode == BC_LOAD_LIT_CONST:
                         slot.literal_obj = bc.instrs[bc.count - 2].literal_obj
                     else:
                         slot.column_identity = bc.instrs[bc.count - 2].column_identity

@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <random>
 #include <cstring>
 #include <functional>  // std::greater (cxx_ordinal_topn_c)
 #include <memory>
@@ -1561,7 +1560,7 @@ static CxxMorsel cxx_mask_with_consts(const CxxMorsel& m, const DrakenVector& ma
 }
 
 // Keying hash over the group-key columns of a CxxMorsel → a 1-column CxxMorsel
-// holding the INT64 hash vector. Mirrors Morsel.hash_keys EXACTLY: single key →
+// holding the INT64 hash vector. Single key →
 // shape-preserving (dict→dict) via hash_shaped_impl; multi key → dense mix
 // (draken_hash per column + simd_mix_hash into a zeroed buffer). The 1-column
 // wrapper lets the engine read columns[0].view and free via cxx_morsel_delete.
@@ -1607,39 +1606,6 @@ CxxMorsel cxx_hash(const CxxMorsel& m, const int32_t* col_idxs, uint32_t n_cols)
     return out;
 }
 
-// Row-routing scatter — partition a morsel into W disjoint sub-morsels by
-// hash(group-key) % W. Reuses cxx_hash (the SAME keying hash, so every
-// occurrence of a key routes to one bin ⇒ the bins share no keys ⇒ a parallel
-// grouped aggregate finalises by concatenation, never a merge) and cxx_take (so
-// every column type, strings included, is materialised by the one tested take
-// path). The only routing-specific work is the single bucketing pass. GIL-free.
-// Group keys are never DRAKEN_ARRAY (the binder rejects them), same as cxx_hash.
-//
-// Uniform access only (§11): the routing key is read as h[selection[i]] with no
-// shape discrimination — a dict-shaped single-key hash routes correctly because
-// the read goes through `selection`, never the raw data array.
-std::vector<CxxMorsel> cxx_scatter(
-        const CxxMorsel& m, const int32_t* col_idxs, uint32_t n_cols, uint32_t W) {
-    if (W == 0u) throw std::invalid_argument("cxx_scatter: W must be >= 1");
-    if (n_cols == 0u) throw std::invalid_argument("cxx_scatter: no key columns");
-    const uint32_t n = m.num_rows();
-    std::vector<std::vector<int32_t>> bins(W);
-    if (n > 0u) {
-        CxxMorsel hashm = cxx_hash(m, col_idxs, n_cols);   // 1-col INT64 hash vector
-        const DrakenVector& hv = hashm.columns[0].view;
-        const uint64_t* h = static_cast<const uint64_t*>(hv.data);
-        const uint32_t* sel = hv.selection;                // never NULL (§11)
-        for (uint32_t i = 0u; i < n; ++i)
-            bins[h[sel[i]] % W].push_back(static_cast<int32_t>(i));
-    }
-    std::vector<CxxMorsel> out;
-    out.reserve(W);
-    for (uint32_t b = 0u; b < W; ++b) {
-        const uint32_t bn = static_cast<uint32_t>(bins[b].size());
-        out.push_back(cxx_take(m, bn > 0u ? bins[b].data() : nullptr, bn));
-    }
-    return out;
-}
 }  // namespace draken::morsel_ops
 
 using namespace draken::morsel_ops;
@@ -1768,36 +1734,9 @@ extern "C" CxxMorsel* cxx_hash_c(const CxxMorsel* m, const int32_t* col_idxs, ui
 }
 
 // ---------------------------------------------------------------------------
-// E39 128-bit key identity (draken/ops/key_id128.h). The keys live HERE only, so
-// every extension that resolves draken_key_id128_keys (RTLD_GLOBAL) shares one set:
-// two copies would give one key two ids.
+// E39 128-bit key identity (draken/ops/key_id128.h; its keys: ops/key_id128_keys.cpp).
 // ---------------------------------------------------------------------------
 namespace {
-
-uint64_t key_splitmix(uint64_t& x) {
-    uint64_t z = (x += 0x9E3779B97F4A7C15ull);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
-}
-
-DrakenKeyId128Keys make_key_id128_keys() {
-    // Fill a flat array and copy it in: indexing k.k[0] past its two words is UB.
-    constexpr size_t nw = sizeof(DrakenKeyId128Keys) / sizeof(uint64_t);
-    uint64_t w[nw];
-    if (const char* pin = std::getenv("OPTERYX_KEY_SEED")) {
-        uint64_t x = std::strtoull(pin, nullptr, 10);
-        for (size_t i = 0; i < nw; ++i) w[i] = key_splitmix(x);
-    } else {
-        std::random_device rd;   // secret per process (E39 §8.9)
-        for (size_t i = 0; i < nw; ++i)
-            w[i] = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-    }
-    static_assert(sizeof(w) == sizeof(DrakenKeyId128Keys), "keys are whole words, no padding");
-    DrakenKeyId128Keys k;
-    std::memcpy(&k, w, sizeof(k));
-    return k;
-}
 
 using draken::ops::KeyId128;
 using draken::ops::KeyId128Ctx;
@@ -1934,11 +1873,6 @@ void key_fold_column(const KeyId128Ctx& ctx, const KeyColumn& kc, KeyId128* out,
 constexpr uint32_t kKeyFoldChunk = 1024;   // rows folded per column at a time: 16 KB of ids, in L1
 
 }  // namespace
-
-extern "C" const DrakenKeyId128Keys* draken_key_id128_keys(void) {
-    static const DrakenKeyId128Keys keys = make_key_id128_keys();
-    return &keys;
-}
 
 // Each row's id: out[i] for i < num_rows. A single string key is its string id
 // (NULL_ID for NULL rows); any other key set folds its columns' components, and a

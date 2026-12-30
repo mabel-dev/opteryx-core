@@ -881,11 +881,6 @@ class SgDedupTable {
 // Dedup: sg_eq_slots exact equality — matches runtime ops.
 // Null rows: code=0, validity marks them null; data slot[0] is the first unique
 // non-null value.  All-null / empty: constant-shape (data_length=1).
-//
-// XXH3 content hash reuse: each unique slot's hash32 was set by str_init_extern
-// (or str_init_inline leaves hash32 unused) during ingestion.  New dictionary_encode
-// preserves whatever hash32 is in the source slots — deterministic because D.1
-// and the dict ingestion factory both use XXH3_64bits.
 // ---------------------------------------------------------------------------
 static inline VecResult str_dictionary_encode(const DrakenVector& v) {
     const uint32_t          n    = v.length;

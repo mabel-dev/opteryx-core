@@ -54,7 +54,7 @@ PLANNER_FUNCTIONS = {
     ),
     "MATCH": (
         "scalar",
-        "Text matching against a column's embedding index by cosine similarity, written MATCH (column) AGAINST (text).",
+        "Search a column by its text index (words) or embedding index (similarity), written MATCH (column) AGAINST (text).",
     ),
 }
 

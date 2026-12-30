@@ -2193,6 +2193,19 @@ def function(branch, alias: Optional[List[str]] = None, key=None, *, plan_contex
         func = "TRUNC"
         args = [value_node, unit_node]
 
+    if func == "BM25":
+        if (
+            len(args) != 2
+            or args[0].node_type != NodeType.IDENTIFIER
+            or args[1].node_type != NodeType.LITERAL
+            or type(args[1].value) is not bytes
+        ):
+            raise UnsupportedSyntaxError(
+                "BM25 takes a column and the words to rank it by, as a string: "
+                "`BM25(column, 'words')`."
+            )
+        plan_context.ranks_text = True
+
     if func == "MATCH_AGAINST" or func.startswith("_"):
         raise UnsupportedSyntaxError(f"`{func}` is internal. Use documented SQL syntax instead.")
 
@@ -3172,14 +3185,9 @@ def match_against(branch, alias: Optional[List[str]] = None, key=None, *, plan_c
         raise UnsupportedSyntaxError(
             "MATCH supports a single column: `MATCH (column) AGAINST (string)`. Match one column at a time."
         )
-    # MySQL's search modifiers select a full-text search STRATEGY. This MATCH is cosine
-    # similarity over embeddings, which has no counterpart to them, and they were being
-    # accepted and ignored — a silently different query from the one written.
-    if branch.get("opt_search_modifier") is not None:
-        raise UnsupportedSyntaxError(
-            f"MATCH does not support the `{branch['opt_search_modifier']}` search modifier; "
-            "matching is by embedding cosine similarity. Tune it with `SET match_threshold`."
-        )
+    modifier = branch["opt_search_modifier"]
+    if modifier in ("WithQueryExpansion", "InNaturalLanguageModeWithQueryExpansion"):
+        raise UnsupportedSyntaxError("MATCH does not support `WITH QUERY EXPANSION`.")
     # The one column is an ObjectName: its parts are the qualifier(s) then the column,
     # `p.name` -> [p, name], so it is one compound identifier, not one column per part.
     parts = [part["Identifier"] for part in branch["columns"][0]]
@@ -3188,11 +3196,26 @@ def match_against(branch, alias: Optional[List[str]] = None, key=None, *, plan_c
     else:
         column = compound_identifier(parts, plan_context=plan_context)
     match_to = build(branch["match_value"], plan_context=plan_context)
+    parameters = [column, match_to]
+    mode = ""
+    if modifier is not None:
+        # A parameter, so two modes over the same words are two expressions. Only a text
+        # index has modes; the binder, which knows the index, reads this or refuses it.
+        mode = {
+            "InBooleanMode": "IN BOOLEAN MODE",
+            "InNaturalLanguageMode": "IN NATURAL LANGUAGE MODE",
+        }[modifier]
+        parameters.append(
+            Literal(type=_CT_VARCHAR, value=mode.encode(), arena=plan_context.expressions)
+        )
+        mode = f" {mode}"
 
+    # The parser takes only a literal here, NULL and numbers included.
+    words = match_to.text() if type(match_to.value) is bytes else format_expression(match_to)
     return Function(
         value="_MATCH_AGAINST",
-        parameters=[column, match_to],
-        alias=alias or f"MATCH ({column.value}) AGAINST ({match_to.text()})",
+        parameters=parameters,
+        alias=alias or f"MATCH ({column.value}) AGAINST ({words}{mode})",
         arena=plan_context.expressions,
     )
 

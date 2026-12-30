@@ -79,7 +79,10 @@
 #include "core/vector_alloc.h"                // draken_identity_sel / draken_zero_sel
 #include "ops/vec_result.h"
 #include "ops/vector_cosine_row.h"
-#include "xxhash.h"  // XXH3_64bits — must match opteryx xxhash.pyx hash_bytes exactly.
+#ifndef XXH_INLINE_ALL
+#define XXH_INLINE_ALL
+#endif
+#include "xxhash.h"  // XXH3_64bits — a fixed hash: scores must not vary by process
 
 namespace {
 
@@ -141,7 +144,6 @@ struct Projection { uint32_t slot; float sign; };
 
 inline void feature_projections(const uint8_t* feat, size_t len, uint32_t dims,
                                 Projection out[2]) {
-    // hash_bytes(feature) == XXH3_64bits(feature) with the default seed.
     const uint64_t first = XXH3_64bits(feat, len);
 
     // hash_bytes(b"\x01" + feature) — prefix byte, so the second slot decorrelates.

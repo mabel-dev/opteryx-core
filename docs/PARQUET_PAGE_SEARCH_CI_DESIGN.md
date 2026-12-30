@@ -67,10 +67,10 @@ The fold `draken_contains` applies depends on the subject's planned type:
 | NVARCHAR, needle with a non-ASCII byte | Unicode simple case fold | — | **no**, declined (D3) |
 
 **Why ASCII folding is exact for an NVARCHAR column when the needle is ASCII:**
-- `utf8_ci_match.h` records that `utf8lwrcodepoint` preserves byte width over the whole Unicode range, verified exhaustively.
+- `draken_utf8ci::fold` (`utf8_ci_match.h`) never folds a non-ASCII letter to an ASCII one. Two letters have an ASCII lowercase, U+0130 (`i`) and U+212A, the Kelvin sign (`k`); the fold leaves both alone for this reason (ruled 2026-12-30). Other folds may change the byte width.
 - So a multi-byte codepoint never folds to a 1-byte (ASCII) one, and an ASCII codepoint folds to ASCII.
 - A folded-codepoint match of an all-ASCII needle therefore covers only ASCII bytes of the haystack. On those bytes the Unicode fold equals the ASCII fold, and UTF-8 continuation and lead bytes (≥ 0x80) can never equal an ASCII needle byte.
-- Stage 1 turns this into a test: an exhaustive sweep over every codepoint asserting `cp < 0x80 ⇔ lwr(cp) < 0x80`, and that `lwr` on ASCII equals `ascii_lower`. A future utf8h update that breaks either property fails the build; it can't silently produce wrong answers.
+- Stage 1 turns this into a test: an exhaustive sweep over every codepoint asserting `cp < 0x80 ⇔ lwr(cp) < 0x80`, and that `lwr` on ASCII equals `ascii_lower`. A future change to the lowercase table that breaks either property fails the build; it can't silently produce wrong answers.
 
 **Valid UTF-8 is assumed** (ruled 2026-12-03). On malformed bytes the kernel's decoder can produce an ASCII codepoint the bytes don't contain; see Status.
 

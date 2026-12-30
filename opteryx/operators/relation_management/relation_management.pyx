@@ -143,10 +143,10 @@ class RelationManagementNode(BasePlanNode):
             return f"set {self.step.property_name} = {self.step.property_value} on {self.step.relation_name}"
         if self.action == "unset_property":
             return f"unset {self.step.property_name} on {self.step.relation_name}"
-        if self.action == "create_embedding_index":
-            return f"create embedding index {self.step.index_name} on {self.step.relation_name} ({self.step.column_name})"
-        if self.action == "drop_embedding_index":
-            return f"drop embedding index {self.step.index_name} on {self.step.relation_name}"
+        if self.action == "create_index":
+            return f"create {self.step.index_type} index {self.step.index_name} on {self.step.relation_name} ({self.step.column_name})"
+        if self.action == "drop_index":
+            return f"drop {self.step.index_type} index {self.step.index_name} on {self.step.relation_name}"
         if self.action == "rollback_relation":
             return f"rollback {self.step.relation_name} to version {self.step.version_spec}"
         if self.action == "drop_trigger":
@@ -408,15 +408,18 @@ class RelationManagementNode(BasePlanNode):
         if action == "unset_property":
             return f"unset {md_code(self.step.property_name)} on {md_code(self.step.relation_name)}"
 
-        if action == "create_embedding_index":
-            return (
-                f"created embedding index {md_code(self.step.index_name)} on "
+        if action == "create_index":
+            message = (
+                f"created {self.step.index_type} index {md_code(self.step.index_name)} on "
                 f"{md_code(self.step.relation_name)} ({md_code(self.step.column_name)})"
             )
+            if self.step.index_type == "text":
+                message += "; only the first 16 characters of each word are indexed"
+            return message
 
-        if action == "drop_embedding_index":
+        if action == "drop_index":
             return (
-                f"dropped embedding index {md_code(self.step.index_name)} on "
+                f"dropped {self.step.index_type} index {md_code(self.step.index_name)} on "
                 f"{md_code(self.step.relation_name)}"
             )
 
@@ -884,7 +887,20 @@ class RelationManagementNode(BasePlanNode):
             )
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
 
-        elif self.action == "create_embedding_index":
+        elif self.action == "create_index" and self.step.index_type == "text":
+            from opteryx.types.logical_type import ARRAY
+            from opteryx.types.logical_type import NVARCHAR
+
+            self.step.connector.declare_text_index(
+                self.step.relation_name,
+                self.step.column_name,
+                self.step.index_name,
+                ARRAY(NVARCHAR),
+                author=self._author,
+            )
+            return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
+
+        elif self.action == "create_index":
             # The binder refused the static-hash core; what is installed now is
             # what the table pins (RAG_EMBEDDING_COLUMN_DESIGN.md §5.1).
             from opteryx.types.logical_type import VECTOR
@@ -901,7 +917,13 @@ class RelationManagementNode(BasePlanNode):
             )
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
 
-        elif self.action == "drop_embedding_index":
+        elif self.action == "drop_index" and self.step.index_type == "text":
+            self.step.connector.drop_column(
+                self.step.relation_name, self.step.index_name, author=self._author
+            )
+            return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
+
+        elif self.action == "drop_index":
             self.step.connector.drop_embedding_column(
                 self.step.relation_name, self.step.index_name, author=self._author
             )

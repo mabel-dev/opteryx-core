@@ -224,9 +224,10 @@ class BaseTable:
         self.schema: RelationDescriptor = None
         self.telemetry = telemetry
         self.pushed_predicates: list = []
-        # Embedding index columns this query SEARCHES (COSINE / MATCH bound to them):
-        # a file without one is then an error, not NULL (RAG design §6.3). Set by the binder.
+        # Index columns this query SEARCHES (COSINE / MATCH bound to them): a file without
+        # one is then warned about (RAG design §6.3). Set by the binder.
         self.searched_embedding_indexes: set = set()
+        self.searched_text_indexes: set = set()
 
     def get_dataset_schema(self) -> RelationDescriptor:  # pragma: no cover
         """

@@ -9,7 +9,7 @@
 
 #include "simd_find.h"
 #include "../../rugo/src/parquet/page_search.hpp"
-#include "utf8.h"   // third_party/utf8h: the fold draken_utf8ci applies to NVARCHAR
+#include "ops/kernels/utf8_ci_match.h"   // draken_utf8ci::fold: the NVARCHAR fold
 
 #include <algorithm>
 #include <cstdio>
@@ -296,16 +296,16 @@ int main() {
     }
     // --- NVARCHAR arming proof (design §2) -----------------------------------
     // The page search answers NVARCHAR ILIKE with an ASCII fold on bytes, which is
-    // exact for an all-ASCII needle only while utf8lwrcodepoint (the NVARCHAR
+    // exact for an all-ASCII needle only while draken_utf8ci::fold (the NVARCHAR
     // fold) never moves a codepoint across the ASCII boundary and agrees with the
-    // ASCII fold on ASCII. Swept over every codepoint: a utf8h update breaking
+    // ASCII fold on ASCII. Swept over every codepoint: a table change breaking
     // either property fails here instead of silently dropping rows.
     for (int32_t cp = 0; cp <= 0x10FFFF; ++cp) {
-        const int32_t l = utf8lwrcodepoint(cp);
-        if ((cp < 0x80) != (l < 0x80)) { CHECK(false, "utf8lwrcodepoint(U+%04X) = U+%04X crosses the ASCII boundary", cp, l); }
+        const int32_t l = draken_utf8ci::fold(cp);
+        if ((cp < 0x80) != (l < 0x80)) { CHECK(false, "fold(U+%04X) = U+%04X crosses the ASCII boundary", cp, l); }
         if (cp < 0x80) {
             const int32_t want = (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
-            if (l != want) { CHECK(false, "utf8lwrcodepoint(U+%04X) = U+%04X, ASCII fold gives U+%04X", cp, l, want); }
+            if (l != want) { CHECK(false, "fold(U+%04X) = U+%04X, ASCII fold gives U+%04X", cp, l, want); }
         }
     }
     ++cases;

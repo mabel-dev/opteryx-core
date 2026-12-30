@@ -2,7 +2,7 @@
 # Cython shim for draken.morsels.morsel — E.24 vtable bridge.
 
 from libc.stdint cimport int32_t, uint32_t, uint64_t
-from libc.string cimport memcpy, memset
+from libc.string cimport memcpy
 from libc.stddef cimport size_t
 
 from cpython.object cimport PyObject
@@ -24,8 +24,8 @@ from draken.morsels.cxx_morsel cimport (
 # forces (measured ~7x on the take call for 1M rows). `array` is the Python type;
 # explicit isinstance/typecode dispatch keeps CLAUDE.md §9 (no try/except flow).
 from array import array as _ArrayType
-from draken.vectors.vector cimport Vector, from_decoded
-from draken.core.buffers cimport DrakenVector, DrakenType, DRAKEN_ARRAY, DRAKEN_INT64
+from draken.vectors.vector cimport Vector
+from draken.core.buffers cimport DrakenVector, DrakenType, DRAKEN_ARRAY
 from draken.core.buffers cimport draken_vector_nbytes
 from draken.core.buffers cimport draken_vector_projected_arena_bytes
 
@@ -115,23 +115,11 @@ cdef size_t _vector_nbytes_with_array_children(Vector v):
         total += _vector_nbytes_with_array_children(child)
     return total
 
-# C++ hash functions for the cdef c_hash method. draken_hash dispatches per
-# DrakenType; simd_mix_hash mixes per-column hashes into a running buffer.
-# draken_hash lives in the global namespace (static inline in ops/hash.h).
-cdef extern from "ops/hash.h" nogil:
-    void draken_hash(const DrakenVector& v, uint64_t* out, uint32_t n)
-    void draken_fold_null_mask(const DrakenVector* const* cols, uint32_t n_cols, uint64_t* last, uint32_t n)
-
-cdef extern from "simd_hash.h" nogil:
-    void simd_mix_hash(uint64_t* dest, const uint64_t* values, size_t count)
-
 # draken allocator (core/alloc.h: system malloc + trace hooks, NOT mimalloc —
 # a bundled libmimalloc can be LD_PRELOADed process-wide, but draken_malloc
-# never calls mi_* itself) — no GIL required. Used for the per-column hash
-# scratch buffer so the multi-column hash loop stays fully nogil.
+# never calls mi_* itself) — no GIL required.
 cdef extern from "core/alloc.h" nogil:
     void* draken_malloc(size_t n) nogil
-    void* draken_calloc(size_t count, size_t size) nogil
     void  draken_free(void* p) nogil
 
 
@@ -504,108 +492,6 @@ cdef class Morsel:
         ]
         return pa.table(dict(zip(str_names, arrays)))
 
-    def hash(self, col_names=None, columns=None):
-        # Returns uint64_t[::1] row hashes for the given columns via the C++ path.
-        # col_names: list of column names (str or bytes), or None for all columns.
-        # columns=:  alias for col_names, accepted for call-site compatibility.
-        from array import array as _array
-        cdef Py_ssize_t n = self.num_rows
-        if n == 0:
-            return _array('Q', b'')
-
-        if col_names is None:
-            col_names = columns  # may still be None → all columns
-
-        cdef int32_t n_cols = 0
-        cdef int32_t* col_indices = self._resolve_columns_to_indices(col_names, &n_cols)
-
-        # Resolve column pointers up front (GIL held here) so c_hash runs
-        # fully nogil — no Python list indexing inside the hash loop.
-        cdef const DrakenVector** dvs
-        try:
-            dvs = self._columns_to_pointers(col_indices, n_cols)
-        finally:
-            draken_free(col_indices)
-
-        # draken_calloc zeroes the buffer — required for multi-column simd_mix_hash.
-        cdef uint64_t* buf = <uint64_t*>draken_calloc(<size_t>n, sizeof(uint64_t))
-        if buf == NULL:
-            draken_free(dvs)
-            raise MemoryError()
-
-        cdef bint needs_gil
-        try:
-            needs_gil = self.c_hash(buf, dvs, n_cols, n)
-        finally:
-            draken_free(dvs)
-
-        if needs_gil:
-            draken_free(buf)
-            raise NotImplementedError("Morsel.hash: DRAKEN_ARRAY columns cannot be hashed via this path")
-
-        cdef bytes raw = (<const char*>buf)[:n * sizeof(uint64_t)]
-        draken_free(buf)
-        return _array('Q', raw)
-
-    def hash_keys(self, col_names=None):
-        """Shape-preserving keying hash — the entry point for group-by / join /
-        distinct.  Returns an INT64 Vector.
-
-        Single column: the column's shaped hash (dict→dict, dense→dense), so a
-        compressed key yields k distinct hashes the consumer probes once each.
-        Multiple columns: the per-column hashes are mixed into a dense hash
-        vector (a composite key has no shared dict structure).
-
-        Null keys are baked to NULL_HASH so they collide; a multi-column key also
-        folds its null mask into the mix (draken_fold_null_mask), so keys that
-        differ only in which columns are NULL hash apart. Per-row null semantics
-        are read from the source key columns by consumers that need them.
-        """
-        cdef Py_ssize_t n = self.num_rows
-        cdef int32_t n_cols = 0
-        cdef int32_t* col_indices = self._resolve_columns_to_indices(col_names, &n_cols)
-
-        # Single column → shape-preserving hash vector.
-        if n_cols == 1:
-            col_idx = col_indices[0]
-            draken_free(col_indices)
-            if self._cxx is not None:
-                return Vector((<Vector>self._cxx_column(
-                    self._col_names[col_idx]))._nb.hash_shaped())
-            return Vector(self._get_column(col_idx)._nb.hash_shaped())
-
-        # Multi-column → dense mixed hash. Resolve pointers (GIL held) so the
-        # mix loop runs fully nogil, then wrap the owned buffer as a Vector.
-        cdef const DrakenVector** dvs
-        try:
-            dvs = self._columns_to_pointers(col_indices, n_cols)
-        finally:
-            draken_free(col_indices)
-
-        if n == 0:
-            draken_free(dvs)
-            return from_decoded(NULL, NULL, 0, DRAKEN_INT64)
-
-        cdef uint64_t* buf = <uint64_t*>draken_malloc(<size_t>n * sizeof(uint64_t))
-        if buf == NULL:
-            draken_free(dvs)
-            raise MemoryError()
-        memset(buf, 0, <size_t>n * sizeof(uint64_t))  # zeroed: required by simd_mix_hash
-
-        cdef bint needs_gil
-        try:
-            needs_gil = self.c_hash(buf, dvs, n_cols, n)
-        finally:
-            draken_free(dvs)
-
-        if needs_gil:
-            draken_free(buf)
-            raise NotImplementedError(
-                "Morsel.hash_keys: DRAKEN_ARRAY columns cannot be hashed via this path")
-
-        # buf is draken_malloc'd; from_decoded assumes ownership (freed on GC).
-        return from_decoded(<void*>buf, NULL, <uint32_t>n, DRAKEN_INT64)
-
     def _render_table(self, colorize):
         """Shared implementation for __str__ and to_string."""
         self._ensure_pyobject()
@@ -769,144 +655,6 @@ cdef class Morsel:
 
     def __str__(self):
         return self._render_table(colorize=False)
-
-    cdef int32_t* _resolve_columns_to_indices(self, object columns,
-                                              int32_t* n_cols_out) except NULL:
-        """Resolve column names → a freshly draken_malloc'd int32 index array.
-
-        columns=None → indices [0, _num_columns()).
-        Caller owns the returned buffer (draken_free()). Raises KeyError on missing
-        name; MemoryError on alloc failure.
-
-        Cxx-aware: when Cxx-backed, resolves names against the substrate
-        (`_cxx.names()`) without materializing the PyObject column store.
-        """
-        cdef list names_src
-        if self._cxx is not None:
-            names_src = self._col_names
-        else:
-            names_src = self._col_names
-        cdef Py_ssize_t avail = self._num_columns()
-        cdef Py_ssize_t i, j
-        cdef int32_t n_cols
-        cdef int32_t* result
-        cdef bytes name_bytes
-
-        if columns is None:
-            n_cols = <int32_t>avail
-            result = <int32_t*>draken_malloc((<size_t>n_cols if n_cols > 0 else 1) * sizeof(int32_t))
-            if result == NULL:
-                raise MemoryError()
-            for i in range(n_cols):
-                result[i] = <int32_t>i
-        else:
-            n_cols = <int32_t>len(columns)
-            result = <int32_t*>draken_malloc((<size_t>n_cols if n_cols > 0 else 1) * sizeof(int32_t))
-            if result == NULL:
-                raise MemoryError()
-            for i in range(n_cols):
-                name = columns[i]
-                if isinstance(name, str):
-                    name_bytes = (<str>name).encode("utf-8")
-                elif isinstance(name, bytes):
-                    name_bytes = name
-                else:
-                    draken_free(result)
-                    raise TypeError(
-                        "Morsel._resolve_columns_to_indices: column name must be "
-                        "str or bytes; got %s" % type(name).__name__
-                    )
-                try:
-                    j = _find_column(names_src, name_bytes, "Morsel._resolve_columns_to_indices")
-                except ValueError:
-                    draken_free(result)
-                    raise
-                if j != -1:
-                    result[i] = <int32_t>j
-                else:
-                    draken_free(result)
-                    raise KeyError(
-                        "Morsel._resolve_columns_to_indices: column not found: %r"
-                        % name_bytes
-                    )
-        n_cols_out[0] = n_cols
-        return result
-
-    cdef const DrakenVector** _columns_to_pointers(self, int32_t* col_indices,
-                                                   int32_t n_cols) except NULL:
-        """Build a draken_malloc'd array of DrakenVector* for the given indices.
-
-        Touches the Python column list, so must be called under the GIL — once,
-        before any nogil hot path. The morsel keeps the Vector objects alive, so
-        the returned pointers stay valid for the morsel's lifetime. Caller owns
-        the buffer (draken_free).
-        """
-        cdef const DrakenVector** result = <const DrakenVector**>draken_malloc(
-            (<size_t>n_cols if n_cols > 0 else 1) * sizeof(DrakenVector*))
-        if result == NULL:
-            raise MemoryError()
-        cdef int32_t i
-        if self._cxx_ptr is not NULL:
-            # Cxx-backed: read the DrakenVector* straight out of the C++ substrate
-            # (columns[idx].view) — no PyObject, no nanobind, no name resolution.
-            # The pointer is valid while the morsel stays Cxx-backed.
-            for i in range(n_cols):
-                result[i] = self._col_view(col_indices[i])
-            return result
-        for i in range(n_cols):
-            result[i] = self._get_column(col_indices[i]).unified()
-        return result
-
-    cdef bint c_hash(self, uint64_t* hashes_ptr, const DrakenVector** dvs,
-                     int32_t n_cols, Py_ssize_t n) nogil:
-        """Hash + mix specified columns into hashes_ptr.
-
-        hashes_ptr: caller-allocated n uint64s, pre-zeroed.
-        dvs: pre-resolved DrakenVector* array (n_cols entries). No Python access
-        happens here — the column pointers are resolved by the caller under the
-        GIL via _columns_to_pointers, so this method runs fully nogil.
-
-        Single-column shortcut: writes column hash directly into hashes_ptr,
-        no mix (saves one allocation + one pass).
-        Multi-column: hashes each column into tmp, then simd_mix_hash into
-        hashes_ptr.
-
-        Returns 0 on success, 1 if any column needs GIL fallback (e.g.
-        DRAKEN_ARRAY, which can't hash nogil).
-        """
-        if n == 0 or n_cols == 0:
-            return 0
-
-        cdef Py_ssize_t c
-        cdef const DrakenVector* dv
-        cdef uint64_t* tmp = NULL
-        cdef bint needs_gil = 0
-
-        # Single-column shortcut: hash directly into the output, no mix.
-        if n_cols == 1:
-            dv = dvs[0]
-            if dv.type == DRAKEN_ARRAY:
-                return 1
-            draken_hash(dv[0], hashes_ptr, <uint32_t>n)
-            return 0
-
-        # Multi-column: scratch buffer for per-column hashes (draken_malloc, no GIL).
-        tmp = <uint64_t*>draken_malloc(<size_t>n * sizeof(uint64_t))
-        if tmp == NULL:
-            return 1
-
-        for c in range(n_cols):
-            dv = dvs[c]
-            if dv.type == DRAKEN_ARRAY:
-                needs_gil = 1
-                break
-            draken_hash(dv[0], tmp, <uint32_t>n)
-            if c + 1 == n_cols:
-                draken_fold_null_mask(dvs, <uint32_t>n_cols, tmp, <uint32_t>n)
-            simd_mix_hash(hashes_ptr, tmp, <size_t>n)
-
-        draken_free(tmp)
-        return needs_gil
 
     def append(self, vec):
         cdef Vector wrapped = _wrap(vec)
@@ -1082,119 +830,6 @@ cdef class Morsel:
                 result._append_column(_take_native(self._get_column(i), idx, ni))
         finally:
             draken_free(idx)
-        return result
-
-    def partition_by_hash(self, col_names, int n_bins):
-        """Partition rows into `n_bins` sub-morsels by hash(col_names) bucket.
-
-        The routing hash is the existing keying hash (the nogil `c_hash` path):
-        for a single string key it is the 64-bit str_hash_seed (XXH3 for long
-        values, folded slot words for short) run through the keying mix — NOT the
-        slot's dead hash32 field (E37); for multi-column / fixed-width keys it mixes
-        the per-column hashes. Identical keys always route to the same bin (per
-        key value); NULL keys collide to one bin. `n_bins` MUST be a power of two
-        (bucket = hash & (n_bins - 1)).
-
-        Returns `n_bins` Morsels (some may be empty). The bins are a ROW-DISJOINT
-        partition of self — every input row lands in exactly one bin and every
-        instance of a group key lands in the same bin — so per-bin grouped
-        aggregation needs NO cross-bin merge.
-        """
-        if n_bins < 1 or (n_bins & (n_bins - 1)) != 0:
-            raise ValueError("partition_by_hash: n_bins must be a power of two")
-
-        cdef bint is_cxx = self._cxx is not None
-        cdef Py_ssize_t n = self.num_rows
-        cdef Py_ssize_t ncols = self._num_columns()
-        cdef uint64_t mask = <uint64_t>(n_bins - 1)
-        cdef Py_ssize_t b, i
-        cdef list result = []
-        cdef Morsel sub
-
-        if n == 0:
-            for b in range(n_bins):
-                if is_cxx:
-                    sub = Morsel.from_cxx(self._cxx.take([]))
-                else:
-                    sub = _make_morsel()
-                    sub._col_names = list(self._col_names)
-                    sub._zero_col_num_rows = 0
-                result.append(sub)
-            return result
-
-        # 1) per-row routing hashes — reuse the nogil c_hash path (slot hash for
-        #    strings, mixed hash for multi-column).
-        cdef int32_t n_cols = 0
-        cdef int32_t* col_indices = self._resolve_columns_to_indices(col_names, &n_cols)
-        cdef const DrakenVector** dvs
-        try:
-            dvs = self._columns_to_pointers(col_indices, n_cols)
-        finally:
-            draken_free(col_indices)
-        cdef uint64_t* hashes = <uint64_t*>draken_calloc(<size_t>n, sizeof(uint64_t))
-        if hashes == NULL:
-            draken_free(dvs)
-            raise MemoryError()
-        cdef bint needs_gil
-        try:
-            needs_gil = self.c_hash(hashes, dvs, n_cols, n)
-        finally:
-            draken_free(dvs)
-        if needs_gil:
-            draken_free(hashes)
-            raise NotImplementedError(
-                "partition_by_hash: column type cannot be hashed via this path"
-            )
-
-        # 2) counting-partition row indices into contiguous per-bin ranges (nogil).
-        cdef int32_t* counts = <int32_t*>draken_calloc(<size_t>n_bins, sizeof(int32_t))
-        cdef int32_t* offsets = <int32_t*>draken_malloc(<size_t>n_bins * sizeof(int32_t))
-        cdef int32_t* cursor = <int32_t*>draken_malloc(<size_t>n_bins * sizeof(int32_t))
-        cdef int32_t* idx = <int32_t*>draken_malloc(<size_t>n * sizeof(int32_t))
-        if counts == NULL or offsets == NULL or cursor == NULL or idx == NULL:
-            draken_free(hashes); draken_free(counts); draken_free(offsets); draken_free(cursor); draken_free(idx)
-            raise MemoryError()
-        cdef uint64_t bucket
-        with nogil:
-            for i in range(n):
-                counts[hashes[i] & mask] += 1
-            offsets[0] = 0
-            for b in range(1, n_bins):
-                offsets[b] = offsets[b - 1] + counts[b - 1]
-            for b in range(n_bins):
-                cursor[b] = offsets[b]
-            for i in range(n):
-                bucket = hashes[i] & mask
-                idx[cursor[bucket]] = <int32_t>i
-                cursor[bucket] += 1
-        draken_free(hashes)
-        draken_free(cursor)
-
-        # 3) gather each bin's contiguous index slice into a sub-morsel. The
-        #    routing is representation-agnostic: a Cxx-backed morsel stays Cxx
-        #    (native take, no materialization); a PyObject morsel takes natively.
-        cdef int32_t start, blen
-        cdef list bin_idx
-        try:
-            for b in range(n_bins):
-                start = offsets[b]
-                blen = counts[b]
-                if is_cxx:
-                    bin_idx = [idx[start + i] for i in range(blen)]
-                    result.append(Morsel.from_cxx(self._cxx.take(bin_idx)))
-                    continue
-                sub = _make_morsel()
-                sub._col_names = list(self._col_names)
-                if ncols == 0:
-                    sub._zero_col_num_rows = blen
-                else:
-                    for i in range(ncols):
-                        sub._append_column(
-                            _take_native(self._get_column(i), idx + start, <uint32_t>blen)
-                        )
-                result.append(sub)
-        finally:
-            draken_free(counts); draken_free(offsets); draken_free(idx)
         return result
 
     def slice(self, Py_ssize_t offset=0, Py_ssize_t length=0, Py_ssize_t start=-1):

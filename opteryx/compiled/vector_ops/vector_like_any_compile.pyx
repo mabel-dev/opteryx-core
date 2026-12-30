@@ -29,18 +29,16 @@ special, NO backslash escape):
   - anything else (interior `%`, any `_`, multiple segments) -> residual glob,
     matched per-row by fk_like_match — always correct, never a wrong fast path.
 
-Case-insensitive (`ILIKE`): every literal/needle is simple-casefolded to lower
-here, and the kernel folds subject bytes at match time with the SAME fold
-(draken_utf8ci::casefold — Unicode simple-fold, which reduces to ASCII fold on
-the ASCII bytes a VARCHAR holds). Both sides call one implementation so the
-automaton alphabet and the subject bytes are guaranteed identical — no drift.
-NVARCHAR subjects therefore fold correctly for the case-changing codepoints the
-utf8h table covers (Latin-1/Latin-ext/Greek/Cyrillic). A NULL pattern in the
+Case-insensitive (`ILIKE`): every literal/needle is folded to lower case here, and
+the kernel folds subject bytes at match time with the SAME fold: Unicode for an
+NVARCHAR subject (draken_utf8ci::casefold, called from both sides), ASCII for
+VARCHAR and VARBINARY. The caller says which from the subject's planned type, and
+the blob carries it to the kernel. A NULL pattern in the
 list sets the has_null flag (SQL three-valued ANY: a non-match becomes NULL).
 
 Blob format (little-endian):
     u8  version (=1)
-    u8  flags   (bit0 = ci, bit1 = negate, bit2 = require_all)
+    u8  flags   (bit0 = ci, bit1 = negate, bit2 = require_all, bit3 = utf8)
     u8  always_true
     u8  has_null
     u32 n_exact ; then n_exact * (u32 len, len bytes)
@@ -58,20 +56,20 @@ from libc.stdint cimport uint8_t, uint32_t
 
 
 cdef extern from "ops/kernels/utf8_ci_match.h" namespace "draken_utf8ci" nogil:
-    void casefold(const uint8_t* src, uint32_t n, uint8_t* dst)
+    size_t max_folded(size_t n)
+    size_t casefold(const uint8_t* src, size_t n, uint8_t* dst)
 
 
 cdef bytes _uni_lower(bytes b):
-    """Unicode simple-casefold, byte-identical to draken_utf8ci::casefold (the
-    kernel's subject fold) — MUST be the same fold or needle and subject bytes
-    diverge and ILIKE ANY silently under-matches. Length-preserving."""
-    cdef Py_ssize_t n = len(b)
+    """The Unicode fold draken_like_any applies to an NVARCHAR subject. The result
+    can be longer or shorter than `b`."""
+    cdef size_t n = len(b)
     if n == 0:
         return b
-    cdef bytearray out = bytearray(n)
+    cdef bytearray out = bytearray(max_folded(n))
     cdef uint8_t[::1] mv = out
-    casefold(<const uint8_t*>(<const char*>b), <uint32_t>n, &mv[0])
-    return bytes(out)
+    cdef size_t folded = casefold(<const uint8_t*>(<const char*>b), n, &mv[0])
+    return bytes(out[:folded])
 
 
 def _classify(bytes p):
@@ -166,7 +164,7 @@ cdef void _put_strs(bytearray out, list items):
 
 
 cpdef bytes compile_like_any(object patterns, bint ci, bint negate=False,
-                             bint require_all=False):
+                             bint require_all=False, bint utf8=False):
     """Compile a literal quantified-LIKE pattern set into a matcher blob (never
     None — the residual glob bucket catches everything, so this always yields a
     valid, correct matcher). `patterns` is an iterable of str/bytes/None.
@@ -183,6 +181,9 @@ cpdef bytes compile_like_any(object patterns, bint ci, bint negate=False,
     combination would be `NOT LIKE ANY` = NOT(a AND b); the planner rejects that
     spelling outright (see `pattern_match` in logical_planner_builders.py), so it
     never reaches here and is refused below rather than silently compiled.
+
+    `utf8`: the subject is NVARCHAR, so `ci` folds Unicode; otherwise it folds
+    ASCII only.
 
     `negate` does not change bucketing. `require_all` does: a conjunction cannot
     use the ANY short-circuits (see the comments at each site below)."""
@@ -208,7 +209,8 @@ cpdef bytes compile_like_any(object patterns, bint ci, bint negate=False,
         elif not isinstance(p, bytes):
             p = str(p).encode("utf-8")
         if ci:
-            p = _uni_lower(<bytes>p)
+            # bytes.lower() folds A-Z only
+            p = _uni_lower(<bytes>p) if utf8 else (<bytes>p).lower()
         kind, payload = _classify(<bytes>p)
         if kind == "always":
             # In a disjunction a match-everything pattern makes the whole set
@@ -241,8 +243,8 @@ cpdef bytes compile_like_any(object patterns, bint ci, bint negate=False,
 
     cdef bytearray out = bytearray()
     out.append(1)                                   # version
-    # flags: bit0=ci bit1=negate bit2=require_all
-    out.append((1 if ci else 0) | (2 if negate else 0) | (4 if require_all else 0))
+    # flags: bit0=ci bit1=negate bit2=require_all bit3=utf8
+    out.append((1 if ci else 0) | (2 if negate else 0) | (4 if require_all else 0) | (8 if utf8 else 0))
     out.append(1 if always_true else 0)
     out.append(1 if has_null else 0)
     _put_strs(out, exact)

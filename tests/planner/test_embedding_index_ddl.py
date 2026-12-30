@@ -1,8 +1,8 @@
-"""Parse and plan tests for CREATE EMBEDDING INDEX / DROP [EMBEDDING] INDEX.
+"""Parse and plan tests for CREATE EMBEDDING|TEXT INDEX / DROP [EMBEDDING|TEXT] INDEX.
 
 sqlparser has no grammar for an embedding index, so the OpteryxDialect parses it
-(`parse_embedding_index` in src/opteryx_dialect.rs) and hands it to the planner on the
-reserved `__opteryx.embedding_index.*` transport inside `SetTblProperties`. Execution is
+(`parse_index_ddl` in src/opteryx_dialect.rs) and hands it to the planner on the
+reserved `__opteryx.index.*` transport inside `SetTblProperties`. Execution is
 in tests/storage/test_embedding_column.py.
 """
 
@@ -34,7 +34,7 @@ def _plan_node(sql: str):
 
 def test_create_embedding_index():
     node = _plan_node("CREATE EMBEDDING INDEX body_vec ON ws.docs (body)")
-    assert node.node_type == LogicalPlanStepType.CreateEmbeddingIndex
+    assert node.node_type == LogicalPlanStepType.CreateIndex
     assert node.relation_name == "ws.docs"
     assert node.index_name == "body_vec"
     assert node.column_name == "body"
@@ -42,7 +42,7 @@ def test_create_embedding_index():
 
 def test_create_embedding_index_keywords_fold_and_names_keep_case():
     node = _plan_node("create embedding index Body_Vec on docs (Body);")
-    assert node.node_type == LogicalPlanStepType.CreateEmbeddingIndex
+    assert node.node_type == LogicalPlanStepType.CreateIndex
     assert (node.relation_name, node.index_name, node.column_name) == ("docs", "Body_Vec", "Body")
 
 
@@ -57,9 +57,23 @@ def test_create_embedding_index_quoted_names():
 )
 def test_drop_embedding_index(sql):
     node = _plan_node(sql)
-    assert node.node_type == LogicalPlanStepType.DropEmbeddingIndex
+    assert node.node_type == LogicalPlanStepType.DropIndex
     assert node.relation_name == "ws.docs"
     assert node.index_name == "body_vec"
+
+
+@pytest.mark.parametrize(
+    "sql, node_type, index_type",
+    [
+        ("CREATE TEXT INDEX text ON ws.docs (text)", LogicalPlanStepType.CreateIndex, "text"),
+        ("DROP text INDEX text ON ws.docs", LogicalPlanStepType.DropIndex, "text"),
+        ("DROP INDEX text ON ws.docs", LogicalPlanStepType.DropIndex, None),
+        ("CREATE EMBEDDING INDEX text ON ws.docs (text)", LogicalPlanStepType.CreateIndex, "embedding"),
+    ],
+)
+def test_the_index_type_reaches_the_plan(sql, node_type, index_type):
+    node = _plan_node(sql)
+    assert (node.node_type, node.index_name, node.index_type) == (node_type, "text", index_type)
 
 
 @pytest.mark.parametrize(
@@ -83,7 +97,7 @@ def test_plain_create_index_is_not_ours():
 
 def test_a_hand_written_transport_key_is_refused():
     with pytest.raises(UnsupportedSyntaxError, match="reserved"):
-        _plan_node("ALTER TABLE docs SET TBLPROPERTIES ('__opteryx.embedding_index.action' = 'drop')")
+        _plan_node("ALTER TABLE docs SET TBLPROPERTIES ('__opteryx.index.action' = 'drop')")
 
 
 @pytest.mark.parametrize("name", ["embedding_column", "EMBEDDING_IDENTITY"])

@@ -295,6 +295,15 @@ def test_drop_index_removes_the_column_and_both_properties_in_one_snapshot(tmp_p
     assert _dataset(tmp_path)["properties"]["embedding_column"] == "text"
 
 
+def test_drop_index_when_the_files_predate_it(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha')")
+    _run(session, _CREATE_INDEX)
+    _run(session, "DROP INDEX body_embedding ON ws.docs")
+    assert _rows(session, "SELECT * FROM ws.docs") == [{"id": 1, "body": "alpha"}]
+
+
 def test_the_column_takes_the_index_name(tmp_path, embedder):
     session = _session(tmp_path)
     _seed(session, declare=False)
@@ -310,8 +319,8 @@ def test_the_column_takes_the_index_name(tmp_path, embedder):
     "sql, match",
     [
         ("CREATE EMBEDDING INDEX body_vec ON ws.docs (body)", "already has an embedding index"),
-        ("DROP INDEX nothing ON ws.docs", "no embedding index `nothing`"),
-        ("DROP INDEX id ON ws.docs", "no embedding index `id`"),
+        ("DROP INDEX nothing ON ws.docs", "no index `nothing`"),
+        ("DROP INDEX id ON ws.docs", "no index `id`"),
     ],
 )
 def test_index_ddl_refusals(tmp_path, embedder, sql, match):

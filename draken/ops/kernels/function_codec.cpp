@@ -53,7 +53,6 @@
 #include "ops/vec_result.h"
 #include "ops/kernels/result_helpers.h"
 #include "ops/kernels/error_handling.h"
-#include "xxhash.h"  // XXH3_64bits — long-slot hash32, via str_init_extern
 
 // _base16.h uses C99 `restrict`, invalid in C++ even inside extern "C". Map it
 // to the GCC/Clang extension `__restrict__` before including (base64/base85

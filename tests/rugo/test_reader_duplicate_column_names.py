@@ -9,6 +9,7 @@ so the second would be silently unreachable. rugo's own writers refuse to make
 such a file, so the parquet case is byte-patched and ORC comes from pyarrow.
 """
 
+import base64
 import io
 import os
 import struct
@@ -20,7 +21,7 @@ sys.path.insert(1, os.path.join(sys.path[0], "../.."))
 
 import pyarrow as pa  # noqa: E402
 import pyarrow.orc as po  # noqa: E402
-from opteryx.third_party.cyan4973.xxhash import hash_bytes  # noqa: E402
+import opteryx  # noqa: E402
 
 import skene  # noqa: E402
 from draken.draken_native import DrakenType  # noqa: E402
@@ -81,6 +82,13 @@ def test_skene_write():
         skene.write_morsel(_morsel([b"id", b"x", b"id"]))
 
 
+def _xxh3(data):
+    # SQL HASH() is XXH3-64 in hex, the hash skene checksums with.
+    text = base64.b64encode(data).decode()
+    morsels = opteryx.session().execute_to_morsels(f"SELECT HASH(BASE64_DECODE('{text}')) AS h")
+    return int([h for m in morsels for h in m.column("h").to_pylist()][0], 16)
+
+
 def _dup_skene():
     # skene's writer refuses duplicates, so rename in the footer and re-seal it:
     # tail = footer_bytes u32, footer_checksum u64 (XXH3-64 over the footer), ...
@@ -89,7 +97,7 @@ def _dup_skene():
     data[:] = data.replace(b"dupb", b"dupa")
     tail = len(data) - 24
     (footer_bytes,) = struct.unpack_from("<I", data, tail)
-    struct.pack_into("<Q", data, tail + 4, hash_bytes(bytes(data[tail - footer_bytes : tail])))
+    struct.pack_into("<Q", data, tail + 4, _xxh3(bytes(data[tail - footer_bytes : tail])))
     return bytes(data)
 
 

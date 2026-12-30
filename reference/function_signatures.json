@@ -545,6 +545,86 @@
             }
         ]
     },
+    "BM25": {
+        "catalog_name": "BM25",
+        "aliases": [],
+        "summary": "Rank rows by how well a column matches some words, by its text index.",
+        "volatility": "stable",
+        "deterministic": false,
+        "foldable": false,
+        "pushdown_safe": false,
+        "lifecycle": {
+            "status": "active",
+            "introduced": null,
+            "deprecated_in": null,
+            "remove_after": null,
+            "replacement": null
+        },
+        "overloads": [
+            {
+                "id": "BM25",
+                "label": "BM25(string, words)",
+                "category": "String Functions",
+                "documentation": "The column must have a text index (CREATE TEXT INDEX). A higher score is a better match: rarer words count for more, repeats add less each time, and a word in a short text counts for more than in a long one. A row with none of the words scores 0, and a row with no text is NULL. Rarity and length are measured over the whole table, whatever the query filters. Only the first 16 characters of a word are indexed and searched.",
+                "related_functions": [
+                    "LENGTH",
+                    "UPPER",
+                    "LOWER",
+                    "INITCAP",
+                    "TRIM"
+                ],
+                "return_type": "FLOAT",
+                "returns": {
+                    "type": "FLOAT",
+                    "documentation": "Returns the computed result as `FLOAT`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 1000.0
+                },
+                "parameters": [
+                    {
+                        "label": "string",
+                        "type": "varchar",
+                        "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "words",
+                        "type": "varchar",
+                        "documentation": "String input value. Must be a constant expression.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": true,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            }
+        ],
+        "examples": []
+    },
     "CEILING": {
         "catalog_name": "CEILING",
         "aliases": [
@@ -4692,7 +4772,7 @@
     "MATCH": {
         "catalog_name": "_MATCH_AGAINST",
         "aliases": [],
-        "summary": "Text matching by embedding cosine similarity.",
+        "summary": "Search a column by its text index or its embedding index.",
         "volatility": "stable",
         "deterministic": false,
         "foldable": false,
@@ -4709,7 +4789,7 @@
                 "id": "_MATCH_AGAINST_INDEX",
                 "label": "MATCH(str) AGAINST(pattern)",
                 "category": "String Functions",
-                "documentation": "True when the cosine similarity of the column's stored embeddings and the query's >= the `match_threshold` session variable (default 0.5). The column must have an embedding index (CREATE EMBEDDING INDEX); its vectors are read, and only the query is embedded, by the installed embedder, which must be the one the index was built with. A row with no vector (NULL or empty text) never matches.",
+                "documentation": "The column must have a search index. Over a text index (CREATE TEXT INDEX), true when the row holds any of the words; IN BOOLEAN MODE takes `+word` (must be there) and `-word` (must not be). Only the first 16 characters of a word are indexed and searched. Over an embedding index (CREATE EMBEDDING INDEX), true when the cosine similarity of the stored embedding and the query's >= the `match_threshold` session variable (default 0.5); only the query is embedded, by the installed embedder, which must be the one the index was built with. A row with no text never matches.",
                 "related_functions": [
                     "LENGTH",
                     "UPPER",
@@ -4753,6 +4833,53 @@
                         "label": "query",
                         "type": "varchar",
                         "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ],
+                "notes": "Canonical form is `MATCH(str) AGAINST(pattern)`. Opteryx normalizes this syntax to an internal helper."
+            },
+            {
+                "id": "_MATCH_AGAINST_WORDS",
+                "label": "MATCH(str) AGAINST(pattern)",
+                "category": "String Functions",
+                "documentation": "The column must have a search index. Over a text index (CREATE TEXT INDEX), true when the row holds any of the words; IN BOOLEAN MODE takes `+word` (must be there) and `-word` (must not be). Only the first 16 characters of a word are indexed and searched. Over an embedding index (CREATE EMBEDDING INDEX), true when the cosine similarity of the stored embedding and the query's >= the `match_threshold` session variable (default 0.5); only the query is embedded, by the installed embedder, which must be the one the index was built with. A row with no text never matches.",
+                "related_functions": [
+                    "LENGTH",
+                    "UPPER",
+                    "LOWER",
+                    "INITCAP",
+                    "TRIM"
+                ],
+                "return_type": "BOOLEAN",
+                "returns": {
+                    "type": "BOOLEAN",
+                    "documentation": "Returns the computed result as `BOOLEAN`."
+                },
+                "arity": {
+                    "minimum": 1,
+                    "maximum": 1,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "default",
+                    "engine": "draken",
+                    "cost_us_per_million": 1000.0
+                },
+                "parameters": [
+                    {
+                        "label": "found",
+                        "type": "boolean",
+                        "documentation": "Boolean input value.",
                         "optional": false,
                         "variadic": false,
                         "constant_only": false,

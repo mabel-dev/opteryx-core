@@ -122,7 +122,7 @@ Variable-length, but made fixed-width-per-row so it fits `data[selection[i]]`:
   - short (≤ 12 bytes): `[uint32 length][12 inline bytes]`
   - long  (> 12 bytes): `[uint32 length][uint32 prefix][uint32 hash32][uint32 arena_offset]`
     - `prefix` is the first four payload bytes encoded big-endian for unsigned lexicographic prefix comparison.
-    - `hash32` is the lower 32 bits of `XXH3_64bits(payload, length)`.
+    - `hash32` is a dead field, always 0 (E37).
     - `arena_offset` is a byte offset into the vector's arena; offsets are capped at 4 GB per vector.
 - An owned **byte arena** (`DrakenStringArena`) holds long-form payloads; short
   strings touch no arena.
