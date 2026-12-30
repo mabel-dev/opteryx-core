@@ -4,6 +4,7 @@
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
 from collections import Counter
+from typing import Optional
 from typing import Tuple
 
 from opteryx.compiled.structures.expressions import expressions_with
@@ -15,6 +16,7 @@ from opteryx.managers.virtual_datasets import derived
 from opteryx.models import LogicalColumn
 from opteryx.planner.binder.binder import inner_binder, merge_schemas
 from opteryx.planner.binder.binding_context import BindingContext
+from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.reader_names import restore_written_names
 from opteryx.planner.relation_resolver import SYNTHETIC_ALIAS_PREFIXES
 from opteryx.types.schema import RelationSchema
@@ -221,6 +223,19 @@ def refuse_collision_qualified_names(names, plan_context, statement: str) -> Non
         )
 
 
+def project_below(graph, node: PlanStep) -> Optional[PlanStep]:
+    """The bound Project of the SELECT that `node` (its DISTINCT or ORDER BY) belongs to, or
+    None: a bare `SELECT *` has no Project."""
+    nid = next(nid for nid, step in graph.nodes(True) if step is node)
+    while True:
+        nid = graph.ingoing_edges(nid)[0][0]
+        step = graph[nid]
+        if step.node_type == LogicalPlanStepType.Project:
+            return step
+        if step.node_type not in (LogicalPlanStepType.Distinct, LogicalPlanStepType.Filter):
+            return None
+
+
 def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
     columns = []
     projected_column_count = 0
@@ -385,7 +400,13 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
     node.columns = list(bound_columns)
     bound_columns = list(node.columns)
     node.columns = list(bound_columns[:projected_column_count])
-    node.passthrough_columns = list(bound_columns[projected_column_count:])
+    # `SELECT t.* ... ORDER BY id`: only now is it known that the wildcard includes `id`.
+    projected_identities = {column.schema_column.identity for column in node.columns}
+    node.passthrough_columns = [
+        column
+        for column in bound_columns[projected_column_count:]
+        if column.schema_column.identity not in projected_identities
+    ]
     context.schemas = merge_schemas(*[ctx.schemas for ctx in group_contexts])
 
     # Check for duplicates.

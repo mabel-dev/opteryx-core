@@ -113,6 +113,7 @@ class InsertNode(BasePlanNode):
                 else [c.name for c in self.target_schema.columns]
             ),
             text_indexes=() if self.target_schema is None else text_indexes(self.target_schema),
+            schema=self.target_schema,
         )
 
     def carry(self, morsel):

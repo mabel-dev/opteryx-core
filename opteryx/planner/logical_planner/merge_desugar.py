@@ -203,6 +203,17 @@ def _refuse_index_assignment(assignments, embeddings, text_indexes, owner: str) 
 # ── Clause inspection ───────────────────────────────────────────────────────
 
 
+def _reject_target_column_list(table_factor: dict) -> None:
+    """Refuse `UPDATE t AS n(a, b)`: a write names the target's own columns, so the list has
+    nothing to rename and ignoring it could write to a column the reader did not mean."""
+    alias = table_factor.get("Table", {}).get("alias")
+    if alias and alias.get("columns"):
+        raise UnsupportedSyntaxError(
+            "A column list is not supported on the alias of the table being written to. "
+            f"Write `AS {alias['name']['value']}` and use the table's own column names."
+        )
+
+
 def _relation_alias(table_factor: dict, role: str) -> str:
     """The alias a MERGE side was given, or a refusal naming what to add.
 
@@ -601,6 +612,7 @@ def plan_merge(statement, *, plan_context, **kwargs):
     # no such rule — it is only read.
     target_factor = _target_table_factor(merge["table"], "MERGE INTO")
     source_factor = merge["source"]
+    _reject_target_column_list(target_factor)
     target_alias = _relation_alias(target_factor, "target")
     source_alias = _relation_alias(source_factor, "source")
     if target_alias == source_alias:
@@ -920,6 +932,7 @@ def _target_alias(table_factor: dict, relation_name: str) -> str:
     the statement gave no alias. Read here so the stamping search below looks
     for the same key the planner will actually produce.
     """
+    _reject_target_column_list(table_factor)
     alias = table_factor["Table"].get("alias")
     if alias and alias.get("name", {}).get("value"):
         return alias["name"]["value"]

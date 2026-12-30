@@ -92,6 +92,10 @@ cdef extern from "engine/native_merge_sink.hpp" namespace "opteryx::engine" nogi
     cppvector[int64_t] merge_retired_files(const MergeAddressState& st)
     cppvector[int64_t] merge_retired_ordinals(const MergeAddressState& st, int64_t file)
 
+cdef extern from "engine/typed_null_columns.hpp" namespace "opteryx::engine" nogil:
+    shared_ptr[CxxMorsel] type_null_columns(const shared_ptr[CxxMorsel]& m,
+                                            const cppvector[cppvector[int]]& declared, ErrCtx& err)
+
 cdef extern from "engine/native_sort.hpp" namespace "opteryx::engine" nogil:
     cdef struct SortKeySpec:
         size_t col_idx

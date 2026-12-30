@@ -156,6 +156,40 @@ static void test_recycle_and_budget() {
     CHECK(draken_slab_budget_bytes() == (1 << 30));
 }
 
+// A query that overfills the pool leaves its low slots given back and the budget
+// full of faulted ones. What runs next must use the faulted slots: taking the low
+// ones would fault them, find the budget full on release, and give them back every
+// time (ClickBench Q22 after Q33, 2026-12-30: 2 s of madvise per run). Runs first,
+// on a fresh pool.
+static void test_faulted_slots_go_first() {
+    draken_slab_configure(16 * M, 0);
+    std::vector<void*> held;
+    for (int i = 0; i < 16; ++i) held.push_back(draken_malloc(DRAKEN_SLAB_SLOT));
+    std::sort(held.begin(), held.end());
+    for (int i = 15; i >= 0; --i) draken_free(held[i]);   // the 8 high slots stay faulted
+    const DrakenSlabStats s0 = draken_slab_stats();
+    CHECK(s0.free_faulted_bytes == 16 * int64_t(M));
+    CHECK(s0.give_backs == 8);
+    for (int round = 0; round < 10; ++round) {
+        void* a = draken_malloc(6 * M);
+        void* b = draken_malloc(DRAKEN_SLAB_SLOT);
+        void* c = draken_malloc(8 * M);
+        draken_free(b);
+        draken_free(a);
+        draken_free(c);
+    }
+    const DrakenSlabStats s1 = draken_slab_stats();
+    CHECK(s1.faults == s0.faults);
+    CHECK(s1.give_backs == s0.give_backs);
+    CHECK(s1.mapped_bytes == s0.mapped_bytes);
+    // More than the faulted slots hold: the rest comes from the given-back ones.
+    void* d = draken_malloc(32 * M);
+    CHECK(draken_slab_stats().mapped_bytes == s0.mapped_bytes);
+    CHECK(draken_slab_stats().free_faulted_bytes == 0);
+    draken_free(d);
+    CHECK(draken_slab_stats().free_faulted_bytes == 16 * int64_t(M));
+}
+
 // Class slabs: blocks of one class come from one slot, the slot is reclaimed
 // when every block of it is free, and a sweep of frees never corrupts neighbours.
 static void test_class_slab_reclaim() {
@@ -267,6 +301,8 @@ static void test_prefault() {
 }
 
 int main() {
+    test_faulted_slots_go_first();
+    test_threads();   // under a budget small enough to mix faulted and given-back slots
     test_tiers();
     test_frontier_remainder_is_free();
     test_calloc_recycled_is_zero();

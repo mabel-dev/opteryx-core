@@ -270,7 +270,19 @@ visit_aggregate = visit_aggregate_and_group
 
 
 def visit_distinct(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    from opteryx.planner.binder.project import project_below
+
     node.columns = []
+    project = None if node.on else project_below(self.graph, node)
+    if project is not None and project.passthrough_columns:
+        # The ORDER BY value is ambiguous once rows collapse into a DISTINCT group. Checked
+        # here, not in the planner, because a wildcard's columns are known only once bound.
+        raise UnsupportedSyntaxError(
+            "With **SELECT DISTINCT**, everything in **ORDER BY** must also appear "
+            "in the **SELECT** list - otherwise the rows being ordered are not the "
+            "rows being returned. Add the expression to the **SELECT** list, or drop "
+            "**DISTINCT**."
+        )
     if node.on:
         # Bind the local columns to physical columns
         bound_on, group_contexts = zip(*(inner_binder(col, context) for col in node.on))

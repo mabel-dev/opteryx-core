@@ -28,6 +28,10 @@ idea: 46 ns vs 249 ns per 2 MB acquire+release, 21% on TPC-H q21 from huge pages
 - D4 carving: 64 KiB..1 MiB power-of-two classes carved from a slot (2..32 blocks, a free bitmap,
   a per-thread current slab: the fast path is one CAS, no lock); >= 2 MiB is a contiguous run of
   slots (first fit over coalesced free runs, grows/shrinks in place at the run's tail).
+  Amendment (2026-12-30): faulted free runs are tried first. First fit by address alone took
+  given-back slots while the budget sat full of idle faulted ones, so after one query past the
+  budget every later acquire and release paid a madvise (Mac, ClickBench Q22 after Q33: 264 ms,
+  129 ms with the amendment).
 
 ## Semantics that changed
 - `draken_calloc` of a pool block memsets (recycled memory is not zero); below the threshold it is

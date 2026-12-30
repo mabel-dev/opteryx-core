@@ -16,6 +16,8 @@ These are wired into the commit and release process. You do not normally run the
 | `build-rugo-wheels.sh`, `build-rugo-wheels-macos.sh` | `release-rugo` workflow | Builds the standalone `rugo` wheel |
 | `verify-wheel-imports.sh` | release workflows | Checks a built wheel imports cleanly |
 | `check_undefined_symbols.py` | `Makefile` | Pre-wheel-build check that the compiled extensions have no undefined symbols |
+| `check_macho_alignment.py` | `make compile`, `make c`, macOS wheel build | Checks every built macOS library has the aligned string table macOS 27 needs; does nothing on Linux |
+| `pytest_offline_guard.py` | `make ci` | Pytest plugin that keeps the offline test run offline |
 
 Wheels are built in CI, never locally. macOS releases are arm64-only; Intel/x86_64 macOS wheels are not built or released.
 
@@ -65,6 +67,8 @@ python dev/vendor_boost_math.py
 | `ssb_generate.py`, `tpcds/`, `tpch/` | Star Schema Benchmark, TPC-DS and TPC-H data and query generators; `tpch/generate_slt_golden.py` writes the TPC-H sqllogictest goldens |
 | `rewrite_parquet_layout.py` | Rewrite a directory of Parquet files with rugo's writer at a chosen layout |
 | `parquet_to_skene.py` | Convert a Parquet dataset tree to its `.skene` mirror |
+| `generate_*_tables.py`, `generate_unicode_lowercase.py` | Generate the committed Unicode and tokenizer C++ headers |
+| `qwen3_embedding_*.py` | Export the Qwen3 embedding model, check it against the reference, and write its test fixture |
 | `bench_data/` | Generated (git-ignored) inputs for the remote-IO benchmarks |
 
 ## Benchmarks and profiling
@@ -75,8 +79,10 @@ python dev/vendor_boost_math.py
 | `arch_tree.sh`, `build_so_variant.sh` | Copy the sources into an isolated benchmark tree (locally or on a remote box), and build one extension of it with extra `-D` defines as an A/B arm. Never benchmark in the shared working tree |
 | `groupby_baseline.py`, `grouped_layout_*_bench.py`, `grouped_layout_get_count.py` | GROUP BY baseline and Parquet-layout comparison benchmarks |
 | `suite_time_split.py`, `tpch_profile.py` | Per-query time split from the native trace, and a per-operator TPC-H profiler |
-| `bench_*.py` | Targeted micro-benchmarks: Avro readers and writers, `IS NULL`, remote IO, UNNEST |
+| `bench_*.py` | Targeted micro-benchmarks: Avro readers and writers, `IS NULL`, remote IO, UNNEST, Vortex |
 | `*_bench*.cpp`, `codec_*.cpp` | Standalone C++ benchmarks: hash mixing and compression codecs |
+| `bench_vortex_unpack.cpp`, `bench_zstd_frames.cpp` | Standalone C++ benchmarks: Vortex bit-unpacking, and zstd decoding on real frames |
+| `tyran_bench/` | tyran against RE2 and Python's `re` |
 | `throttle_server.py` | Throttling HTTP file server for remote-storage IO benchmarks |
 | `estimate_function_costs.py`, `sweep_function_costs.py`, `compare_function_costs.py`, `analyze_function_costs.py`, `import_function_costs.py`, `function_costs.json` | Measure, compare and import per-row function kernel costs |
 | `io_waterfall/`, `instrument_engine.py` | I/O waterfall and native-trace tooling |

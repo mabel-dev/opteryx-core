@@ -73,6 +73,7 @@ struct Pool {
     uint8_t*   base = nullptr;
     uint32_t   frontier = 0;                     // slots [0, frontier) are writable
     std::map<uint32_t, uint32_t> free_runs;      // start -> len, coalesced
+    std::map<uint32_t, uint32_t> warm_runs;      // the faulted ranges inside free_runs, coalesced
     int64_t    faulted_bytes = 0;
     int64_t    free_faulted_bytes = 0;
     int64_t    in_use_bytes = 0;
@@ -126,7 +127,7 @@ inline uint32_t class_full_mask(int c) {
     return n == 32 ? 0xFFFFFFFFu : ((1u << n) - 1u);
 }
 
-void free_runs_insert_locked(Pool& P, uint32_t s, uint32_t len);
+void free_add_locked(Pool& P, uint32_t s, uint32_t len);
 
 // Make slots [0, want) writable, growing the frontier in kGrowSlots steps. The
 // caller takes the slots up to `want`; the rounding remainder [want, frontier)
@@ -147,7 +148,7 @@ bool grow_locked(Pool& P, uint32_t want) {
     else if (errno != EINVAL) die("MADV_HUGEPAGE on the slab frontier failed");
 #endif
     P.frontier = to;
-    if (to > want) free_runs_insert_locked(P, want, to - want);
+    if (to > want) free_add_locked(P, want, to - want);
     return true;
 }
 
@@ -190,43 +191,84 @@ uint32_t mark_faulted_locked(Pool& P, uint32_t s, uint32_t n) {
     return fresh;
 }
 
-// Take a run of n slots: first fit over the free runs, else the frontier
+using RunMap = std::map<uint32_t, uint32_t>;   // start -> len
+
+// Insert [s, s+len), coalescing with its neighbours.
+void run_insert(RunMap& runs, uint32_t s, uint32_t len) {
+    auto right = runs.find(s + len);
+    if (right != runs.end()) { len += right->second; runs.erase(right); }
+    auto left = runs.lower_bound(s);
+    if (left != runs.begin()) {
+        --left;
+        if (left->first + left->second == s) { s = left->first; len += left->second; runs.erase(left); }
+    }
+    runs.emplace(s, len);
+}
+
+// Remove whatever part of [s, s+len) the runs hold, splitting a run that straddles an end.
+void run_remove(RunMap& runs, uint32_t s, uint32_t len) {
+    const uint32_t e = s + len;
+    auto it = runs.upper_bound(s);
+    if (it != runs.begin() && std::prev(it)->first + std::prev(it)->second > s) --it;
+    while (it != runs.end() && it->first < e) {
+        const uint32_t rs = it->first, re = rs + it->second;
+        it = runs.erase(it);
+        if (rs < s) runs.emplace(rs, s - rs);
+        if (re > e) runs.emplace(e, re - e);
+    }
+}
+
+uint32_t run_first_fit(const RunMap& runs, uint32_t n) {
+    for (const auto& r : runs)
+        if (r.second >= n) return r.first;
+    return kNone;
+}
+
+// Slots [s, s+len) become free / stop being free. Under mtx.
+void free_add_locked(Pool& P, uint32_t s, uint32_t len) {
+    run_insert(P.free_runs, s, len);
+    for (uint32_t i = s; i < s + len;) {
+        uint32_t j = i;
+        while (j < s + len && P.meta[j].faulted) ++j;
+        if (j > i) {
+            run_insert(P.warm_runs, i, j - i);
+            P.free_faulted_bytes += int64_t(j - i) << kSlotLog2;
+        }
+        i = j + 1;
+    }
+}
+void free_take_locked(Pool& P, uint32_t s, uint32_t len) {
+    run_remove(P.free_runs, s, len);
+    run_remove(P.warm_runs, s, len);
+    for (uint32_t i = s; i < s + len; ++i)
+        if (P.meta[i].faulted) P.free_faulted_bytes -= int64_t(kSlot);
+}
+
+// Take a run of n slots: first fit over the faulted free runs, then over all free
+// runs, else the frontier
 // (extending a free tail run over it rather than leaving a gap). Returns the
 // start slot, or kNone. Slots that were given back are claimed again outside the
-// lock (macOS); their pages then come back on the first write.
+// lock (macOS); their pages then come back on the first write. Faulted first: with
+// the budget full of them, a given-back slot taken instead is given back again on
+// release, on every acquire (MEASURED 2026-12-30, Mac: ClickBench Q22 after Q33
+// 256 -> 128 ms without it).
 uint32_t acquire_run(Pool& P, uint32_t n) {
     uint32_t start = kNone;
     bool need_reuse = false;
     {
         std::lock_guard<std::mutex> lk(P.mtx);
         init_locked(P);
-        for (auto it = P.free_runs.begin(); it != P.free_runs.end(); ++it) {
-            if (it->second >= n) {
-                start = it->first;
-                const uint32_t rest = it->second - n;
-                P.free_runs.erase(it);
-                if (rest != 0) P.free_runs.emplace(start + n, rest);
-                break;
-            }
-        }
+        start = run_first_fit(P.warm_runs, n);
+        if (start == kNone) start = run_first_fit(P.free_runs, n);
         if (start == kNone) {
             start = P.frontier;
-            uint32_t have = 0;
             if (!P.free_runs.empty()) {
                 auto last = std::prev(P.free_runs.end());
-                if (last->first + last->second == P.frontier) {
-                    start = last->first;
-                    have = last->second;
-                    P.free_runs.erase(last);
-                }
+                if (last->first + last->second == P.frontier) start = last->first;
             }
-            if (!grow_locked(P, start + n)) {
-                if (have != 0) P.free_runs.emplace(start, have);
-                return kNone;
-            }
+            if (!grow_locked(P, start + n)) return kNone;
         }
-        for (uint32_t i = start; i < start + n; ++i)
-            if (P.meta[i].faulted) P.free_faulted_bytes -= int64_t(kSlot);
+        free_take_locked(P, start, n);
         need_reuse = mark_faulted_locked(P, start, n) != 0;
         P.in_use_bytes += int64_t(n) << kSlotLog2;
         P.acquires += 1;
@@ -236,18 +278,6 @@ uint32_t acquire_run(Pool& P, uint32_t n) {
     }
     if (need_reuse) reuse(P, start, n);
     return start;
-}
-
-// Insert [s, s+len) into the free runs, coalescing with its neighbours. Under mtx.
-void free_runs_insert_locked(Pool& P, uint32_t s, uint32_t len) {
-    auto right = P.free_runs.find(s + len);
-    if (right != P.free_runs.end()) { len += right->second; P.free_runs.erase(right); }
-    auto left = P.free_runs.lower_bound(s);
-    if (left != P.free_runs.begin()) {
-        --left;
-        if (left->first + left->second == s) { s = left->first; len += left->second; P.free_runs.erase(left); }
-    }
-    P.free_runs.emplace(s, len);
 }
 
 // Return a run of n slots at `start`. Faulted slots stay faulted up to the budget
@@ -278,12 +308,12 @@ void release_run(Pool& P, uint32_t start, uint32_t n) {
         while (i < start + n) {
             const bool faulted = P.meta[i].faulted != 0;
             if (!faulted || keep != 0) {
-                if (faulted) { --keep; P.free_faulted_bytes += int64_t(kSlot); }
+                if (faulted) --keep;
                 ++i;
                 continue;
             }
             // A give-back range of faulted slots.
-            if (i > free_from) free_runs_insert_locked(P, free_from, i - free_from);
+            if (i > free_from) free_add_locked(P, free_from, i - free_from);
             uint32_t j = i;
             while (j < start + n && P.meta[j].faulted) ++j;
             if (ngb < 64) gb[ngb++] = {i, j - i};
@@ -291,9 +321,7 @@ void release_run(Pool& P, uint32_t start, uint32_t n) {
             if (ngb >= 64 && overflow_from != kNone) {
                 // Give the rest back to the free runs faulted (retained past the
                 // budget until the next release trims it) rather than lose track.
-                for (uint32_t k = i; k < start + n; ++k)
-                    if (P.meta[k].faulted) P.free_faulted_bytes += int64_t(kSlot);
-                free_runs_insert_locked(P, i, start + n - i);
+                free_add_locked(P, i, start + n - i);
                 free_from = start + n;
                 i = start + n;
                 break;
@@ -301,7 +329,7 @@ void release_run(Pool& P, uint32_t start, uint32_t n) {
             i = j;
             free_from = j;
         }
-        if (i > free_from) free_runs_insert_locked(P, free_from, i - free_from);
+        if (i > free_from) free_add_locked(P, free_from, i - free_from);
     }
     if (ngb == 0) return;
     int64_t given_b = 0;
@@ -320,7 +348,7 @@ void release_run(Pool& P, uint32_t start, uint32_t n) {
         for (int k = 0; k < ngb; ++k) {
             for (uint32_t i = gb[k].s; i < gb[k].s + gb[k].n; ++i) P.meta[i].faulted = 0;
             P.give_backs += gb[k].n;
-            free_runs_insert_locked(P, gb[k].s, gb[k].n);
+            free_add_locked(P, gb[k].s, gb[k].n);
         }
         P.faulted_bytes -= given_b;
     }
@@ -548,24 +576,11 @@ void* draken_slab_realloc(void* p, size_t bytes) {
             std::lock_guard<std::mutex> lk(P.mtx);
             const uint32_t next = s + m.run_len;
             auto it = P.free_runs.find(next);
-            if (it != P.free_runs.end() && it->second >= more) {
-                const uint32_t rest = it->second - more;
-                P.free_runs.erase(it);
-                if (rest != 0) P.free_runs.emplace(next + more, rest);
-                for (uint32_t i = next; i < next + more; ++i)
-                    if (P.meta[i].faulted) P.free_faulted_bytes -= int64_t(kSlot);
+            const uint32_t have = it == P.free_runs.end() ? 0 : it->second;
+            // Free slots after the run, or (possibly through a free tail run) the frontier.
+            if (have >= more || (next + have == P.frontier && grow_locked(P, next + more))) {
+                free_take_locked(P, next, more);
                 grown = true;
-            } else if (next == P.frontier || (it != P.free_runs.end() && next + it->second == P.frontier)) {
-                // The run ends at the frontier (possibly through a free tail run): extend it.
-                uint32_t have = 0;
-                if (it != P.free_runs.end()) { have = it->second; P.free_runs.erase(it); }
-                if (grow_locked(P, next + more)) {
-                    for (uint32_t i = next; i < next + have; ++i)
-                        if (P.meta[i].faulted) P.free_faulted_bytes -= int64_t(kSlot);
-                    grown = true;
-                } else if (have != 0) {
-                    P.free_runs.emplace(next, have);
-                }
             }
             if (grown) {
                 need_reuse = mark_faulted_locked(P, next, more) != 0;

@@ -2690,18 +2690,13 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         # expression so downstream stages see a normal column reference.
         # Any other literal (string, float, NULL, ...) is rejected.
         #
-        # A bare `SELECT *` is the one case this cannot do here: `_projection` is a
-        # single WILDCARD placeholder, not the columns it will actually expand to —
-        # that count is only known once the source schema is bound. Validating the
-        # position against `len(_projection)` in that case rejects every position but
-        # 1, which is exactly the TPC-DS shape `SELECT * FROM v ... ORDER BY expr, 1,
-        # 2, ..., 9`. The literal is left in place (flagged) and resolved positionally
-        # against the bound schema instead, in `binder/order.py`.
-        _is_bare_wildcard_projection = (
-            len(_projection) == 1
-            and _projection[0].node_type == NodeType.WILDCARD
-            and _projection[0].except_columns is None
-            and _projection[0].value is None
+        # A wildcard (`*`, `t.*`, `* EXCEPT (...)`) is the case this cannot do here: it is
+        # one WILDCARD placeholder, not the columns it will expand to, so neither its own
+        # positions nor those of the columns written after it are known until the source
+        # schema is bound. The literal is left in place (flagged) and resolved against the
+        # expanded columns instead, in `binder/order.py`.
+        _has_wildcard_projection = any(
+            column.node_type == NodeType.WILDCARD for column in _projection
         )
         rewritten = []
         for expr, ascending, nulls_first in _order_by:
@@ -2714,7 +2709,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                     raise UnsupportedSyntaxError(
                         f"**ORDER BY** position {position} is out of range — **SELECT** has {len(_projection)} column(s). Positions count the **SELECT** columns and start at 1."
                     )
-                if _is_bare_wildcard_projection:
+                if _has_wildcard_projection:
                     expr.is_wildcard_order_position = True
                 elif position > len(_projection):
                     raise UnsupportedSyntaxError(
@@ -3604,7 +3599,9 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
             _order_by_columns_not_in_projection = [
                 ord_col
                 for ord_col in _order_by_columns
-                if (
+                # a position names an output column, so there is nothing to carry
+                if not (ord_col.node_type == NodeType.LITERAL and ord_col.is_wildcard_order_position)
+                and (
                     (_qualified_name(ord_col) or "").lower() not in projection_qualified_names_lower
                     and f".{(_source_column(ord_col) or '')}".lower()
                     not in projection_qualified_names_lower
@@ -3676,16 +3673,6 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                 _strip_outer_nesting(c)
                 for c in logical_planner_builders.build(ast_branch["Select"]["distinct"]["On"], plan_context=plan_context)
             ]
-        elif project_step is not None and project_step.passthrough_columns:
-            # the ORDER BY value is ambiguous once rows collapse into a DISTINCT
-            # group - the column must appear in the SELECT list so the ordering
-            # value is well-defined per output row.
-            raise UnsupportedSyntaxError(
-                "With **SELECT DISTINCT**, everything in **ORDER BY** must also appear "
-                "in the **SELECT** list - otherwise the rows being ordered are not the "
-                "rows being returned. Add the expression to the **SELECT** list, or drop "
-                "**DISTINCT**."
-            )
         previous_step_id, step_id = step_id, inner_plan.add_node(distinct_step)
         if previous_step_id is not None:
             inner_plan.add_edge(previous_step_id, step_id)
@@ -4117,6 +4104,19 @@ def create_node_relation(relation: dict, *, plan_context):
                 )
 
         step_id = sub_plan.add_node(from_step)
+
+        if table["alias"] is not None and table["alias"]["columns"]:
+            # `t AS p(a, b)` is `(SELECT * FROM t) AS p(a, b)`. The table's columns are not
+            # known until it is bound, so visit_subquery applies the names.
+            from_step.alias = from_step.relation
+            subquery_step = SubqueryStep()
+            subquery_step.alias = table["alias"]["name"]["value"]
+            subquery_step.columns = [Wildcard(arena=plan_context.expressions)]
+            subquery_step.column_aliases = tuple(
+                col["name"]["value"] for col in table["alias"]["columns"]
+            )
+            scan_id, step_id = step_id, sub_plan.add_node(subquery_step)
+            sub_plan.add_edge(scan_id, step_id)
 
         root_node = step_id
         relation["step_id"] = step_id

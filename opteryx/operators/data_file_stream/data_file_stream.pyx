@@ -43,6 +43,18 @@ raising - what survives is an orphan the storage sweep can find.
 from rugo.parquet import DEFAULT_ROWS_PER_ROW_GROUP
 
 
+def _type_chain(column):
+    """A schema column's declared type as typed_null_columns.hpp takes it."""
+    from opteryx.managers.execution.compiler import _element_chain
+    from opteryx.managers.execution.compiler import _logical_tuple
+
+    declared = column.column_type
+    if declared is None or declared.physical is None:
+        return []
+    own = (int(declared.physical.value),) + (_logical_tuple(declared) or (0, 0, 0, 0, 0))
+    return list(own) + _element_chain(declared)
+
+
 class DataFileStream:
     def __init__(
         self,
@@ -57,6 +69,7 @@ class DataFileStream:
         column_order=None,
         carry_text_column=None,
         text_indexes=(),
+        schema=None,
     ):
         self.connector = connector
         # A table with an embedding column (RAG_EMBEDDING_COLUMN_DESIGN.md): `embedding`
@@ -84,6 +97,11 @@ class DataFileStream:
                 "opteryx.embedding.identity": identity,
                 "opteryx.embedding.chunking": "none",
             }
+        # The relation's declared types by column name, given to the untyped NULL columns
+        # that arrive. None for compaction, whose rows come typed from files.
+        self._declared = {} if schema is None else {
+            c.name.encode(): _type_chain(c) for c in schema.columns
+        }
         self.relation_name = relation_name
         # The schema the target is ABOUT to be created with, for a sink whose
         # relation does not exist yet (CTAS) - None for every write to one that
@@ -119,8 +137,25 @@ class DataFileStream:
         into a live accumulator re-copies the growing buffer on every morsel,
         which is quadratic in the number of morsels.
         """
+        if self._declared:
+            morsel = self._typed(morsel)
         for batch in self._batcher.push(morsel):
             self._write_batch(batch)
+
+    def _typed(self, morsel):
+        """The morsel with its untyped NULL columns given their declared types. Before
+        the batcher: it joins morsels, and a column must have one type in all of them."""
+        cdef cppvector[cppvector[int]] declared = [
+            self._declared.get(name, []) for name in morsel.column_names
+        ]
+        cdef shared_ptr[CxxMorsel] arrived = morsel_to_cxx(<Morsel>morsel)
+        cdef shared_ptr[CxxMorsel] typed
+        cdef ErrCtx err
+        with nogil:
+            typed = type_null_columns(arrived, declared, err)
+        if err.code != 0:
+            raise ValueError(f"{self.relation_name}: {err.msg.decode()}")
+        return morsel if typed == arrived else cxx_to_morsel(typed)
 
     def finish(self):
         """Write what the batcher holds, close the open file, and return every

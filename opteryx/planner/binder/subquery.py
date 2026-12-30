@@ -127,6 +127,11 @@ def visit_subquery(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
 
     node, context = visit_exit(self, node, context)
 
+    if node.column_aliases:
+        from opteryx.planner.logical_planner.logical_planner import _apply_column_aliases
+
+        _apply_column_aliases(node.column_aliases, node.columns, node.alias)
+
     # Extract the column names to check for duplicates
     column_names = (current_name_of(n) for n in node.columns)
     seen = set()

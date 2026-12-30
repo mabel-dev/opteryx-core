@@ -3,6 +3,7 @@
 # See the License at http://www.apache.org/licenses/LICENSE-2.0
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
+from typing import Optional
 from typing import Tuple
 
 from opteryx.compiled.structures.expressions import Expression
@@ -12,12 +13,18 @@ from opteryx.expression import NodeType
 from opteryx.models import LogicalColumn
 from opteryx.planner.binder.binder import inner_binder
 from opteryx.planner.binder.binding_context import BindingContext
+from opteryx.planner.binder.project import project_below
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner.logical_planner import set_operation_sort_position
 
 
-def _resolve_wildcard_order_position(node: Expression, context: BindingContext) -> Expression:
-    """Resolve an ORDER BY position logical_planner deferred over a bare `SELECT *`.
+def _resolve_wildcard_order_position(
+    node: Expression, project: Optional[PlanStep], context: BindingContext
+) -> Expression:
+    """Resolve an ORDER BY position logical_planner deferred over a wildcard.
+
+    `project` is the SELECT's Project, whose columns are the expanded SELECT list. A bare
+    `SELECT *` has none, and the rest of this describes that case.
 
     `SELECT *` has no fixed column list at plan time -- it is one WILDCARD
     placeholder that only becomes real columns once the source schema is bound
@@ -32,6 +39,13 @@ def _resolve_wildcard_order_position(node: Expression, context: BindingContext) 
     schema key (shared/view schemas) is deduped there.
     """
     position = int(node.value)
+    if project is not None:
+        if position <= len(project.columns):
+            return project.columns[position - 1]
+        raise UnsupportedSyntaxError(
+            f"**ORDER BY** position {position} is out of range — **SELECT** has {len(project.columns)} column(s). "
+            "Positions count the **SELECT** columns and start at 1."
+        )
     seen_identities = set()
     ordinal = 0
     for name, schema in context.schemas.items():
@@ -91,7 +105,9 @@ def visit_order(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     columns = []
     for column, ascending, nulls_first in node.order_by:
         if column.node_type == NodeType.LITERAL and column.is_wildcard_order_position:
-            column = _resolve_wildcard_order_position(column, context)
+            column = _resolve_wildcard_order_position(
+                column, project_below(self.graph, node), context
+            )
         bound_column, context = inner_binder(column, context)
 
         order_by.append((bound_column, bool(ascending), bool(nulls_first)))

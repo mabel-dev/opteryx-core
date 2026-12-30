@@ -131,6 +131,7 @@ class MergeNode(BasePlanNode):
             column_order=list(self.target_column_names),
             carry_text_column=MERGE_EMBEDDING_TEXT_COLUMN if embedder is not None else None,
             text_indexes=text_indexes(self.target_schema),
+            schema=self.target_schema,
         )
         # NULL in the projection; the stream fills them, so they are never buffered.
         self._text_index_columns = {

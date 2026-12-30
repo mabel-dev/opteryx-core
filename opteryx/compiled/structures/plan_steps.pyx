@@ -11263,6 +11263,7 @@ cdef class SubqueryStep(PlanStep):
     """The Subquery logical plan step."""
 
     cdef str _alias
+    cdef tuple _column_aliases
     cdef dict _hint_settings
     cdef tuple _hints
     cdef str _relation
@@ -11275,10 +11276,11 @@ cdef class SubqueryStep(PlanStep):
         _row_str(self._relation, self._row.relation)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, hint_settings=None, hints=None, relation=None, schema=None, source_relations=None, unpruned_columns=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, column_aliases=None, hint_settings=None, hints=None, relation=None, schema=None, source_relations=None, unpruned_columns=None):
         self.node_type = _step_types().Subquery
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
+        self.column_aliases = column_aliases
         self.hint_settings = hint_settings
         self.hints = hints
         self.relation = relation
@@ -11294,6 +11296,15 @@ cdef class SubqueryStep(PlanStep):
     def alias(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._alias = value
+
+    @property
+    def column_aliases(self):
+        return self._column_aliases
+
+    @column_aliases.setter
+    def column_aliases(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._column_aliases = value
 
     @property
     def hint_settings(self):
@@ -11364,6 +11375,7 @@ cdef class SubqueryStep(PlanStep):
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
         out["alias"] = self._alias
+        out["column_aliases"] = self._column_aliases
         out["hint_settings"] = self._hint_settings
         out["hints"] = self._hints
         out["relation"] = self._relation
@@ -11383,6 +11395,7 @@ cdef class SubqueryStep(PlanStep):
         memo[id(self)] = new
         self._copy_common_into(new, memo)
         new._alias = _copy_field(self._alias, memo)
+        new._column_aliases = _copy_field(self._column_aliases, memo)
         new._hint_settings = _copy_field(self._hint_settings, memo)
         new._hints = _copy_field(self._hints, memo)
         new._relation = _copy_field(self._relation, memo)
@@ -11397,6 +11410,7 @@ cdef class SubqueryStep(PlanStep):
         new.node_type = self.node_type
         self._share_common_into(new)
         new._alias = self._alias
+        new._column_aliases = self._column_aliases
         new._hint_settings = self._hint_settings
         new._hints = self._hints
         new._relation = self._relation
@@ -12076,7 +12090,7 @@ cpdef frozenset steps_with(str field):
             "cluster_columns": frozenset({T.AlterRelation}),
             "collection_name": frozenset({T.CloneCollection, T.CreateCollection}),
             "collection_names": frozenset({T.DropCollection}),
-            "column_aliases": frozenset({T.FunctionDataset}),
+            "column_aliases": frozenset({T.FunctionDataset, T.Subquery}),
             "column_bytes": frozenset({T.FunctionDataset}),
             "column_if_exists": frozenset({T.DropColumn}),
             "column_mapping": frozenset({T.Insert}),

@@ -23,7 +23,7 @@
 // CLASSES carved out of a slot (a class slab: 2..32 blocks, a free bitmap, a
 // per-thread current slab so the allocation fast path is one CAS and no lock);
 // larger requests are a contiguous RUN of whole slots (first fit over the free
-// runs, coalesced on release). Every byte handed out is slot-aligned or
+// runs, faulted ones first, coalesced on release). Every byte handed out is slot-aligned or
 // block-aligned, so a pointer's size is a slot-table lookup, not a header.
 //
 // BUDGET. A faulted slot is memory the process holds: faulted bytes are charged

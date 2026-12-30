@@ -1,0 +1,119 @@
+# name	op	subjects	pattern	[template | group]
+# subjects: a stem of a .bin from dump_subjects.py, or fuzz:<path> (the pattern and template come from the file)
+#
+# --- RLIKE, short rows (ClickBench URLs) ---
+m_literal	match	urls	google
+m_table	match	urls	google\.(com|ru)
+m_litprog	match	urls	yandex.*search
+m_icase	match	urls	(?i)google\.(com|ru)
+m_wordb	match	urls	\bauto\b
+m_multiline	match	urls	(?m)^https?://
+m_tail	match	urls	a.{9}$
+m_nomatch	match	urls	zzqx[0-9]+qz
+# --- REGEXP_COUNT ---
+c_class	count	urls	[0-9]+
+c_empty	count	urls	a*
+c_lazy	count	urls	/.*?/
+c_wordb	count	urls	\b[a-z]+\b
+# --- REGEXP_REPLACE ---
+r_classrun	replace	urls	[0-9]	
+r_group	replace	urls	yandex\.([a-z]+)	Y.\1
+r_swap	replace	urls	([a-z]+)\.(ru|com)/	\2:\1/
+r_steps	replace	urls	^https?://([^/]+)/.*$	\1
+# --- REGEXP_EXTRACT ---
+x_host	extract	urls	^https?://([^/]+)	1
+x_param	extract	urls	[?&]text=([^&]*)	1
+# --- long rows (64 KiB) ---
+L_m_table	match	long	google\.(com|ru)
+L_m_wordb	match	long	\bauto\b
+L_c_class	count	long	[0-9]+
+L_c_empty	count	long	a*
+L_r_swap	replace	long	([a-z]+)\.(ru|com)/	\2:\1/
+# --- markdown (docs/*.md, 22 KB rows), literal-led patterns from tarchia's memory.py ---
+md_c_wiki	count	md	\[\[([^\]]+)\]\]
+md_x_wiki	extract	md	\[\[([^\]]+)\]\]	1
+md_c_tick	count	md	`([^`\n]+)`
+md_x_tick	extract	md	`([^`\n]+)`	1
+md_c_link	count	md	\]\(([^)\s/]+\.md)\)
+# --- the fuzzer's slow-count inputs ---
+F_nested	count	fuzz:tests/fuzzing/native/corpus/tyran/crash-slow-count-nested-repeats	-
+F_lazy	count	fuzz:tests/fuzzing/native/corpus/tyran/crash-slow-count-lazy-loops	-
+# --- docs/TYRAN_PERFORMANCE_LIST.md 1c: shapes the list needs a number for ---
+p_icase_word	match	urls	(?i)google
+p_tail_alt	match	urls	\.(html|php)$
+p_c_literal	count	urls	yandex
+p_x_literal	extract	urls	yandex	0
+p_L_c_literal	count	long	yandex
+p_L_x_host	extract	long	^https?://([^/]+)	1
+p_L_r_lowhit	replace	long	google\.(com|ru)	G.\1
+p_F_flush	count	fuzz:tests/fuzzing/native/corpus/tyran/crash-slow-ordered-dfa-over-budget	-
+p_F_thrash	count	fuzz:tests/fuzzing/native/corpus/tyran/crash-slow-ordered-dfa-thrash-a	-
+# --- end-anchored ---
+e_gap	match	urls	google.*[0-9]/$
+e_backscan	match	urls	[^/]*\.ru/[^?]*$
+e_class	match	urls	[0-9]+$
+e_L_tail	match	long	[0-9]/\n$
+e_count	count	urls	[0-9]+$
+e_extract	extract	urls	/([^/]*)$	1
+e_replace	replace	urls	[?&][^?&]*$	
+e_x_host_end	extract	urls	^https?://([^/]+)/$	1
+# --- anchored at the start ---
+a_host_count	count	urls	^https?://([^/]+)
+a_L_host_count	count	long	^https?://([^/]+)
+a_host_group2	extract	urls	^(https?)://([^/:]+)(:[0-9]+)?	2
+a_replace	replace	urls	^https?://(www\.)?	
+a_lazy	extract	urls	^(.*?)/	1
+a_greedy	extract	urls	^(.*)/	1
+a_notonepass	extract	urls	^(?:[a-z]+)?([a-z]+):	1
+a_L_notonepass	extract	long	^(?:[a-z]+)?([a-z]+):	1
+a_miss	extract	urls	^ftp://([^/]+)	1
+a_late_lit	extract	urls	^[^?]*\?text=([^&]*)	1
+# --- case-insensitive RLIKE ---
+i_alt_miss	match	urls	(?i)zoogle\.(com|ru)
+i_common	match	urls	(?i)(auto|moto)
+i_tail	match	urls	(?i)\.(html|php)$
+i_head	match	urls	(?i)^https?://www\.
+i_L_alt	match	long	(?i)google\.(com|ru)
+i_L_miss	match	long	(?i)zoogle\.(com|ru)
+# --- finding text: COUNT / EXTRACT / REPLACE ---
+t_c_alt	count	urls	google\.(com|ru)
+t_x_mid	extract	urls	[?&]id=([0-9]+)	1
+t_r_mid	replace	urls	[?&]utm_[a-z]+=[^&]*	
+t_c_wordb	count	urls	\bauto\b
+t_L_c_alt	count	long	google\.(com|ru)
+t_L_x_mid	extract	long	[?&]text=([^&]*)	1
+t_L_r_lead	replace	long	www\.([a-z]+)	\1
+w_L_notnul	match	long	[0-9]+zz[^ ]*$
+v_r_query	replace	urls	\?.*$	
+v_x_dotstar	extract	urls	\.ru/(.*)$	1
+b_c_digit	count	urls	[0-9][^/]*$
+b_L_x_tail	extract	long	/([^/]*)$	1
+b_L_r_query	replace	long	(?s)\?.*$	
+w_dotstar	match	urls	\?[a-z]+=.*$
+w_dotstar_common	match	urls	[a-z]+\.ru/.*$
+w_notslash	match	urls	[a-z]+\.(ru|com)/[^ ]*$
+b_m_tail	match	urls	/[^/]*$
+b_m_param	match	urls	[?&]id=[^&]*$
+b_L_m_file	match	long	\.php[^/]*$
+b_m_rare	match	urls	\?[a-z]+=[^ ]*$
+b_c_rare	count	urls	\?[a-z]+=[^ ]*$
+# --- assertions, jumping to the literal, and long end-anchored rows (CORE-10) ---
+n_wordb_alt	match	urls	\b(auto|moto)
+n_wordb_digits	match	urls	\b[0-9]+\b
+n_jump	match	urls	//[0-9]
+n_L_jump	match	long	[?&]text=[a-z]
+n_L_jump_icase	match	long	(?i)auto[0-9]
+n_L_tail_miss	match	long	\.phpq[^/]*$
+n_L_tail_far	match	long	[?&]zid=[^&]*$
+# --- case-insensitive text, one-walk captures, class scans and many-state DFAs (CORE-11) ---
+k_c_alt	count	urls	(?i)google\.(com|ru)
+k_x_param	extract	urls	(?i)[?&]text=([^&]*)	1
+k_r_www	replace	urls	(?i)www\.([a-z]+)	\1
+k_L_c_mid	count	long	(?i)[a-z]+google
+q_x_file	extract	urls	/([a-z]+)\.php	1
+q_L_x_miss	extract	long	\[\[([^\]]+)\]\]	1
+j_c_word	count	urls	[a-z]+
+j_c_two	count	urls	(ab|cd|xy)[0-9]
+j_L_c_upper	count	long	[A-Z]+
+s_L_states12	count	long	[a-m][^/]{11}x
+j_L_rare	count	long	[XQ][0-9]+z

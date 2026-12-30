@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Opteryx bench</title>
+<link rel="icon" href="data:,">
+<style>
+@font-face{font-family:'Space Grotesk';font-weight:400;src:url(/fonts/space-grotesk-400.woff2)}
+@font-face{font-family:'Space Grotesk';font-weight:600;src:url(/fonts/space-grotesk-600.woff2)}
+@font-face{font-family:'IBM Plex Sans';src:url(/fonts/ibm-plex-sans-400.woff2)}
+@font-face{font-family:'JetBrains Mono';src:url(/fonts/jetbrains-mono-400.woff2)}
+:root{--teal:#07797C;--pale:#F3FBFA;--orange:#FE7701;--panel:#F6F8FB;--hover:#F8FAFC;--text:#1F2E61;--muted:#5F6B78;--border:#D9E2E8;--border-2:#CBD7DE;--faint:rgba(61,74,78,.08);--red:#B00000;--green:#188038;--red-soft:rgba(213,0,0,.08);--accent:rgba(7,121,124,.08);--accent-2:rgba(7,121,124,.14);--display:'Space Grotesk',system-ui,sans-serif;--mono:'JetBrains Mono',Menlo,monospace}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100vh;min-height:560px;display:flex;flex-direction:column;background:#FFF;color:var(--text);font:400 14px/20px var(--display)}
+h1,h2,p{margin:0}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled{cursor:default}
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+::placeholder{color:var(--muted);opacity:1}
+header{display:flex;align-items:center;gap:10px;height:48px;flex:none;padding:0 16px;border-bottom:1px solid #666699}
+h1{font-size:15px;font-weight:600}
+.live{margin-left:auto;padding:3px 10px;border-radius:999px;background:var(--red-soft);color:var(--red);font-size:13px;line-height:18px}
+.split{display:flex;flex:1 1 auto;min-height:0}
+aside{display:flex;flex-direction:column;flex:none;width:380px;background:var(--panel);border-right:1px solid var(--border)}
+.find{padding:12px 12px 8px}
+.tabs{display:flex;gap:4px;padding-bottom:8px}
+.tabs button{flex:1;height:44px;border:0;border-bottom:3px solid transparent;background:none;font-weight:600}
+.tabs button[aria-pressed=true]{border-color:var(--orange)}
+#find,#base{height:44px;padding:0 12px;border:1px solid var(--border-2);border-radius:6px;background:#FFF}
+#find{width:100%}
+.list{flex:1 1 auto;min-height:0;overflow-y:auto;padding:0 8px 12px}
+.list h2{padding:14px 6px 6px;font-size:13px;line-height:18px;font-weight:400;color:var(--muted)}
+.list p{padding:16px 6px;color:var(--muted)}
+.list button{display:block;width:100%;padding:9px 10px;border:0;border-radius:6px;background:none;text-align:left}
+.list button:hover{background:var(--accent)}
+.list button[aria-pressed=true]{background:var(--accent-2)}
+.list .draft{margin-top:4px;border:1px dashed var(--border-2)}
+.what{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font:400 12.5px/18px var(--mono);overflow-wrap:anywhere}
+.what mark{background:rgba(255,165,3,.35);color:inherit;border-radius:2px}
+.how{display:flex;flex-wrap:wrap;gap:0 10px;padding-top:4px;font-size:12.5px;line-height:18px;color:var(--muted)}
+.bad{color:var(--red)!important}
+.good{color:var(--green)!important}
+main,main>div{display:flex;flex-direction:column;flex:1 1 0;min-width:0;min-height:0}
+.edit{position:relative;min-height:150px;max-height:300px;overflow-y:auto}
+.code{margin:0;width:100%;min-height:150px;padding:16px 20px;border:0;font:400 14px/22px var(--mono);font-variant-ligatures:none;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+textarea.code{position:absolute;inset:0;height:100%;resize:none;background:none;color:transparent;caret-color:var(--text);overflow:hidden;outline-offset:-3px}
+.code .key{color:var(--teal)}.code .str{color:var(--green)}.code .note{color:var(--muted)}
+.code u{text-decoration:underline wavy #D50000;text-underline-offset:4px}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:8px 20px 12px;border-bottom:1px solid var(--border)}
+.bar button{height:44px;padding:0 20px;border:1px solid var(--border-2);border-radius:5px;background:#FFF;font-weight:600}
+.bar .go{border-color:var(--teal);background:var(--teal);color:#FFF}
+.bar .stop{border-color:#D50000;color:#D50000}
+.bar .danger{border-color:#D50000;background:#D50000;color:#FFF}
+.bar p{flex:1 1 260px;font-weight:600;color:var(--red)}
+.summary{flex:none;padding:10px 20px;border-bottom:1px solid var(--border)}
+.scroll{flex:1 1 auto;min-height:0;overflow:auto}
+table{border-collapse:separate;border-spacing:0;min-width:100%}
+th,td{padding:7px 20px;border-bottom:1px solid var(--faint);text-align:left;white-space:nowrap;font-weight:400}
+thead th{position:sticky;top:0;background:var(--pale);border-color:var(--border);font-weight:600}
+thead small{display:block;font:400 12px/16px var(--mono);color:var(--muted)}
+tbody tr:hover>*{background:var(--hover)}
+td{font-family:'IBM Plex Sans',system-ui,sans-serif}
+td div{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:pre}
+.num{text-align:right}
+td.num,tbody th{font-family:var(--mono)}
+td.null{color:var(--muted)}
+tbody th button{min-height:24px;padding:0;border:0;background:none;color:var(--teal);text-decoration:underline;text-underline-offset:3px}
+.box{margin:20px;padding:14px 16px;border-radius:6px;background:var(--red-soft)}
+.box b{color:var(--red)}
+.box code{font:400 13px var(--mono)}
+.box p{max-width:90ch;margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.say{padding:24px 20px}
+.say p{max-width:60ch;margin-top:4px;color:var(--muted)}
+.top{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 40px;flex:none;padding:16px 20px;border-bottom:1px solid var(--border)}
+.top h2{font-size:18px;line-height:24px;font-weight:600}
+.top>:first-child{flex:1 1 260px}
+.top p,.top label{color:var(--muted)}
+.top label{display:block;font-size:13px}
+.top strong{display:block;font-size:20px;line-height:28px;font-weight:600}
+#base{max-width:340px}
+.go,.stop{height:44px;padding:0 20px;border-radius:5px;font-weight:600}
+.go{border:1px solid var(--teal);background:var(--teal);color:#FFF}
+.stop{border:1px solid #D50000;background:#FFF;color:#D50000}
+#job:not(:empty){flex:none;padding:12px 20px;border-bottom:1px solid var(--border);background:var(--panel)}
+#job>div:not(.box){display:flex;align-items:center;gap:12px;min-height:44px}
+#job>div:not(.box) b{flex:1}
+#job .box{margin:0}
+#job pre{height:200px;margin:8px 0 0;overflow:auto;font:400 12px/17px var(--mono);font-variant-ligatures:none}
+#run{display:flex;flex-direction:column;flex:1 1 0;min-height:0}
+.chart{position:relative;flex:none;padding:12px 20px;border-bottom:1px solid var(--border)}
+.chart>div:first-child{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--muted);font-size:13px}
+.chart select{height:32px;padding:0 8px;border:1px solid var(--border-2);border-radius:6px;background:#FFF;color:var(--text)}
+.chart svg{display:block;width:100%;height:160px;cursor:pointer}
+.chart text{font:400 12px var(--display);fill:var(--muted)}
+.chart i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:50%;background:var(--orange)}
+.tip{position:absolute;padding:6px 10px;border:1px solid var(--border-2);border-radius:6px;background:#FFF;font-size:13px;white-space:nowrap;pointer-events:none}
+.tip b{display:block}
+@media(max-width:820px){body{height:auto}.split{flex-direction:column}aside{width:auto;max-height:360px;border-right:0;border-bottom:1px solid var(--border)}}
+</style>
+</head>
+<body>
+<header>
+  <svg aria-hidden="true" width="24" height="24" viewBox="300 310 1420 1420"><rect fill="#07797C" x="300" y="310" width="1420" height="1420" rx="165"/><g fill="#FFF"><polygon points="718.6,837.06 651.19,666.76 392.74,628.06 555.18,887.01 555.56,887.61 776.33,1077.22 759.67,900.82"/><path d="M1403.02,1110.35l-359.82-96.07l194.34-111.64l276.03-220.13l0.54-0.43l77.43-112.13l-500.94,91.17l-1.67,0.31L891.97,900.04l25.22-196.91l-21.44-90.03l-128.98,83.28l-36.69,100.49l81.83-24.91L778.25,917l-0.17,0.74L795.03,1097L987,1208.71l-10.81-53.46l90.16,127.83l-4.67,106.63c-19.2,0.56-34.64,16.35-34.64,35.68v4.66h29.31l0,0.01h43.78l57.89-234.19l256.95-17.4l1.31-0.09l190.99-135.08L1403.02,1110.35z"/><path d="M899.89,1191.19l34.94,89.51l-59.53,108.99h-7.97c-19.68,0-35.7,16.01-35.7,35.7v4.66h65.6l105.18-152.6l-9.51-46.37L899.89,1191.19z"/></g></svg>
+  <h1>Opteryx bench</h1>
+  <span class="live" id="live"></span>
+</header>
+<div class="split">
+  <aside>
+    <div class="find">
+      <div class="tabs"><button type="button" id="tab-queries">Queries</button><button type="button" id="tab-bench">Benchmarks</button></div>
+      <input id="find" type="search">
+    </div>
+    <div class="list" id="list"></div>
+  </aside>
+  <main>
+    <div id="queries">
+      <div class="edit"><pre class="code" id="paint" aria-hidden="true"></pre><textarea class="code" id="sql" aria-label="SQL" spellcheck="false" placeholder="Write a query"></textarea></div>
+      <div class="bar" id="bar"></div>
+      <div id="result" aria-live="polite"></div>
+    </div>
+    <div id="bench" hidden><div id="job"></div><div id="run"></div></div>
+  </main>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const KEYWORDS = 'ALL ALTER ANALYZE AND ANTI ANY AS ASC BETWEEN BY CASE CAST COLUMNS CREATE CROSS DELETE DESC DISTINCT DROP ELSE END EXCEPT EXISTS EXPLAIN FALSE FOR FROM FULL GROUP HAVING ILIKE IN INNER INSERT INTERSECT INTERVAL INTO IS JOIN LEFT LIKE LIMIT MERGE NOT NULL OFFSET ON OPTIMIZE OR ORDER OUTER OVER PARTITION RIGHT SELECT SEMI SET SHOW TABLE THEN TRUE UNION UPDATE USING VALUES VIEW WHEN WHERE WITH';
+const TOKEN = new RegExp(`(?<str>'[^']*')|(?<note>--[^\\n]*|/\\*[^]*?\\*/)|(?<key>\\b(?:${KEYWORDS.replaceAll(' ', '|')})\\b)`, 'gi');
+
+let tab = 'queries', draft = '', edited = false, current = null, view = { status: 'idle' }, run = null;
+
+// Everything shown comes from data, so it is only ever added as text.
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props))
+    if (name.startsWith('aria-') || name === 'scope' || name === 'role' || name === 'for') node.setAttribute(name, value); else node[name] = value;
+  node.append(...children);
+  return node;
+}
+const button = (text, className, onclick) => el('button', { type: 'button', className, onclick }, text);
+
+async function call(path, body) {
+  const options = body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  let answer;
+  try { answer = await fetch(path, options); }
+  catch { throw new Error('The window has lost its server. Start gui again in the terminal.'); }
+  const data = await answer.json();
+  if (!answer.ok) throw new Error(data.error);
+  return data;
+}
+
+function paint() {
+  const sql = $('sql').value, at = !edited && view.status === 'failed' && view.position;
+  // The engine counts characters; a script string counts emoji as two.
+  const from = at ? [...sql].slice(0, at.start_offset).join('').length : -1;
+  const to = at ? Math.max(from + 1, [...sql].slice(0, at.end_offset).join('').length) : -1;
+  const parts = [];
+  const add = (start, end, kind) => {
+    for (const [a, b, wrong] of [[start, Math.min(end, from), false], [Math.max(start, from), Math.min(end, to), true], [Math.max(start, to), end, false]])
+      if (b > a && (at || !wrong)) parts.push(el(wrong ? 'u' : 'span', { className: kind }, sql.slice(a, b)));
+  };
+  let end = 0;
+  for (const match of sql.matchAll(TOKEN)) {
+    add(end, match.index, '');
+    end = match.index + match[0].length;
+    add(match.index, end, Object.keys(match.groups).find((kind) => match.groups[kind]));
+  }
+  add(end, sql.length, '');
+  $('paint').replaceChildren(...parts, '\n');
+}
+
+function say(title, text) { return el('div', { className: 'say' }, el('b', {}, title), el('p', {}, text)); }
+// The engine marks names in its messages with *, ** and backticks.
+const marked = (text) => text.split(/(\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|`[^`\n]+`)/).map((part, i) => i % 2 ? el('code', {}, part.replace(/^(\*\*|\*|`)|(\*\*|\*|`)$/g, '')) : part);
+function wrong(title, text) { return el('div', { className: 'box', role: 'alert' }, el('b', {}, title), el('p', {}, ...marked(text))); }
+const rows = (n) => n.toLocaleString('en') + (n === 1 ? ' row' : ' rows');
+
+function show(next) {
+  view = next;
+  const bar = $('bar'), result = $('result');
+  if (view.status === 'running') bar.replaceChildren(button('Stop', 'stop', stop));
+  else if (view.status === 'confirm') bar.replaceChildren(
+    el('p', { role: 'alert' }, `This ${view.verb} changes data. Nothing has run yet.`),
+    button('Don’t run', '', () => show({ status: 'idle' })), button(`Run ${view.verb}`, 'danger', () => start(view.sql, true)));
+  else bar.replaceChildren(button('Run', 'go', () => start($('sql').value, false)), el('span', { className: 'how' }, '⌘ Return'));
+
+  if (view.status === 'running') result.replaceChildren(say(`Running, ${view.seconds} s`, 'Rows appear here when the query finishes.'));
+  else if (view.status === 'stopped') result.replaceChildren(say('Stopped', 'The query was cancelled before it finished.'));
+  else if (view.status === 'past') result.replaceChildren(say('Results aren’t kept', `Run this query again to see its rows. Last time: ${view.outcome}.`));
+  else if (view.status === 'failed') result.replaceChildren(wrong(view.position ? `Failed at line ${view.position.start_line}, column ${view.position.start_column}` : 'Failed', view.error));
+  else if (view.status === 'ok' && view.affected !== null) result.replaceChildren(say('Done', `${rows(view.affected)} changed in ${view.took}.`));
+  else if (view.status === 'ok') result.replaceChildren(...grid());
+  else result.replaceChildren();
+  paint();
+}
+
+function grid() {
+  const kind = view.columns.map((column) => (column.number ? 'num' : ''));
+  const summary = view.more ? `First ${rows(view.rows.length)} in ${view.took}. There are more.` : `${rows(view.rows.length)} in ${view.took}`;
+  return [el('div', { className: 'summary' }, summary),
+    el('div', { className: 'scroll', tabIndex: 0, 'aria-label': 'Result rows' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...view.columns.map((column, i) => el('th', { scope: 'col', className: kind[i] }, column.name, el('small', {}, column.type))))),
+      el('tbody', {}, ...view.rows.map((row) => el('tr', {}, ...row.map((value, i) => el('td', { className: kind[i] + (value === null ? ' null' : '') }, el('div', { title: value ?? '' }, value ?? 'null'))))))))];
+}
+
+async function start(sql, confirmed) {
+  if (!sql.trim() || view.status === 'running') return;
+  try { await call('/run', { sql, confirmed }); }
+  catch (error) { show({ status: 'failed', error: error.message }); return; }
+  edited = false; draft = '';
+  await follow();
+}
+
+async function follow() {
+  try {
+    for (;;) {
+      const state = await call('/state');
+      show(state);
+      if (state.status !== 'running') break;
+      await new Promise((done) => setTimeout(done, 200));
+    }
+  } catch (error) { show({ status: 'failed', error: error.message }); }
+  current = null;
+  if (tab === 'queries') { await list(); }
+}
+const stop = () => call('/stop', {}).catch((error) => show({ status: 'failed', error: error.message }));
+
+function load(sql, next, id) {
+  if (view.status === 'running') return;
+  if (edited && $('sql').value.trim()) draft = $('sql').value;
+  $('sql').value = sql; edited = false; current = id;
+  show(next);
+}
+
+function found(text) {
+  const wanted = $('find').value.trim().toLowerCase(), line = text.replace(/\s+/g, ' ').trim();
+  const at = wanted ? line.toLowerCase().indexOf(wanted) : -1;
+  if (at < 0) return [line];
+  const from = at > 60 ? at - 30 : 0;
+  return [(from ? '… ' : '') + line.slice(from, at), el('mark', {}, line.slice(at, at + wanted.length)), line.slice(at + wanted.length)];
+}
+
+async function list() {
+  const asked = tab, text = $('find').value.trim();
+  let entries;
+  try { entries = await call(`${tab === 'bench' ? '/bench' : '/history'}?text=${encodeURIComponent(text)}`); }
+  catch (error) { $('list').replaceChildren(el('p', { className: 'bad' }, error.message)); return; }
+  // A slower answer to an earlier search must not replace this one.
+  if (asked !== tab || text !== $('find').value.trim()) return;
+  const nodes = [];
+  if (tab === 'queries' && draft) nodes.push(button('Back to your unrun draft', 'draft', () => {
+    const sql = draft; draft = ''; load(sql, { status: 'idle' }, null); edited = true; list();
+  }));
+  let day;
+  for (const entry of entries) {
+    if (entry.day !== day) nodes.push(el('h2', {}, day = entry.day));
+    nodes.push(tab === 'bench' ? benchEntry(entry) : queryEntry(entry));
+  }
+  if (!entries.length) nodes.push(el('p', {}, text ? `Nothing here contains “${text}”.` : 'Nothing here yet.'));
+  $('list').replaceChildren(...nodes);
+}
+
+function queryEntry(entry) {
+  const node = button('', '', () => { load(entry.sql, { status: 'past', outcome: entry.outcome }, entry.id); list(); });
+  node.setAttribute('aria-pressed', entry.id === current);
+  node.append(el('span', { className: 'what' }, ...found(entry.sql)), el('span', { className: 'how' }, el('span', {}, entry.at),
+    el('span', { className: entry.status === 'failed' ? 'bad' : '' }, entry.outcome), ...(entry.times > 1 ? [el('span', {}, `run ${entry.times} times`)] : [])));
+  return node;
+}
+
+function benchEntry(entry) {
+  const node = button('', '', () => openRun(entry.number));
+  node.setAttribute('aria-pressed', run !== null && entry.number === run.number);
+  node.append(el('span', { className: 'what' }, ...found(entry.name)), el('span', { className: 'how' }, el('span', {}, entry.at), el('span', {}, entry.commit),
+    el('span', {}, entry.total), ...(entry.ratio ? [el('span', {}, `${entry.ratio.toFixed(2)}x DuckDB`)] : []), ...(entry.note ? [el('span', { className: 'bad' }, entry.note)] : [])));
+  return node;
+}
+
+let job = { status: 'idle' }, charted = '';
+
+function showJob(next) {
+  job = next;
+  const words = { running: `Running make ${job.target}, ${job.seconds} s`, ok: `make ${job.target} finished in ${job.seconds} s`,
+    failed: `make ${job.target} failed after ${job.seconds} s`, stopped: `make ${job.target} was stopped after ${job.seconds} s` };
+  if (job.status === 'idle') { $('job').replaceChildren(); return; }
+  const parts = [el('div', { role: 'status' }, el('b', { className: job.status === 'failed' ? 'bad' : '' }, words[job.status]),
+    job.status === 'running' ? button('Stop', 'stop', () => call('/bench/stop', {}).catch(jobError)) : button('Hide', '', () => showJob({ status: 'idle' })))];
+  const output = el('pre', { tabIndex: 0, 'aria-label': 'Benchmark output' }, job.output);
+  if (job.status !== 'ok') parts.push(output);
+  $('job').replaceChildren(...parts);
+  output.scrollTop = output.scrollHeight;
+}
+const jobError = (error) => $('job').replaceChildren(wrong('Failed', error.message));
+
+async function startJob(target) {
+  try { await call('/bench/start', { target }); } catch (error) { jobError(error); return; }
+  await followJob();
+}
+
+async function followJob() {
+  try {
+    for (;;) {
+      showJob(await call('/bench/state'));
+      if (job.status !== 'running') break;
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  } catch (error) { jobError(error); return; }
+  if (job.number && job.status !== 'stopped') await openRun(job.number);
+  if (tab === 'bench') await list();
+}
+
+const svg = (tag, props, ...children) => {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [name, value] of Object.entries(props)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+};
+
+function drawChart(box, { points, best }) {
+  box.querySelectorAll('svg,.tip').forEach((node) => node.remove());
+  const note = box.querySelector('.note');
+  if (points.length < 2) { note.textContent = 'There are not enough complete runs to chart yet.'; return; }
+  const width = box.clientWidth - 40, height = 160, left = 60, right = width - 110, top = 10, bottom = height - 24;
+  const sorted = points.map((point) => point.ms).sort((a, b) => a - b);
+  // One run on a busy machine can take ten times as long and would flatten all the others.
+  const high = Math.min(sorted.at(-1), sorted[sorted.length >> 1] * 2), low = Math.min(best, sorted[0]);
+  const pad = (high - low) * 0.08 || high * 0.05 || 1;
+  const x = (i) => left + (right - left) * i / (points.length - 1);
+  const y = (value) => bottom - (bottom - top) * (Math.min(value, high) - low + pad) / (high - low + 2 * pad);
+  const off = points.filter((point) => point.ms > high).length;
+  note.textContent = `Last ${points.length} complete runs, oldest to newest` + (off ? `. ${off} slower than the top of the chart` : '');
+
+  const picture = svg('svg', { viewBox: `0 0 ${width} ${height}`, tabindex: 0, role: 'img', 'aria-label': `Runtime of the last ${points.length} complete runs. Arrow keys move between runs and Return opens one.` });
+  const step = [1, 2, 5, 10].map((n) => n * 10 ** Math.floor(Math.log10((high - low + 2 * pad) / 3))).find((n) => (high - low + 2 * pad) / n <= 4);
+  for (let tick = Math.ceil((low - pad) / step) * step; tick <= high + pad; tick += step)
+    if (tick >= 0) picture.append(svg('line', { x1: left, x2: right, y1: y(tick), y2: y(tick), stroke: '#D9E2E8' }), svg('text', { x: left - 8, y: y(tick) + 4, 'text-anchor': 'end' }, tick.toLocaleString('en', { maximumFractionDigits: 2 })));
+  picture.append(svg('text', { x: left, y: height - 4 }, points[0].day), svg('text', { x: right, y: height - 4, 'text-anchor': 'end' }, points.at(-1).day),
+    svg('line', { x1: left, x2: right, y1: y(best), y2: y(best), stroke: '#5F6B78', 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }), svg('text', { x: right + 8, y: y(best) + 4 }, `Best run ${ms(best)}`),
+    svg('polyline', { points: points.map((point, i) => `${x(i)},${y(point.ms)}`).join(' '), fill: 'none', stroke: '#07797C', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+  const here = points.findIndex((point) => point.number === run.number);
+  if (here >= 0) picture.append(svg('circle', { cx: x(here), cy: y(points[here].ms), r: 5, fill: '#FE7701', stroke: '#FFF', 'stroke-width': 2 }));
+  const dot = svg('circle', { r: 5, fill: '#07797C', stroke: '#FFF', 'stroke-width': 2, visibility: 'hidden' });
+  picture.append(dot);
+  const tip = el('div', { className: 'tip', hidden: true });
+  let at = here < 0 ? points.length - 1 : here;
+  const point = (i) => {
+    at = Math.max(0, Math.min(points.length - 1, i));
+    const each = points[at];
+    dot.setAttribute('cx', x(at)); dot.setAttribute('cy', y(each.ms)); dot.setAttribute('visibility', 'visible');
+    tip.replaceChildren(el('b', {}, `${ms(each.ms)} ms`), `${each.commit}, ${each.day} ${each.at}`);
+    tip.hidden = false;
+    // Beside the point, on whichever side has room; the picture sits 12px above the box's end and 20px in.
+    const above = box.clientHeight - 12 - height, beside = x(at) + 32;
+    tip.style.top = `${above + Math.max(0, y(each.ms) - tip.offsetHeight - 6)}px`;
+    tip.style.left = `${beside + tip.offsetWidth < right + 20 ? beside : x(at) + 8 - tip.offsetWidth}px`;
+  };
+  const leave = () => { tip.hidden = true; dot.setAttribute('visibility', 'hidden'); };
+  picture.onpointermove = (event) => point(Math.round((event.clientX - picture.getBoundingClientRect().left - left) / (right - left) * (points.length - 1)));
+  picture.onpointerleave = picture.onblur = leave;
+  picture.onclick = () => openRun(points[at].number);
+  picture.onkeydown = (event) => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (move) { event.preventDefault(); point(at + move); } else if (event.key === 'Enter') openRun(points[at].number);
+  };
+  box.append(picture, tip);
+}
+
+function chart(number, queries) {
+  if (!queries.includes(charted)) charted = '';
+  const box = el('div', { className: 'chart' }), note = el('span', { className: 'note' });
+  let data;
+  const load = async () => {
+    try { data = await call(`/bench/chart?number=${number}${charted ? `&query=${encodeURIComponent(charted)}` : ''}`); drawChart(box, data); }
+    catch (error) { note.textContent = error.message; }
+  };
+  const choose = el('select', { 'aria-label': 'What to chart', onchange: () => { charted = choose.value; load(); } },
+    el('option', { value: '' }, 'Total of best times, ms'), ...queries.map((query) => el('option', { value: query }, `${query}, ms`)));
+  choose.value = charted;
+  box.append(el('div', {}, choose, note, el('span', {}, el('i'), 'this run')));
+  new ResizeObserver(() => { if (data && box.clientWidth) drawChart(box, data); }).observe(box);
+  load();
+  return box;
+}
+
+const ms = (value) => value === null ? '-' : value >= 100 ? Math.round(value).toLocaleString('en') : value.toFixed(1);
+
+async function openRun(number, base) {
+  let data;
+  try { data = await call(`/bench/run?number=${number}${base ? `&base=${base}` : ''}`); }
+  catch (error) { $('run').replaceChildren(wrong('Failed', error.message)); return; }
+  if (run && run.name !== data.run.name) charted = '';
+  run = data.run;
+  const choose = el('select', { id: 'base', onchange: (event) => openRun(number, event.target.value) },
+    ...(data.base ? [] : [el('option', { value: '' }, data.others.length ? 'No earlier commit' : 'Nothing to compare')]),
+    ...data.others.map((other) => el('option', { value: other.number }, `${other.commit}, ${other.day} ${other.at}, ${other.total}${data.best && other.number === data.best.number ? ', best' : ''}`)));
+  choose.value = data.base ?? '';
+  const heads = ['Query', 'This run, ms', 'Compared, ms', 'Change', 'Best run, ms', 'DuckDB, ms', 'Against DuckDB'];
+  const cell = (text, kind = '') => el('td', { className: `num ${kind}` }, text);
+  const isBest = data.best && data.best.number === run.number;
+  $('run').replaceChildren(
+    el('div', { className: 'top' },
+      el('div', {}, el('h2', {}, run.name), el('p', {}, `${run.day} ${run.at}, commit ${run.commit}, ${run.count}`), ...(run.note ? [el('p', { className: 'bad' }, run.note)] : [])),
+      el('div', {}, el('label', {}, 'Total of best times'), el('strong', {}, run.total)),
+      el('div', {}, el('label', {}, 'Best run'), el('strong', {}, isBest ? 'This one' : data.best ? data.best.total : '-')),
+      el('div', {}, el('label', {}, 'Against DuckDB'), el('strong', {}, run.ratio ? `${run.ratio.toFixed(2)}x` : 'No baseline')),
+      el('div', {}, el('label', { for: 'base' }, 'Compare with'), choose),
+      ...(run.target ? [button(`Run make ${run.target}`, 'go', () => startJob(run.target))] : [])),
+    chart(number, data.rows.map((row) => row.query).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))),
+    el('div', { id: 'bench-error' }),
+    el('div', { className: 'scroll', tabIndex: 0, 'aria-label': 'Benchmark queries' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...heads.map((text, i) => el('th', { scope: 'col', className: i ? 'num' : '' }, text)))),
+      el('tbody', {}, ...data.rows.map((row) => el('tr', {},
+        el('th', { scope: 'row' }, button(row.query, '', () => openSql(number, row.query))),
+        row.failed ? cell(row.ms === null ? 'failed' : `${ms(row.ms)}, a run failed`, 'bad') : cell(ms(row.ms)), cell(ms(row.was)),
+        cell(row.change === null ? '-' : `${row.change > 0 ? '+' : ''}${row.change.toFixed(0)}%`, row.change >= 10 ? 'bad' : row.change !== null && row.change <= -10 ? 'good' : ''),
+        cell(ms(row.best)), cell(ms(row.duck)), cell(row.duck && row.ms !== null ? `${(row.ms / row.duck).toFixed(2)}x` : '-')))))));
+  list();
+}
+
+async function openSql(number, query) {
+  try {
+    const { sql } = await call(`/bench/sql?number=${number}&query=${encodeURIComponent(query)}`);
+    if (view.status === 'running') throw new Error('A query is running. Stop it or let it finish before opening another.');
+    load(sql, { status: 'idle' }, null);
+    open('queries');
+  } catch (error) { $('bench-error').replaceChildren(wrong(`Cannot open ${query}`, error.message)); }
+}
+
+async function open(name) {
+  tab = name;
+  for (const each of ['queries', 'bench']) { $(each).hidden = each !== name; $(`tab-${each}`).setAttribute('aria-pressed', each === name); }
+  $('find').value = '';
+  $('find').placeholder = name === 'bench' ? 'Find a run by suite, commit or date' : 'Find a past query';
+  $('find').setAttribute('aria-label', $('find').placeholder);
+  await list();
+  if (name === 'bench' && !run) $('run').replaceChildren(say('Choose a run', 'Runs come from the results the make targets write.'));
+}
+
+$('tab-queries').onclick = () => open('queries');
+$('tab-bench').onclick = () => open('bench');
+$('find').oninput = list;
+$('sql').oninput = () => {
+  edited = true;
+  // A confirmation is for the SQL it named, not for whatever is typed next.
+  if (view.status === 'confirm') show({ status: 'idle' }); else paint();
+};
+$('sql').onkeydown = (event) => {
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); if (view.status !== 'confirm') start($('sql').value, false); }
+};
+
+(async () => {
+  await open('queries');
+  const state = await call('/state').catch((error) => ({ status: 'failed', error: error.message }));
+  $('live').textContent = state.live ? `Production, ${state.live}` : 'Not connected';
+  if (state.sql) $('sql').value = state.sql;
+  call('/bench/state').then((state) => { if (state.status === 'running') followJob(); }).catch(jobError);
+  if (state.status === 'running') await follow(); else show(state);
+  $('sql').focus();
+})();
+</script>
+</body>
+</html>

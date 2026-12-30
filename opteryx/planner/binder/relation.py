@@ -2159,7 +2159,8 @@ def _conform_written_columns(feeder, target_types, plan_context) -> None:
     `feeder` is the source sub-plan's Exit; its columns are positional with
     `target_types` (None = leave as is). The CAST is inserted fully bound, as
     set-op leg coercion does (`_cast_leg_columns_to`), and the compiler's Exit
-    evaluates it. NULL-typed sources are left alone: there is no value to convert.
+    evaluates it. NULL-typed sources are left alone: there is no value to convert,
+    and DataFileStream gives an untyped NULL column its declared type.
     """
     from opteryx.planner.binder.binder import _bound_cast_node
     from opteryx.types.logical_type import LogicalCategory

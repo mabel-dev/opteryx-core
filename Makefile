@@ -152,8 +152,8 @@ check-python:
 help: ## Show this help message
 	$(call print_green,"Opteryx Development Makefile")
 	$(call print_blue,"Available targets:")
-	@# [a-zA-Z0-9_-]: target names with DIGITS (tpch-sf1, tpch-sf100, tpcds-001,
-	@# m4-sweep) were silently absent from this listing until the character class
+	@# [a-zA-Z0-9_-]: target names with DIGITS (tpch-sf1, tpch-sf100,
+	@# tpcds-001) were silently absent from this listing until the character class
 	@# admitted digits — the help text claimed they did not exist.
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  \033[1;33m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
@@ -1476,9 +1476,6 @@ dash: ## Run odata_dashboard benchmark vs DuckDB (real-world OData query-log sha
 
 dash-duckdb: ## Re-run DuckDB odata_dashboard calibration (regenerates duckdb/results.local.json)
 	@$(PYTHON) tests/performance/odata_dashboard/duckdb/runner.py
-
-m4-sweep: ## M4 DOP-sweep gate: serial-parity at DOP=1 + scaling above (M4_DATASET=… M4_ITERS=…)
-	@$(PYTHON) dev/m4_dop_sweep.py
 
 tpch-bench: ## Run TPC-H performance benchmark (Opteryx)
 	@clear || true
