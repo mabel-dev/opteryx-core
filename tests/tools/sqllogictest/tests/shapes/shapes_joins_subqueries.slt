@@ -438,7 +438,7 @@ SELECT P.name FROM ( SELECT * FROM $planets ) AS P
 statement error AmbiguousIdentifierError
 SELECT * FROM (SELECT id from $planets AS PO) AS ONE LEFT JOIN (SELECT id from $planets AS PT) AS TWO ON id = id
 
-query error AmbiguousIdentifierError
+query shape 9 2
 SELECT * FROM (SELECT id FROM $planets AS PONE) AS ONE LEFT JOIN (SELECT id FROM $planets AS PTWO) AS TWO ON ONE.id = TWO.id
 
 query shape 1 1

@@ -1,15 +1,15 @@
 run `gui` to get a GUI
 
-make clickbench-rugo                       2217ms    (30-DEC) [0.23x]
+make clickbench-rugo                       2201ms    (31-DEC) [0.22x]
 make clickbench-vortex                     6189ms    (27-DEC)
 make clickbench-skene                      3458ms    (30-DEC) [0.34x]
 make clickbench-canon                      3937ms    (30-DEC) [0.39x]
 make clickbench-canon-single               4706ms    (26-DEC) [0.46x]
-make clickbench-rugo-extended              4944ms    (26-DEC) [0.27x]
+make clickbench-rugo-extended              4296ms    (31-DEC) [0.23x]
 make clickbench-json                     427180ms    (12-OCT) [3-runs only] [396,240ms 07-NOV, 1 fail]
 make clickbench-avro                     140630ms    (12-OCT) [3-runs only]
 make clickbench-orc                        5966ms    (26-OCT)
-make clickbench-iceberg                    3097ms    (30-DEC) [0.24x]
+make clickbench-iceberg                    2687ms    (31-DEC) [0.21x]
 make tpch-sf1                             265.4ms    (07-NOV) [0.76x]
 make tpch-sf10                           1427.9ms    (06-DEC) [0.39x]
 make tpch-sf100                         18529.2ms    (27-DEC) [0.77x]

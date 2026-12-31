@@ -1,5 +1,7 @@
 """The import-time read-ahead (opteryx/_read_ahead.pyx) puts engine files in the page cache."""
 
+import ctypes
+import mmap
 import os
 import sys
 import tempfile
@@ -11,14 +13,15 @@ from opteryx import _read_ahead
 
 
 def _cached(path):
-    """True when the last page of `path` can be read without touching the disk."""
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        return os.preadv(fd, [bytearray(1)], os.fstat(fd).st_size - 1, os.RWF_NOWAIT) == 1
-    except BlockingIOError:
-        return False
-    finally:
-        os.close(fd)
+    """True when the last page of `path` is in the page cache."""
+    # mincore, not preadv(RWF_NOWAIT): that read can start a read-ahead of the file itself.
+    with open(path, "rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_COPY) as mapped:
+        pages = (ctypes.c_ubyte * -(-len(mapped) // mmap.PAGESIZE))()
+        address = ctypes.addressof(ctypes.c_char.from_buffer(mapped))
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.mincore(ctypes.c_void_p(address), ctypes.c_size_t(len(mapped)), pages) != 0:
+            raise OSError(ctypes.get_errno(), "mincore failed", path)
+        return bool(pages[-1] & 1)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="read-ahead is Linux only")

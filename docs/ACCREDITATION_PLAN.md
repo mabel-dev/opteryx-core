@@ -82,12 +82,13 @@ insurance needs whole-organisation certification [S3].
 | Requirement | Status | Evidence or next step |
 | --- | --- | --- |
 | High and critical fixes in within 14 days of release | **Gap** | We scan weekly, but the release check blocks only a subset of known-exploited flaws, and images are rebuilt only when we change something. Written on 30 December, not yet deployed: 14 services rebuild every Monday and install Debian's fixes as they build. The website, docs and Optyk images are not covered yet. The rule covers any fix rated critical or high, CVSS 7 or above, or with no severity given. Failing it for operating systems or applications is an automatic fail (IASME questions A6.4 and A6.5) [S4] |
-| Operating system updates on servers and test machines | **Gap** | Worker servers install security updates daily by default. Restarting them when an update needs it is written, not yet deployed. Other machines: N5 |
+| Operating system updates on servers and test machines | **Gap** | Worker servers install security updates daily, confirmed from Optyk's scan. Restarting them when an update needs it is written, not yet deployed. Other machines: N5 |
 | Automatic updates on, where possible | Confirmed for the main Mac only | macOS and security updates install automatically. Check the other devices and the installed applications |
 | Everything licensed and supported | Check | List each operating system, browser, email and office application, and router firmware, with its end-of-support date. Confirm how the assessor treats Debian 12 |
 
-Optyk already produces a list of fixes older than 14 days for our own Google Cloud. This session had no
-permission to read it. It is the first thing to look at.
+Optyk lists fixes older than 14 days for our own Google Cloud. Its 30 December scan was read on 31 December: some
+are late, and none are in the 14 services above. The detail is in the private note. Optyk counts from the day a flaw
+was published, not the day its fix came out, so it can overstate. It doesn't scan Optyk's own Google Cloud project.
 
 ### User access control
 
@@ -184,7 +185,7 @@ The earlier upper figures (£15,000 for ISO 27001 and $30,500 for SOC 2) were no
 
 ### Do, in this order
 
-1. Read Optyk's late-fixes list, and decide how servers and images will meet 14 days.
+1. Clear Optyk's late-fixes list, and decide how the servers and images outside the 14 services will meet 14 days.
 2. Turn on MFA for every account in N2, and clear N6.
 3. Fix N1 and N7, then check the same settings on every other device.
 4. Decide N3, N4 and N5.

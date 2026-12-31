@@ -76,7 +76,8 @@ def _expected():
 def _run(data_dir, env):
     import json
 
-    e = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **env)
+    # Chunk cache off: a cached chunk is decoded without reading, or mapping, its file.
+    e = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CHUNK_CACHE_MEMORY_PERCENT="0", **env)
     out = subprocess.run(
         [sys.executable, "-c", _SCRIPT.format(repo=REPO, tmp=data_dir)],
         capture_output=True, text=True, env=e, timeout=300,
