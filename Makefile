@@ -750,6 +750,7 @@ column-input-build-test: ## Build and run the parquet writer's column conversion
 	    -I$(CURDIR)/rugo/src/parquet -I$(CURDIR)/rugo/src -I$(CURDIR)/draken -I$(CURDIR)/third_party/zstd \
 	    -I$(CURDIR)/third_party/zstd/lib -I$(CURDIR)/third_party/ankerl -I$(CURDIR)/third_party/cyan4973 \
 	    -I$(CURDIR)/third_party/bshoshany -I$(CURDIR)/third_party/fastfloat -I$(CURDIR)/third_party/yyjson/src \
+	    -I$(CURDIR)/third_party/usearch/fp16/include \
 	    $(CURDIR)/tests/rugo/column_input_build_test.cpp $(CURDIR)/draken/core/mem_account.cpp \
 	    $(CURDIR)/draken/core/slab_pool.cpp $(NATIVE_TEST_DIR)/column_input_build_yyjson.o \
 	    -o $(NATIVE_TEST_DIR)/column_input_build_test
@@ -788,6 +789,7 @@ rle-dict-test: ## Build and run the RLE skip-dense -> Dict direct-builder tests
 	    -I$(CURDIR)/src/cpp \
 	    -I$(CURDIR)/draken \
 	    -I$(CURDIR)/draken/core \
+	    -I$(CURDIR)/third_party/usearch/fp16/include \
 	    -I$(CURDIR)/draken/simd \
 	    -I$(CURDIR)/src/c \
 	    -I$(CURDIR)/third_party/mabel \
