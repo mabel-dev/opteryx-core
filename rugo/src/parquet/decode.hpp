@@ -177,6 +177,12 @@ struct DecodedColumnMeta {
   // direct string builders, which take lengths from string_lens; anything that
   // reads `len` bytes at string_offsets[i] (the IPC serializer) would overread.
   bool payloads_stubbed = false;
+  // The byte_array dictionary page read IN PLACE from a pinned chunk-cache image
+  // (ChunkCacheRequest::keep). When set, string_dict_arena is empty and
+  // string_dict_offsets index these bytes; valid while the pin is held. Read it through
+  // DecodedColumn::dict_base(); own_dict_page() copies it for a consumer of the arena.
+  const uint8_t* dict_page = nullptr;
+  size_t dict_page_len = 0;
   // This decode's counters (telemetry.hpp); the caller adds them into its scan's total.
   rugo_tel::DecodeStats stats;
 };
@@ -279,6 +285,15 @@ struct DecodedColumn : DecodedColumnMeta {
   draken::AppendBuffer<double> rle_float64_values;  // float32 and float64 dict columns
   draken::AppendBuffer<int32_t> rle_run_lengths;     // shared repeat counts [num_runs]
 
+  const uint8_t* dict_base() const { return dict_page != nullptr ? dict_page : string_dict_arena.data(); }
+  size_t dict_base_len() const { return dict_page != nullptr ? dict_page_len : string_dict_arena.size(); }
+  void own_dict_page() {
+    if (dict_page == nullptr) return;
+    string_dict_arena.assign(dict_page, dict_page + dict_page_len);
+    dict_page = nullptr;
+    dict_page_len = 0;
+  }
+
   // Append one dense byte_array value to the string arena triple.
   void append_string(const void* p, size_t len) {
     string_offsets.push_back(static_cast<uint32_t>(string_arena.size()));
@@ -367,7 +382,7 @@ static_assert(sizeof(void*) != 8 || sizeof(DecodedColumn) ==
 // slice-assign in reset(), so this is not a correctness guard — it exists so a
 // new scalar's DEFAULT gets covered by the test. LP64 layout, both targets.
 // wasm32 (4-byte pointers) is exempt: the tripwire is pinned on the LP64 targets.
-static_assert(sizeof(void*) != 8 || sizeof(DecodedColumnMeta) == 104 + sizeof(rugo_tel::DecodeStats),
+static_assert(sizeof(void*) != 8 || sizeof(DecodedColumnMeta) == 120 + sizeof(rugo_tel::DecodeStats),
               "DecodedColumnMeta gained or lost a scalar: assert its default in "
               "decoded_column_reset_test.cpp.");
 
@@ -457,6 +472,17 @@ struct ChunkCacheRequest {
   // The scan's running total of bytes it has filled (one per pipeline), for the
   // per-scan fill cap (draken_cc_claim). nullptr = uncapped.
   int64_t* filled = nullptr;
+  // Non-null: the result may reference the image's dictionary page (DecodedColumn::dict_page).
+  // The decoder's own pin then moves here and the caller unpins it once the result is
+  // consumed; under `pinned` that pin must itself outlive the result.
+  const DrakenChunkEntry** keep = nullptr;
+};
+
+// What a chunk-cache image offers its own decode, beyond the page bytes.
+struct ImageDict {
+  bool borrow = false;               // the page outlives the result: reference, don't copy
+  const uint8_t* starts = nullptr;   // u32[n + 1], unaligned: each entry's payload offset in the
+  uint32_t n = 0;                    // dictionary page, then the end of the last one + 4
 };
 
 void DecodeColumnFromChunk(DecodedColumn& out, const uint8_t* data, size_t size,
@@ -471,7 +497,8 @@ void DecodeColumnFromChunk(DecodedColumn& out, const uint8_t* data, size_t size,
                            const PageJumpPlan* jump = nullptr,
                            PageSearchOut* search = nullptr,
                            bool length_only = false,
-                           const ChunkCacheRequest* cache = nullptr);
+                           const ChunkCacheRequest* cache = nullptr,
+                           const ImageDict* image_dict = nullptr);
 
 // In-place convenience: mask-only (matches the 4-arg by-value convenience below).
 inline void DecodeColumnFromChunk(DecodedColumn& out, const uint8_t* data, size_t size,

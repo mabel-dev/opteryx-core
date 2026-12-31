@@ -1798,6 +1798,7 @@ def _mark_invisible(schema, described, context: BindingContext, table) -> None:
         context.invisible_identities.add(index_column.identity)
         source = schema.column(described_column.purpose["describes"])
         context.search_indexes[source.identity] = (index_type, index_column, table)
+        context.plan_context.search_index_columns[index_column.identity] = (source, index_column)
 
 
 def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:

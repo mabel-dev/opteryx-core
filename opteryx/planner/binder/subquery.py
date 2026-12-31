@@ -100,6 +100,7 @@ def visit_materialized_cte_ref(
         mapping[out_column.identity] = body_column.identity
 
     schema = RelationSchema(name=node.alias, columns=columns)
+    schema.note_shared_names()
     context.schemas[node.alias] = schema
     context.relations[node.alias] = "materialized_cte"
     context.manifests[node.alias] = None
@@ -228,6 +229,7 @@ def visit_subquery(self, node: PlanStep, context: BindingContext) -> Tuple[PlanS
         columns.append(out_column)
 
     schema = RelationSchema(name=node.alias, columns=columns)
+    schema.note_shared_names()
 
     # A derived relation exposes ONE name - its alias - and the relations it was
     # built from are not among them. Both dicts are replaced wholesale for the same

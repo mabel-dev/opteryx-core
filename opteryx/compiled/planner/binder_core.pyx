@@ -21,6 +21,8 @@ once per call into typed locals. Expression fields are read directly
 (expressions.pxd, ruling D2); every write goes through the expression's setters.
 """
 
+import re
+
 cimport cython
 from libc.stdint cimport uint32_t
 
@@ -41,6 +43,8 @@ from opteryx.expression import HIGHER_ORDER_FUNCTIONS
 from opteryx.expression import NodeType
 from opteryx.expression import format_expression
 from opteryx.types.literal_values import native_literal_value
+
+cdef object _WORDS = re.compile(r"\w+")
 
 cdef object _IDENTIFIER = NodeType.IDENTIFIER
 cdef object _EVALUATED = NodeType.EVALUATED
@@ -68,16 +72,36 @@ cdef str _fold_outside_quotes(str text):
     return "'".join(parts)
 
 
-cdef bint _same_text_outside_case(object column, str column_name):
+cdef bint _names_case_variants(str text, str other, set case_variants):
+    """Whether `text` and `other`, equal but for case, name different columns: one reads
+    `Id` where the other reads `id`, of a relation that has both."""
+    for word, other_word in zip(_WORDS.findall(text), _WORDS.findall(other)):
+        if word != other_word and word in case_variants and other_word in case_variants:
+            return True
+    return False
+
+
+def refuse_case_variant_matches(plan_context):
+    """Refuse a query whose GROUP BY was matched to an expression above it by a name that
+    is, in a relation it reads, another column's (`GROUP BY id` for `Id`)."""
+    for written, matched in plan_context.case_folded_matches:
+        if _names_case_variants(written, matched, plan_context.case_variants):
+            raise ColumnNotFoundError(
+                message=f"`{written}` is not grouped here, `{matched}` is - the names differ "
+                "only in case and are different columns. Add it to the **GROUP BY** clause."
+            )
+
+
+cdef bint _same_text_outside_case(object column, str column_name, set case_variants):
     """Whether `column` (by name or alias) is `column_name` up to identifier case."""
     if column.name == column_name:
         return True
     cdef str folded = _fold_outside_quotes(column_name)
-    if _fold_outside_quotes(column.name) == folded:
-        return True
-    for alias in column.aliases or ():
-        if _fold_outside_quotes(alias) == folded:
-            return True
+    for name in (column.name, *(column.aliases or ())):
+        if _fold_outside_quotes(name) == folded:
+            return not case_variants or not _names_case_variants(
+                name, column_name, case_variants
+            )
     return False
 
 
@@ -247,7 +271,7 @@ cpdef tuple locate_identifier_in_loaded_schemas(str value, dict schemas):
 
     for name, raw in schemas.items():
         schema = <RelationSchema?>raw
-        found = schema.find_lower(lowered)
+        found = schema.find_reference(value, lowered)
         if found is None:
             continue
         if name == "$derived" or name == "$project":
@@ -276,6 +300,7 @@ cpdef tuple locate_identifier_in_loaded_schemas(str value, dict schemas):
         if column is not None and found_source_relation is not None:
             # test for duplicates
             raise AmbiguousIdentifierError(identifier=value)
+        schema.refuse_shared_name(value)
         found_source_relation = schema
         column = found  # don't exit here, so we can test for duplicates
 
@@ -392,6 +417,7 @@ cpdef tuple locate_identifier(node, context):
     cdef str o
     cdef dict candidate_schemas
     cdef SchemaColumn renamed
+    cdef frozenset variants
 
     # get the list of candidate schemas
     candidate_schemas = _candidates(source, source_column, schemas)
@@ -461,6 +487,10 @@ cpdef tuple locate_identifier(node, context):
             arena=context.plan_context.expressions,
         )
         return new_node, context
+
+    variants = (<RelationSchema?>found_source_relation).case_variants()
+    if variants is not None:
+        context.plan_context.case_variants |= variants
 
     # Update node.source to the found relation name — ALWAYS, not just when empty.
     # `_candidates` matched the qualifier case-insensitively, so a query can type
@@ -626,7 +656,7 @@ cpdef tuple inner_binder(
     lowered = column_name.lower()
     for schema_name, raw in context.schemas.items():
         schema = <RelationSchema?>raw
-        found_column = schema.find_lower(lowered)
+        found_column = schema.find_reference(column_name, lowered)
         if found_column is not None and node_type == _NESTED and _wrapped_literal_retyped(node, found_column):
             # `(CAST(NULL AS TIMESTAMP))` renders as `null` — exactly like the
             # NESTED around a DECIMAL null — so name alone reused the wrong type.
@@ -656,7 +686,9 @@ cpdef tuple inner_binder(
                 and node.type != found_column.column_type
             ):
                 found_column = None
-        elif found_column is not None and not _same_text_outside_case(found_column, column_name):
+        elif found_column is not None and not _same_text_outside_case(
+            found_column, column_name, context.plan_context.case_variants
+        ):
             # An expression's name is matched case-insensitively so `UPPER(Name)` reuses
             # `upper(name)`, but the lower-casing also reached the string literals inside
             # it: `name || 'x'` reused `name || 'X'` (both columns answered 'MercuryX'),
@@ -682,8 +714,10 @@ cpdef tuple inner_binder(
     ):
         for schema_name, raw in context.lambda_outer_schemas.items():
             schema = <RelationSchema?>raw
-            found_column = schema.find_lower(lowered)
-            if found_column is not None and _same_text_outside_case(found_column, column_name):
+            found_column = schema.find_reference(column_name, lowered)
+            if found_column is not None and _same_text_outside_case(
+                found_column, column_name, context.plan_context.case_variants
+            ):
                 return _python_arms()._bind_reused(
                     node, context, schema_name, schema, found_column, column_name,
                     format_cache, relations_memo,

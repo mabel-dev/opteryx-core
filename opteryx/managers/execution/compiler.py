@@ -3038,6 +3038,13 @@ class _Compiler:
             (p, layout) = self._compile_only_child(in_edges, kind, node)
             on = _distinct_on_identities(node.step)
             on_exprs = node.step.on or []
+            indexes = self.plan_context.search_index_columns
+            if not on and any(identity in indexes for identity in layout):
+                # `SELECT DISTINCT * ... WHERE MATCH(...)`: the filter's index column is no
+                # value of the row, so it is not compared.
+                keep = [i for i, identity in enumerate(layout) if identity not in indexes]
+                layout = [layout[i] for i in keep]
+                self.nplan.add_select(p, keep, layout)
             # Friendly name per key identity (e.g. "payload -> status_code") for
             # error messages — mirrors GROUP BY's group_key_names above; without
             # it a computed key falls back to its opaque internal identity.

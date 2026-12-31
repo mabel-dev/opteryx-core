@@ -186,7 +186,11 @@ def _setop_leg_columns(self, node: PlanStep, relation_names: List[str], context:
     if len(relation_names) == 1:
         schema = context.schemas.get(relation_names[0])
         if schema is not None and schema.columns:
-            return [(relation_names[0], schema_column) for schema_column in schema.columns]
+            return [
+                (relation_names[0], schema_column)
+                for schema_column in schema.columns
+                if schema_column.identity not in context.invisible_identities
+            ]
 
     return None
 
@@ -373,7 +377,7 @@ def _columns_for_side(
 
     deduped = None
     if resolved_any:
-        hidden = _branch_hidden_identities(self, node, relation_names)
+        hidden = _branch_hidden_identities(self, node, relation_names, context)
         seen_identities = set()
         deduped = []
         for col in columns:
@@ -472,7 +476,9 @@ def _branch_project_columns(self, node: PlanStep, relation_names: List[str], con
     return None
 
 
-def _branch_hidden_identities(self, node: PlanStep, relation_names: List[str]) -> set:
+def _branch_hidden_identities(
+    self, node: PlanStep, relation_names: List[str], context: BindingContext
+) -> set:
     """Identities of the columns a set-op branch's Project carries for a node ABOVE it.
 
     ORDER BY and HAVING expressions absent from the SELECT list ride through the
@@ -486,6 +492,8 @@ def _branch_hidden_identities(self, node: PlanStep, relation_names: List[str]) -
     its source expression reads (BindingContext.retained_columns) so the Project's
     narrowing keeps it in the schema for the scan, without projecting it.
     `SELECT id, s FROM t CROSS JOIN UNNEST(SPLIT(name, ',')) AS s` counted `name` too.
+
+    A branch with no Project is a bare `SELECT *`, which the invisible columns are not in.
     """
     project = None
     unnest_sources = set()
@@ -499,7 +507,7 @@ def _branch_hidden_identities(self, node: PlanStep, relation_names: List[str]) -
                 if identifier.schema_column is not None
             )
     if project is None:
-        return set()
+        return context.invisible_identities
     projected = {col.schema_column.identity for col in (project.columns or []) if col.schema_column is not None}
     return {
         col.schema_column.identity
@@ -973,6 +981,8 @@ def visit_union(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
         columns = []
         for schema_name in node.left_relation_names:
             for schema_column in context.schemas[schema_name].columns:
+                if schema_column.identity in context.invisible_identities:
+                    continue
                 columns.append(
                     LogicalColumn(
                         node_type=NodeType.IDENTIFIER,  # column type
@@ -1033,6 +1043,8 @@ def visit_intersect(self, node: PlanStep, context: BindingContext) -> Tuple[Plan
         columns = []
         for schema_name in node.left_relation_names:
             for schema_column in context.schemas[schema_name].columns:
+                if schema_column.identity in context.invisible_identities:
+                    continue
                 columns.append(
                     LogicalColumn(
                         node_type=NodeType.IDENTIFIER,
@@ -1070,6 +1082,8 @@ def visit_except(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
         columns = []
         for schema_name in node.left_relation_names:
             for schema_column in context.schemas[schema_name].columns:
+                if schema_column.identity in context.invisible_identities:
+                    continue
                 columns.append(
                     LogicalColumn(
                         node_type=NodeType.IDENTIFIER,

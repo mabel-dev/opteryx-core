@@ -92,6 +92,8 @@ from opteryx.compiled.structures.plan_steps import SubqueryStep
 
 # Alias prefix for the CTE's copy of the window's source relation. Minted, never typed.
 WINDOW_SOURCE_ALIAS_PREFIX = "$win_src-"
+# ... and for the relation of its results.
+WINDOW_RESULT_ALIAS_PREFIX = "$win-"
 
 
 def _source_relation(plan: LogicalPlan) -> PlanStep:
@@ -258,7 +260,7 @@ def _build_window_cte(
     partition_by = win_node.partition_by  # list of LogicalColumn/Node
     agg_nodes = win_node.aggregates       # list of agg Node (each has .alias set)
 
-    subquery_alias = f"$win-{random_string(6)}"
+    subquery_alias = f"{WINDOW_RESULT_ALIAS_PREFIX}{random_string(6)}"
 
     # --- Build the CTE inner plan: <window's input> → AggregateAndGroup ---
     # The window's input, copied. `copy_sub_plan` gives it fresh node ids so merging it

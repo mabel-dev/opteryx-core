@@ -38,10 +38,15 @@ optimizations; this is collecting used column information as it goes from the
 top of the plan down to the selects. The other optimizations tend to move or
 remove operations, or update what a step does, this is just collecting and
 updating the used columns.
+
+A search index column (MATCH, COSINE, BM25 read it in place of the text it describes) is
+in no SELECT list, so nothing between the table and the search passes it on. Where one is
+read above a Project that outputs its text, it is added to that Project's passthrough.
 """
 
 from typing import Set
 
+from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
 from opteryx.expression import get_all_nodes_of_type
 from opteryx.models import LogicalColumn
@@ -85,6 +90,74 @@ def _union_fed_by_leg_root(tree, nid):
         if step.node_type not in _WIDTH_PRESERVING:
             return None
         nid = consumer
+
+
+_AGGREGATES = (LogicalPlanStepType.Aggregate, LogicalPlanStepType.AggregateAndGroup)
+
+
+def _identifiers(value, inside_aggregates: bool):
+    """The identities `value` reads; without `inside_aggregates`, not those an aggregate
+    function reads, which an aggregation below has already computed."""
+    if value.node_type == NodeType.AGGREGATOR and not inside_aggregates:
+        return
+    if value.node_type == NodeType.IDENTIFIER and value.schema_column:
+        yield value.schema_column.identity
+    for child in value.children():
+        yield from _identifiers(child, inside_aggregates)
+
+
+def _index_column(column, arena) -> LogicalColumn:
+    return LogicalColumn(
+        node_type=NodeType.IDENTIFIER,
+        source_column=column.name,
+        source=(column.origin[0] if column.origin else None),
+        schema_column=column,
+        arena=arena,
+    )
+
+
+def _indexes_passing(node: PlanStep, context: OptimizerContext) -> list:
+    """The search index columns read above `node` whose text `node` outputs, as columns.
+
+    Raises where the text's rows are merged on the way: the index of the merged row is
+    not any one row's."""
+    indexes = context.plan_context.search_index_columns
+    wanted = above = context.bag.setdefault("search_indexes_read", set())
+    merges = None
+    if node.node_type == LogicalPlanStepType.Distinct:
+        context.bag["search_indexes_read_above_distinct"] = set(wanted)
+    if context.seen_distincts and node.node_type in (
+        LogicalPlanStepType.Project,
+        LogicalPlanStepType.Scan,
+    ):
+        merges, above = "DISTINCT", context.bag["search_indexes_read_above_distinct"]
+    if node.node_type == LogicalPlanStepType.Project:
+        outputs = [*node.columns, *(node.passthrough_columns or [])]
+    elif node.node_type == LogicalPlanStepType.AggregateAndGroup:
+        outputs, merges = node.groups, "GROUP BY"
+    elif node.node_type == LogicalPlanStepType.Union:
+        outputs, merges = node.columns or [], "UNION"
+    else:
+        outputs = []
+    output = {c.schema_column.identity for c in outputs if c.schema_column}
+    if node.node_type == LogicalPlanStepType.Join:
+        output = {c.identity for schema in node.schemas.values() for c in schema.columns}
+    elif node.node_type == LogicalPlanStepType.Scan and merges:
+        output = {c.identity for c in node.schema.columns} - indexes.keys()
+    passing = [
+        index
+        for identity, (source, index) in indexes.items()
+        if identity in above and identity not in output and source.identity in output
+    ]
+    if passing and merges:
+        raise UnsupportedSyntaxError(
+            f"A search reads its column's index, which does not pass through **{merges}**. "
+            f"Search inside the subquery, before the **{merges}**, where the table is read."
+        )
+    if node.node_type != LogicalPlanStepType.Scan:  # its columns are what it offers
+        for column in node.columns or []:
+            wanted.update(_identifiers(column, node.node_type in _AGGREGATES))
+    return [_index_column(index, context.plan_context.expressions) for index in passing]
 
 
 class ProjectionPushdownStrategy(OptimizationStrategy):
@@ -140,6 +213,9 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
         else:
             node.pre_update_columns = set(context.collected_identities)
 
+        indexes = context.plan_context.search_index_columns
+        passing = _indexes_passing(node, context) if indexes else []
+
         # If we're at a union, it changes what we think we know about the columns.
         if node.node_type == LogicalPlanStepType.Union:
             context.seen_unions += 1
@@ -161,6 +237,8 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
             if context.seen_unions == 0:
                 context.seen_projections += 1
             context.seen_distincts = 0
+            if passing:
+                node.passthrough_columns = [*(node.passthrough_columns or []), *passing]
 
         # Subqueries act like all columns are referenced.
         #
@@ -229,8 +307,12 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
                 # FROM t)`, which pruned the scan to zero columns and collapsed the
                 # dedup to one row (n = 1), and just `a` for `COUNT(a)`, which
                 # deduped on `a` alone and undercounted silently.
-                if context.seen_distincts or col.identity in context.collected_identities
+                if col.identity in context.collected_identities
+                # a search index column is no value of the row: DISTINCT does not compare it
+                or (context.seen_distincts and col.identity not in indexes)
             ]
+            if indexes:  # last: a UNION reads the first columns of a `SELECT *` leg, by position
+                node_columns.sort(key=lambda column: column.schema_column.identity in indexes)
 
             # A Scan/Subquery leg of a UNION whose own Project was pruned away
             # (bare `SELECT *`, no Project node at all) has a schema with its OWN,
@@ -303,7 +385,8 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
                 # its columns: catalog_sales 34 for the 6 a leg uses, 3.5x the bytes.
                 union = _union_fed_by_leg_root(context.pre_optimized_tree, context.node_id)
                 width = len(union.columns or []) if union is not None else 0
-                if len(node_columns) < width:
+                read = [c for c in node_columns if c.schema_column.identity in indexes]
+                if len(node_columns) - len(read) < width:
                     node_columns = [
                         LogicalColumn(
                             node_type=NodeType.IDENTIFIER,
@@ -312,8 +395,8 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
                             schema_column=col,
                             arena=context.plan_context.expressions,
                         )
-                        for col in node.schema.columns[:width]
-                    ]
+                        for col in [c for c in node.schema.columns if c.identity not in indexes][:width]
+                    ] + read
 
             # Update the node with the pushed columns
             node.columns = node_columns
@@ -356,7 +439,7 @@ class ProjectionPushdownStrategy(OptimizationStrategy):
                 )
 
             # Update the node with the pushed columns
-            node.columns = node_columns
+            node.columns = node_columns + passing
 
         context.optimized_plan.add_node(node.shallow_copy(), nid=context.node_id)
         if context.parent_nid:

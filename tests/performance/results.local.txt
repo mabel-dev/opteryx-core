@@ -1,6 +1,6 @@
 run `gui` to get a GUI
 
-make clickbench-rugo                       2385ms    (30-DEC) [0.23x]
+make clickbench-rugo                       2217ms    (30-DEC) [0.23x]
 make clickbench-vortex                     6189ms    (27-DEC)
 make clickbench-skene                      3458ms    (30-DEC) [0.34x]
 make clickbench-canon                      3937ms    (30-DEC) [0.39x]

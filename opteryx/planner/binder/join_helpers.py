@@ -511,6 +511,7 @@ def locate_using_column(
         schema_column = schema.column(field)
         if schema_column is None or schema_column.identity in seen_identities:
             return
+        schema.refuse_shared_name(field)
         seen_identities.add(schema_column.identity)
         found.append((schema_key, schema_column))
 

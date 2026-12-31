@@ -18,10 +18,46 @@ from opteryx.planner.binder.binder import inner_binder, merge_schemas
 from opteryx.planner.binder.binding_context import BindingContext
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.reader_names import restore_written_names
+from opteryx.planner.reader_names import written_name
 from opteryx.planner.relation_resolver import SYNTHETIC_ALIAS_PREFIXES
 from opteryx.types.schema import RelationSchema
 from opteryx.models import current_name_of
 from opteryx.compiled.structures.plan_steps import steps_with
+
+
+def _excepted_names(except_columns) -> set:
+    """The names in a wildcard's EXCEPT list, as written."""
+    return {column.source_column for column in except_columns or ()}
+
+
+def _excepted_identities(schema, excepted: set) -> set:
+    """The columns an EXCEPT list removes: every one of the name, and of two that differ
+    only in case the one a reference spelled so would read."""
+    removed = set()
+    for written in excepted:
+        referenced = schema.find_reference(written, written.lower())
+        if referenced is not None:
+            removed.update(c.identity for c in schema.columns if c.name == referenced.name)
+    return removed
+
+
+def _refuse_unknown_except_names(unknown: set, available: list) -> None:
+    from opteryx.exceptions import ColumnNotFoundError
+
+    if len(unknown) > 1:
+        names = ", ".join(f"'{name}'" for name in sorted(unknown))
+        raise ColumnNotFoundError(
+            message=f"EXCEPT references multiple columns that cannot be found - {names}"
+        )
+    if unknown:
+        from opteryx.utils import suggest_alternative
+
+        (name,) = unknown
+        message = f"EXCEPT references column that cannot be found - '{name}'."
+        suggestion = suggest_alternative(name, candidates=available)
+        if suggestion is not None:
+            message += f" Did you mean '{suggestion}'?."
+        raise ColumnNotFoundError(message=message)
 
 
 def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
@@ -74,12 +110,17 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
             if column.value is not None:
                 # Qualified wildcard: only columns whose origin matches the qualifier.
                 qualifier = column.value[0]
+                excepted = _excepted_names(column.except_columns)
                 seen_identities = set()
                 for schema in context.schemas.values():
+                    removed = _excepted_identities(schema, excepted)
                     for schema_col in schema.columns:
                         if (schema_col.identity, schema_col.name) in seen_identities:
                             continue
                         if schema_col.identity in context.invisible_identities:
+                            continue
+                        if schema_col.identity in removed:
+                            # still in scope if ORDER BY or a later output reads it
                             continue
                         origin = schema_col.origin
                         # Case-folded: `origin` holds the relation's own-cased alias
@@ -103,18 +144,25 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                 # (e.g. ORDER BY LENGTH(name) with no explicit Project step), never a
                 # real relation `*` should expand into.
                 seen_identities = set()
+                # what the Project of a `* EXCEPT (...)` carries only for ORDER BY to read
+                project = project_below(self.graph, node) if column.except_columns else None
+                carried = (
+                    {c.schema_column.identity for c in project.passthrough_columns}
+                    if project is not None
+                    else set()
+                )
                 expanded = []
                 for name, schema in context.schemas.items():
                     if name == "$derived":
                         continue
                     for schema_col in schema.columns:
-                        if schema_col.name in hidden_columns:
+                        if schema_col.name in hidden_columns or schema_col.identity in carried:
                             continue
                         if schema_col.identity in context.invisible_identities:
                             continue
                         if (schema_col.identity, schema_col.name) in seen_identities:
                             continue
-                        expanded.append(schema_col)
+                        expanded.append((name, schema_col))
                         seen_identities.add((schema_col.identity, schema_col.name))
 
                 # Over a join, relations can share a column name. A bare reference to
@@ -122,14 +170,24 @@ def visit_exit(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                 # no column - it asks for all of them - so it must not fail. Qualify
                 # each colliding column with the relation it came from, exactly as an
                 # explicit `SELECT a.id, b.id` would be named. Non-colliding columns
-                # keep their bare names. A column with more than one origin is the
-                # single coalesced column of a USING / NATURAL JOIN and stays bare.
-                name_counts = Counter(schema_col.name for schema_col in expanded)
-                for schema_col in expanded:
+                # keep their bare names. The single coalesced column of a USING /
+                # NATURAL JOIN belongs to no one relation and stays bare. `origin` alone
+                # cannot tell it apart: a subquery's column has the relations inside the
+                # subquery as origins too, so the relation exposing it is asked for first.
+                name_counts = Counter(schema_col.name for _, schema_col in expanded)
+                for exposed_by, schema_col in expanded:
                     output_name = schema_col.name
                     origin = schema_col.origin
-                    if name_counts[schema_col.name] > 1 and origin and len(origin) == 1:
+                    # Not for a subquery's own columns: it drops the qualifier again, and a
+                    # name two of them share would then resolve to the first without a word.
+                    relation = (
+                        written_name(restore_written_names(exposed_by, context.plan_context))
+                        if node.node_type == LogicalPlanStepType.Exit
+                        else None
+                    )
+                    if relation is None and origin and len(origin) == 1:
                         relation = restore_written_names(origin[0], context.plan_context)
+                    if name_counts[schema_col.name] > 1 and relation is not None:
                         output_name = f"{relation}.{schema_col.name}"
                         collision_qualified.add(output_name)
                     output_columns.append(
@@ -224,15 +282,20 @@ def refuse_collision_qualified_names(names, plan_context, statement: str) -> Non
 
 
 def project_below(graph, node: PlanStep) -> Optional[PlanStep]:
-    """The bound Project of the SELECT that `node` (its DISTINCT or ORDER BY) belongs to, or
-    None: a bare `SELECT *` has no Project."""
+    """The bound Project of the SELECT that `node` (its DISTINCT, ORDER BY or outermost step)
+    belongs to, or None: a bare `SELECT *` has no Project."""
     nid = next(nid for nid, step in graph.nodes(True) if step is node)
     while True:
         nid = graph.ingoing_edges(nid)[0][0]
         step = graph[nid]
         if step.node_type == LogicalPlanStepType.Project:
             return step
-        if step.node_type not in (LogicalPlanStepType.Distinct, LogicalPlanStepType.Filter):
+        if step.node_type not in (
+            LogicalPlanStepType.Distinct,
+            LogicalPlanStepType.Filter,
+            LogicalPlanStepType.Limit,
+            LogicalPlanStepType.Order,
+        ):
             return None
 
 
@@ -254,20 +317,31 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
             columns.append(column)
         elif column.value is None:
             # we're just a wildcard (not qualified), we're probably here because of an EXCEPT modifier
-            except_columns = {c.source_column for c in node.except_columns}
+            excepted = _excepted_names(node.except_columns)
+            removed_names = set()
             all_columns = []
+            # the single coalesced column of a USING join is in both relations' schemas
+            seen_columns = set()
 
             for name, schema in list(context.schemas.items()):
+                if name == "$derived":
+                    continue
+                relation_columns = []
+                removed = _excepted_identities(schema, excepted)
                 for schema_column in schema.columns:
                     if schema_column.name in hidden_columns:
                         continue
                     if schema_column.identity in context.invisible_identities:
                         continue
-                    if schema_column.name in except_columns:
-                        except_columns.remove(schema_column.name)
+                    if schema_column.identity in removed:
+                        removed_names.add(schema_column.name.lower())
                         continue
 
                     all_columns.append(schema_column.name)
+                    relation_columns.append(schema_column)
+                    if (schema_column.identity, schema_column.name) in seen_columns:
+                        continue
+                    seen_columns.add((schema_column.identity, schema_column.name))
 
                     column_reference = LogicalColumn(
                         node_type=NodeType.IDENTIFIER,  # column type
@@ -280,27 +354,11 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
                 if name.startswith("$shared") and f"^{name}#" in schema.name:
                     context.schemas.pop(name)
 
-                context.schemas[name] = RelationSchema(
-                    name=name, columns=[col.schema_column for col in columns]
-                )
+                context.schemas[name] = schema.with_columns(relation_columns)
 
-            if len(except_columns) > 0:
-                from opteryx.exceptions import ColumnNotFoundError
-
-                message = f"EXCEPT references mulitple columns that cannot be found - " + ", ".join(
-                    f"'{c}'" for c in except_columns
-                )
-
-                if len(except_columns) == 1:
-                    from opteryx.utils import suggest_alternative
-
-                    column = except_columns.pop()
-                    suggestion = suggest_alternative(column, candidates=all_columns)
-                    message = f"EXCEPT references column that cannot be found - '{column}'."
-                    if suggestion is not None:
-                        message += f" Did you mean '{suggestion}'?."
-
-                raise ColumnNotFoundError(message=message)
+            _refuse_unknown_except_names(
+                {name for name in excepted if name.lower() not in removed_names}, all_columns
+            )
 
         else:
             # Handle qualified wildcards
@@ -310,6 +368,8 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
             )
 
             found_match = False
+            excepted = _excepted_names(column.except_columns)
+            matched_columns = []
             shared_schema_names = []
             table_name_lower = table_name.lower()
 
@@ -352,8 +412,12 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
                 if is_exact_match or is_qualified_match or is_shared_match:
                     found_match = True
                     # Expand all columns from this schema
+                    removed = _excepted_identities(schema, excepted)
                     for schema_column in schema.columns:
                         if schema_column.identity in context.invisible_identities:
+                            continue
+                        matched_columns.append(schema_column)
+                        if schema_column.identity in removed:
                             continue
                         column_reference = LogicalColumn(
                             node_type=NodeType.IDENTIFIER,  # column type
@@ -371,17 +435,29 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
             if not found_match:
                 raise UnexpectedDatasetReferenceError(dataset=table_name)
 
+            available = [schema_column.name for schema_column in matched_columns]
+            available_lower = {name.lower() for name in available}
+            _refuse_unknown_except_names(
+                {name for name in excepted if name.lower() not in available_lower}, available
+            )
+
             # Clean up shared schemas after processing
             for shared_name in shared_schema_names:
                 context.schemas.pop(shared_name)
 
-            # Update the schema mapping if we found a match
-            if found_match and columns:
+            # Update the schema mapping. Excepted columns stay in it: ORDER BY and the
+            # columns after the wildcard can still name them.
+            if matched_columns:
                 context.schemas[canonical_name] = RelationSchema(
-                    name=canonical_name, columns=[col.schema_column for col in columns]
+                    name=canonical_name, columns=matched_columns
                 )
 
     projected_column_count = len(columns)
+    if projected_column_count == 0:
+        raise UnsupportedSyntaxError(
+            "**EXCEPT** removes every column, which leaves nothing to return. "
+            "Keep at least one column."
+        )
 
     # Pass-through columns (ORDER BY / HAVING expressions not in the SELECT list) bind
     # in the same scope as the projection so they resolve against the same schemas and

@@ -55,6 +55,9 @@ class PlanContext:
         "written_names",
         "ranks_text",
         "text_rankings",
+        "search_index_columns",
+        "case_variants",
+        "case_folded_matches",
     )
 
     def __init__(self) -> None:
@@ -128,3 +131,12 @@ class PlanContext:
         # TextRanking, which the binder makes the score from.
         self.ranks_text: bool = False
         self.text_rankings: dict = {}
+        # Each bound search index column's identity -> (the text column it describes, the
+        # index column), which projection pushdown carries it up beside.
+        self.search_index_columns: dict = {}
+        # Column names that differ from another of their relation only in case (`Id`, `id`),
+        # of the relations the query reads. Filled as the binder resolves names.
+        self.case_variants: set = set()
+        # (written, matched) renderings the logical planner took for one expression though
+        # their case differs. It has no schema to ask, so the binder checks them.
+        self.case_folded_matches: set = set()

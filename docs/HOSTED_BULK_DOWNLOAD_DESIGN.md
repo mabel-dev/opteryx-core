@@ -1,13 +1,15 @@
 # Hosted service: bulk download, and leaving
 
-Status, 2026-12-30: steps 1 and 1b are **written and tested locally, not committed or deployed**. Steps 2 to 4 are
-proposals. Section 11 lists what was built and what must happen before release.
+Status, 2026-12-30: steps 1 and 1b are **built**. OData, control, Studio and the guide are live; jobs and
+the worker are reported deployed. A large single-file download worked live; free leaving has not been tried on a real
+account. Steps 2 to 4 are proposals. Section 11 lists what was built.
 
 **Rulings, 2026-12-30:**
 
 - We do not charge a customer to switch provider.
 - This is in good faith. Opteryx is not in the EU, so the EU Data Act does not apply to it.
 - Go ahead with the recommendations: steps 1 and 1b.
+- There is no lock-in. The home page claim stands, and does not wait for step 2.
 
 Sections 1 to 4 describe the position before that work.
 
@@ -28,7 +30,7 @@ applied deleted rows, schema changes, access rules and a single snapshot, so the
 |---|---|---|
 | **1. Result files** | Links to a finished query's Parquet files, in the API and in Studio | Download any query result, in full, as Parquet |
 | **1b. Free leaving** | A "leaving" state in which export queries are free and nothing about billing blocks them | It costs nothing to leave |
-| **2. Workspace export** | An open-source command that takes every table, plus definitions, grants and fieldnotes | Take your whole workspace with you: the home page claim |
+| **2. Workspace export** | An open-source command that takes every table, plus definitions, grants and fieldnotes | Take your whole workspace with you in one step |
 | **3. Your own Iceberg catalog** | Copying hosted tables into a connected Iceberg catalog, which is refused today | Move straight to your own lakehouse |
 | **4. Stored files** | Links to a table's own files, for tables too big for step 1 | Only if a customer needs it |
 
@@ -324,7 +326,7 @@ lasts, so the limit is approximate.
 | 8 | Allow OData to sign links? | **Yours to do:** on its own service account only |
 | 9 | A second machine for exports? | Before step 2, not before step 1 |
 | 10 | Order after step 1? | Step 1b with step 1 or straight after, then 2, then 3. Leave 4 until someone asks |
-| 11 | The home page until then? | Fix the false sentence at line 897 now (section 9). Keep "No lock-in" only if step 2 is going ahead |
+| 11 | The home page until then? | **Ruled:** there is no lock-in, so the claim stays |
 
 **The EU Data Act** does not apply to Opteryx, which is not in the EU (ruled). We follow its aim, no charge for
 switching, by choice. Nothing here depends on its dates or its notice periods.
@@ -332,8 +334,8 @@ switching, by choice. Nothing here depends on its dates or its notice periods.
 ## 9. Problems found, not fixed
 
 1. **Studio cut downloads to 25,000 rows silently.** Fixed on 2026-12-30 by other work: it now says so. The home page says "Export any result set straight from the
-   grid" ([index.html:897](../../web.opteryx/static/index.html)), which is untrue above that. It becomes true
-   for Parquet when step 1 is released.
+   grid" ([index.html:897](../../web.opteryx/static/index.html)), which is untrue above that for CSV and JSON,
+   and true for Parquet now that step 1 is live.
 2. **Copying a hosted table to an Iceberg catalog is refused with a misleading error** (section 5C).
 3. **Results stayed readable for up to 10 days after access to the table was removed.** Fixed in step 1 (section 6).
 4. **The 20-minute limit is reported, not enforced**, so a runaway query keeps the only worker.
@@ -381,6 +383,6 @@ switching, by choice. Nothing here depends on its dates or its notice periods.
 2. Release the worker before jobs. The other way round, an export would be admitted as free and still be billed.
 3. Release OData before Studio and the docs page, which both use the new endpoints.
 4. Try one real export of more than 25,000 rows. **Signing has only been tested with Google's reply faked.**
-5. Regenerate the API reference pages from each service.
+5. Regenerate the API reference pages from each service. **Done 2026-12-30.**
 
 **Left out:** a button for leaving on the billing page. It is an API call for now.

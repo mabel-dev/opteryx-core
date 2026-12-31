@@ -165,3 +165,91 @@ if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 
     run_tests()
+
+
+@pytest.fixture(scope="module")
+def shapes(tmp_path_factory):
+    """`shapes.d`: two equal rows, one of them written before the index, and a column added
+    after it. `shapes.p` is the same rows with no index."""
+    register_workspace("shapes", LocalStoreConnector, store_root=str(tmp_path_factory.mktemp("shapes")))
+    session = opteryx.session(user="alice", access_policies=[{"pattern": "*", "role": "owner"}])
+    for sql in (
+        "CREATE TABLE shapes.d (id BIGINT, body VARCHAR)",
+        "INSERT INTO shapes.d VALUES (1, 'red')",
+        "CREATE TEXT INDEX words ON shapes.d (body)",
+        "ALTER TABLE shapes.d ADD COLUMN n BIGINT",
+        "INSERT INTO shapes.d VALUES (1, 'red', NULL), (2, 'blue', 20)",
+        "CREATE TABLE shapes.p (id BIGINT, body VARCHAR, n BIGINT)",
+        "INSERT INTO shapes.p VALUES (1, 'red', NULL), (1, 'red', NULL), (2, 'blue', 20)",
+        "CREATE VIEW shapes.v AS SELECT id, body AS words_of FROM shapes.d",
+    ):
+        list(session.execute_to_morsels(sql))
+    return lambda sql: sorted(
+        (tuple(row) for morsel in session.execute_to_morsels(sql) for row in morsel), key=repr
+    )
+
+
+_RED = "MATCH (body) AGAINST ('red')"
+_INNER = "(SELECT id, body FROM shapes.d) AS x"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT id, {_RED} FROM {_INNER}",
+        "SELECT id, MATCH (words_of) AGAINST ('red') FROM shapes.v",
+        "SELECT id, MATCH (b) AGAINST ('red') FROM (SELECT id, body AS b FROM (SELECT body, id, n FROM shapes.d) AS y) AS x",
+        f"WITH c AS (SELECT id, body FROM shapes.d) SELECT id, {_RED} FROM c",
+        f"SELECT id, {_RED} FROM (SELECT id, body FROM shapes.d ORDER BY id LIMIT 9) AS x",
+        f"SELECT x.id, MATCH (x.body) AGAINST ('red') FROM {_INNER} INNER JOIN (SELECT DISTINCT id FROM shapes.p) AS p ON x.id = p.id",
+        f"SELECT id, m FROM (SELECT id, {_RED} AS m, COUNT(*) OVER () AS c FROM shapes.d) AS x WHERE c = 3",
+        f"SELECT id, m FROM (SELECT id, {_RED} AS m, COUNT(*) OVER (PARTITION BY id) AS c FROM shapes.d) AS x",
+    ],
+)
+def test_the_index_reaches_a_search_above_a_select_list(shapes, sql):
+    assert shapes(sql) == [(1, None), (1, True), (2, False)]
+
+
+@pytest.mark.parametrize(
+    "sql, through",
+    [
+        (f"SELECT {_RED} FROM (SELECT DISTINCT body FROM shapes.d) AS x", "DISTINCT"),
+        (f"SELECT {_RED} FROM (SELECT DISTINCT * FROM shapes.d) AS x", "DISTINCT"),
+        (f"SELECT {_RED} FROM (SELECT body FROM shapes.d GROUP BY body) AS x", "GROUP BY"),
+        (f"SELECT {_RED} FROM (SELECT body FROM shapes.d UNION ALL SELECT body FROM shapes.p) AS x", "UNION"),
+        (
+            "WITH c AS (SELECT id, body FROM shapes.d) SELECT MATCH (a.body) AGAINST ('red') "
+            "FROM c AS a INNER JOIN c AS b ON a.id = b.id",
+            "read more than once",
+        ),
+    ],
+)
+def test_a_search_the_index_cannot_reach_is_refused(shapes, sql, through):
+    with pytest.raises(UnsupportedSyntaxError, match=through):
+        shapes(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT DISTINCT * FROM {0}",
+        "SELECT * FROM (SELECT DISTINCT * FROM {0}) AS x",
+        "SELECT * FROM {0} UNION ALL SELECT * FROM {0}",
+        "SELECT * FROM {0} UNION ALL SELECT * FROM shapes.p",
+        "SELECT * FROM shapes.p UNION ALL SELECT * FROM {0}",
+        "SELECT * FROM {0} UNION SELECT * FROM {0}",
+        "SELECT * FROM {0} INTERSECT SELECT * FROM shapes.p",
+        "SELECT * FROM {0} EXCEPT SELECT * FROM {0} WHERE id = 1",
+    ],
+)
+def test_an_index_does_not_change_what_a_star_compares(shapes, sql):
+    assert shapes(sql.format("shapes.d")) == shapes(sql.format("shapes.p"))
+
+
+def test_a_star_filtered_by_a_search(shapes):
+    red, blue = (1, "red", None), (2, "blue", 20)
+    either = f"SELECT * FROM shapes.d WHERE {_RED} OR id = 2"
+    assert shapes(f"SELECT DISTINCT * FROM shapes.d WHERE {_RED}") == [red]
+    assert shapes(f"{either} UNION ALL {either}") == [red, red, blue, blue]
+    assert shapes(f"{either} UNION {either}") == [red, blue]
+    assert shapes(f"SELECT * FROM shapes.p WHERE id = 2 UNION ALL {either}") == [red, blue, blue]

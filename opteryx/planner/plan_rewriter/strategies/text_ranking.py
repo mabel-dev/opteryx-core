@@ -39,6 +39,7 @@ from opteryx.planner.plan_rewriter.strategies.rewrite_strategy import (
     PlanRewriteContext,
     PlanRewriteStrategy,
 )
+from opteryx.planner.plan_rewriter.strategies.window_to_join import WINDOW_RESULT_ALIAS_PREFIX
 from opteryx.types.logical_type import ARRAY, INT64, NULL, NVARCHAR
 
 
@@ -77,13 +78,14 @@ def _scope(plan: LogicalPlan, nid) -> list:
 
 def _ranked_relation(plan: LogicalPlan, scope: list, column) -> int:
     """The relation of `scope` that BM25's column belongs to."""
-    from opteryx.planner.relation_resolver import RELATION_STEP_TYPES, subplan_rooted_at
+    from opteryx.planner.relation_resolver import RELATION_STEP_TYPES
 
     relations = [
         nid
         for nid in scope
         if plan[nid].node_type in RELATION_STEP_TYPES
-        and plan[nid].alias not in plan.plan_context.text_rankings
+        # not the counts of another BM25, nor a window's results
+        and not plan[nid].alias.startswith(WINDOW_RESULT_ALIAS_PREFIX)
     ]
     if column.source is not None:
         relations = [n for n in relations if plan[n].alias.lower() == column.source.lower()]
@@ -93,14 +95,11 @@ def _ranked_relation(plan: LogicalPlan, scope: list, column) -> int:
             "table's alias: `BM25(alias.column, 'words')`."
         )
     [relation] = relations
-    # A SELECT list between the table and here has dropped the index, which it did not name.
-    if plan[relation].node_type == LogicalPlanStepType.MaterializedCteRef or any(
-        step.node_type == LogicalPlanStepType.Project
-        for _, step in subplan_rooted_at(plan, relation).nodes(True)
-    ):
+    if plan[relation].node_type == LogicalPlanStepType.MaterializedCteRef:
         raise UnsupportedSyntaxError(
-            "BM25 ranks a table's column, and this one comes from a subquery, view or CTE. "
-            "Compute `BM25(column, 'words')` inside it, where the table is read."
+            "BM25 cannot rank a CTE that is read more than once, or a subquery with a join or "
+            "an aggregate beside a window function. Compute `BM25(column, 'words')` inside it, "
+            "where the table is read."
         )
     return relation
 
@@ -141,7 +140,6 @@ def _add_counts(plan: LogicalPlan, consumer: int, ranking) -> None:
     from opteryx.planner.plan_rewriter.strategies.window_to_join import (
         _build_window_cte,
         _replace_window_with_join,
-        _share_source_relation,
     )
     from opteryx.planner.relation_resolver import RELATION_STEP_TYPES, subplan_rooted_at
 
@@ -164,7 +162,6 @@ def _add_counts(plan: LogicalPlan, consumer: int, ranking) -> None:
     terms = tuple(dict.fromkeys(term for _, found, _ in words for term in found)) or (b"",)
     cut = [(word, found) for word, found, was_cut in words if was_cut]
 
-    _share_source_relation(plan, relation_nid, plan_context=plan_context)
     window = WindowStep(
         partition_by=[],
         aggregates=_counts(column.source_column, terms, plan_context.expressions),
@@ -194,8 +191,9 @@ class TextRankingStrategy(PlanRewriteStrategy):
         # Lowest first: a step above one that ranks finds the counts already joined on.
         for nid in reversed(context.bag["top_down"]):
             rankings = _rankings_in(plan[nid])
-            # A step above the SELECT list reads the score that list computed.
-            if rankings and any(
+            # A step above the SELECT list reads the score that list computed. A Project over
+            # another IS the SELECT list: the lower one gathers window results.
+            if plan[nid].node_type != LogicalPlanStepType.Project and any(
                 plan[below].node_type == LogicalPlanStepType.Project for below in _scope(plan, nid)
             ):
                 continue

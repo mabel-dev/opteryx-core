@@ -3476,7 +3476,12 @@ def position(value, alias: Optional[List[str]] = None, key=None, *, plan_context
 def qualified_wildcard(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
     parts = [build(part, plan_context=plan_context).value for part in branch[0]["ObjectName"]]
     qualifier = (".".join(parts),)
-    return Wildcard(value=qualifier, alias=alias, arena=plan_context.expressions)
+    return Wildcard(
+        value=qualifier,
+        except_columns=_wildcard_except_columns(branch[1], plan_context=plan_context),
+        alias=alias,
+        arena=plan_context.expressions,
+    )
 
 
 def substring(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
@@ -3682,15 +3687,23 @@ def unary_op(branch, alias: Optional[List[str]] = None, key=None, *, plan_contex
         arena=plan_context.expressions)
 
 
+def _wildcard_except_columns(options, *, plan_context):
+    """The columns in a wildcard's `EXCEPT (...)`, or None without one."""
+    if not isinstance(options, dict) or options.get("opt_except") is None:
+        return None
+    excepted = options["opt_except"]
+    return [
+        build({"Identifier": element}, plan_context=plan_context)
+        for element in (excepted["first_element"], *excepted["additional_elements"])
+    ]
+
+
 def wildcard_filter(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
     """a wildcard"""
-    except_columns = None
-    if isinstance(branch, dict) and branch.get("opt_except") is not None:
-        except_columns = [build({"Identifier": branch["opt_except"]["first_element"]}, plan_context=plan_context)]
-        except_columns.extend(
-            [build({"Identifier": e}, plan_context=plan_context) for e in branch["opt_except"]["additional_elements"]]
-        )
-    return Wildcard(except_columns=except_columns, arena=plan_context.expressions)
+    return Wildcard(
+        except_columns=_wildcard_except_columns(branch, plan_context=plan_context),
+        arena=plan_context.expressions,
+    )
 
 
 # ----------

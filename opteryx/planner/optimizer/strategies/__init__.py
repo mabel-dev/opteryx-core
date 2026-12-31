@@ -4,6 +4,7 @@ from .constant_folding import ConstantFoldingStrategy
 from .correlated_filters import CorrelatedFiltersStrategy
 from .semi_join_pushdown import SemiJoinPushdownStrategy
 from .semi_join_reducer import SemiJoinReducerStrategy
+from .count_first_top_groups import CountFirstTopGroupsStrategy
 from .decorrelate_subquery import DecorrelateSubqueryStrategy
 from .cross_join_filter_pushdown import CrossJoinFilterPushdownStrategy
 from .disjunction_simplification import DisjunctionSimplificationStrategy
@@ -58,6 +59,7 @@ __all__ = [
     "CorrelatedFiltersStrategy",
     "SemiJoinPushdownStrategy",
     "SemiJoinReducerStrategy",
+    "CountFirstTopGroupsStrategy",
     "DecorrelateSubqueryStrategy",
     "CrossJoinFilterPushdownStrategy",
     "DisjunctionSimplificationStrategy",

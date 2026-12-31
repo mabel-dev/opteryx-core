@@ -16,6 +16,8 @@ the old one was shared (BindingContext.rebind_schema). Equality and hashing are 
 value, field by field, as they were for the dataclass this replaces.
 """
 
+from collections import Counter
+
 from libc.stdint cimport int64_t
 
 from opteryx.compiled.planner.column_table cimport SchemaColumn
@@ -65,6 +67,12 @@ cdef class LazyColumns:
             name = descriptor[i].name
             self.exact.setdefault(name, i)
             self.lower.setdefault(name.lower(), i)
+        self.case_variants = None
+        if len(self.exact) != len(self.lower):
+            counts = Counter([name.lower() for name in self.exact])
+            self.case_variants = frozenset(
+                [name for name in self.exact if counts[name.lower()] > 1]
+            )
 
     cdef object mint(self, Py_ssize_t position):
         column = self.minted[position]
@@ -206,6 +214,67 @@ cdef class RelationSchema:
             return None if position is None else self._lazy.mint(position)
         return self._lowercase_index().get(lowered)
 
+    cdef frozenset case_variants(self):
+        """The names of this relation's columns that differ from another only in case, or
+        None. Counts columns the relation had before it was narrowed."""
+        if self._lazy is not None:
+            return self._lazy.case_variants
+        self._lowercase_index()
+        return self._case_variants
+
+    cpdef object find_reference(self, str name, str lowered):
+        """The column a reference written `name` means: names fold case, but where two
+        differ only in case (`Id`, `id`) the one spelled exactly so, or None if that one
+        has been dropped. `lowered` is `name.lower()`."""
+        cdef SchemaColumn column
+        cdef frozenset variants = self.case_variants()
+        if variants is not None and name in variants:
+            if self._lazy is not None:
+                return self._lazy.mint(self._lazy.exact[name])
+            return self.column(name)
+        return self.find_lower(lowered)
+
+    def note_shared_names(self):
+        """Record the names more than one column has, for `refuse_shared_name`. For the
+        relation a subquery or CTE defines: its columns come from anywhere, and only here
+        can two of them have one name (`SELECT a.id, b.id`)."""
+        cdef SchemaColumn column
+        cdef dict identities = {}
+        cdef set shared = set()
+        cdef str lowered
+        for column in self.columns:
+            lowered = column.name.lower()
+            if identities.setdefault(lowered, column.identity) != column.identity:
+                shared.add(lowered)
+        self._shared_names = frozenset(shared) if shared else None
+
+    cpdef refuse_shared_name(self, str written):
+        """Raise if a reference to `written` could mean more than one column here."""
+        cdef SchemaColumn column
+        cdef str lowered = written.lower()
+        if self._shared_names is None or lowered not in self._shared_names:
+            return
+        # a Project above may have dropped all but one of them since
+        cdef list named = [column for column in self.columns if column.name.lower() == lowered]
+        if len({column.identity for column in named}) < 2:
+            return
+        # `Id` and `id` of ONE relation are told apart by their spelling, as they are there
+        if (
+            len({column.identity for column in named if column.name == written}) == 1
+            and all([column.origin for column in named])
+            and len({column.origin[0] for column in named}) == 1
+        ):
+            return
+        from opteryx.exceptions import AmbiguousIdentifierError
+        from opteryx.planner.reader_names import written_name
+
+        where = f"subquery '{self.name}'" if written_name(self.name) else "a subquery"
+        raise AmbiguousIdentifierError(
+            identifier=lowered,
+            message=f"Column '{lowered}' is ambiguous: {where} returns more than one column "
+            "with that name. Give each a distinct name with **AS** inside the subquery.",
+        )
+
     @property
     def row_count_metric(self):
         return self._row_count_metric if self._present & ROW_COUNT_METRIC else None
@@ -235,6 +304,8 @@ cdef class RelationSchema:
         new._data_size_estimate = self._data_size_estimate
         new._present = self._present
         new._lowercase = self._lowercase
+        new._shared_names = self._shared_names
+        new._case_variants = self._case_variants
         return new
 
     def clone(self) -> RelationSchema:
@@ -248,6 +319,8 @@ cdef class RelationSchema:
         cdef RelationSchema new = self._clone()
         new._columns = tuple(columns)
         new._lazy = None
+        # kept when only one of the variants is: it is still not the other one
+        new._case_variants = self.case_variants()
         for column in new._columns:
             pass
         new._lowercase = None
@@ -265,7 +338,11 @@ cdef class RelationSchema:
         new._lazy = None
         if self._lowercase is not None:
             index = dict(self._lowercase)
-            index.setdefault(column.name.lower(), column)
+            earlier = index.setdefault(column.name.lower(), column)
+            if earlier.name != column.name and earlier.name.lower() == column.name.lower():
+                new._case_variants = (self._case_variants or frozenset()) | {
+                    earlier.name, column.name
+                }
             if column.aliases:
                 for alias in column.aliases:
                     index.setdefault(alias.lower(), column)
@@ -369,14 +446,20 @@ cdef class RelationSchema:
         only changes through `with_columns`, which drops it."""
         cdef SchemaColumn col
         cdef str alias
+        cdef SchemaColumn earlier
         cdef dict index = self._lowercase
+        cdef set variants = set()
         if index is None:
             index = {}
             for col in self.columns:
-                index.setdefault(col.name.lower(), col)
+                earlier = index.setdefault(col.name.lower(), col)
+                if earlier.name != col.name and earlier.name.lower() == col.name.lower():
+                    variants.update((earlier.name, col.name))
                 if col.aliases:
                     for alias in col.aliases:
                         index.setdefault(alias.lower(), col)
+            if variants:
+                self._case_variants = (self._case_variants or frozenset()) | variants
             self._lowercase = index
         return index
 

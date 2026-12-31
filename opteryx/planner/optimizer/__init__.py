@@ -44,6 +44,7 @@ from opteryx.planner.optimizer.strategies import (
     CorrelatedFiltersStrategy,
     SemiJoinPushdownStrategy,
     SemiJoinReducerStrategy,
+    CountFirstTopGroupsStrategy,
     DecorrelateSubqueryStrategy,
     CrossJoinFilterPushdownStrategy,
     DisjunctionSimplificationStrategy,
@@ -114,6 +115,7 @@ _STRATEGY_DISABLE_FLAGS = {
     "CorrelatedFiltersStrategy": lambda: config.features.disable_correlated_filters,
     "SemiJoinPushdownStrategy": lambda: config.features.disable_semi_join_pushdown,
     "SemiJoinReducerStrategy": lambda: config.features.disable_semi_join_reducer,
+    "CountFirstTopGroupsStrategy": lambda: config.features.disable_count_first_top_groups,
     "DecorrelateSubqueryStrategy": lambda: config.features.disable_decorrelate_subquery,
     "CrossJoinFilterPushdownStrategy": lambda: config.features.disable_cross_join_filter_pushdown,
     "DisjunctionSimplificationStrategy": lambda: config.features.disable_disjunction_simplification,
@@ -336,6 +338,9 @@ class OptimizerVisitor:
             # narrow enough to be worth copying.
             SemiJoinPushdownStrategy(telemetry),  # costed pair; before the reducer, see its docstring
             SemiJoinReducerStrategy(telemetry),
+            # Top-N by COUNT(*) over very many groups: count first, then aggregate the
+            # winners only. After pushdown (a filtered scan declines) and the reducer.
+            CountFirstTopGroupsStrategy(telemetry),
             ManifestPruningStrategy(telemetry),  # Apply after predicate pushdown
             FilterImpliedGroupKeyReductionStrategy(telemetry),
             ProjectionPushdownStrategy(telemetry),

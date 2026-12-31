@@ -99,6 +99,33 @@ def test_hidden_rows_are_not_counted(session):
     _same(dict(seen), _reference([b"red", b"planet"], kept))
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(SELECT id, body FROM ws.docs) AS s",
+        "(SELECT body, id FROM (SELECT id, title, body FROM ws.docs) AS i) AS s",
+        "(SELECT id, body, COUNT(*) OVER () AS n FROM ws.docs) AS s",
+        "(SELECT d.id, d.body FROM ws.docs AS d INNER JOIN (SELECT DISTINCT id FROM ws.docs) AS e ON d.id = e.id) AS s",
+    ],
+)
+def test_it_ranks_through_a_select_list(session, source):
+    """The counts are the ranked relation's, so what hides rows inside it hides them there."""
+    expected = _reference([b"red", b"planet"])
+    _same(dict(_rows(session, f"SELECT id, {_SCORE} FROM {source}")), expected)
+    kept = {i: t for i, t in _ROWS.items() if i != 1}
+    hidden = {"ws.docs": [("id", "NotEq", 1)]}
+    seen = _rows(session, f"SELECT id, {_SCORE} FROM {source}", visibility_filters=hidden)
+    _same(dict(seen), _reference([b"red", b"planet"], kept))
+
+
+@pytest.mark.parametrize("over", ["", "PARTITION BY title"])
+def test_beside_an_aggregate_window(session, over):
+    rows = _rows(session, f"SELECT id, {_SCORE}, COUNT(*) OVER ({over}) FROM ws.docs WHERE id < 5")
+    expected = _reference([b"red", b"planet"])
+    _same({i: score for i, score, _ in rows}, {i: expected[i] for i in range(1, 5)})
+    assert {count for _, _, count in rows} == {4}
+
+
 def test_two_tables_are_each_scored_by_their_own_counts(session):
     rows = _rows(
         session,
@@ -147,8 +174,11 @@ def test_select_star_does_not_show_the_counts(session):
         ("SELECT BM25(body, NULL) FROM ws.docs", "takes a column and the words"),
         ("SELECT BM25(body, 'x') FROM ws.docs AS a, ws.docs AS b", "table's alias"),
         ("SELECT a.id FROM ws.docs AS a INNER JOIN ws.docs AS b ON BM25(a.body, 'x') = b.id", "JOIN"),
-        ("WITH c AS (SELECT id, body FROM ws.docs) SELECT BM25(body, 'x') FROM c", "Compute .* inside it"),
-        ("SELECT BM25(body, 'x'), COUNT(*) OVER () FROM ws.docs", "Compute it in a subquery"),
+        (
+            "WITH c AS (SELECT id, body FROM ws.docs) SELECT BM25(a.body, 'x') FROM c AS a, c AS b",
+            "Compute .* inside it",
+        ),
+        ("SELECT BM25(body, 'x') FROM (SELECT DISTINCT body FROM ws.docs) AS s", "through .*DISTINCT"),
         ("SELECT id, (SELECT MAX(BM25(body, 'x')) FROM ws.docs) FROM ws.docs", "Compute it in a subquery"),
     ],
 )

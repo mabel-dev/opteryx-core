@@ -6,9 +6,10 @@ Status, 2026-12-30: step 1 is under way; steps 2 and 3 are proposals.
   kept 35 days (raised from 7 on 30 December). The full 28-day window is reached on **27 January 2027**.
 - **Live:** the maintenance pause and the daily check (08:00 UTC).
 - **Drilled on 30 December:** a dropped table and a dropped workspace both came back identical from point-in-time
-  recovery. Copying the catalog took 10 minutes, the restores 10 and 18 seconds, on very small tables
+  recovery, and the workspace again from that day's daily backup. Recovering the catalog took 9 to 10 minutes each
+  way, the restores 10 to 18 seconds, on very small tables
   ([results](../../opteryx-catalog/docs/RESTORE_RUNBOOK.md)).
-- **Not done:** a drill from a daily backup, and one on a large table.
+- **Not done:** a drill on a large table, and one from a backup more than a few hours old.
 
 Sections 1 to 4 describe the position before that change, except where they say otherwise.
 The decisions for the architect are in section 7.
@@ -71,8 +72,9 @@ Not ours to back up: tables in a customer's own catalog, database or bucket. We 
 which is in `catalogs`.
 
 A separate Firestore database, `(default)` in europe-west2, is what remains of the pre-November store. Its account
-and job records are gone (read 2026-12-30). An export from 7 December, `gs://mabeldev-firestore-backups-euw2`,
-and daily backups that expire by early January may still hold them. None of it counts as a backup.
+and job records are gone (read 2026-12-30). Daily backups
+that expire by early January may still hold them, as may a 7 December export, deleted 2026-12-30 and recoverable
+until 2027-01-06. None of it counts as a backup.
 
 ## 3. What protects it today
 
@@ -102,7 +104,8 @@ so. After that, only soft delete can bring it back.
 - Read live on 2026-12-30: `catalogs`, `clients`, `config` and `opteryx-platform` have 7 days of point-in-time
   recovery, deletion protection, a daily backup kept 28 days and a Sunday backup kept 98 days. The oldest
   backups are from 22 November. `jobs` has deletion protection but no point-in-time recovery and no backups.
-- The only copy outside us-east1 is a one-off export of `catalogs` from 2026-11-14 (NOV).
+- There is no copy outside us-east1. The one-off export of `catalogs` from 2026-11-14 was deleted on 2026-12-30,
+  recoverable until 2027-01-06.
 
 ### 3.4 Drops
 

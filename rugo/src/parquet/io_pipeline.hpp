@@ -481,7 +481,7 @@ static inline bool build_direct_string_dict(const DecodedColumn& d,
     const uint8_t* nb = nullable ? d.valid_bits.data() : nullptr;
     // A dictionary of inline-only values addresses no arena byte (str_any_long).
     const size_t arena_len = str_any_long(d.string_dict_lens.data(), dict_size)
-        ? d.string_dict_arena.size() : 0u;
+        ? d.dict_base_len() : 0u;
 
     DrakenStringSlot* slots = static_cast<DrakenStringSlot*>(
         alloc((dict_size ? dict_size : 1u) * sizeof(DrakenStringSlot)));
@@ -491,13 +491,13 @@ static inline bool build_direct_string_dict(const DecodedColumn& d,
     const size_t arena_alloc = length_only ? 0u : arena_len;
     uint8_t* arena = static_cast<uint8_t*>(alloc(arena_alloc ? arena_alloc : 1u));
     if (!arena) { freefn(slots); return false; }
-    if (arena_alloc) std::memcpy(arena, d.string_dict_arena.data(), arena_alloc);
+    if (arena_alloc) std::memcpy(arena, d.dict_base(), arena_alloc);
     // Read the bytes from the SOURCE arena, not the copy: when eliding there is
     // no copy to read. Short values still live INLINE in the slot, so their bytes
     // are always taken; only long-form payloads are dropped, and those slots get
     // STR_ELIDED_PAYLOAD_OFFSET (per-slot, as the contract requires — a consumer
     // must never infer "no payload" from the arena-level flag alone).
-    const uint8_t* src_arena = d.string_dict_arena.data();
+    const uint8_t* src_arena = d.dict_base();
     for (uint32_t k = 0; k < dict_size; ++k) {
         const uint32_t s_off = d.string_dict_offsets[k];
         const uint32_t slen = static_cast<uint32_t>(d.string_dict_lens[k]);
@@ -2973,6 +2973,7 @@ class ParquetIOPipeline {
                 // Routed on the schema: a zero-row chunk decodes no levels at all.
                 if (decoded.max_rep_level > 0)
                     dk = lt.rfind("vector_fp16(", 0) == 0 ? DK_VECTOR_FP16 : DK_LIST;
+                if (dk != DK_VARCHAR_DICT) decoded.own_dict_page();   // the others read the arena
 
                 // A length-only decode stubbed this column's payload bytes. Only the direct
                 // string builders know to read lengths instead of bytes; a pool-path
@@ -3141,10 +3142,17 @@ class ParquetIOPipeline {
                 // uses to decide what to fetch.
                 const bool cc_whole =
                     !(pp.active && i < pp.extents.size() && !pp.extents[i].empty());
-                const ChunkCacheRequest cc_req{item.cc_key.data(), item.cc_key.size(),
+                ChunkCacheRequest cc_req{item.cc_key.data(), item.cc_key.size(),
                                                base_offset, chunk_cache_admit_,
                                                !path_is_local(item.path), cc_whole, cc_pinned,
                                                &cc_filled_};
+                // Pins that must outlive emit_col: the column may still read its dictionary
+                // page in the cache image.
+                struct PinGuard {
+                    const DrakenChunkEntry* p = nullptr;
+                    ~PinGuard() { if (p != nullptr) draken_cc_unpin(p); }
+                } kept_pin, local_pin;
+                if (ng == nullptr) cc_req.keep = &kept_pin.p;   // a nested leaf outlives this call
 
                 // prefer_dict: keep the dictionary (compressed/Dict shape) for
                 // plain int32/int64 dict columns when not masking. Masked (pass-2)
@@ -3275,12 +3283,8 @@ class ParquetIOPipeline {
                     // Local file, reached either because the mmap failed OR because
                     // H15 chose a pread for a small chunk (see small_chunk_pread).
                     // A C7 hit needs no bytes: probe before the read, decode the image.
-                    struct PinGuard {
-                        const DrakenChunkEntry* p;
-                        ~PinGuard() { if (p != nullptr) draken_cc_unpin(p); }
-                    } local_pin{(adjusted.codec != 0 && draken_cc_enabled())
-                                    ? draken_cc_lookup_hit(cc_req.path, cc_req.path_len, base_offset)
-                                    : nullptr};
+                    if (adjusted.codec != 0 && draken_cc_enabled())
+                        local_pin.p = draken_cc_lookup_hit(cc_req.path, cc_req.path_len, base_offset);
                     if (local_pin.p != nullptr) {
                         cc_pread_skipped_chunks_.fetch_add(1, std::memory_order_relaxed);
                         cc_pread_skipped_bytes_.fetch_add(static_cast<uint64_t>(chunk_size),

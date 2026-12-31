@@ -489,3 +489,21 @@ def test_setting_the_embedding_column_is_refused(tmp_path, embedder, sql):
     _seed(session)
     with pytest.raises(Exception, match="embedding column"):
         _run(session, sql)
+
+
+def test_the_embedding_reaches_a_search_above_a_select_list(tmp_path, embedder):
+    session = _session(tmp_path)
+    for sql in (
+        "CREATE TABLE ws.docs (id BIGINT, body VARCHAR)",
+        "CREATE EMBEDDING INDEX body_embedding ON ws.docs (body)",
+        "INSERT INTO ws.docs VALUES (1, 'alpha'), (2, 'zebra crossing')",
+    ):
+        list(session.execute_to_morsels(sql))
+    search = "MATCH (body) AGAINST ('alpha') AS m, COSINE_SIMILARITY(body, 'alpha') > 0.9 AS near"
+    expected = [{"id": 1, "m": True, "near": True}, {"id": 2, "m": False, "near": False}]
+    inner = "(SELECT id, body FROM ws.docs) AS s"
+    assert _rows(session, f"SELECT id, {search} FROM {inner} ORDER BY id") == expected
+    rows = _rows(session, f"SELECT id, {search}, COUNT(*) OVER () AS n FROM ws.docs ORDER BY id")
+    assert rows == [{**row, "n": 2} for row in expected]
+    rows = _rows(session, "SELECT * FROM ws.docs UNION SELECT * FROM ws.docs")
+    assert sorted(row["id"] for row in rows) == [1, 2] and set(rows[0]) == {"id", "body"}

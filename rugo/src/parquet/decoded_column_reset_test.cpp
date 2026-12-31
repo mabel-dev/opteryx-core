@@ -146,6 +146,7 @@ static void test_scalars_defaulted() {
     d.absent = true;
     d.code_width = 4;              d.dict_ordered = true;
     d.dict_all_filtered = true;    d.payloads_stubbed = true;
+    d.dict_page = reinterpret_cast<const uint8_t*>("x"); d.dict_page_len = 1;
     d.ext_written = 99;            d.rle_total_length = 4096;
     d.stats.ps_pages = 5;         d.stats.decompress_ns = 6;
     int64_t i64 = 0; double f64 = 0; int32_t i32 = 0; float f32 = 0;
@@ -171,6 +172,7 @@ static void test_scalars_defaulted() {
     check(d.dict_ordered == fresh.dict_ordered, "dict_ordered defaulted");
     check(d.dict_all_filtered == fresh.dict_all_filtered, "dict_all_filtered defaulted");
     check(d.payloads_stubbed == fresh.payloads_stubbed, "payloads_stubbed defaulted");
+    check(d.dict_page == nullptr && d.dict_page_len == 0, "dict_page defaulted");
     check(d.stats.ps_pages == 0 && d.stats.decompress_ns == 0, "stats zeroed");
     check(d.ext_int64 == nullptr, "ext_int64 nulled");
     check(d.ext_float64 == nullptr, "ext_float64 nulled");

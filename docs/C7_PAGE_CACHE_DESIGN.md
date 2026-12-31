@@ -1272,3 +1272,22 @@ The plan-time estimate (`NativeScanPlan.cache_fill_bytes`), `_chunk_cache_admiss
 `chunk_cache_headroom()` and the telemetry `chunk_cache_scans_declined` / `_declined_bytes` are
 deleted. Trade-off accepted: a scan bigger than the cache now fills up to the limit once, where
 the old gate (built for SF100 Q18's local images) filled nothing.
+
+## 32. String dictionary pages on a hit — RULED and BUILT 2026-12-30
+
+A hit used to copy the string dictionary page out of the image, walk it to find each entry, then
+build the vector: ~40% of CPU on hot ClickBench Q22 / Q27 over rugo files. Two changes, neither a
+decoded cache (that stays ruled out, docs/C7_GET_SKIP_AND_DECODED_CACHE_DESIGN.md Part B): both sit
+below every pushed filter, and vectors still own their buffers.
+- **Read in place.** `ChunkCacheRequest::keep` lets the result reference the image's dictionary page
+  (`DecodedColumn::dict_page`); the pin is held until the column is built. Only
+  `build_direct_string_dict` reads it there; any other consumer copies it first (`own_dict_page`).
+- **Stored positions.** `ChunkPageSource::commit` appends each entry's offset (4 bytes) after the
+  image's last page, under page-index key -1. Cache bytes +2.4% on ClickBench.
+
+Mac, 16 queries over rugo files, 4 interleaved rounds, wall against before: in place 0.941,
+positions 0.956, both 0.852. Q22 136 → 93 ms, Q27 97 → 66 ms. Costs: the filling run of Q28 1.15x
+and Q20 1.08x (commit walks the page again); snappy canon Q25 / Q33 / Q34 ~1.03x, cause not found.
+
+x86 (i5-8500, 3 interleaved rounds): rugo files Q20–Q23, Q25, Q27 0.870 in total, Q33 / Q34 0.96, Q28
+1.006; snappy canon 0.99 on Q21–Q28 and 0.97 on Q33 / Q34, so the Mac's ~1.03x does not show there.

@@ -585,6 +585,28 @@ size_t RewriteHeaderUncompressed(const uint8_t* p, const uint8_t* end, int32_t b
   return static_cast<size_t>(in.p - p);
 }
 
+// Index key of the image's entry positions (ImageDict::starts), behind its last page.
+constexpr int64_t kDictStartsKey = -1;
+
+// The positions of a PLAIN byte_array dictionary page's `n` entries, as ImageDict::starts.
+// Empty when the page does not hold exactly n entries (the decode reports that).
+std::vector<uint32_t> DictStarts(const uint8_t* page, size_t len, int32_t n) {
+  std::vector<uint32_t> starts;
+  if (n <= 0) return starts;
+  starts.reserve(static_cast<size_t>(n) + 1);
+  size_t at = 0;
+  for (int32_t i = 0; i < n; ++i) {
+    if (len - at < 4) return {};
+    const int32_t l = ReadLE32(page + at);
+    at += 4;
+    if (l < 0 || static_cast<size_t>(l) > len - at) return {};
+    starts.push_back(static_cast<uint32_t>(at));
+    at += static_cast<size_t>(l);
+  }
+  starts.push_back(static_cast<uint32_t>(at + 4));
+  return starts;
+}
+
 class ChunkPageSource {
  public:
   // `skips_pages`: the decode follows a page jump plan, so it skips pages by
@@ -597,7 +619,7 @@ class ChunkPageSource {
                   const uint8_t* data, size_t size, bool skips_pages, bool predicated,
                   bool fill_ok, const DrakenChunkEntry* swap_from)
       : req_(req), data_(data), predicated_(predicated && swap_from == nullptr),
-        swap_from_(swap_from) {
+        swap_from_(swap_from), byte_array_(col->physical_type == "byte_array") {
     if (req == nullptr || !req->admit || (swap_from == nullptr && !fill_ok)) return;
     if (swap_from == nullptr && req->remote && col->codec != 0) {
       // A remote COMPRESSED chunk's miss fills its bytes as fetched (§30): one
@@ -727,6 +749,7 @@ class ChunkPageSource {
       const uint8_t* filled; size_t filled_len;
     };
     std::vector<ImgPage> plan;
+    std::vector<uint32_t> starts;
     rugo_pq_write::TCompactWriter headers;
     const uint8_t* cursor = data_;
     const uint8_t* end = data_ + size;
@@ -760,6 +783,8 @@ class ChunkPageSource {
         pg.filled = fill_ + slot[1];
         pg.filled_len = static_cast<size_t>(slot[2]);
       }
+      if (h.page_type == 2 && byte_array_)
+        starts = DictStarts(pg.filled, pg.filled_len, h.num_values);
       const size_t body_len = pg.raw_len + pg.filled_len;
       if (body_len > static_cast<size_t>(INT32_MAX)) { abandon(); return; }
       pg.hdr_start = headers.size();
@@ -771,6 +796,8 @@ class ChunkPageSource {
 
     size_t total = 0;
     for (const ImgPage& pg : plan) total += pg.hdr_len + pg.raw_len + pg.filled_len;
+    const size_t starts_at = total;
+    total += starts.size() * sizeof(uint32_t);
     uint8_t* image = draken_cc_fill_alloc(static_cast<int64_t>(total));
     std::vector<int64_t> img_index;
     img_index.reserve(plan.size() * 3);
@@ -784,6 +811,12 @@ class ChunkPageSource {
       img_index.push_back(pg.hdr_off);
       img_index.push_back(static_cast<int64_t>(page_start));
       img_index.push_back(static_cast<int64_t>(at - page_start));
+    }
+    if (!starts.empty()) {
+      std::memcpy(image + starts_at, starts.data(), starts.size() * sizeof(uint32_t));
+      img_index.push_back(kDictStartsKey);
+      img_index.push_back(static_cast<int64_t>(starts_at));
+      img_index.push_back(static_cast<int64_t>(starts.size() * sizeof(uint32_t)));
     }
     draken_cc_fill_discard(fill_);
     fill_ = nullptr;
@@ -845,6 +878,7 @@ class ChunkPageSource {
   const uint8_t* data_;
   bool predicated_ = false;
   const DrakenChunkEntry* swap_from_ = nullptr;
+  bool byte_array_ = false;
   bool verbatim_ = false;   // a remote UNCOMPRESSED chunk: commit copies data_ whole
   int64_t claimed_ = 0;     // bytes counted against the scan's fill total (claim)
   bool kept_ = false;       // the fill entered the cache: the claim stands
@@ -873,10 +907,17 @@ void DecodeFromChunkImage(DecodedColumn& result, const DrakenChunkEntry* hit,
                           int32_t* ext_int32, float* ext_float32,
                           const uint8_t* row_mask, bool prefer_dict,
                           const ValuePredicate* skip_pred, const PageJumpPlan* jump,
-                          PageSearchOut* search, bool length_only) {
+                          PageSearchOut* search, bool length_only, bool borrow) {
   const uint8_t* img = nullptr;
   int64_t img_len = 0;
   draken_cc_entry_bytes(hit, &img, &img_len);
+  ImageDict image_dict;
+  image_dict.borrow = borrow;
+  int64_t starts_len = 0;
+  if (draken_cc_page(hit, kDictStartsKey, &image_dict.starts, &starts_len)) {
+    image_dict.n = static_cast<uint32_t>(starts_len / 4 - 1);
+    img_len -= starts_len;   // the pages end where the positions begin
+  }
   // (original header offset) -> (image offset, image page length)
   auto map = [&](int64_t off, int64_t* img_off, int64_t* page_len) -> bool {
     const uint8_t* p = nullptr;
@@ -922,7 +963,7 @@ void DecodeFromChunkImage(DecodedColumn& result, const DrakenChunkEntry* hit,
                         ext_int64, ext_float64, ext_int32, ext_float32,
                         row_mask, prefer_dict, skip_pred,
                         jump != nullptr ? &img_jump : nullptr, search, length_only,
-                        /*cache=*/nullptr);
+                        /*cache=*/nullptr, &image_dict);
 }
 }  // namespace
 
@@ -951,7 +992,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                                     const PageJumpPlan* jump,
                                     PageSearchOut* search,
                                     bool length_only,
-                                    const ChunkCacheRequest* cache) {
+                                    const ChunkCacheRequest* cache,
+                                    const ImageDict* image_dict) {
   result.reset();
   // A masked decode (a later column of a multi-predicate scan, pass 2) fills too:
   // it still decompresses every page it walks, and commit() refuses a chunk with a
@@ -984,7 +1026,11 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     if (hit != nullptr && !draken_cc_entry_compressed(hit)) {
       DecodeFromChunkImage(result, hit, target_col, ext_int64, ext_float64, ext_int32,
                            ext_float32, row_mask, prefer_dict, skip_pred, jump, search,
-                           length_only);
+                           length_only, cache->keep != nullptr);
+      if (result.dict_page != nullptr && own_pin.p != nullptr) {
+        *cache->keep = own_pin.p;   // the result reads the image: the caller unpins
+        own_pin.p = nullptr;
+      }
       return;
     }
     if (hit != nullptr) {
@@ -1289,6 +1335,8 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // the full dictionary then rode out to the engine a second time.
     const uint8_t* dict_bytes = nullptr;
     size_t dict_bytes_len = 0;
+    const bool borrow_dict = image_dict != nullptr && image_dict->borrow &&
+                             target_col->max_repetition_level == 0;
     bool dict_in_arena = true;
 
     // Keep decompressed buffers alive across dictionary and data page decoding.
@@ -1328,7 +1376,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
         // this costs ClickBench 5.0%, JOB 2.1%).
         const bool zc_byte_array = result.type == "byte_array";
 
-        if (zc_byte_array && target_col->codec == 0 && search_str_on) {
+        if (zc_byte_array && target_col->codec == 0 && (search_str_on || borrow_dict)) {
           // Search armed: no copy — the page is read in place (file bytes or a
           // chunk-cache image) and settled after the entry verdicts are known.
           dict_data_ptr  = dict_compressed_data;
@@ -1478,6 +1526,17 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           dict_bytes_len = dict_data_size;
           result.string_dict_offsets.reserve(dict_size);
           result.string_dict_lens.reserve(dict_size);
+          if (image_dict != nullptr && image_dict->starts != nullptr && dict_size > 0 &&
+              image_dict->n == static_cast<uint32_t>(dict_size)) {
+            uint32_t* off = result.string_dict_offsets.extend(static_cast<size_t>(dict_size));
+            int32_t* len = result.string_dict_lens.extend(static_cast<size_t>(dict_size));
+            std::memcpy(off, image_dict->starts, static_cast<size_t>(dict_size) * 4);
+            for (int32_t i = 0; i + 1 < dict_size; ++i)
+              len[i] = static_cast<int32_t>(off[i + 1] - off[i] - 4u);
+            len[dict_size - 1] = static_cast<int32_t>(
+                static_cast<uint32_t>(ReadLE32(image_dict->starts + static_cast<size_t>(dict_size) * 4)) -
+                off[dict_size - 1] - 4u);
+          } else
           for (int32_t i = 0; i < dict_size && dict_data_ptr + 4 <= dict_end; i++) {
             int32_t length = ReadLE32(dict_data_ptr);
             dict_data_ptr += 4;
@@ -1777,6 +1836,11 @@ void DecodeColumnFromChunk(DecodedColumn &result,
           result.string_dict_arena.clear();
           result.string_dict_offsets.clear();
           result.string_dict_lens.clear();
+          return;
+        }
+        if (borrow_dict) {
+          result.dict_page = dict_bytes;
+          result.dict_page_len = dict_bytes_len;
           return;
         }
         // No verdict to compact by: the arena becomes the page, as without the
@@ -4041,11 +4105,13 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 const uint32_t off = result.string_dict_offsets[code];
                 const int32_t  len = result.string_dict_lens[code];
                 append_value(
-                    result.string_dict_arena.data() + off,
+                    result.dict_base() + off,
                     static_cast<size_t>(len));
               }
             }
             result.dict_indices.clear();
+            result.dict_page = nullptr;
+            result.dict_page_len = 0;
             result.string_dict_arena.clear();
             result.string_dict_offsets.clear();
             result.string_dict_lens.clear();
@@ -4095,6 +4161,7 @@ void DecodeColumnFromChunk(DecodedColumn &result,
                 kRederiveMaxCardinality,
                 (size_t)total_needed / 2);
             bool interning = rederive && dict_cap > 0;
+            if (interning) result.own_dict_page();   // new entries are appended to it
             if (interning && unified_dict_map.empty()) {
               SeedDictionaryMapFromArena(
                   unified_dict_map,

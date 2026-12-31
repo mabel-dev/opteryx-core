@@ -471,6 +471,11 @@ def _bind_search_index(node: Expression, context: Any) -> None:
                 raise UnsupportedSyntaxError(
                     "MATCH searches a column's index, so it takes a column."
                 )
+            if context.relations.get(column.source) == "materialized_cte":
+                raise UnsupportedSyntaxError(
+                    f"MATCH cannot search `{column.query_column}`: it comes from a CTE that is read "
+                    "more than once, which does not carry a search index. Search inside the CTE."
+                )
             raise UnsupportedSyntaxError(
                 f"MATCH needs a search index on `{column.query_column}`. Create one with "
                 f"`CREATE TEXT INDEX <name> ON <table> ({column.query_column})` to find words, or "

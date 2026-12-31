@@ -30,6 +30,7 @@ The Binder does NOT restructure the plan or make cost-based decisions; that is t
 Optimizer's responsibility.
 """
 
+from opteryx.compiled.planner.binder_core import refuse_case_variant_matches
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.planner.binder.binding_context import BindingContext
 from opteryx.planner.binder.common import BinderVisitor
@@ -219,6 +220,7 @@ def do_bind_phase(
     context.shared_cte_schemas = shared_cte_schemas
 
     plan, _ = binder_visitor.traverse(plan, root_node, context=context)
+    refuse_case_variant_matches(plan_context)
     bound_steps.extend(context.schema_steps)
     _finish_lazy_scans(bound_steps, plan_context)
 

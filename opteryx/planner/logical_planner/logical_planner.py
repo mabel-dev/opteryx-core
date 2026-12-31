@@ -1965,6 +1965,32 @@ def _grouped_output_name(node) -> str:
     return format_expression(node)
 
 
+class _BySpelling:
+    """What each rendered expression stands for. Looked up as written first, and then
+    ignoring case - noted in `case_folded_matches`, because in a relation holding both
+    `Id` and `id` the two are different columns."""
+
+    def __init__(self, plan_context):
+        self._exact: dict = {}
+        self._folded: dict = {}
+        self._matches = plan_context.case_folded_matches
+
+    def add(self, text: str, value) -> None:
+        self._exact.setdefault(text, value)
+        self._folded.setdefault(text.lower(), (text, value))
+
+    def names(self, text: str) -> bool:
+        return text.lower() in self._folded
+
+    def get(self, text: str):
+        if text in self._exact:
+            return self._exact[text]
+        spelled, value = self._folded.get(text.lower(), (None, None))
+        if spelled is not None:
+            self._matches.add((text, spelled))
+        return value
+
+
 def _grouped_reference_keys(node) -> tuple:
     """The spellings an expression above the grouping may use to name `node`.
 
@@ -1974,9 +2000,9 @@ def _grouped_reference_keys(node) -> tuple:
     that named it wrote `i_class`. Indexing only one of them left the other spelling
     unmatched and the column unresolvable above the boundary.
     """
-    _keys = [format_expression(node).lower()]
+    _keys = [format_expression(node)]
     if node.node_type == NodeType.IDENTIFIER and node.source_column:
-        _keys.append(node.source_column.lower())
+        _keys.append(node.source_column)
     return tuple(_keys)
 
 
@@ -2000,7 +2026,7 @@ def _refuse_ungrouped_column(column: str, where: str, grouped: bool) -> None:
 
 
 def _rebase_over_aggregate(
-    tree, names: dict, skipped: set, passthrough: set, memo: dict, where: str, grouped: bool
+    tree, names: _BySpelling, skipped: set, passthrough: set, memo: dict, where: str, grouped: bool
 ):
     """Re-point an expression written over the PRE-aggregation rows at the grouped rows.
 
@@ -2042,9 +2068,9 @@ def _rebase_over_aggregate(
 
     _name = None
     if tree.node_type == NodeType.IDENTIFIER and tree.source_column:
-        _name = names.get(tree.source_column.lower())
+        _name = names.get(tree.source_column)
     if _name is None:
-        _name = names.get(format_expression(tree).lower())
+        _name = names.get(format_expression(tree))
 
     if _name is not None:
         _reference = LogicalColumn(
@@ -2434,9 +2460,10 @@ def _values_as_select(ast_branch: dict) -> dict:
 
 def _projection_except_columns(projection):
     """`SELECT * EXCEPT (...)`: the EXCEPT list rides on a leading WILDCARD, the only
-    expression that has one."""
+    expression that has one. The list of a `t.* EXCEPT (...)` belongs to that wildcard alone
+    and the binder reads it from there."""
     head = projection[0]
-    if head.node_type != NodeType.WILDCARD:
+    if head.node_type != NodeType.WILDCARD or head.value is not None:
         return None
     return head.except_columns
 
@@ -2913,9 +2940,9 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
     # Project is the KEY EXPRESSION, which the aggregate does emit — never its leaves.
     if _having:
         _projection_aliases = {p.alias.lower() for p in _projection if p.alias}
-        _seen_expressions = {format_expression(p).lower() for p in _projection}
+        _seen_expressions = {format_expression(p) for p in _projection}
         _seen_expressions.update(
-            _qualified_name(p).lower() for p in _projection if _qualified_name(p)
+            _qualified_name(p) for p in _projection if _qualified_name(p)
         )
 
         _having_aggregates = get_all_nodes_of_type(
@@ -2937,7 +2964,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
             # The binder dedups the aggregate list by schema_column.identity, so an
             # aggregate already named in the SELECT is not computed twice.
             _aggregates.append(_aggregate)
-            _key = format_expression(_aggregate).lower()
+            _key = format_expression(_aggregate)
             if _key not in _seen_expressions:
                 _seen_expressions.add(_key)
                 _having_passthrough.append(_aggregate)
@@ -2973,13 +3000,14 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         # Project, and pushdown simply declines to move a predicate it cannot resolve
         # below. An unprojected key keeps the GROUP BY's node and rides through as a
         # pass-through column below.
-        _projection_by_rendering = {}
+        _projection_by_rendering = _BySpelling(plan_context)
         for _column in _projection:
-            _projection_by_rendering.setdefault(format_expression(_column).lower(), _column)
-        _group_key_renderings = {}
+            _projection_by_rendering.add(format_expression(_column), _column)
+        _group_key_renderings = _BySpelling(plan_context)
         for _key in _explicit_groups:
-            _rendering = format_expression(_key).lower()
-            _group_key_renderings[_rendering] = _projection_by_rendering.get(_rendering, _key)
+            _rendering = format_expression(_key)
+            _projected = _projection_by_rendering.get(_rendering)
+            _group_key_renderings.add(_rendering, _key if _projected is None else _projected)
 
         # Largest-first, and SUBSTITUTING: the whole `UPPER(name)` matches before its
         # leaf `name` is reached, and the matched subtree is REPLACED by the group key's
@@ -2994,7 +3022,10 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         def _substitute_group_keys(_node):
             if not is_expression(_node):
                 return _node
-            _rendering = format_expression(_node).lower()
+            if _node.node_type == NodeType.AGGREGATOR:
+                # its operands are read below the grouping, not from it
+                return _node
+            _rendering = format_expression(_node)
             _key_node = _group_key_renderings.get(_rendering)
             if _key_node is not None:
                 _matched_keys.append((_rendering, _key_node))
@@ -3053,7 +3084,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                     f"**GROUP BY**, wrap it in an aggregate, or filter on it in **WHERE** "
                     "(which runs before the grouping)."
                 )
-            _key = format_expression(_identifier).lower()
+            _key = format_expression(_identifier)
             if _key not in _seen_expressions:
                 _seen_expressions.add(_key)
                 _having_passthrough.append(_identifier)
@@ -3141,7 +3172,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         _grouped_aggregates: list = []
         _seen_renderings: set = set()
         for _aggregate in _aggregates:
-            _rendering = format_expression(_aggregate).lower()
+            _rendering = format_expression(_aggregate)
             if _rendering not in _seen_renderings:
                 _seen_renderings.add(_rendering)
                 _grouped_aggregates.append(_aggregate)
@@ -3152,7 +3183,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         _grouped_columns: list = [
             _key for _key in _grouped_keys if _key.node_type != NodeType.LITERAL
         ] + _grouped_aggregates
-        _grouped_names: dict = {}
+        _grouped_names = _BySpelling(plan_context)
         _grouped_taken: set = set()
         for _column in _grouped_columns:
             _output_name = _grouped_output_name(_column)
@@ -3167,7 +3198,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                 )
             _grouped_taken.add(_output_name)
             for _key in _grouped_reference_keys(_column):
-                _grouped_names[_key] = _output_name
+                _grouped_names.add(_key, _output_name)
 
         # A SELECT alias standing for a group key or an aggregate reaches the grouped
         # relation too. HAVING is planned BELOW the boundary (see the note where its
@@ -3179,16 +3210,15 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         for _column in _projection:
             if not _column.alias:
                 continue
-            _alias_key = _column.alias.lower()
-            if _alias_key in _grouped_names:
+            if _grouped_names.names(_column.alias):
                 continue
             _target = None
             if _column.node_type == NodeType.IDENTIFIER and _column.source_column:
-                _target = _grouped_names.get(_column.source_column.lower())
+                _target = _grouped_names.get(_column.source_column)
             if _target is None:
-                _target = _grouped_names.get(format_expression(_column).lower())
+                _target = _grouped_names.get(format_expression(_column))
             if _target is not None:
-                _grouped_names[_alias_key] = _target
+                _grouped_names.add(_column.alias, _target)
 
         # Names that resolve ABOVE the grouping rather than against it: a window's
         # output column, and a SELECT alias the statement's ORDER BY names (the Project
@@ -3573,26 +3603,22 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         # whilst being able to order by aliases created by the projection means
         # we need to do specific checks
         if _order_by_columns:
-            # Collect qualified names and aliases from projection columns
+            # An alias is matched ignoring case. A column or an expression is matched as
+            # written: `Id` and `id` may be two columns, and where they are one the binder
+            # drops the second.
+            projection_aliases_lower = {
+                proj_col.alias.lower() for proj_col in _projection if proj_col.alias
+            }
             projection_qualified_names = {
                 _qualified_name(proj_col) for proj_col in _projection if _qualified_name(proj_col)
-            }.union({f".{proj_col.alias}" for proj_col in _projection if proj_col.alias})
-
-            # Compare projection and ORDER BY identifiers case-insensitively
-            projection_qualified_names_lower = {n.lower() for n in projection_qualified_names}
-
-            # Collect expression columns from projection (lowercased)
-            projection_expressions_lower = {
-                format_expression(proj_col).lower()
+            }
+            projection_expressions = {
+                format_expression(proj_col)
                 for proj_col in _projection
                 if proj_col.node_type != NodeType.IDENTIFIER
             }
-
-            # Collect source column names from projection (lowercased)
-            projection_source_columns_lower = {
-                f".{_source_column(proj_col)}".lower()
-                for proj_col in _projection
-                if _source_column(proj_col)
+            projection_source_columns = {
+                _source_column(proj_col) for proj_col in _projection if _source_column(proj_col)
             }
 
             # Remove columns from ORDER BY that are directly in the projection, aliased, or have the same expression
@@ -3602,22 +3628,22 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                 # a position names an output column, so there is nothing to carry
                 if not (ord_col.node_type == NodeType.LITERAL and ord_col.is_wildcard_order_position)
                 and (
-                    (_qualified_name(ord_col) or "").lower() not in projection_qualified_names_lower
-                    and f".{(_source_column(ord_col) or '')}".lower()
-                    not in projection_qualified_names_lower
-                    and f".{(_source_column(ord_col) or '')}".lower()
-                    not in projection_source_columns_lower
-                    and format_expression(ord_col).lower() not in projection_expressions_lower
+                    _qualified_name(ord_col) not in projection_qualified_names
+                    and (_source_column(ord_col) or "").lower() not in projection_aliases_lower
+                    and _source_column(ord_col) not in projection_source_columns
+                    and format_expression(ord_col) not in projection_expressions
                 )
             ]
 
             # Remove columns from ORDER BY that match the source of a wildcard in the projection
             if _projection_except_columns(_projection) is None:
                 for proj_col in [pc for pc in _projection if pc.node_type == NodeType.WILDCARD]:
+                    _excepted = {c.source_column.lower() for c in proj_col.except_columns or ()}
                     _order_by_columns_not_in_projection = [
                         ord_col
                         for ord_col in _order_by_columns_not_in_projection
                         if (getattr(ord_col, "source", None) or "").lower() != (proj_col.value[0] or "").lower()
+                        or ord_col.source_column.lower() in _excepted
                     ]
 
         project_step = ProjectStep()
@@ -3629,16 +3655,24 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         if previous_step_id is not None:
             inner_plan.add_edge(previous_step_id, step_id)
 
-    # EXCEPT with ORDER BY creates complex situations
+    # `SELECT * EXCEPT (...)` already returns every plain column it can be ordered by; an
+    # expression over them still has to be computed and carried through.
     if project_step and project_step.except_columns and _order_by_columns_not_in_projection:
+        _excepted = {c.source_column.lower() for c in project_step.except_columns}
         if any(
-            col.source_column in {c.source_column for c in project_step.except_columns}
-            for col in project_step.passthrough_columns
+            identifier.source_column.lower() in _excepted
+            for identifier in get_all_nodes_of_type(
+                _order_by_columns_not_in_projection, (NodeType.IDENTIFIER,)
+            )
         ):
             raise UnsupportedSyntaxError(
                 "Cannot **ORDER BY** columns excluded by the **EXCEPT** clause in the projection."
             )
-        project_step.passthrough_columns = []
+        project_step.passthrough_columns = [
+            col
+            for col in _order_by_columns_not_in_projection
+            if col.node_type != NodeType.IDENTIFIER
+        ]
 
     # HAVING expressions absent from the SELECT list ride through the Project so the
     # Filter above it can read them. Appended AFTER the EXCEPT/ORDER BY reconciliation
@@ -3650,10 +3684,10 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
     # twice trips the binder's duplicate-output check (AmbiguousIdentifierError).
     if project_step is not None and _having_passthrough:
         _existing = list(project_step.passthrough_columns or [])
-        _existing_keys = {format_expression(c).lower() for c in _existing}
+        _existing_keys = {format_expression(c) for c in _existing}
         for _column in _having_passthrough:
-            if format_expression(_column).lower() not in _existing_keys:
-                _existing_keys.add(format_expression(_column).lower())
+            if format_expression(_column) not in _existing_keys:
+                _existing_keys.add(format_expression(_column))
                 _existing.append(_column)
         project_step.passthrough_columns = _existing
 
