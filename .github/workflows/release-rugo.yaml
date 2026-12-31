@@ -56,7 +56,7 @@ jobs:
 
       - name: Install the Avro oracles (avro suite only)
         if: matrix.suite == 'avro'
-        run: python -m uv pip install --upgrade fastavro avro python-snappy "pyiceberg[sql-sqlite]"
+        run: python -m uv pip install --upgrade fastavro==1.16.0 avro python-snappy "pyiceberg[sql-sqlite]"
 
       - name: Compile rugo (draken + rugo only — no opteryx SQL engine, no Rust)
         run: python rugo/setup.py build_ext --inplace

@@ -394,11 +394,11 @@ def test_uuid_fixed16_and_null_column_and_ipv4():
     }
     # The typeless NULL column keeps its union even in a one-shot write; the rest are required.
     assert _field_unions(data) == {"u": False, "n": True, "ip": False, "top": False}
-    # Neither Python oracle applies `uuid` to a fixed (Avro 1.12 allows it; both hand back
-    # the 16 bytes, Apache with a warning); the bytes are the UUID's own.
-    want = [{"u": u.bytes, "n": None, "ip": 167772161, "top": 4294967295}]
-    assert _fastavro_rows(data) == want
-    assert _apache_rows(data) == want
+    # fastavro applies `uuid` to a fixed (Avro 1.12 allows it); Apache hands back the
+    # 16 bytes with a warning, and they are the UUID's own.
+    want = {"u": u, "n": None, "ip": 167772161, "top": 4294967295}
+    assert _fastavro_rows(data) == [want]
+    assert _apache_rows(data) == [{**want, "u": u.bytes}]
     # rugo honours the side channel: the column comes back as IPV4, the uuid as UUID.
     with avro.read_avro(data) as r:
         morsel = next(iter(r))
@@ -820,11 +820,11 @@ def test_uuid_fixed_is_defined_once_and_referenced_after():
         "a": {"type": "fixed", "name": "uuid", "namespace": "rugo", "size": 16, "logicalType": "uuid"},
         "b": "rugo.uuid",
     }
+    want = {"a": us, "b": [us[1], None, us[2], us[3]]}
     want_bytes = {"a": [u.bytes for u in us], "b": [us[1].bytes, None, us[2].bytes, us[3].bytes]}
-    assert _columns_of(_fastavro_rows(data), ["a", "b"]) == want_bytes
+    assert _columns_of(_fastavro_rows(data), ["a", "b"]) == want
     assert _columns_of(_apache_rows(data), ["a", "b"]) == want_bytes
-    got = _rugo_columns(data)
-    assert got == {"a": us, "b": [us[1], None, us[2], us[3]]}
+    assert _rugo_columns(data) == want
 
 
 @pytest.mark.parametrize("precision,width", [(1, 1), (2, 1), (3, 2), (9, 4), (10, 5), (18, 8), (19, 9), (38, 16)])
