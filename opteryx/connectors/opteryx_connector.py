@@ -1811,7 +1811,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 **located,
             )
 
-        self._commit(relation_name, _commit_create)
+        self._commit_and_fire(relation_name, _commit_create, author)
 
     def drop_relation(
         self, relation_name: str, if_exists: bool = False, author: Optional[str] = None
@@ -1830,7 +1830,13 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 return
             raise DatasetNotFoundError(dataset=relation_name, connector=self.__class__.__name__)
 
+        definitions = self._external_definitions(workspace)
+        if definitions is None:
+            catalog.drop_dataset(relative_id, author=author)
+            return
+        definitions.refuse_drop_of_external_table(relative_id)
         catalog.drop_dataset(relative_id, author=author)
+        definitions.external_table_dropped(relative_id, author=author)
 
     def collection_exists(self, collection_name: str) -> bool:
         """Check if a collection exists in the catalog."""
@@ -1983,6 +1989,10 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 return
             raise DatasetNotFoundError(dataset=collection_name, connector=self.__class__.__name__)
 
+        definitions = self._external_definitions(workspace)
+        if definitions is not None and definitions.collection_holds_definitions(relative_id):
+            raise CollectionNotEmptyError(collection_name)
+
         try:
             catalog.drop_collection(relative_id, author=author)
         except CollectionNotEmpty as exc:
@@ -1993,7 +2003,13 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
         # Without commit_truncation the catalog never moves current-snapshot-id: OK, nothing removed.
-        catalog.load_dataset(relative_id).truncate(author=author, commit_truncation=True)
+
+        def _commit_truncate():
+            dataset = catalog.load_dataset(relative_id)
+            dataset.truncate(author=author, commit_truncation=True)
+            return dataset
+
+        self._commit_and_fire(relation_name, _commit_truncate, author)
 
     def set_cluster_by(
         self, relation_name: str, columns: List[str], author: Optional[str] = None
@@ -2316,14 +2332,15 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         def _commit_add_files():
             dataset = catalog.load_dataset(relative_id)
-            return dataset.add_files(
+            dataset.add_files(
                 manifest=manifest,
                 author=author,
                 commit_message=commit_message,
                 **self._provenance_kwargs(dataset.add_files, read_sources, produced_by),
             )
+            return dataset
 
-        self._commit(relation_name, _commit_add_files)
+        self._commit_and_fire(relation_name, _commit_add_files, author)
 
     def _commit(self, relation_name: str, commit):
         """Run one catalog commit, translating a lost race into the engine's own error.
@@ -2382,7 +2399,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         def _commit_merge():
             dataset = catalog.load_dataset(relative_id)
-            return dataset.merge_commit(
+            dataset.merge_commit(
                 manifest=manifest,
                 positions=delete_positions,
                 author=author,
@@ -2391,8 +2408,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 baseline_snapshot_id=baseline_snapshot_id,
                 **self._provenance_kwargs(dataset.merge_commit, read_sources, produced_by),
             )
+            return dataset
 
-        self._commit(relation_name, _commit_merge)
+        self._commit_and_fire(relation_name, _commit_merge, author)
 
     def compaction_commit(
         self,
@@ -2416,16 +2434,19 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
         manifest = self._catalog_manifest_bytes("compaction_commit", rows)
-        self._commit(
-            relation_name,
-            lambda: catalog.load_dataset(relative_id).compaction_commit(
+
+        def _commit_compaction():
+            dataset = catalog.load_dataset(relative_id)
+            dataset.compaction_commit(
                 manifest=manifest,
                 retired_files=retired_files,
                 author=author,
                 baseline_snapshot_id=baseline_snapshot_id,
                 commit_message=commit_message,
-            ),
-        )
+            )
+            return dataset
+
+        self._commit_and_fire(relation_name, _commit_compaction, author, user_created=False)
 
     def vacuums_on_optimize(self, relation_name: str) -> bool:
         """See Writable.vacuums_on_optimize. An Iceberg catalog's answer is its workspace's
@@ -2473,7 +2494,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         def _commit_replace():
             dataset = catalog.load_dataset(relative_id)
-            return dataset.truncate_and_add_files(
+            dataset.truncate_and_add_files(
                 manifest=manifest,
                 author=author,
                 commit_message=commit_message,
@@ -2481,8 +2502,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                     dataset.truncate_and_add_files, read_sources, produced_by
                 ),
             )
+            return dataset
 
-        self._commit(relation_name, _commit_replace)
+        self._commit_and_fire(relation_name, _commit_replace, author)
 
     def relation_column_names(self, relation_name: str):
         """Return the dataset's current column names only (not full type fidelity)."""
@@ -2752,10 +2774,74 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             },
         )
 
+    # ── what the workspace's own catalog entry keeps ───────────────────────────
+
+    def _definitions(self, relation_name: str):
+        """`(workspace, relative id, catalog)` for the catalog that holds this name's tasks,
+        triggers and materialized-view registration.
+
+        They are catalog TEXT, like views, so they are kept where views are
+        (`view_store_connector`): in the workspace's own Opteryx catalog entry. For a
+        workspace whose tables are Opteryx's that is the catalog its tables are in; for one
+        bound to an Iceberg catalog it is not, and the Iceberg catalog has nowhere to put
+        them. Where a deployment binds an external catalog and has no Opteryx catalog
+        beside it, the external one is returned, and says what it does not support."""
+        workspace, relative_id = self._parse_identifier(relation_name)
+        return workspace, relative_id, self._definitions_catalog(workspace)
+
+    def _definitions_catalog(self, workspace: str):
+        catalog = self._get_catalog(workspace)
+        if getattr(catalog, "serves_catalog_records", True):
+            return catalog
+        from opteryx.connectors import workspace_settings_connector
+
+        store = workspace_settings_connector(workspace, self.telemetry)
+        return catalog if store is self else store._get_catalog(workspace)
+
+    def _writable_definitions(self, relation_name: str, statement: str):
+        """`_definitions`, refusing a deployment that has no catalog to keep them in."""
+        workspace, relative_id, catalog = self._definitions(relation_name)
+        if not getattr(catalog, "serves_catalog_records", True):
+            raise UnsupportedSyntaxError(
+                f"**{statement}** needs an Opteryx catalog to keep its definition in, and "
+                f"workspace **{workspace}** has only the external catalog it is bound to."
+            )
+        return workspace, relative_id, catalog
+
+    def _external_definitions(self, workspace: str):
+        """The catalog that keeps the definitions of a workspace whose tables are somewhere
+        else, or None: its tables are in that same catalog, or there is no such catalog, or
+        it is an older one that keeps nothing about tables it does not hold."""
+        definitions = self._definitions_catalog(workspace)
+        if definitions is self._get_catalog(workspace):
+            return None
+        return definitions if hasattr(definitions, "external_table_committed") else None
+
+    def _commit_and_fire(
+        self, relation_name: str, commit, author, user_created: bool = True
+    ) -> None:
+        """Run `commit`, which returns the dataset it wrote. Where the workspace's own
+        catalog could not have seen that, tell it, so that it fires the table's triggers.
+        The Opteryx catalog's datasets do this themselves."""
+        workspace, relative_id = self._parse_identifier(relation_name)
+        # Found first: failing to find it after the commit would report a write that landed
+        # as one that failed. `external_table_committed` does not raise.
+        definitions = self._external_definitions(workspace)
+        dataset = self._commit(relation_name, commit)
+        # None where the statement committed nothing, absent in an older catalog's dataset.
+        version = getattr(dataset, "committed_version", None)
+        if definitions is not None and version is not None:
+            definitions.external_table_committed(
+                relative_id,
+                version,
+                parent=dataset.committed_parent,
+                author=author,
+                user_created=user_created,
+            )
+
     def is_materialized_view(self, relation_name: str) -> bool:
         """Whether the dataset carries the catalog's materialized-view marker."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         # A catalog without the MV API (older library, or a test double) has
         # no materialized views - checked before importing the MV exception
@@ -2802,8 +2888,10 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             # subclasses KeyError, so this stays correct once it arrives.
             TaskAlreadyExists = KeyError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._writable_definitions(relation_name, "CREATE TASK")
+        if self._external_definitions(workspace) is not None and self.relation_exists(relation_name):
+            # The catalog below checks the names it keeps; this one it cannot see.
+            raise ValueError(f"{relation_name} is already the name of a table")
 
         # `reads` is passed only to a catalog that takes it: it is the newer of
         # the two declarations, and a registration that failed on it would
@@ -2859,8 +2947,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         except ImportError:
             TaskNotFound = KeyError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.alter_task_statement(
@@ -2887,8 +2974,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         except ImportError:
             TaskNotFound = KeyError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         if not if_exists:
             try:
@@ -2907,8 +2993,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         Tasks only. A materialized view IS what it writes, so the binder never
         asks this of one - see `_bind_subscription`.
         """
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         from opteryx_catalog.exceptions import TaskError
         from opteryx_catalog.exceptions import TaskNotFound
@@ -2928,8 +3013,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Record a subscription to a task's run outcomes."""
         from opteryx_catalog.exceptions import ListenerAlreadyExists
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.add_listener(relative_id, user=user, outcome=outcome)
@@ -2948,8 +3032,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Remove a subscription to a task's run outcomes."""
         from opteryx_catalog.exceptions import ListenerNotFound
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.drop_listener(relative_id, user=user)
@@ -2961,7 +3044,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
     def list_listeners_for_user(self, user: str) -> List[dict]:
         """The caller's own subscriptions in this connector's workspace."""
-        catalog = self._get_catalog(self.workspace)
+        catalog = self._definitions_catalog(self.workspace)
 
         # A catalog that predates listeners has none - the same skew tolerance
         # `is_task` applies to the task API itself.
@@ -3010,8 +3093,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         it, or - for a schedule or signal trigger - the task itself."""
         from opteryx_catalog.exceptions import MaterializedViewError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._writable_definitions(relation_name, "CREATE TRIGGER")
 
         holder = {}
         event = {}
@@ -3037,6 +3119,15 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 "time_zone": time_zone,
                 "window_source": source,
             }
+
+        definitions = self._external_definitions(workspace)
+        if definitions is not None:
+            # A run made by a clock, a signal or a person is windowed up to the table's
+            # current version, which that catalog has no way to look up.
+            source = relative_id if event_kind == "commit" else event["window_source"]
+            if source is not None:
+                dataset = self._get_catalog(workspace).load_dataset(source)
+                definitions.note_external_head(source, dataset.current_version)
 
         if or_replace:
             # `create_trigger` refuses to repoint an existing trigger, which is
@@ -3070,8 +3161,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Repoint the identity a trigger's unattended runs execute as."""
         from opteryx_catalog.exceptions import TriggerNotFound
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.set_trigger_owner(
@@ -3096,8 +3186,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Suspend or resume a trigger, leaving it in place either way."""
         from opteryx_catalog.exceptions import TriggerNotFound
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.set_trigger_suspended(
@@ -3122,8 +3211,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Set the floor between two firings of a trigger in the catalog; 0 removes it."""
         from opteryx_catalog.exceptions import TriggerNotFound
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.set_trigger_minimum_interval(relative_id, trigger_name, seconds, author=author)
@@ -3134,8 +3222,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
     def is_task(self, relation_name: str) -> bool:
         """Whether the catalog holds a task under this name."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         # A catalog without the task API (older library, or a test double) has
         # no tasks - checked before importing the exception types, which the
@@ -3154,8 +3241,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
     def task_definition(self, relation_name: str) -> str:
         """The task's current statement, from the catalog's statement record."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         # A catalog without the task API has no tasks - see `is_task`.
         if getattr(catalog, "get_task", None) is None:
@@ -3181,8 +3267,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
     def materialized_view_definition(self, relation_name: str) -> str:
         """The view's current defining SELECT, from the catalog's statement record."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         from opteryx_catalog.exceptions import DatasetNotFound
         from opteryx_catalog.exceptions import MaterializedViewError
@@ -3205,8 +3290,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
     def materialized_view_sources(self, relation_name: str) -> List[str]:
         """The view's recorded sources, from the same record the definition comes from."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         from opteryx_catalog.exceptions import DatasetNotFound
         from opteryx_catalog.exceptions import MaterializedViewError
@@ -3226,8 +3310,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Repoint `runs-as` on every refresh trigger of the view, in one catalog batch."""
         from opteryx_catalog.exceptions import MaterializedViewError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
         try:
             catalog.set_materialized_view_owner(relative_id, new_owner, author=author)
         except MaterializedViewError as exc:
@@ -3239,8 +3322,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Suspend or resume the view's automatic refresh in the catalog."""
         from opteryx_catalog.exceptions import MaterializedViewError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
         try:
             catalog.set_materialized_view_suspended(relative_id, suspended, author=author)
         except MaterializedViewError as exc:
@@ -3250,8 +3332,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         self, relation_name: str, status: str, author: str = None
     ) -> None:
         """Stamp the view's refresh state after a successful manual refresh."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
         catalog.mark_materialized_view_refreshed(relative_id, status=status, author=author)
 
     def validate_materialized_view(self, relation_name: str, source_tables) -> None:
@@ -3263,7 +3344,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         behind, a BASE TABLE with no view registration (personal.ginny.fix_first,
         2026-12-16).
         """
-        workspace, _ = self._parse_identifier(relation_name)
+        workspace, _, _ = self._writable_definitions(relation_name, "CREATE MATERIALIZED VIEW")
         for source in source_tables:
             source_workspace, _ = self._parse_identifier(source)
             if source_workspace != workspace:
@@ -3297,8 +3378,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         from opteryx_catalog.exceptions import MaterializedViewError
 
         self.validate_materialized_view(relation_name, source_tables)
-        workspace, _ = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        _, _, catalog = self._definitions(relation_name)
 
         try:
             catalog.create_materialized_view(
@@ -3317,8 +3397,21 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         """Drop a materialized view: its refresh triggers, then its backing dataset."""
         from opteryx_catalog.exceptions import MaterializedViewError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
+        if self._external_definitions(workspace) is not None:
+            if not self.is_materialized_view(relation_name):
+                if if_exists and not self.relation_exists(relation_name):
+                    return
+                raise DatasetNotFoundError(
+                    dataset=relation_name, connector=self.__class__.__name__
+                )
+            catalog.refuse_drop_of_external_table(relative_id)
+            # The rows first: they are the drop that can be refused, and a view left whole is
+            # better than a plain table under its name. Another engine may have dropped them.
+            if self.relation_exists(relation_name):
+                self._get_catalog(workspace).drop_dataset(relative_id, author=author)
+            catalog.drop_materialized_view(relative_id, author=author)
+            return
 
         if not catalog.dataset_exists(relative_id):
             if if_exists:
@@ -3353,8 +3446,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             # correct when the newer wheel arrives.
             TriggerNotFound = KeyError
 
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
 
         try:
             catalog.drop_trigger(
@@ -3700,8 +3792,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
     def list_triggers(self, relation_name: str) -> list:
         """The triggers a holder carries - a dataset's, or a task's for a
         schedule or signal trigger - as the catalog's plain dicts."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
         return catalog.list_triggers(relative_id, **self._holder_kwargs(relation_name))
 
     # View operations (Eidetic capability)

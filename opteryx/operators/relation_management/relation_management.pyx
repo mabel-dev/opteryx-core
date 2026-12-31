@@ -507,7 +507,12 @@ class RelationManagementNode(BasePlanNode):
             dropped = 0
             for relation_name in self.step.relation_names:
                 connector = self.step.connectors[relation_name]
-                if not connector.relation_exists(relation_name):
+                if not connector.relation_exists(relation_name) and not (
+                    # A view's rows can be in a catalog other engines write to. Without
+                    # them it is still a view, whose triggers fire until it is dropped.
+                    self.step.is_materialized_view
+                    and connector.is_materialized_view(relation_name)
+                ):
                     if self.step.if_exists:
                         continue
                     raise DatasetNotFoundError(connector=connector, dataset=relation_name)

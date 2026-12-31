@@ -285,15 +285,16 @@ def _gqlparser():
 
 
 def _definition(graph: str) -> str:
-    """The graph's canonical CREATE PROPERTY GRAPH text."""
-    from opteryx.connectors import connector_factory
+    """The graph's canonical CREATE PROPERTY GRAPH text, from where the statement that made
+    it put it, which is not the workspace's data binding (`view_store_connector`)."""
+    from opteryx.connectors import view_store_connector
     from opteryx.connectors.capabilities import Eidetic
 
     if graph.count(".") < 1:
         raise UnsupportedSyntaxError(
             f"**GRAPH_TABLE** needs the graph's full name; `{graph}` is not one."
         )
-    connector = connector_factory(graph, telemetry=None)
+    connector = view_store_connector(graph, telemetry=None)
     if not isinstance(connector, Eidetic):
         raise DatasetNotFoundError(dataset=graph, connector="PROPERTY GRAPH")
     try:

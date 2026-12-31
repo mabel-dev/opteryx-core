@@ -1069,10 +1069,15 @@ class InformationSchemaTriggersTable(BaseTable, _KeyColumnPredicatePushable):
             # nothing a task could hold - the guard `is_task` applies in the
             # connector, for the same reason.
             list_tasks = getattr(self.catalog, "list_tasks", None)
+            # The tables a trigger can hang off. In a workspace bound to an external
+            # catalog they are not this catalog's datasets.
+            list_holders = getattr(
+                self.catalog, "list_trigger_holders", self.catalog.list_datasets
+            )
             for collection in self.catalog.list_collections():
                 if not _key_predicates_allow(compiled, {"trigger_collection": collection}):
                     continue
-                for name in self.catalog.list_datasets(collection):
+                for name in list_holders(collection):
                     source_table = f"{collection}.{name}"
                     # A commit trigger's holder IS its event_object_table, so a
                     # predicate on either skips the round trip.
