@@ -266,6 +266,7 @@ class Writable:
         produced_by: Optional[str] = None,
         *,
         baseline_snapshot_id: Optional[int],
+        baseline_schema_id: Optional[str] = None,
     ) -> None:
         """Commit pre-written data files AND row-level deletes as ONE snapshot.
 
@@ -299,6 +300,8 @@ class Writable:
             baseline_snapshot_id: the snapshot of the relation this statement read,
                 None if it had none. The commit is refused if any commit since may
                 have changed or removed rows.
+            baseline_schema_id: the schema it read them under. A store that changes a
+                column without a new snapshot refuses the commit if one it read has.
 
         Raises:
             ValueError: If the relation doesn't exist, both arguments are empty,
@@ -889,6 +892,7 @@ class Writable:
         author: Optional[str] = None,
         baseline_snapshot_id: Optional[int] = None,
         commit_message: Optional[str] = None,
+        baseline_schema_id: Optional[str] = None,
     ) -> None:
         """Retire whole data files and add their replacements as ONE snapshot.
 
@@ -912,6 +916,7 @@ class Writable:
                 enforces its own conflict check: every file in `retired_files`
                 must still be live at commit, or the commit is refused
             commit_message: overrides the store's default message
+            baseline_schema_id: the schema the pass read, as in `merge_commit`
         """
         # Reachable for the same reason as set_cluster_by: a connector with no
         # catalog has no file layout to compact.

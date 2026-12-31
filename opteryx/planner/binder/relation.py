@@ -3232,6 +3232,7 @@ def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     node.file_paths = target_scan.row_identity_files or ()
     # The commit is refused if rows changed since THIS snapshot, not since the commit began.
     node.baseline_snapshot_id = target_scan.connector.snapshot_id
+    node.baseline_schema_id = target_scan.connector.schema_id
     node.columns = []  # binder convention; MERGE produces no output columns
 
     # ---- output shape -----------------------------------------------------

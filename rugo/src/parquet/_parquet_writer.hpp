@@ -351,6 +351,9 @@ struct ColumnInput {
   // LK_FLOAT16), so max_def is 2 not 3 (array_max_def). Every non-null row
   // holds exactly vector_dim elements; the caller enforces that and finiteness.
   int32_t vector_dim = 0;
+  // The same vectors as a plain LIST of REQUIRED FLOAT (elem_type PT_FLOAT, f32): for a
+  // table format with no vector type, whose readers would refuse a FINITE_VECTOR.
+  bool vector_as_list = false;
 
   // ---- a leaf of a group column (a shredded VARIANT, variant_columns.hpp) ----
   // `path` is the leaf's path_in_schema from the top-level field down; empty for
@@ -1584,7 +1587,7 @@ inline PageBuild build_array_data_page(const ColumnInput &col, int codec,
   elem.type = col.elem_type;
   elem.is_utf8 = col.elem_is_utf8;
   elem.validity = nullptr; // present-only; nullity is in the def levels
-  elem.logical = col.vector_dim > 0 ? LK_FLOAT16 : LK_NONE;
+  elem.logical = col.vector_dim > 0 && !col.vector_as_list ? LK_FLOAT16 : LK_NONE;
   if (elem.alp) encode_values_alp(elem, col.num_elements, body);
   else encode_values(elem, col.num_elements, body);
 
@@ -2680,7 +2683,7 @@ inline void write_schema(TCompactWriter &w, const std::vector<ColumnInput> &cols
         emit_field_id(w, lvl == 0 ? c.field_id : elem_id(lvl - 1));
         w.writeFieldHeader(CT_STRUCT, 10);         // logicalType
         w.structBegin();                           //   LogicalType union
-        if (c.vector_dim > 0) {
+        if (c.vector_dim > 0 && !c.vector_as_list) {
           w.writeFieldHeader(CT_STRUCT, 20);       //   FINITE_VECTOR member
           w.structBegin();                         //   FiniteVectorType
           w.writeI32Field(1, c.vector_dim);        //     num_elements
@@ -2702,6 +2705,13 @@ inline void write_schema(TCompactWriter &w, const std::vector<ColumnInput> &cols
 
       w.structBegin();                             // "element" leaf
       w.writeI32Field(1, (int32_t)c.elem_type);    // type
+      if (c.vector_as_list) {
+        w.writeI32Field(3, REP_REQUIRED);
+        w.writeStringField(4, "element");
+        emit_field_id(w, elem_id(0));
+        w.structEnd();
+        continue;
+      }
       if (c.vector_dim > 0) {
         // FINITE_VECTOR leaf: REQUIRED FLBA(2) annotated FLOAT16 (LogicalTypes.md
         // "Finite Vectors" requires the element REQUIRED).
@@ -4605,7 +4615,7 @@ class StreamingParquetWriter {
           a.is_array == b.is_array && a.array_depth == b.array_depth &&
           a.elem_type == b.elem_type && a.elem_is_utf8 == b.elem_is_utf8 &&
           a.path == b.path && a.max_def == b.max_def && a.leaf_required == b.leaf_required &&
-          a.vector_dim == b.vector_dim;
+          a.vector_dim == b.vector_dim && a.vector_as_list == b.vector_as_list;
       if (!same_type)
         throw std::invalid_argument(at + ": column '" + b.name +
                                     "' has a different type from the first row group's");

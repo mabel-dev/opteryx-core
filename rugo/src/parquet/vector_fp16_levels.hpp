@@ -9,6 +9,10 @@
 // nesting level, a REQUIRED element, exactly n elements in every non-null row — and
 // throws std::invalid_argument on a file that breaks it rather than reading it some
 // other way. Pure C++, no Python.
+//
+// A LIST<FLOAT> that a table declares a vector (IsVectorFp32Leaf) is the same walk: the
+// decoder has made its plain values halves. Its element may be OPTIONAL, as most writers
+// declare it, but no element may be null.
 
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +23,7 @@
 #include <vector>
 
 #include "decode.hpp"  // DecodedColumn
+#include "half_floats.hpp"
 
 namespace rugo::_parquet {
 
@@ -36,10 +41,11 @@ inline uint32_t vector_fp16_dimension(const DecodedColumn& col) {
 inline uint32_t vector_fp16_rows(const DecodedColumn& col) {
     if (!col.vector_rows.empty()) return (uint32_t)col.vector_rows.size();
     if (col.max_rep_level != 1 || col.list_def_thresholds.size() != 2u ||
-        col.max_def_level != col.list_def_thresholds[1] + 1)
+        (col.max_def_level != col.list_def_thresholds[1] + 1 &&
+         !(col.type == "float32" && col.max_def_level == col.list_def_thresholds[1] + 2)))
         throw std::invalid_argument(
             "parquet FINITE_VECTOR: column is not the canonical 3-level list with a "
-            "REQUIRED element (max_rep_level " + std::to_string(col.max_rep_level) +
+            "present element (max_rep_level " + std::to_string(col.max_rep_level) +
             ", max_def_level " + std::to_string(col.max_def_level) + ")");
     if (col.rep_levels.size() != col.def_levels.size())
         throw std::invalid_argument("parquet FINITE_VECTOR: rep/def level counts differ");
@@ -64,10 +70,15 @@ struct VectorFp16Source {
 
     explicit VectorFp16Source(const DecodedColumn& c)
         : col(c),
-          use_codes(!c.dict_codes_array.empty() && !c.dict_int64_values.empty()),
+          use_codes(!c.dict_codes_array.empty() &&
+                    (!c.dict_int64_values.empty() || !c.dict_float32_values.empty())),
           use_indices(!use_codes && !c.dict_indices.empty()),
           cw((c.code_width == 1 || c.code_width == 2 || c.code_width == 4) ? c.code_width : 1) {
-        if (use_codes || use_indices) {
+        if ((use_codes || use_indices) && !c.dict_float32_values.empty()) {
+            dict.resize(c.dict_float32_values.size());
+            if (!floats_to_halves(c.dict_float32_values.data(), dict.size(), dict.data()))
+                throw std::invalid_argument("parquet vector column: an element is not a finite half float");
+        } else if (use_codes || use_indices) {
             dict.resize(c.dict_int64_values.size());
             for (size_t k = 0; k < dict.size(); ++k) {
                 const uint16_t be = (uint16_t)c.dict_int64_values[k];
@@ -263,7 +274,7 @@ inline bool fill_vector_fp16(const DecodedColumn& col, uint32_t dimension, uint3
         if (row < 0)
             throw std::invalid_argument("parquet FINITE_VECTOR: first level continues a row");
         if (d != present)
-            throw std::invalid_argument(tag + std::to_string(row) + " is an empty vector");
+            throw std::invalid_argument(tag + std::to_string(row) + " is an empty vector, or has a null element");
         if (filled == dimension)
             throw std::invalid_argument(tag + std::to_string(row) + " holds more than " +
                                         std::to_string(dimension) + " elements");

@@ -172,6 +172,11 @@ class BaseTable:
     # files; for Avro, as READ_AVRO).
     data_files_match_field_ids = False
 
+    def parquet_field_names(self):
+        """How a scan of Parquet files finds the table's columns in them: a pool_reader
+        FieldNames, which goes by field id, or None, which goes by name."""
+        return None
+
     def declared_nested_fields(self):
         """{field id: NestedField}: the shape this source declares for each nested column, which a scan
         verifies each data file against. None declared = {} (the file is the schema)."""

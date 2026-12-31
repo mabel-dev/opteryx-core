@@ -331,3 +331,18 @@ LIST depth 1 and 2, with pyarrow's `PARQUET:field_id` and rugo's `read_metadata`
 as oracles. They also check the data is unchanged by ids, that output is
 byte-identical without them, the streaming writer, patch and append, and every
 refusal.
+
+## Vectors as lists (`vectors_as_lists=`, 2026-12-31)
+
+`open_parquet_writer(..., vectors_as_lists=True)` writes a VECTOR_FP16 column as a LIST of
+REQUIRED FLOAT, each half widened exactly, with no FINITE_VECTOR annotation. It is for a
+table format that has no vector type: Iceberg before version 4 (opteryx-iceberg's
+`embeddings.py`). The default, and every file of the Opteryx catalog, stays FINITE_VECTOR.
+
+Such a file does not say its column is a vector, so the table must. The scan's footer
+shim (`src/cpp/engine/parquet_field_names.hpp`) gives a declared column's LIST<FLOAT> leaf
+the logical type `vector_fp16(n)`, and the decoder makes its floats halves: rounded to
+nearest, and refused if an element is null or has no finite half, or a row is not `n` long.
+
+Measured on 40,000 random vectors of 1,024: 94 MB against 75 MB as FINITE_VECTOR (both
+zstd), and a cosine top-5 in 19 ms against 12 ms.

@@ -1197,6 +1197,10 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     int flba_byte_width = 0;
     bool flba_int128 = false;
     bool fp16_raw = false;  // FINITE_VECTOR FLOAT16 leaf: PLAIN values land raw in fp16_values
+    // A LIST<FLOAT> read as vectors: decoded as floats, then made halves after the walk.
+    const bool fp32_vector =
+        IsVectorFp32Leaf(target_col->logical_type, target_col->physical_type) &&
+        target_col->max_repetition_level > 0;
     if (target_col->physical_type == "fixed_len_byte_array") {
       const bool flba_uuid =
           target_col->logical_type == "uuid" && target_col->type_length == 16;
@@ -1650,9 +1654,11 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     // page that cannot be proven expands the rows so far (flush_vector_rows), and every
     // later page expands its levels.
     bool vector_rows_only =
-        fp16_raw && dict_size == 0 && target_col->max_repetition_level == 1 &&
+        (fp16_raw || fp32_vector) && dict_size == 0 && target_col->max_repetition_level == 1 &&
         target_col->list_def_thresholds.size() == 2u &&
-        target_col->max_definition_level == target_col->list_def_thresholds[1] + 1;
+        (target_col->max_definition_level == target_col->list_def_thresholds[1] + 1 ||
+         (fp32_vector &&
+          target_col->max_definition_level == target_col->list_def_thresholds[1] + 2));
     const uint32_t vector_dimension =
         vector_rows_only ? rugo::_parquet::vector_fp16_dimension(result) : 0u;
     auto flush_vector_rows = [&]() {
@@ -4394,6 +4400,17 @@ void DecodeColumnFromChunk(DecodedColumn &result,
     const int32_t total_rows_all_pages = total_collected;
     // sel_mode: every page already emitted only its selected rows.
     if (sel_mode) total_collected = total_emitted;
+
+    if (fp32_vector && !result.float32_values.empty()) {
+      const size_t n = result.float32_values.size();
+      result.fp16_values.resize_uninit(n);
+      if (!rugo::floats_to_halves(result.float32_values.data(), n, result.fp16_values.data())) {
+        result.error_message = "vector column '" + target_col->name +
+                               "' holds an element that is not a finite half float";
+        return;
+      }
+      result.float32_values = draken::AppendBuffer<float>();
+    }
 
     // ── Post-loop row-mask filter (LIST columns only) ──────────────────────
     // Scalar columns emitted only their selected rows page by page (sel_mode).

@@ -7006,10 +7006,13 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
     _columns = target.relation_schema(relation_name).columns
     lineage = target.tracks_row_lineage(relation_name)
     if any(search_index_type(c) for c in _columns):
-        projection = [
-            {"UnnamedExpr": {"Identifier": {"value": c.name}}}
-            for c in _columns
-        ]
+        names = [c.name for c in _columns]
+        if lineage:  # the scan adds these below, and only `*` takes them in by itself
+            from opteryx.constants.row_identity import ROW_IDENTITY_COLUMNS
+            from opteryx.constants.row_identity import ROW_LINEAGE_COLUMNS
+
+            names += ROW_IDENTITY_COLUMNS + ROW_LINEAGE_COLUMNS
+        projection = [{"UnnamedExpr": {"Identifier": {"value": name}}} for name in names]
     else:
         projection = [{"Wildcard": {}}]
     query = _select_over(projection, table_factor, None, None)

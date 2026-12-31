@@ -1168,7 +1168,7 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
                         alp=None, statistics: bool = True,
                         narrow_chunk_bytes: int = 0, narrow_run_blocks: int = 0,
                         narrow_held_budget_bytes: int = 0, field_ids=None,
-                        key_value_metadata=None):
+                        key_value_metadata=None, vectors_as_lists: bool = False):
     """Open a streaming, bounded-memory Parquet writer.
 
     Unlike write_parquet (whole morsel in, whole file out), this writes one row
@@ -1205,6 +1205,9 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
         key_value_metadata: the caller's own file-level footer entries
             (str -> str), written verbatim after rugo's. A key under a prefix
             rugo writes itself (rugo., draken.) raises ValueError.
+        vectors_as_lists: write a VECTOR column as a plain LIST of REQUIRED FLOAT,
+            each half widened exactly, not a FINITE_VECTOR: for a table format with no
+            vector type (Iceberg). Such a file does not say the column is a vector.
 
     Returns a context manager:
 
@@ -1231,7 +1234,8 @@ def open_parquet_writer(sink, compression: str = "zstd", bloom_filters=True,
                                        narrow_run_blocks=narrow_run_blocks,
                                        narrow_held_budget_bytes=narrow_held_budget_bytes,
                                        field_ids=None if field_ids is None else dict(field_ids),
-                                       key_value_metadata=key_value_metadata)
+                                       key_value_metadata=key_value_metadata,
+                                       vectors_as_lists=vectors_as_lists)
 
 
 def write_parquet_stream(morsel_iter, sink, compression: str = "zstd",

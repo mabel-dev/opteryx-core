@@ -3770,6 +3770,11 @@ class _Compiler:
         return result
 
     @staticmethod
+    def _parquet_field_names(scan):
+        """See BaseTable.parquet_field_names; a function over files has no table to ask."""
+        return None if scan.connector is None else scan.connector.parquet_field_names()
+
+    @staticmethod
     def _declared_nested_shapes(scan, read_scs):
         """{column name: NestedField.flatten()} for each projected column the scan's source declared a
         nested shape for (a catalog table), which every data file is verified against."""
@@ -4549,7 +4554,8 @@ class _Compiler:
             from opteryx.connectors.parquet_io.pool_reader import typed_paths_proven
 
             proven = typed_paths_proven(filesystem, paths, [name for _, name in candidates.values()],
-                                        file_sizes or None, scan_footer_bytes_cache())
+                                        file_sizes or None, scan_footer_bytes_cache(),
+                                        self._parquet_field_names(scan))
             swap = {pid: cast_sc for pid, (cast_sc, name) in candidates.items() if name in proven}
             if swap:
                 # The scan's emitted columns are derived from scan.columns throughout, so the
@@ -4622,7 +4628,7 @@ class _Compiler:
         gate_kinds = ["path" if sc.identity in path_names else kind
                       for sc, kind in zip(read_scs, kinds)]
         absent = {}
-        footers = ScanFooters()
+        footers = ScanFooters(self._parquet_field_names(scan))
         rejection = native_scan_rejection(paths, names, gate_kinds, file_sizes or None,
                                           filesystem=filesystem,
                                           footer_bytes_cache=scan_footer_bytes_cache(),
@@ -5078,7 +5084,7 @@ class _Compiler:
         filesystem, connector_type = resolve_scan_filesystem(scan.connector, paths)
         # One gate over BOTH read-sets: every column either pass touches has to be
         # provably decodable, and schema evolution disqualifies the scan outright.
-        footers = ScanFooters()
+        footers = ScanFooters(self._parquet_field_names(scan))
         rejection = native_scan_rejection(paths, p1_names + p2_names, p1_kinds + p2_kinds,
                                           file_sizes or None, filesystem=filesystem,
                                           footer_bytes_cache=scan_footer_bytes_cache(),

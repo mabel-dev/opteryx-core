@@ -165,6 +165,7 @@ cdef extern from "_column_input_build.hpp" namespace "rugo_pq_write":
         bint has_sorted_by
         string sorted_by
         bint sorted_descending
+        bint vectors_as_lists
         size_t variant_sample_rows
 
     cdef cppclass VariantShredState:

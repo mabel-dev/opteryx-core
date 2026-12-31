@@ -180,6 +180,7 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             sink.retired_files = [files[row].file_path for row in positions]
             plan[scan_id] = scan
             sink.baseline_snapshot_id = scan.connector.snapshot_id
+            sink.baseline_schema_id = scan.connector.schema_id
             if scan.emit_row_lineage:
                 # In the order `$file` numbers the files: the whole list, before the pin.
                 lineage = scan.connector.row_lineage()
@@ -383,7 +384,8 @@ class CompactionPlanningStrategy(OptimizationStrategy):
                 sizes[path] = size
         filesystem, _ = resolve_scan_filesystem(scan.connector, paths)
         claims = row_group_sort_claims(
-            filesystem, paths, column, sizes or None, scan_footer_bytes_cache())
+            filesystem, paths, column, sizes or None, scan_footer_bytes_cache(),
+            scan.connector.parquet_field_names())
         wanted = (not ascending, bool(nulls_first))
         unsorted = sum(1 for claim, _ in claims if claim != wanted)
         if unsorted:

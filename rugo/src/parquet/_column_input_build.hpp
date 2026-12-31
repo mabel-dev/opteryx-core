@@ -40,6 +40,7 @@
 #include "core/vector_owner.h"
 #include "logical_type.h"
 #include "_parquet_writer.hpp"
+#include "half_floats.hpp"
 #include "variant_columns.hpp"
 
 namespace rugo_pq_write {
@@ -68,6 +69,8 @@ struct BuildOptions {
   bool has_sorted_by = false;
   std::string sorted_by;
   bool sorted_descending = false;
+  // VECTOR columns as LIST<FLOAT>, not FINITE_VECTOR (ColumnInput::vector_as_list).
+  bool vectors_as_lists = false;
   // Rows a VARIANT's shredding is inferred from; 0 = every row.
   size_t variant_sample_rows = 0;
 };
@@ -951,7 +954,8 @@ inline void build_column_inputs(const std::vector<std::string> &names,
       // Parquet FINITE_VECTOR(dimension) over a REQUIRED FLBA(2) FLOAT16 element
       // (docs/RAG_EMBEDDING_COLUMN_DESIGN.md §4.1). Half bits copied verbatim. A
       // null row is a null vector (def 0); every other row is `dimension` present
-      // elements (def 2), which the spec requires finite.
+      // elements (def 2), which the spec requires finite. With vectors_as_lists the
+      // same rows go out as a LIST of REQUIRED FLOAT, each half widened exactly.
       if (lt == nullptr || lt->kind != LogicalKind::VECTOR)
         throw std::invalid_argument("write_parquet: VECTOR_FP16 column " + quoted(name) +
                                     " missing logical-type descriptor (dimension)");
@@ -997,13 +1001,24 @@ inline void build_column_inputs(const std::vector<std::string> &names,
       ci.row_element_offsets = out.row_offset_store.back().data();
       ci.is_array = true;
       ci.vector_dim = static_cast<int32_t>(dim);
-      ci.type = PT_FLBA;
-      ci.elem_type = PT_FLBA;
-      ci.dec_width = 2;
-      ci.logical = LK_FLOAT16;
-      ci.num_elements = elems.size() / 2;
-      out.dec_store.push_back(std::move(elems));
-      ci.dec_raw = out.dec_store.back().data();
+      if (opt.vectors_as_lists) {
+        std::vector<float> wide(elems.size() / 2);
+        rugo::halves_to_floats(reinterpret_cast<const uint16_t *>(elems.data()), wide.size(), wide.data());
+        ci.vector_as_list = true;
+        ci.type = PT_FLOAT;
+        ci.elem_type = PT_FLOAT;
+        ci.num_elements = wide.size();
+        out.f32_store.push_back(std::move(wide));
+        ci.f32 = out.f32_store.back().data();
+      } else {
+        ci.type = PT_FLBA;
+        ci.elem_type = PT_FLBA;
+        ci.dec_width = 2;
+        ci.logical = LK_FLOAT16;
+        ci.num_elements = elems.size() / 2;
+        out.dec_store.push_back(std::move(elems));
+        ci.dec_raw = out.dec_store.back().data();
+      }
 
     } else {
       throw std::invalid_argument(

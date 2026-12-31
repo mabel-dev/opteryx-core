@@ -361,3 +361,36 @@ if __name__ == "__main__":  # pragma: no cover
     from tests import run_tests
 
     run_tests()
+
+
+# ── vectors_as_lists: for a table format with no vector type ────────────────
+
+
+def _as_lists(vec, **options):
+    out = io.BytesIO()
+    with rp.open_parquet_writer(out.write, vectors_as_lists=True, **options) as writer:
+        writer.write_row_group(_morsel("v", vec))
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("compression", ["none", "zstd"])
+def test_vectors_as_lists_are_an_ordinary_list_of_floats(compression):
+    data = _as_lists(dn.vector_fp16_from_sequence(VALUES, 3), compression=compression, field_ids={"v": (7, 8)})
+    file = pq.ParquetFile(io.BytesIO(data))
+    field = file.schema_arrow.field("v")
+    assert field.type.value_type == pa.float32() and not field.type.value_field.nullable
+    assert field.metadata[b"PARQUET:field_id"] == b"7"
+    assert field.type.value_field.metadata[b"PARQUET:field_id"] == b"8"
+    assert file.read()["v"].to_pylist() == VALUES
+    assert [row for column in _read_column(data) for row in column.to_pylist()] == VALUES
+
+
+@pytest.mark.parametrize("dimension", [1, 3, 8, 13])
+def test_every_finite_half_is_exact_as_a_float(dimension):
+    halves = [bits for bits in range(1 << 16) if bits & 0x7C00 != 0x7C00]
+    halves += [0] * (-len(halves) % dimension)
+    values = struct.unpack(f"<{len(halves)}e", struct.pack(f"<{len(halves)}H", *halves))
+    rows = [list(values[i : i + dimension]) for i in range(0, len(values), dimension)]
+    data = _as_lists(dn.vector_fp16_from_sequence(rows, dimension))
+    read = [x for row in pq.read_table(io.BytesIO(data))["v"].to_pylist() for x in row]
+    assert struct.pack(f"<{len(read)}e", *read) == struct.pack(f"<{len(halves)}H", *halves)

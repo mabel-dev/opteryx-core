@@ -48,6 +48,7 @@ class CompactionCommitNode(BasePlanNode):
         # commit if the relation has moved since, so a concurrent writer's work
         # is never erased by a pass that started before it landed.
         self.baseline_snapshot_id = step.baseline_snapshot_id
+        self.baseline_schema_id = step.baseline_schema_id
         # The ordering claim written into every output row group - the primary
         # sort column for a sort-aware plan, None for a brute one. Stamped by
         # CompactionPlanningStrategy, which is the only thing that knows which
@@ -192,6 +193,7 @@ class CompactionCommitNode(BasePlanNode):
                 self.retired_files,
                 author=self._author,
                 baseline_snapshot_id=self.baseline_snapshot_id,
+                baseline_schema_id=self.baseline_schema_id,
             )
         except Exception:
             # The outputs are unreferenced by anything now, and only this

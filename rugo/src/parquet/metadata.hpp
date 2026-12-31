@@ -44,6 +44,12 @@ inline bool IsVectorFp16Leaf(const std::string &lt, int32_t type_length) {
   return type_length == 2 && lt.rfind("vector_fp16(", 0) == 0;
 }
 
+// The same column of a table that stores its vectors as LIST<FLOAT> (Iceberg): the scan
+// gives the leaf the logical type the table declares (parquet_field_names.hpp).
+inline bool IsVectorFp32Leaf(const std::string &lt, const std::string &physical_type) {
+  return physical_type == "float32" && lt.rfind("vector_fp16(", 0) == 0;
+}
+
 struct ColumnStats {
   std::string name;          // joined path_in_schema: "a.b.c"
   std::string physical_type; // e.g. "INT64", "BYTE_ARRAY"

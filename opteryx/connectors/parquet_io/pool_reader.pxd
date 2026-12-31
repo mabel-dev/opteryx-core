@@ -340,12 +340,29 @@ cdef class NativeScanPlan:
     cpdef void close(self)
 
 
+cdef extern from "engine/parquet_field_names.hpp":
+    cdef cppclass ParquetFieldNames:
+        unordered_map[int32_t, string] names
+        unordered_map[string, int32_t] mapping
+        unordered_map[string, int32_t] vectors
+
+    ParquetFooterRef name_by_field_id(const ParquetFooterRef& footer,
+                                      const ParquetFieldNames& table) except +
+
+
+# What a table calls each of its columns, by field id: how its files are read, whatever
+# they call them (parquet_field_names.hpp).
+cdef class FieldNames:
+    cdef ParquetFieldNames table
+
+
 # One scan's parsed footers, keyed by ORIGINAL path, held by reference from the
 # footer gate to `open_native_scan_plan` so neither depends on the evicting
 # `_PARSED_FOOTER_CACHE` to hand footers on.
 cdef class ScanFooters:
     cdef ParquetFooterMap footers
     cdef uint64_t epoch
+    cdef FieldNames field_names
 
 
 cpdef NativeScanPlan open_native_scan_plan(

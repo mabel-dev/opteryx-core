@@ -2753,6 +2753,20 @@ cdef unordered_map[string, string] _cpp_cache_versions(
     return out
 
 
+cdef class FieldNames:
+    """`names` is {field id: the table's name for the column}. `mapping` is {name in a file:
+    field id}, for files written without field ids. `vectors` is {the table's name for a
+    column: n} for each it declares VECTOR(n) but stores as a list of floats."""
+
+    def __cinit__(self, dict names, dict mapping=None, dict vectors=None):
+        for field_id, name in names.items():
+            self.table.names[<int32_t>field_id] = (<str>name).encode("utf-8")
+        for name, field_id in (mapping or {}).items():
+            self.table.mapping[(<str>name).encode("utf-8")] = <int32_t>field_id
+        for name, dimension in (vectors or {}).items():
+            self.table.vectors[(<str>name).encode("utf-8")] = <int32_t>dimension
+
+
 cdef class ScanFooters:
     """One scan's parsed footers, keyed by ORIGINAL path: the gate fills it and
     `open_native_scan_plan` reads it. Both walk every file after acquiring every
@@ -2763,10 +2777,14 @@ cdef class ScanFooters:
 
     `epoch` is the scan's identity in `_PARSED_FOOTER_CACHE`: gate and plan touch the
     cache as ONE scan, so the cache never evicts this scan's footers to fit more of
-    them (ParquetParsedFooterCache's scan resistance)."""
+    them (ParquetParsedFooterCache's scan resistance).
 
-    def __cinit__(self):
+    With `field_names`, the footers it holds name their columns as the table does. The
+    cache's never do: the same file may be read under another of the table's schemas."""
+
+    def __cinit__(self, FieldNames field_names=None):
         self.epoch = _PARSED_FOOTER_CACHE.new_epoch()
+        self.field_names = field_names
 
 
 cdef tuple _acquire_remote_footers(
@@ -3087,6 +3105,7 @@ cpdef set typed_paths_proven(
     list names,
     dict file_sizes = None,
     ParquetFooterBytesCache footer_bytes_cache = None,
+    FieldNames field_names = None,
 ):
     """The `::INT64` path names (docs/parquet_variant_path_read_design.md §5) that every file
     in `paths` proves, by its footer statistics, can be read straight from a shredded integer
@@ -3112,6 +3131,8 @@ cpdef set typed_paths_proven(
             break
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
                                        epoch, _request_auth(filesystem), versions)
+        if field_names is not None:
+            footer = name_by_field_id(footer, field_names.table)
         proven = {name for name in proven
                   if typed_path_proven(deref(footer), (<str>name).encode('utf-8'))}
     return proven
@@ -3244,6 +3265,7 @@ cpdef list row_group_sort_claims(
     str column,
     dict file_sizes = None,
     ParquetFooterBytesCache footer_bytes_cache = None,
+    FieldNames field_names = None,
 ):
     """What each file's footer claims about its order on top-level `column`, for the
     sort-aware OPTIMIZE's merge-or-sort choice (docs/COMPACTION_SORTED_MERGE_DESIGN.md).
@@ -3279,6 +3301,8 @@ cpdef list row_group_sort_claims(
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
                                        epoch, _request_auth(filesystem), versions)
+        if field_names is not None:
+            footer = name_by_field_id(footer, field_names.table)
         claim = None
         biggest = 0
         for g in range(deref(footer).row_groups.size()):
@@ -3327,6 +3351,7 @@ cpdef list row_group_int_bounds(
     str column,
     dict file_sizes = None,
     ParquetFooterBytesCache footer_bytes_cache = None,
+    FieldNames field_names = None,
 ):
     """Per-row-group (min, max, num_rows, null_count) of one top-level integer column,
     per file: the bounds as Python ints, the footer's row count, and its null count
@@ -3362,6 +3387,8 @@ cpdef list row_group_int_bounds(
     for path in paths:
         footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
                                        epoch, _request_auth(filesystem), versions)
+        if field_names is not None:
+            footer = name_by_field_id(footer, field_names.table)
         bounds = []
         for g in range(deref(footer).row_groups.size()):
             rg = &deref(footer).row_groups[g]
@@ -4764,6 +4791,8 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
             buf_size = <size_t>len(envelope)
             footer = _PARSED_FOOTER_CACHE.put(
                 _vkey(path, versions, path), _parse_footer_nogil(buf_ptr, buf_size), footers.epoch)
+        if footers.field_names is not None:
+            footer = name_by_field_id(footer, footers.field_names.table)
         footers.footers[path.encode('utf-8')] = footer
         fsp = footer.get()
         # A file already proven against THIS parsed footer for THIS request is
@@ -4893,8 +4922,9 @@ cpdef str native_scan_rejection(paths, column_names, expected_kinds, file_sizes=
                     elif kind == "vector_fp16":
                         # D-7: FINITE_VECTOR(n) of FLOAT16. rugo's footer names the leaf
                         # "vector_fp16(n)"; only the declared n is admitted (the decoder
-                        # checks the same n again against the decoded rows).
-                        if csp.physical_type != s_flba or csp.max_repetition_level < 1:
+                        # checks the same n again against the decoded rows). A float32
+                        # leaf is a LIST<FLOAT> its table declares a vector.
+                        if (csp.physical_type != s_flba and csp.physical_type != s_float32) or csp.max_repetition_level < 1:
                             return _footer_type_rejection(path, rg_i, wanted[<size_t>k], kinds[k], csp.physical_type, csp.logical_type)
                         if csp.logical_type != declared[<size_t>k]:
                             return _footer_declared_mismatch(path, rg_i, wanted[<size_t>k], declared_types[k], csp.physical_type, csp.logical_type)

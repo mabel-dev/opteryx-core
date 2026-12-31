@@ -368,7 +368,8 @@ cdef _encode(list ranges, str compression, bint want_bounds, object bloom_filter
              Py_ssize_t row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK,
              object alp=None, bint statistics=True,
              Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
-             Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None):
+             Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
+             bint vectors_as_lists=False):
     # The Python edge of the column conversion: resolve the options and each
     # column's owner, then build the ColumnInputs natively
     # (_column_input_build.hpp) and encode them.
@@ -396,6 +397,7 @@ cdef _encode(list ranges, str compression, bint want_bounds, object bloom_filter
     if sorted_by is not None:
         opt.sorted_by = _to_std_string(sorted_by)
     opt.sorted_descending = sorted_descending
+    opt.vectors_as_lists = vectors_as_lists
     opt.variant_sample_rows = <size_t>max_rows_per_row_group if max_rows_per_row_group > 0 else 0
     if compression == "zstd":
         codec = CODEC_ZSTD
@@ -567,6 +569,7 @@ cdef class _StreamingParquetWriter:
     cdef bint _closed
     cdef bint _finished
     cdef dict _field_ids
+    cdef bint _vectors_as_lists
     # Each VARIANT column's shredding, in column order, learnt from the first row
     # group and kept for every later one (the file has one schema).
     cdef VariantShredState _shred
@@ -579,7 +582,7 @@ cdef class _StreamingParquetWriter:
                   object alp=None, bint statistics=True,
                   Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                   Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
-                  dict key_value_metadata=None):
+                  dict key_value_metadata=None, bint vectors_as_lists=False):
         if not callable(sink):
             raise TypeError("open_parquet_writer: sink must be a callable taking bytes")
         _check_layout_params("open_parquet_writer", 0, row_groups_per_block,
@@ -607,6 +610,7 @@ cdef class _StreamingParquetWriter:
         self._sorted_by = sorted_by
         self._sorted_descending = sorted_descending
         self._field_ids = field_ids
+        self._vectors_as_lists = vectors_as_lists
         self._closed = False
         self._finished = False
         self._w = new StreamingParquetWriter(codec, profile_id, <size_t>max_page_bytes,
@@ -665,7 +669,8 @@ cdef class _StreamingParquetWriter:
                 profile=self._profile, page_index=self._page_index,
                 row_groups_per_block=DEFAULT_ROW_GROUPS_PER_BLOCK, alp=self._alp,
                 statistics=True, narrow_chunk_bytes=0, narrow_run_blocks=0,
-                narrow_held_budget_bytes=0, field_ids=self._field_ids)
+                narrow_held_budget_bytes=0, field_ids=self._field_ids,
+                vectors_as_lists=self._vectors_as_lists)
 
     @property
     def held_narrow_bytes(self):
@@ -734,7 +739,7 @@ def open_parquet_writer(sink, str compression="zstd", bloom_filters=True,
                         alp=None, bint statistics=True,
                         Py_ssize_t narrow_chunk_bytes=0, Py_ssize_t narrow_run_blocks=0,
                         Py_ssize_t narrow_held_budget_bytes=0, dict field_ids=None,
-                        dict key_value_metadata=None):
+                        dict key_value_metadata=None, bint vectors_as_lists=False):
     """Open a streaming, bounded-memory parquet writer.
 
     `sink` is a callable taking bytes; the writer calls it with each block of
@@ -759,14 +764,15 @@ def open_parquet_writer(sink, str compression="zstd", bloom_filters=True,
     to every row group (checked against each batch's columns).
     key_value_metadata: the caller's own file-level footer entries (str -> str),
     written verbatim after rugo's; a key under rugo's own prefixes (rugo.,
-    draken.) raises ValueError.
+    draken.) raises ValueError. vectors_as_lists: write a VECTOR column as a LIST of
+    REQUIRED FLOAT, not a FINITE_VECTOR.
     """
     return _StreamingParquetWriter(sink, compression, bloom_filters, dictionary,
                                    max_page_bytes, sorted_by, sorted_descending,
                                    profile, page_index, row_groups_per_block, alp,
                                    statistics, narrow_chunk_bytes, narrow_run_blocks,
                                    narrow_held_budget_bytes, field_ids,
-                                   key_value_metadata)
+                                   key_value_metadata, vectors_as_lists)
 
 
 def write_parquet_stream(morsel_iter, sink, str compression="zstd",

@@ -42,6 +42,7 @@ from opteryx.models.dataset_format import ORC
 from opteryx.models.dataset_format import manifest_format
 from opteryx.types.logical_type import LogicalCategory
 from opteryx.types.schema import TEXT_INDEX_PURPOSE
+from opteryx.types.schema import is_vector_index
 from opteryx.types.schema import SchemaColumn, RelationSchema, ColumnDescriptor, RelationDescriptor, NestedField
 
 
@@ -64,6 +65,13 @@ def _accepts_include_expired(loader) -> bool:
     if "include_expired" in parameters:
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
+def _table_properties(dataset) -> dict:
+    """A dataset's properties, as it says them itself where it can: an Iceberg table's are
+    not all spelled as the engine spells its own."""
+    properties = getattr(dataset, "table_properties", None)
+    return dataset.metadata.properties if properties is None else properties
 
 
 class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
@@ -112,6 +120,28 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
     # Parquet data files' footers serve per-row-group key units at plan time
     # (GroupLimitKeyBoundStrategy); declined for AVRO / ORC in _declare_reader_capabilities.
     supports_row_group_key_bounds = True
+
+    @property
+    def schema_id(self):
+        """The schema the relation is read under; None when it has no snapshot."""
+        return None if self.snapshot is None else self.snapshot.schema_id
+
+    def parquet_field_names(self):
+        """An Iceberg column is its field id, whatever a file calls it: a rename changes no
+        file. The Opteryx catalog's own files are rewritten with the new name, and it says
+        nothing here."""
+        mapping = getattr(self.table, "field_ids_by_file_name", None)
+        if mapping is None:
+            return None
+        from opteryx.connectors.parquet_io.pool_reader import FieldNames
+
+        names = {column.field_id: column.name for column in self.schema.columns}
+        vectors = {
+            column.name: column.column_type.logical.dimension
+            for column in self.schema.columns
+            if is_vector_index(column)
+        }
+        return FieldNames(names, mapping, vectors)
 
     def declared_nested_fields(self):
         """{field id: NestedField} for each nested column the catalog declared a shape for."""
@@ -895,7 +925,7 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
 
     def embedding_identity(self) -> str:
         """The `embedding_identity` table property, off the dataset already loaded."""
-        return self.table.metadata.properties["embedding_identity"]
+        return _table_properties(self.table)["embedding_identity"]
 
     def get_dataset_metadata(self) -> Tuple[RelationDescriptor, Manifest]:
         """
@@ -990,7 +1020,9 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         sized = {path: size for path, size in zip(paths, sizes, strict=True)}
         return [
             None if groups is None else [parquet_key_unit(*group) for group in groups]
-            for groups in row_group_int_bounds(filesystem, paths, column, sized, scan_footer_bytes_cache())
+            for groups in row_group_int_bounds(
+                filesystem, paths, column, sized, scan_footer_bytes_cache(), self.parquet_field_names()
+            )
         ]
 
     def _decoded_manifest(self, bounds_are_ordinal: bool):
@@ -2079,7 +2111,13 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             )
 
         catalog = self._get_catalog(workspace)
+        definitions = self._external_definitions(workspace)
+        if definitions is None:
+            catalog.rename_dataset(relative_id, new_relative_id, author=author)
+            return
+        definitions.refuse_rename_of_external_table(relative_id, new_relative_id)
         catalog.rename_dataset(relative_id, new_relative_id, author=author)
+        definitions.external_table_renamed(relative_id)
 
     def set_workspace_property(
         self, workspace_name: str, property_name: str, value, author: Optional[str] = None
@@ -2363,6 +2401,15 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         except SnapshotRaceError as err:
             raise ConcurrentModificationError(relation_name) from err
 
+    @staticmethod
+    def _refuse_columns_changed(dataset, schema_id: Optional[str], statement: str) -> None:
+        """Refuse to commit rows read under a schema whose columns have changed since. The
+        Opteryx catalog changes a column by a commit, which its own check sees; an Iceberg
+        one changes it without."""
+        refuse = getattr(dataset, "refuse_columns_changed_since", None)
+        if refuse is not None and schema_id is not None:
+            refuse(schema_id, statement)
+
     def merge_commit(
         self,
         relation_name: str,
@@ -2375,6 +2422,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         produced_by: Optional[str] = None,
         *,
         baseline_snapshot_id: Optional[int],
+        baseline_schema_id: Optional[str] = None,
     ) -> None:
         """Commit pre-written parquet files and row-level deletes as ONE snapshot.
 
@@ -2392,13 +2440,14 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         The dataset is loaded afresh here, so the catalog's own pointer check covers only
         the time since this load. `baseline_snapshot_id`, the snapshot the statement read,
-        is what covers the time since its scan."""
+        is what covers the time since its scan, and `baseline_schema_id` the columns it had."""
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
         manifest = self._catalog_manifest_bytes("merge_commit", rows)
 
         def _commit_merge():
             dataset = catalog.load_dataset(relative_id)
+            self._refuse_columns_changed(dataset, baseline_schema_id, operation.upper())
             dataset.merge_commit(
                 manifest=manifest,
                 positions=delete_positions,
@@ -2420,6 +2469,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         author: Optional[str] = None,
         baseline_snapshot_id: Optional[int] = None,
         commit_message: Optional[str] = None,
+        baseline_schema_id: Optional[str] = None,
     ) -> None:
         """Retire whole data files and add their replacements as ONE snapshot.
 
@@ -2437,6 +2487,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
 
         def _commit_compaction():
             dataset = catalog.load_dataset(relative_id)
+            self._refuse_columns_changed(dataset, baseline_schema_id, "OPTIMIZE")
             dataset.compaction_commit(
                 manifest=manifest,
                 retired_files=retired_files,
@@ -2591,9 +2642,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         current snapshot."""
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
-        metadata = catalog.load_dataset(relative_id).metadata
-        properties = dict(metadata.properties or {})
-        retention = _snapshot_retention(metadata)
+        dataset = catalog.load_dataset(relative_id)
+        properties = dict(_table_properties(dataset) or {})
+        retention = _snapshot_retention(dataset.metadata)
         if retention is not None:
             properties[_SNAPSHOT_RETENTION_PROPERTY] = str(retention)
         return properties
@@ -2667,7 +2718,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
                 "opteryx-catalog is too old for column DDL. Upgrade opteryx-catalog."
             )
 
-        alter(author=author, **changes)
+        self._commit(relation_name, lambda: alter(author=author, **changes))
 
     def add_column(
         self,

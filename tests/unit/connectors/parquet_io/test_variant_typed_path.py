@@ -47,8 +47,8 @@ def proofs(monkeypatch):
     seen = []
     real = pool_reader.typed_paths_proven
 
-    def spy(filesystem, paths, names, file_sizes, cache):
-        out = real(filesystem, paths, names, file_sizes, cache)
+    def spy(filesystem, paths, names, *rest):
+        out = real(filesystem, paths, names, *rest)
         seen.append((list(names), set(out)))
         return out
 

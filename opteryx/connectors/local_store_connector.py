@@ -1402,6 +1402,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         author: Optional[str] = None,
         baseline_snapshot_id: Optional[int] = None,
         commit_message: Optional[str] = None,
+        baseline_schema_id: Optional[str] = None,
     ) -> None:
         """Retire whole data files and add their replacements as ONE snapshot.
 
@@ -1423,6 +1424,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             retired_files: the scan manifest's paths for the files they replace
             author: unused by this store (see create_relation)
             baseline_snapshot_id: ignored, see above
+            baseline_schema_id: ignored: a changed column rewrites the relation's files
             commit_message: unused by this store (see `_commit`)
 
         Raises:
@@ -2417,6 +2419,7 @@ class LocalStoreTable(BaseTable):
     # numbered. OPTIMIZE's planner records this as the compaction's baseline, and
     # `compaction_commit` here checks that its retired files are still current instead.
     snapshot_id = None
+    schema_id = None
 
     def __init__(self, dataset, store_root, telemetry=None, **kwargs):
         BaseTable.__init__(self, dataset=dataset, telemetry=telemetry, **kwargs)
