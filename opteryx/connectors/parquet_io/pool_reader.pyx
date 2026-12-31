@@ -3167,6 +3167,77 @@ cpdef list fetch_footer_key_values_many(
     return out
 
 
+cdef int64_t _in_memory_bytes(const ColumnStats* cs, int64_t rows) except -1:
+    """What a column chunk takes in memory with every value stored, in the unit of
+    `draken_vector_nbytes`: the slots, a string's bytes, and a validity bit per row.
+
+    At least what the data file writer counts for the same rows (it counts a dictionary
+    vector's distinct values and codes), so a file it closed at its target size never
+    measures as short of it here."""
+    cdef int64_t encoded = max(deref(cs).total_uncompressed_size, 0)
+    cdef int64_t validity = (rows + 7) // 8
+    if deref(cs).max_repetition_level > 0:
+        return encoded  # an array: its element count is not in the footer
+    if deref(cs).physical_type == b"byte_array":
+        if deref(cs).unencoded_byte_array_data_bytes >= 0:
+            encoded = deref(cs).unencoded_byte_array_data_bytes
+        return rows * 16 + encoded + validity
+    if deref(cs).physical_type == b"boolean":
+        return validity * 2
+    if deref(cs).physical_type == b"fixed_len_byte_array":
+        return rows * (16 if deref(cs).type_length > 8 else 8) + validity
+    if deref(cs).physical_type in (b"int32", b"float32") and not (
+        deref(cs).logical_type.compare(0, 7, b"decimal") == 0
+    ):
+        return rows * 4 + validity
+    return rows * 8 + validity
+
+
+cpdef list fetch_in_memory_sizes_many(
+    object filesystem,
+    list paths,
+    dict file_sizes = None,
+    ParquetFooterBytesCache footer_bytes_cache = None,
+):
+    """Each file's size in memory, in bytes (`_in_memory_bytes` over every chunk),
+    parallel to `paths`: the unit compaction's sizing rules are in, for files whose
+    manifest does not record it. An Iceberg manifest has no field for it.
+
+    Not the footer's own uncompressed size: that is the size of the ENCODED pages, which
+    for dictionary columns is many times smaller, so files already at the target size
+    would be selected again on every pass. Same batched, cached acquisition as
+    `fetch_column_stats_many`, all-or-nothing like it."""
+    cdef list out = []
+    cdef dict orig_to_cpp
+    cdef ParquetFooterMap footer_map
+    cdef ParquetFooterRef footer
+    cdef str path
+    cdef size_t g, c
+    cdef const RowGroupStats* rg
+    cdef int64_t size
+
+    if not paths:
+        return out
+
+    orig_to_cpp, _ = _fetch_urls(filesystem, paths)
+    versions = _object_versions(filesystem, paths)
+    cdef uint64_t epoch = _PARSED_FOOTER_CACHE.new_epoch()
+    _acquire_remote_footers(paths, orig_to_cpp, file_sizes, footer_bytes_cache,
+                            &footer_map, None, epoch, _request_auth(filesystem), versions)
+
+    for path in paths:
+        footer = _footer_after_acquire(path, orig_to_cpp, file_sizes, footer_bytes_cache, &footer_map,
+                                       epoch, _request_auth(filesystem), versions)
+        size = 0
+        for g in range(deref(footer).row_groups.size()):
+            rg = &deref(footer).row_groups[g]
+            for c in range(deref(rg).columns.size()):
+                size += _in_memory_bytes(&deref(rg).columns[c], deref(rg).num_rows)
+        out.append(size)
+
+    return out
+
+
 cpdef list row_group_sort_claims(
     object filesystem,
     list paths,

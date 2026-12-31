@@ -44,13 +44,6 @@ class Writable:
     # rejected at bind time rather than failing partway through a write.
     supports_schema_evolution_on_replace: bool = False
 
-    # Whether OPTIMIZE on this connector also removes the files the current
-    # snapshot no longer references (`vacuum_relation`). False by default: a
-    # connector with its own retention (the catalog's expiry and orphan
-    # quarantine) does not have OPTIMIZE delete files. A store that never
-    # deletes anything else sets it True and implements `vacuum_relation`.
-    vacuums_on_optimize: bool = False
-
     def create_relation(
         self,
         relation_name: str,
@@ -924,11 +917,25 @@ class Writable:
         # catalog has no file layout to compact.
         raise NotImplementedError(f"{self.__class__.__name__} does not support OPTIMIZE")
 
+    def tracks_row_lineage(self, relation_name: str) -> bool:
+        """Whether the relation's rows keep an id when they move to another file, so
+        OPTIMIZE must carry it (constants/row_identity.py). A connector that answers True
+        serves the ids as its table's `row_lineage()`."""
+        return False
+
+    def vacuums_on_optimize(self, relation_name: str) -> bool:
+        """Whether OPTIMIZE of this relation also removes files it no longer needs
+        (`vacuum_relation`). False by default: a connector with its own retention (the
+        catalog's expiry and orphan quarantine) does not have OPTIMIZE delete files. A
+        store that never deletes anything else answers True."""
+        return False
+
     def vacuum_relation(self, relation_name: str) -> dict:
-        """Remove every file the relation's current snapshot does not reference.
+        """Remove the files the relation no longer needs: every one its current snapshot
+        does not reference, or for an Iceberg table, those of its expired snapshots.
 
         The vacuum half of OPTIMIZE, run by the compaction sink on every pass
-        (including one that found nothing to compact) when the connector sets
+        (including one that found nothing to compact) when the connector answers
         `vacuums_on_optimize`. Returns the number of files removed, by kind.
         Errors raise.
 
@@ -981,14 +988,18 @@ class Writable:
         `Writable` says the connector CAN write; this says whether it may, here. Asked
         while the statement is planned, so a refused write never runs its query."""
 
-    def check_writes_setting(self, workspace_name: str) -> None:
-        """Raise unless the `writes` property applies to `workspace_name` - it does only
-        for a workspace connected to an Iceberg catalog."""
+    def check_iceberg_setting(self, workspace_name: str, property_name: str) -> None:
+        """Raise unless `property_name`, `writes` or `expire_snapshots`, applies to
+        `workspace_name` - it does only for a workspace connected to an Iceberg catalog."""
         from opteryx.exceptions import UnsupportedSyntaxError
 
+        instead = {
+            "writes": "Who may write to it is decided by its grants.",
+            "expire_snapshots": "How long it keeps its history is set on each table.",
+        }[property_name]
         raise UnsupportedSyntaxError(
-            f"**writes** can only be set on a workspace connected to an Iceberg catalog, and "
-            f"`{workspace_name}` is not. Who may write to it is decided by its grants."
+            f"**{property_name}** can only be set on a workspace connected to an Iceberg catalog, "
+            f"and `{workspace_name}` is not. {instead}"
         )
 
     def materialized_view_definition(self, relation_name: str) -> str:

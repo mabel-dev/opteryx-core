@@ -84,7 +84,8 @@ class _RecordingConnector:
     """Stands in for the store: records what the sink asked to write."""
 
     # A store with its own retention (the catalog's): OPTIMIZE deletes nothing.
-    vacuums_on_optimize = False
+    def vacuums_on_optimize(self, relation_name):
+        return False
 
     def __init__(self):
         self.opened = []
@@ -327,7 +328,8 @@ def test_a_pass_with_nothing_to_compact_takes_no_lease():
 class _VacuumingConnector(_RecordingConnector):
     """A store whose OPTIMIZE also removes what no snapshot references."""
 
-    vacuums_on_optimize = True
+    def vacuums_on_optimize(self, relation_name):
+        return True
 
     def __init__(self):
         super().__init__()

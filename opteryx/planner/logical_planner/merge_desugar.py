@@ -988,7 +988,9 @@ def _writable_target(relation_name: str, keyword: str, telemetry):
     return connector
 
 
-def _stamp_target_scan(plan, relation_name: str, alias: str, keyword: str) -> None:
+def _stamp_target_scan(
+    plan, relation_name: str, alias: str, keyword: str, lineage: bool = False
+) -> None:
     """Ask the target's Scan — and only it — for row identity.
 
     An UPDATE or DELETE has exactly one relation in its FROM, and a sub-query in
@@ -997,6 +999,8 @@ def _stamp_target_scan(plan, relation_name: str, alias: str, keyword: str) -> No
     the one being written would address rows through the wrong relation, so the
     count is asserted rather than assumed: anything else means the plan shape
     changed underneath this, and picking one would be a guess.
+
+    `lineage` also asks for the row lineage columns (OPTIMIZE; constants/row_identity.py).
     """
     from opteryx.exceptions import InvalidInternalStateError
     from opteryx.planner.logical_planner.logical_planner import LogicalPlanStepType
@@ -1015,6 +1019,7 @@ def _stamp_target_scan(plan, relation_name: str, alias: str, keyword: str) -> No
         )
     candidates[0].emit_row_identity = True
     candidates[0].row_identity_statement = keyword
+    candidates[0].emit_row_lineage = lineage
 
 
 def _sink_node(relation_name: str, target_columns, alias: str, keyword: str, operation: str):

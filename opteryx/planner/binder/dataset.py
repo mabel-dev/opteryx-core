@@ -2092,6 +2092,21 @@ def visit_scan(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
                     origin=[node.alias],
                 ),
             ))
+            if node.emit_row_lineage:
+                # Stored columns, though not the relation's: read from a file that holds
+                # them and NULL from one that does not.
+                from opteryx.constants.row_identity import ROW_LINEAGE_COLUMNS
+
+                extended = extended.with_columns(extended.columns + tuple(
+                    context.plan_context.columns.relation_column(
+                        node.alias,
+                        name,
+                        column_type=ColumnType(physical=DrakenType.INT64),
+                        nullable=True,
+                        origin=[node.alias],
+                    )
+                    for name in ROW_LINEAGE_COLUMNS
+                ))
             # The manifest reads the scan's schema: both move to the extended one.
             if node.manifest is not None:
                 from opteryx.models.manifest import Manifest

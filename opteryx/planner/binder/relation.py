@@ -1911,9 +1911,9 @@ def visit_alter_workspace(self, node: PlanStep, context: BindingContext) -> Tupl
             f"User does not have permission to alter workspace {node.workspace_name}"
         )
 
-    # `writes` means something only for a workspace connected to an Iceberg catalog.
-    if node.property_name == "writes":
-        node.connector.check_writes_setting(node.workspace_name)
+    # These mean something only for a workspace connected to an Iceberg catalog.
+    if node.property_name in ("writes", "expire_snapshots"):
+        node.connector.check_iceberg_setting(node.workspace_name, node.property_name)
 
     # Stashed for the operator, as visit_grant_access does: `maintenance` is
     # applied through the permissions capability rather than written to the

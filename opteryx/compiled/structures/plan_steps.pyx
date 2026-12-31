@@ -2793,13 +2793,14 @@ cdef class CompactionCommitStep(PlanStep):
     cdef object _write_coalesce_rows
     cdef tuple _embedding_fill
     cdef tuple _text_indexes
+    cdef tuple _row_lineage
     cdef object _connector
     cdef str _relation_name
     cdef tuple _retired_files
     cdef object _sorted_by
     cdef object _source_tail_id
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, baseline_snapshot_id=None, connector=None, relation_name=None, retired_files=None, sorted_by=None, source_tail_id=None, write_coalesce_rows=None, final=None, embedding_fill=None, text_indexes=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, baseline_snapshot_id=None, connector=None, relation_name=None, retired_files=None, sorted_by=None, source_tail_id=None, write_coalesce_rows=None, final=None, embedding_fill=None, text_indexes=None, row_lineage=None):
         self.node_type = _step_types().CompactionCommit
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.baseline_snapshot_id = baseline_snapshot_id
@@ -2811,6 +2812,7 @@ cdef class CompactionCommitStep(PlanStep):
         self.write_coalesce_rows = write_coalesce_rows
         self.embedding_fill = embedding_fill
         self.text_indexes = text_indexes
+        self.row_lineage = row_lineage
         self.final = final
 
     @property
@@ -2911,6 +2913,18 @@ cdef class CompactionCommitStep(PlanStep):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._text_indexes = _frozen_list("CompactionCommitStep.text_indexes", value)
 
+    @property
+    def row_lineage(self):
+        """Per file of the scan's `row_identity_files`, (its first row id, its sequence
+        number), for a relation whose rows keep an id when they move; else None. Set by
+        CompactionPlanningStrategy (constants/row_identity.py)."""
+        return self._row_lineage
+
+    @row_lineage.setter
+    def row_lineage(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._row_lineage = _frozen_list("CompactionCommitStep.row_lineage", value)
+
     cpdef tuple expressions(self, bint include_columns=True):
         cdef list out = []
         if include_columns:
@@ -2931,6 +2945,7 @@ cdef class CompactionCommitStep(PlanStep):
         out["write_coalesce_rows"] = self._write_coalesce_rows
         out["embedding_fill"] = self._embedding_fill
         out["text_indexes"] = self._text_indexes
+        out["row_lineage"] = self._row_lineage
         out["final"] = self._final
         return out
 
@@ -2953,6 +2968,7 @@ cdef class CompactionCommitStep(PlanStep):
         new._write_coalesce_rows = _copy_field(self._write_coalesce_rows, memo)
         new._embedding_fill = self._embedding_fill
         new._text_indexes = self._text_indexes
+        new._row_lineage = self._row_lineage
         new._final = _copy_field(self._final, memo)
         new._sync_row()
         return new
@@ -2970,6 +2986,7 @@ cdef class CompactionCommitStep(PlanStep):
         new._write_coalesce_rows = self._write_coalesce_rows
         new._embedding_fill = self._embedding_fill
         new._text_indexes = self._text_indexes
+        new._row_lineage = self._row_lineage
         new._final = self._final
         new._row[0] = self._row[0]
         return new
@@ -9567,6 +9584,7 @@ cdef class ScanStep(PlanStep):
     cdef object _connector
     cdef object _dataset_committed_at
     cdef object _emit_row_identity
+    cdef object _emit_row_lineage
     cdef object _end_date
     cdef object _for_manifest_only
     cdef object _for_snapshots_only
@@ -9618,7 +9636,7 @@ cdef class ScanStep(PlanStep):
         self._row.pushed_distinct = self._pushed_distinct is True
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, at_date=None, connector=None, dataset_committed_at=None, emit_row_identity=None, end_date=None, for_manifest_only=None, for_snapshots_only=None, hint_settings=None, hints=None, history_view=None, internal_relation=None, length_only_columns=None, limit=None, manifest=None, parquet_physical_by_identity=None, parquet_typed_paths=None, pending_cte_key=None, predicates=None, pushed_aggregates=None, pushed_distinct=None, pushed_groups=None, relation=None, resolved_dataset=None, row_id_bases=None, row_id_range=None, row_identity_files=None, row_identity_statement=None, schema=None, source=None, start_date=None, topn_boundary_key=None, topn_descending=None, topn_limit=None, topn_nulls_first=None, topn_order_by=None, topn_sort_identity=None, topn_sort_name=None, unpruned_columns=None, version=None, version_tag=None, via_view=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, at_date=None, connector=None, dataset_committed_at=None, emit_row_identity=None, emit_row_lineage=None, end_date=None, for_manifest_only=None, for_snapshots_only=None, hint_settings=None, hints=None, history_view=None, internal_relation=None, length_only_columns=None, limit=None, manifest=None, parquet_physical_by_identity=None, parquet_typed_paths=None, pending_cte_key=None, predicates=None, pushed_aggregates=None, pushed_distinct=None, pushed_groups=None, relation=None, resolved_dataset=None, row_id_bases=None, row_id_range=None, row_identity_files=None, row_identity_statement=None, schema=None, source=None, start_date=None, topn_boundary_key=None, topn_descending=None, topn_limit=None, topn_nulls_first=None, topn_order_by=None, topn_sort_identity=None, topn_sort_name=None, unpruned_columns=None, version=None, version_tag=None, via_view=None):
         self.node_type = _step_types().Scan
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -9626,6 +9644,7 @@ cdef class ScanStep(PlanStep):
         self.connector = connector
         self.dataset_committed_at = dataset_committed_at
         self.emit_row_identity = emit_row_identity
+        self.emit_row_lineage = emit_row_lineage
         self.end_date = end_date
         self.for_manifest_only = for_manifest_only
         self.for_snapshots_only = for_snapshots_only
@@ -9711,6 +9730,18 @@ cdef class ScanStep(PlanStep):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         _require_optional_bool("ScanStep.emit_row_identity", value)
         self._emit_row_identity = value
+
+    @property
+    def emit_row_lineage(self):
+        """Whether the scan also reads the row lineage columns its files may hold
+        (constants/row_identity.py). Set with `emit_row_identity`, by OPTIMIZE."""
+        return self._emit_row_lineage
+
+    @emit_row_lineage.setter
+    def emit_row_lineage(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        _require_optional_bool("ScanStep.emit_row_lineage", value)
+        self._emit_row_lineage = value
 
     @property
     def end_date(self):
@@ -10108,6 +10139,7 @@ cdef class ScanStep(PlanStep):
         out["connector"] = self._connector
         out["dataset_committed_at"] = self._dataset_committed_at
         out["emit_row_identity"] = self._emit_row_identity
+        out["emit_row_lineage"] = self._emit_row_lineage
         out["end_date"] = self._end_date
         out["for_manifest_only"] = self._for_manifest_only
         out["for_snapshots_only"] = self._for_snapshots_only
@@ -10162,6 +10194,7 @@ cdef class ScanStep(PlanStep):
         new._connector = _copy_field(self._connector, memo)
         new._dataset_committed_at = _copy_field(self._dataset_committed_at, memo)
         new._emit_row_identity = _copy_field(self._emit_row_identity, memo)
+        new._emit_row_lineage = _copy_field(self._emit_row_lineage, memo)
         new._end_date = _copy_field(self._end_date, memo)
         new._for_manifest_only = _copy_field(self._for_manifest_only, memo)
         new._for_snapshots_only = _copy_field(self._for_snapshots_only, memo)
@@ -10211,6 +10244,7 @@ cdef class ScanStep(PlanStep):
         new._connector = self._connector
         new._dataset_committed_at = self._dataset_committed_at
         new._emit_row_identity = self._emit_row_identity
+        new._emit_row_lineage = self._emit_row_lineage
         new._end_date = self._end_date
         new._for_manifest_only = self._for_manifest_only
         new._for_snapshots_only = self._for_snapshots_only
@@ -12123,6 +12157,7 @@ cpdef frozenset steps_with(str field):
             "distinct_target": frozenset({T.Unnest}),
             "effective": frozenset({T.ShowEffectiveGrantsOn, T.ShowGrantsOn}),
             "emit_row_identity": frozenset({T.Scan}),
+            "emit_row_lineage": frozenset({T.Scan}),
             "end_date": frozenset({T.Scan}),
             "event_kind": frozenset({T.CreateTrigger}),
             "except_columns": frozenset({T.Project}),
@@ -12241,6 +12276,7 @@ cpdef frozenset steps_with(str field):
             "row_id_bases": frozenset({T.Scan}),
             "row_id_range": frozenset({T.Scan}),
             "row_identity_files": frozenset({T.Scan}),
+            "row_lineage": frozenset({T.CompactionCommit}),
             "row_identity_statement": frozenset({T.Scan}),
             "schedule": frozenset({T.CreateTrigger}),
             "schema": frozenset({T.Aggregate, T.AggregateAndGroup, T.CreateRelation, T.FunctionDataset, T.MaterializedCteRef, T.Project, T.Scan, T.ShowColumns, T.ShowLineage, T.ShowManifest, T.ShowSnapshots, T.ShowSources, T.Subquery}),

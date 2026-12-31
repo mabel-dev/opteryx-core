@@ -13,6 +13,7 @@ file it publishes exists: the write is refused, loudly, never published broken.
 """
 
 import os
+from types import SimpleNamespace
 import pathlib
 import signal
 import subprocess
@@ -282,8 +283,8 @@ def test_a_second_release_does_not_close_someone_elses_descriptor(connector, tmp
 
 
 def test_only_the_local_store_vacuums_on_optimize():
-    assert LocalStoreConnector.vacuums_on_optimize is True
-    assert OpteryxConnector.vacuums_on_optimize is False
+    assert LocalStoreConnector(store_root="unused").vacuums_on_optimize("a.b") is True
+    assert OpteryxConnector(catalog=SimpleNamespace).vacuums_on_optimize("w.a.b") is False
     assert LocalStoreConnector(store_root="unused").table_engine("a.b").snapshot_id is None
 
 

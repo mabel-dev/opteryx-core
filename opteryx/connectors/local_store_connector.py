@@ -267,7 +267,8 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
     supports_schema_evolution_on_replace = True
     # OPTIMIZE here compacts AND removes every file the current snapshot does not
     # reference: nothing else on this store ever deletes one (see vacuum_relation).
-    vacuums_on_optimize = True
+    def vacuums_on_optimize(self, relation_name: str) -> bool:
+        return True
 
     def __init__(self, store_root: Optional[str] = None, **kwargs):
         """Initialize LocalStoreConnector.

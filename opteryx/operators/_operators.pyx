@@ -96,6 +96,12 @@ cdef extern from "engine/typed_null_columns.hpp" namespace "opteryx::engine" nog
     shared_ptr[CxxMorsel] type_null_columns(const shared_ptr[CxxMorsel]& m,
                                             const cppvector[cppvector[int]]& declared, ErrCtx& err)
 
+cdef extern from "engine/row_lineage.hpp" namespace "opteryx::engine" nogil:
+    shared_ptr[CxxMorsel] fill_row_lineage(const shared_ptr[CxxMorsel]& m,
+                                           const cppvector[int64_t]& first_row_ids,
+                                           const cppvector[int64_t]& sequences, size_t id,
+                                           size_t sequence, size_t file, size_t ordinal, ErrCtx& err)
+
 cdef extern from "engine/native_sort.hpp" namespace "opteryx::engine" nogil:
     cdef struct SortKeySpec:
         size_t col_idx

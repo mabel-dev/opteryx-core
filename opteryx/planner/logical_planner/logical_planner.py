@@ -5842,8 +5842,13 @@ WORKSPACE_PROPERTIES = {
     # Whether Opteryx may write to the Iceberg catalog this workspace is connected
     # to. OFF unless an owner turns it on: the lake is the customer's. The binder
     # refuses it for a workspace with no Iceberg catalog, where it would be stored
-    # and mean nothing (`Writable.check_writes_setting`).
+    # and mean nothing (`Writable.check_iceberg_setting`).
     "writes": _parse_boolean_workspace_property,
+    # Whether OPTIMIZE also removes the expired snapshots of this workspace's Iceberg
+    # tables and deletes the files only they used, which cannot be undone. OFF unless an
+    # owner turns it on, and it does nothing unless `writes` is on too. For an Iceberg
+    # workspace only, as `writes` is.
+    "expire_snapshots": _parse_boolean_workspace_property,
 }
 
 
@@ -6980,6 +6985,7 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
     # every column must be read.
     from opteryx.planner.logical_planner.merge_desugar import _attach_sink
     from opteryx.planner.logical_planner.merge_desugar import _select_over
+    from opteryx.planner.logical_planner.merge_desugar import _stamp_target_scan
     from opteryx.planner.logical_planner.merge_desugar import _writable_target
 
     table_factor = {
@@ -6998,6 +7004,7 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
     from opteryx.types.schema import search_index_type
 
     _columns = target.relation_schema(relation_name).columns
+    lineage = target.tracks_row_lineage(relation_name)
     if any(search_index_type(c) for c in _columns):
         projection = [
             {"UnnamedExpr": {"Identifier": {"value": c.name}}}
@@ -7034,6 +7041,10 @@ def plan_optimize_table(statement, *, plan_context, **kwargs):
         }
 
     plan = plan_query(query, plan_context=plan_context)
+    if lineage:
+        # Rows keep their ids when they move. The scan adds the columns the sink needs to
+        # carry them, and `*` takes in every column the scan has.
+        _stamp_target_scan(plan, relation_name, relation_name, "OPTIMIZE TABLE", lineage=True)
 
     sink = CompactionCommitStep()
     sink.relation_name = relation_name

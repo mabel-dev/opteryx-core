@@ -58,3 +58,13 @@ ROW_IDENTITY_COLUMNS = (ROW_IDENTITY_FILE, ROW_IDENTITY_ORDINAL)
 # result, whose stored order IS the result's order), invisible to `*`. Merge-on-read
 # deletes leave gaps; it is unique and increasing either way.
 ROW_ID = "$row_id"
+
+# Row lineage: a relation can give each row an id that stays with it when the row moves to
+# another file, and remember the commit that last changed it (Iceberg format version 3).
+# A file holds these columns when a compaction wrote it. In any other they are worked out:
+# the id is the file's first row id plus the row's `$ordinal`, the sequence number is the
+# file's. OPTIMIZE scans them with `$file` and `$ordinal`, and its sink fills the NULLs.
+ROW_LINEAGE_ID = "_row_id"
+ROW_LINEAGE_SEQUENCE = "_last_updated_sequence_number"
+
+ROW_LINEAGE_COLUMNS = (ROW_LINEAGE_ID, ROW_LINEAGE_SEQUENCE)

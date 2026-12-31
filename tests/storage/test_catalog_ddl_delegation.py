@@ -317,12 +317,13 @@ def bound_workspace(monkeypatch):
 @pytest.mark.parametrize(
     "value, stored", [("ON", True), ("OFF", False), ("TRUE", True), ("FALSE", False)]
 )
-def test_alter_workspace_writes_is_stored_on_the_workspace(bound_workspace, value, stored):
+@pytest.mark.parametrize("name", ["writes", "expire_snapshots"])
+def test_alter_workspace_writes_is_stored_on_the_workspace(bound_workspace, name, value, stored):
     bound_workspace("iceberg")
     session = opteryx.session(user="alice", access_policies=_OWNER_POLICY)
-    list(session.execute_to_morsels(f"ALTER WORKSPACE lake SET writes TO {value}"))
+    list(session.execute_to_morsels(f"ALTER WORKSPACE lake SET {name} TO {value}"))
 
-    assert _FakeCatalog.calls == [("set_workspace_properties", {"writes": stored}, "alice")]
+    assert _FakeCatalog.calls == [("set_workspace_properties", {name: stored}, "alice")]
 
 
 @pytest.fixture

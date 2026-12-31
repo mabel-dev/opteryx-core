@@ -132,6 +132,7 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             manifest = scan.manifest
             sort_column = self._sort_column(sink, scan)
             files = compaction_files(manifest)
+            self._measure_unsized_files(sink, scan, manifest, files)
             self._mark_layout_debt(sink, scan, manifest, files)
             key_ranges = (
                 [(files[row], low, high) for row, low, high in manifest.file_key_ranges(sort_column)]
@@ -179,6 +180,10 @@ class CompactionPlanningStrategy(OptimizationStrategy):
             sink.retired_files = [files[row].file_path for row in positions]
             plan[scan_id] = scan
             sink.baseline_snapshot_id = scan.connector.snapshot_id
+            if scan.emit_row_lineage:
+                # In the order `$file` numbers the files: the whole list, before the pin.
+                lineage = scan.connector.row_lineage()
+                sink.row_lineage = [lineage[path] for path in scan.row_identity_files]
             # Filled for the whole pass when one of its files lacks the index, else carried.
             sink.text_indexes = [
                 (source, column) for source, column in sink.text_indexes or ()
@@ -227,6 +232,41 @@ class CompactionPlanningStrategy(OptimizationStrategy):
                 return select_compaction_plan(members, sort_column=sort_column, key_ranges=ranges)
 
         return select(files, key_ranges)
+
+    def _measure_unsized_files(self, sink, scan, manifest, files) -> None:
+        """Give each parquet file whose manifest row has no uncompressed size (NULL, or the
+        0 the catalog's manifest encoder writes for one) the size its footer implies. Every sizing rule reads an unknown size as 0, so without this each
+        pass over an Iceberg table, whose manifests record none, would select every file
+        again, its own outputs included.
+
+        A footer that cannot be read raises: a pass that guesses sizes rewrites the
+        relation for nothing. A file of another format stays unknown, so it is merged into
+        a parquet one, which has a size."""
+        from opteryx.connectors.parquet_io.pool_reader import fetch_in_memory_sizes_many
+        from opteryx.operators._operators import resolve_scan_filesystem
+        from opteryx.operators._operators import scan_footer_bytes_cache
+
+        unsized = [
+            entry
+            for entry, fmt in zip(files, manifest.file_formats(), strict=True)
+            if not entry.uncompressed_size and str(fmt).upper() == "PARQUET"
+        ]
+        if not unsized:
+            return
+        paths = [entry.file_path for entry in unsized]
+        on_disk = manifest.file_sizes()
+        sizes = {entry.file_path: on_disk[entry.row] for entry in unsized if on_disk[entry.row] > 0}
+        filesystem, _ = resolve_scan_filesystem(scan.connector, paths)
+        measured = fetch_in_memory_sizes_many(
+            filesystem, paths, sizes or None, scan_footer_bytes_cache()
+        )
+        for entry, size in zip(unsized, measured, strict=True):
+            entry.uncompressed_size = size
+        self.record_decision(
+            "compaction",
+            f"{len(unsized)} of {len(files)} file(s) of {sink.relation_name} sized from "
+            "their footers",
+        )
 
     def _mark_layout_debt(self, sink, scan, manifest, files) -> None:
         """Flag the parquet files compaction would write differently now

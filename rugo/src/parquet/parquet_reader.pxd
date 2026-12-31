@@ -88,6 +88,9 @@ cdef extern from "metadata.hpp":
         bint min_exact
         bint max_exact
 
+        # SizeStatistics: BYTE_ARRAY payload bytes; -1 when the writer did not say.
+        int64_t unencoded_byte_array_data_bytes
+
     cdef cppclass RowGroupStats:
         long long num_rows
         long long total_byte_size

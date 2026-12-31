@@ -56,6 +56,9 @@ class CompactionCommitNode(BasePlanNode):
         self.result: Optional[NonTabularResult] = None
         self._lease = None
         self._text_indexes = step.text_indexes or ()
+        # Per file the scan lists, (first row id, sequence number), when this relation's
+        # rows keep an id as they move (constants/row_identity.py). Else None.
+        self._row_lineage = step.row_lineage
 
         self._stream = DataFileStream(
             self.connector,
@@ -91,7 +94,7 @@ class CompactionCommitNode(BasePlanNode):
         """Remove the files the relation's current snapshot no longer references,
         on a connector that does that as part of OPTIMIZE; the statement-message
         suffix saying what was removed, or "" on one that does not."""
-        if not self.connector.vacuums_on_optimize:
+        if not self.connector.vacuums_on_optimize(self.relation_name):
             return ""
         removed = self.connector.vacuum_relation(self.relation_name)
         return (
@@ -111,6 +114,27 @@ class CompactionCommitNode(BasePlanNode):
             morsel = morsel.select(names)
         return morsel
 
+    def _carry_row_lineage(self, morsel):
+        """The rows with the id and the sequence number each already had, and without the
+        columns that say where it was read from."""
+        from opteryx.constants.row_identity import ROW_IDENTITY_COLUMNS
+        from opteryx.constants.row_identity import ROW_LINEAGE_COLUMNS
+
+        cdef list names = morsel.column_names
+        cdef list at = [names.index(c.encode()) for c in ROW_LINEAGE_COLUMNS + ROW_IDENTITY_COLUMNS]
+        cdef cppvector[int64_t] first_row_ids = [first for first, _ in self._row_lineage]
+        cdef cppvector[int64_t] sequences = [sequence for _, sequence in self._row_lineage]
+        cdef size_t row_id = at[0], sequence_at = at[1], file_at = at[2], ordinal_at = at[3]
+        cdef shared_ptr[CxxMorsel] arrived = morsel_to_cxx(<Morsel>morsel)
+        cdef shared_ptr[CxxMorsel] filled
+        cdef ErrCtx err
+        with nogil:
+            filled = fill_row_lineage(arrived, first_row_ids, sequences, row_id, sequence_at,
+                                      file_at, ordinal_at, err)
+        if err.code != 0:
+            raise RuntimeError(f"Compaction Commit: {self.relation_name}: {err.msg.decode()}")
+        return cxx_to_morsel(filled)
+
     def _push_impl(self, morsel):
         if self._lease is None and self.retired_files:
             # Claimed with the first rows, before any output is written: another holder
@@ -120,6 +144,8 @@ class CompactionCommitNode(BasePlanNode):
             )
         if morsel is not _EOS_SENTINEL:
             try:
+                if self._row_lineage is not None:
+                    morsel = self._carry_row_lineage(morsel)
                 self._stream.push(self._fill_text_indexes(morsel))
             except Exception:
                 self._stream.abandon()
@@ -149,7 +175,7 @@ class CompactionCommitNode(BasePlanNode):
             # nothing would be a lie about what happened.
             #
             # The vacuum still runs: it is not a consequence of compacting, it is
-            # what OPTIMIZE does on a connector that sets `vacuums_on_optimize`, and
+            # what OPTIMIZE does on a relation that `vacuums_on_optimize`, and
             # the files a TRUNCATE or a REPLACE orphaned are exactly the ones a
             # pass with nothing to compact would otherwise never reclaim.
             self.result = NonTabularResult(

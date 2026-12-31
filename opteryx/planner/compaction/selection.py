@@ -18,6 +18,9 @@ Three rule families, tried in the order ``compact()`` used:
                       sorting them is wasted until they graduate the floor.
   B  sort-aware       files above the floor, either declustered out of an
                       overlapping group or bin-packed along the key order.
+     unbounded        files above the floor whose extent on the sort key the manifest
+                      does not give, so which of them overlap is not known: the small
+                      ones are merged and sorted, as many as reach the target.
   C  delete debt      one file rewritten purely to shed merge-on-read deletes.
                       The case A and B never reach: an at-target file that is
                       heavily deleted.
@@ -405,6 +408,37 @@ def _select_sort_aware(
     )
 
 
+def _select_unbounded(
+    entries: Sequence[CompactionFile],
+    key_ranges: Optional[Sequence[Tuple[CompactionFile, Any, Any]]],
+    sort_column: str,
+) -> Optional[CompactionPlan]:
+    """Merge and sort the unsettled files ``key_ranges`` has no extent for.
+
+    Rule B cannot place them, and without this they are never merged. An Iceberg
+    table's string columns are the usual case: the files written here give no bounds
+    for them.
+    """
+    bounded = {id(entry) for entry, _, _ in key_ranges or ()}
+    plan = _select_combine_small(
+        [
+            entry
+            for entry in entries
+            if id(entry) not in bounded and entry_size(entry) > SORT_AWARE_FLOOR_BYTES
+        ]
+    )
+    if plan is None:
+        return None
+    return CompactionPlan(
+        strategy="combine-split",
+        mode="sort-aware",
+        files=plan.files,
+        reason="unknown-extent",
+        sort_column=sort_column,
+        expected_outputs=max(1, -(-plan.input_bytes // TARGET_SIZE_BYTES)),
+    )
+
+
 # --- Rule C: delete debt -----------------------------------------------------
 
 
@@ -540,6 +574,8 @@ def select_compaction_plan(
         # Rule B.
         if plan is None and key_ranges:
             plan = _select_sort_aware(key_ranges, sort_column, rng=rng)
+        if plan is None:
+            plan = _select_unbounded(entries, key_ranges, sort_column)
 
         # Rule C.
         if plan is None:
@@ -776,6 +812,18 @@ def select_final_compaction_plan(
                 SelectionOutcome.NOTHING_TO_DO,
                 detail=f"values of sort key {sort_column} are not mutually comparable",
             )
+
+    if plan is None and sort_column is not None:
+        # What a regular pass does with the files no window can hold.
+        bounded = {id(entry) for entry, _, _ in key_ranges or ()}
+        unbounded = [entry for entry in entries if id(entry) not in bounded]
+        plan = (
+            _select_brute_consolidation(
+                [e for e in unbounded if entry_size(e) < MIN_FILE_SIZE_BYTES], sort_column
+            )
+            or _select_unbounded(unbounded, None, sort_column)
+            or _select_delete_debt(unbounded, sort_column, threshold=delete_debt_threshold)
+        )
 
     if plan is None:
         return SelectionResult(SelectionOutcome.NOTHING_TO_DO, detail=detail)

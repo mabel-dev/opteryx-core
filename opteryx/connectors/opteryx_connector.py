@@ -951,6 +951,11 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         self._declare_reader_capabilities()
         return self.schema, self.manifest
 
+    def row_lineage(self) -> Dict[str, Tuple[int, int]]:
+        """{file path: (first row id, sequence number)} of the resolved snapshot's files,
+        from a dataset that `tracks_row_lineage`."""
+        return self.table.row_lineage(self.snapshot_id)
+
     def _declare_reader_capabilities(self) -> None:
         """Bind-time capability gating, per instance, once the snapshot's file format
         is known (the optimizer runs after this; FileSystemTable does the same).
@@ -2081,15 +2086,15 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         if require is not None:
             require()
 
-    def check_writes_setting(self, workspace_name: str) -> None:
+    def check_iceberg_setting(self, workspace_name: str, property_name: str) -> None:
         """Read from the `catalog` block on the workspace's own `$properties`, beside
-        which `writes` is stored. A metastore that has no workspace properties - an
+        which these properties are stored. A metastore that has no workspace properties - an
         Iceberg catalog registered in code, not connected - has nowhere to store it."""
         catalog = self._get_catalog(workspace_name)
         read = getattr(catalog, "get_workspace_properties", None)
         binding = (read() if read is not None else {}).get("catalog") or {}
         if binding.get("kind") != "iceberg":
-            super().check_writes_setting(workspace_name)
+            super().check_iceberg_setting(workspace_name, property_name)
 
     def drop_workspace(self, workspace_name: str, author: Optional[str] = None) -> None:
         """Permanently drop every dataset and view in the workspace, then the
@@ -2422,6 +2427,24 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             ),
         )
 
+    def vacuums_on_optimize(self, relation_name: str) -> bool:
+        """See Writable.vacuums_on_optimize. An Iceberg catalog's answer is its workspace's
+        `expire_snapshots` property; the Opteryx catalog expires by itself."""
+        workspace, _ = self._parse_identifier(relation_name)
+        return getattr(self._get_catalog(workspace), "expires_on_optimize", False)
+
+    def vacuum_relation(self, relation_name: str) -> dict:
+        workspace, relative_id = self._parse_identifier(relation_name)
+        return self._get_catalog(workspace).expire_snapshots(relative_id)
+
+    def tracks_row_lineage(self, relation_name: str) -> bool:
+        """See Writable.tracks_row_lineage. Asked of the dataset: this one class fronts the
+        Opteryx catalog, whose rows have no ids, and Iceberg catalogs, whose rows do from
+        format version 3 on."""
+        workspace, relative_id = self._parse_identifier(relation_name)
+        dataset = self._get_catalog(workspace).load_dataset(relative_id)
+        return getattr(dataset, "tracks_row_lineage", False)
+
     def claim_compaction_lease(self, relation_name: str, holder: str):
         """The dataset's maintenance lease for a compaction: refused loudly while another
         holder has it. Returns a handle with `renew()` and `release()`."""
@@ -2492,6 +2515,11 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         workspace, relative_id = self._parse_identifier(relation_name)
         catalog = self._get_catalog(workspace)
         dataset = catalog.load_dataset(relative_id)
+        # An Iceberg order is not one of those shapes, and only its dataset can say how
+        # much of it a list of columns expresses.
+        columns = getattr(dataset, "cluster_by_columns", None)
+        if columns is not None:
+            return columns
         return sort_order_column_names(dataset.metadata.sort_orders, dataset.schema())
 
     def declare_embedding_column(
