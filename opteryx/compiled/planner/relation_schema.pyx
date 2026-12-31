@@ -222,6 +222,15 @@ cdef class RelationSchema:
         self._lowercase_index()
         return self._case_variants
 
+    def note_case_variants(self, schemas):
+        """Take on the case variants of `schemas`, whose columns this relation's were
+        merged from: the `id` of a USING is still not their `Id`."""
+        cdef RelationSchema schema
+        cdef frozenset variants = self.case_variants() or frozenset()
+        for schema in schemas:
+            variants |= schema.case_variants() or frozenset()
+        self._case_variants = variants or None
+
     cpdef object find_reference(self, str name, str lowered):
         """The column a reference written `name` means: names fold case, but where two
         differ only in case (`Id`, `id`) the one spelled exactly so, or None if that one

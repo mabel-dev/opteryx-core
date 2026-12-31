@@ -347,7 +347,7 @@ cdef bint _shared_holds_it_for_this_qualifier(
     # `a JOIN b USING (id)` - c's own `id` and the merged a/b `id` both matched - so
     # `... JOIN c ON a.id = c.id`, and every USING chain, could not bind.
     cdef str o
-    cdef SchemaColumn column = schema.find_lower(source_column.lower())
+    cdef SchemaColumn column = schema.find_reference(source_column, source_column.lower())
     if column is None:
         return False
     for o in column.origin or ():

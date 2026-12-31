@@ -3243,7 +3243,24 @@ class ParquetIOPipeline {
                 const bool small_chunk_pread =
                     is_local && pread_below > 0 &&
                     static_cast<size_t>(chunk_size) < pread_below;
-                if (is_local && !small_chunk_pread && ensure_mapping()) {
+                // A local C7 hit reads no file bytes: probe first, decode the image, and
+                // leave it out of fetched_acc.
+                if (is_local && adjusted.codec != 0 && draken_cc_enabled())
+                    local_pin.p = draken_cc_lookup_hit(cc_req.path, cc_req.path_len, base_offset);
+                if (local_pin.p != nullptr) {
+                    if (small_chunk_pread) {
+                        cc_pread_skipped_chunks_.fetch_add(1, std::memory_order_relaxed);
+                        cc_pread_skipped_bytes_.fetch_add(static_cast<uint64_t>(chunk_size),
+                                                          std::memory_order_relaxed);
+                    }
+                    ChunkCacheRequest pinned_req = cc_req;
+                    pinned_req.pinned = local_pin.p;
+                    auto t_dec = std::chrono::steady_clock::now();
+                    DecodeColumnFromChunk(decoded,
+                        nullptr, 0, &adjusted, dec_mask, prefer_dict, skip_ptr, jump_ptr, search_ptr, col_length_only, &pinned_req);
+                    total_decode_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t_dec).count();
+                } else if (is_local && !small_chunk_pread && ensure_mapping()) {
                     // Zero-copy: slice directly into the mmap — no heap allocation.
                     const uint8_t* chunk_ptr =
                         static_cast<const uint8_t*>(mmap_base) + (base_offset - mmap_offset);
@@ -3282,21 +3299,6 @@ class ParquetIOPipeline {
                 } else {
                     // Local file, reached either because the mmap failed OR because
                     // H15 chose a pread for a small chunk (see small_chunk_pread).
-                    // A C7 hit needs no bytes: probe before the read, decode the image.
-                    if (adjusted.codec != 0 && draken_cc_enabled())
-                        local_pin.p = draken_cc_lookup_hit(cc_req.path, cc_req.path_len, base_offset);
-                    if (local_pin.p != nullptr) {
-                        cc_pread_skipped_chunks_.fetch_add(1, std::memory_order_relaxed);
-                        cc_pread_skipped_bytes_.fetch_add(static_cast<uint64_t>(chunk_size),
-                                                          std::memory_order_relaxed);
-                        ChunkCacheRequest pinned_req = cc_req;
-                        pinned_req.pinned = local_pin.p;
-                        auto t_dec = std::chrono::steady_clock::now();
-                        DecodeColumnFromChunk(decoded,
-                            nullptr, 0, &adjusted, dec_mask, prefer_dict, skip_ptr, jump_ptr, search_ptr, col_length_only, &pinned_req);
-                        total_decode_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - t_dec).count();
-                    } else {
                     auto [raw_bytes, read_ns] =
                         read_local_range(file->fd(), item.path, base_offset, chunk_size);
                     fetched_acc += chunk_size;
@@ -3306,7 +3308,6 @@ class ParquetIOPipeline {
                         raw_bytes.data(), raw_bytes.size(), &adjusted, dec_mask, prefer_dict, skip_ptr, jump_ptr, search_ptr, col_length_only, &cc_req);
                     total_decode_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - t_dec).count();
-                    }
                 }
 
                 decode_stats_.add(decoded.stats);

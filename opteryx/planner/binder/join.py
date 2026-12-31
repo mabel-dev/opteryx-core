@@ -346,9 +346,9 @@ def visit_join(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep,
             node.using_merged = using_merged
 
         # shared columns exist in both schemas in some uses and in neither in others
-        context.schemas[f"$shared-{random_string()}"] = RelationSchema(
-            name="#".join(f"^{o}" for o in origins) + "#", columns=columns
-        )
+        shared = RelationSchema(name="#".join(f"^{o}" for o in origins) + "#", columns=columns)
+        shared.note_case_variants(context.schemas[o] for o in origins if o in context.schemas)
+        context.schemas[f"$shared-{random_string()}"] = shared
 
     # The side an outer join pads with NULLs is nullable from here up, whatever its
     # source declared (E39 §8.4; CREATE TABLE AS reads the flag too).

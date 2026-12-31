@@ -382,3 +382,16 @@ def test_compressed_page_pruned_fetch_fills_nothing(cache_on, served):
     assert gets == 0
     assert after["compressed_hits"] > filled["compressed_hits"]
     assert after["swaps"] == filled["swaps"]
+
+
+def test_a_mapped_local_chunk_served_from_the_cache_is_not_counted_as_fetched(cache_on, tmp_path):
+    # Values that do not repeat: a chunk past the 256 KiB pread limit, so it is mapped.
+    values = [(i * 2654435761) % (1 << 61) * 7919 % (1 << 61) for i in range(200_000)]
+    morsel = Morsel.from_vectors([b"v"], [vector_from_sequence(values, DrakenType.INT64)])
+    (tmp_path / "part-0.parquet").write_bytes(rp.write_parquet(morsel))
+    sql = f"SELECT SUM(v % 1000) AS s FROM '{tmp_path}'"
+    cold = _diags(sql)
+    hot = _diags(sql)
+    assert cold["bytes_fetched"] > 256 * 1024
+    assert hot["bytes_fetched"] == 0
+    assert hot["chunk_cache_pread_skipped_chunks"] == 0
