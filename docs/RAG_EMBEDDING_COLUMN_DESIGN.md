@@ -201,6 +201,13 @@ compaction) fills the embedding column:
 3. Embed only the misses, in batches, with the installed embedder.
 4. Write the vector and hash columns with the data.
 
+`INSERT INTO t SELECT ... FROM s` that copies the whole of `s` (no `WHERE`, `LIMIT`, join or
+grouping) also carries, from `s`: when the text comes straight from a column that has an
+embedding index there, made by the embedder `t` pins, its vectors are the ones `t` would be
+given. This is how a table moves to another workspace, or to Iceberg, without its texts being
+embedded again (2026-12-31). A copy that keeps some of the rows embeds them, because the map
+is read in full before the first row is written.
+
 `current_facts` changes a handful of rows per refresh, so a refresh embeds a handful of texts, not
 987.
 

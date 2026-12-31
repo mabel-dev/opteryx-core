@@ -2230,7 +2230,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         if not source_workspaces:
             return []
 
-        catalog = self._get_catalog(target_workspace)
+        # An Iceberg workspace's tables are in a catalog that knows no other workspace: its
+        # own entry in the Opteryx catalog does. Where there is none, nobody can be asked.
+        catalog = self._definitions_catalog(target_workspace)
 
         # Fail closed on a catalog too old to hold the gate. Raising rather than
         # returning no refusals: an empty verdict means "nothing objected", and
@@ -2238,6 +2240,12 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         # the first would turn it into an unenforced security control, the one
         # outcome worse than refusing a legitimate copy.
         verdict = getattr(catalog, "egress_verdict", None)
+        if verdict is None and not getattr(catalog, "serves_catalog_records", True):
+            raise EgressRestrictedError(
+                f"Cannot write {target_relation} from another workspace's data: workspace "
+                f"{target_workspace} has only the external catalog it is bound to, which "
+                "cannot evaluate egress protection."
+            )
         if verdict is None:
             raise EgressRestrictedError(
                 f"Cannot write {target_relation} from another workspace's data: this "

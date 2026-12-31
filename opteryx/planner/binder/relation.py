@@ -2111,7 +2111,7 @@ def visit_compaction_commit(self, node: PlanStep, context: BindingContext) -> Tu
     from opteryx.types.schema import text_indexes
 
     schema = node.connector.relation_schema(node.relation_name)
-    node.embedding_fill = _embedding_fill(node, schema, context, carry=False, embeds=False)
+    node.embedding_fill = _embedding_fill(node, schema, context, embeds=False)
     node.text_indexes = text_indexes(schema)
 
     node.columns = []
@@ -2983,7 +2983,14 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
     ]
     node.column_mapping = column_mapping
     node.target_column_names = [c.name for c in written_columns]
-    node.embedding_fill = _embedding_fill(node, target_schema, context, carry=False)
+    copied = None
+    if values_node is None:
+        texts = {
+            target_col.name: feeder.columns[src_idx].schema_column.identity
+            for src_idx, target_col in enumerate(target_columns_in_order)
+        }
+        copied = _copied_embedding(self.graph, texts, target_schema, context)
+    node.embedding_fill = _embedding_fill(node, target_schema, context, copied=copied)
 
     # ---- 4b. SELECT source: write the DECLARED types, not the expression's ----
     # (the VALUES feeder is rebound to the target's columns in step 5 instead)
@@ -3045,8 +3052,40 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
     return node, context
 
 
+def _copied_embedding(graph, texts: dict, target_schema, context: BindingContext):
+    """(relation, its text column, its embedding column, table) when an INSERT copies the whole of
+    one table, and the text the target's index describes comes from a column that has an
+    embedding index there too. Else None.
+
+    `texts` is {target column: the identity of the SELECT's column written to it}. Only a
+    whole table, because every vector of it is read before the first row is written: an
+    INSERT that keeps a few rows of a large table is quicker to embed them."""
+    from opteryx.planner.logical_planner import LogicalPlanStepType
+    from opteryx.types.schema import is_vector_index
+
+    described = [c.purpose["describes"] for c in target_schema.columns if is_vector_index(c)]
+    if len(described) != 1:
+        return None
+    index_type, index, table = context.search_indexes.get(texts[described[0]], (None, None, None))
+    if index_type != "embedding":
+        return None
+    copies = {
+        LogicalPlanStepType.Scan,
+        LogicalPlanStepType.Project,
+        LogicalPlanStepType.Exit,
+        LogicalPlanStepType.Insert,
+    }
+    steps = [step for _, step in graph.nodes(True)]
+    scans = [step for step in steps if step.node_type == LogicalPlanStepType.Scan]
+    if len(scans) != 1 or any(step.node_type not in copies for step in steps):
+        return None
+    text, _ = context.plan_context.search_index_columns[index.identity]
+    return scans[0].relation, text, index, table
+
+
 def _embedding_fill(
-    node: PlanStep, target_schema, context: BindingContext, carry: bool, embeds: bool = True
+    node: PlanStep, target_schema, context: BindingContext, carry: bool = False,
+    embeds: bool = True, copied=None,
 ):
     """What a write to `target_schema` must fill (RAG_EMBEDDING_COLUMN_DESIGN.md §5.2), or None
     when the table has no embedding column.
@@ -3056,8 +3095,10 @@ def _embedding_fill(
     write is refused here - never NULL vectors, never another embedder's. `carry` says the
     write replaces the relation's files, so their vectors are reused for unchanged text:
     the carry plan is `SELECT <source>, <embedding> FROM <relation>`, planned here with the
-    statement and run natively before the write (serial_engine); None when nothing is
-    replaced (INSERT appends, a new table has no files).
+    statement and run natively before the write (serial_engine). `copied` is the table an
+    INSERT copies (`_copied_embedding`), whose vectors are reused the same way if the
+    embedder this one pins made them. None when there is neither: INSERT appends, and a
+    new table has no files.
     `embeds` False is compaction: it carries every vector through and never embeds, so it
     needs no embedder - only the pinned identity, for the files it writes.
     """
@@ -3103,15 +3144,23 @@ def _embedding_fill(
                 f"`{embedding.name}` is {embedding.column_type}, and `{pinned}` produces "
                 f"{installed.dimensions} dimensions."
             )
-    carry_plan = None
+    carries = None
     if carry:
+        carries = (node.relation_name, embedding.purpose["describes"], embedding.name)
+    elif copied is not None:
+        relation, text, index, table = copied
+        if index.column_type == embedding.column_type and table.embedding_identity() == pinned:
+            carries = (relation, text.name, index.name)
+    carry_plan = None
+    if carries is not None:
         from opteryx.models.create_statement import quote_identifier
         from opteryx.planner import query_planner
 
+        relation, text_name, embedding_name = carries
         carry_plan = query_planner(
             operation=(
-                f"SELECT {quote_identifier(embedding.purpose['describes'])}, "
-                f"{quote_identifier(embedding.name)} FROM {node.relation_name}"
+                f"SELECT {quote_identifier(text_name)}, {quote_identifier(embedding_name)} "
+                f"FROM {relation}"
             ),
             parameters=None,
             visibility_filters=None,
@@ -3218,7 +3267,7 @@ def visit_merge(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     # after the control columns, its old text; the sink carries the one where the other
     # is unchanged and embeds the rest. A DELETE appends no row: no embedder needed.
     node.embedding_fill = _embedding_fill(
-        node, target_schema, context, carry=False, embeds=bool(node.target_column_names)
+        node, target_schema, context, embeds=bool(node.target_column_names)
     )
     # The ordered data-file list the sink maps `$merge_file` through. It IS the
     # target scan's own list (ScanStep.row_identity_files, recorded when the scan was

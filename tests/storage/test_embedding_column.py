@@ -507,3 +507,113 @@ def test_the_embedding_reaches_a_search_above_a_select_list(tmp_path, embedder):
     assert rows == [{**row, "n": 2} for row in expected]
     rows = _rows(session, "SELECT * FROM ws.docs UNION SELECT * FROM ws.docs")
     assert sorted(row["id"] for row in rows) == [1, 2] and set(rows[0]) == {"id", "body"}
+
+
+# ── INSERT ... SELECT that copies a table: its vectors come with it ──────────
+
+
+@pytest.fixture
+def fills(monkeypatch):
+    """Every EmbeddingFill made from here on, which says how many texts it embedded."""
+    from opteryx.compiled.vector_ops import vector_ops
+
+    made = []
+
+    class Recorded(vector_ops.EmbeddingFill):
+        def __init__(self, *_):
+            made.append(self)
+
+    monkeypatch.setattr(vector_ops, "EmbeddingFill", Recorded)
+    return made
+
+
+@pytest.fixture
+def copied(tmp_path, embedder):
+    """ws.docs, with rows from before its index, and ws.copy, empty and indexed."""
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'before')")
+    _run(session, _CREATE_INDEX)
+    _run(session, "INSERT INTO ws.docs VALUES (2, 'alpha'), (3, 'beta'), (4, 'alpha'), (5, NULL)")
+    _run(session, "CREATE TABLE ws.copy (id BIGINT, body VARCHAR)")
+    _run(session, "CREATE EMBEDDING INDEX vec ON ws.copy (body)")
+    return session
+
+
+def _by_id(session, column, table):
+    return {r["id"]: r[column] for r in _rows(session, f"SELECT id, {column} FROM {table}")}
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        "SELECT * FROM ws.docs",
+        "SELECT id, body FROM ws.docs",
+        "SELECT id + 0 AS id, body AS words FROM ws.docs AS d",
+    ],
+)
+def test_a_copied_table_keeps_its_vectors(copied, fills, select):
+    _run(copied, f"INSERT INTO ws.copy {select}")
+    # Only the text that had no vector is embedded.
+    assert [(f.carried, f.embedded) for f in fills] == [(3, 1)]
+    ours, theirs = _by_id(copied, "vec", "ws.copy"), _by_id(copied, "body_embedding", "ws.docs")
+    assert theirs.pop(1) is None and ours.pop(1) is not None
+    assert ours == theirs
+
+
+@pytest.mark.parametrize(
+    "select, embedded",
+    [
+        ("SELECT id, body FROM ws.docs WHERE id > 1", 2),
+        ("SELECT id, body FROM ws.docs ORDER BY id LIMIT 2", 2),
+        ("SELECT DISTINCT id, body FROM ws.docs", 3),
+        ("SELECT id, body FROM ws.docs UNION ALL SELECT id, body FROM ws.docs", 3),
+        ("SELECT a.id, a.body FROM ws.docs AS a INNER JOIN ws.docs AS b ON a.id = b.id", 3),
+        ("SELECT id, UPPER(body) FROM ws.docs", 3),
+    ],
+)
+def test_anything_but_a_copy_embeds(copied, fills, select, embedded):
+    _run(copied, f"INSERT INTO ws.copy (id, body) {select}")
+    assert [f.embedded for f in fills] == [embedded]
+    vectors = _by_id(copied, "vec", "ws.copy")
+    texts = _by_id(copied, "body", "ws.copy")
+    assert all((vectors[i] is None) == (texts[i] is None) for i in texts)
+
+
+def test_another_column_s_vectors_are_not_taken(tmp_path, embedder, fills):
+    session = _session(tmp_path)
+    _run(session, "CREATE TABLE ws.docs (id BIGINT, body VARCHAR, title VARCHAR)")
+    _run(session, _CREATE_INDEX)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha', 'beta')")
+    _run(session, "CREATE TABLE ws.copy (id BIGINT, title VARCHAR, body VARCHAR)")
+    _run(session, "CREATE EMBEDDING INDEX vec ON ws.copy (title)")
+    fills.clear()
+    _run(session, "INSERT INTO ws.copy (id, body, title) SELECT id, body, title FROM ws.docs")
+    # By position: here the indexed column is the target's `title`, given `body`.
+    _run(session, "INSERT INTO ws.copy SELECT id + 1 AS id, body, title FROM ws.docs")
+    assert [f.embedded for f in fills] == [1, 0]
+    assert _by_id(session, "title", "ws.copy") == {1: "beta", 2: "alpha"}
+    vectors = _by_id(session, "vec", "ws.copy")
+    assert vectors[2] == _by_id(session, "body_embedding", "ws.docs")[1] != vectors[1]
+
+
+def test_vectors_another_embedder_made_are_not_taken(copied, fills):
+    other = "test-other:256"
+    register_embedding_capability(
+        "test", 256, lookup_kernel("draken_embed")[0], other,
+        query_kernel_ptr=lookup_kernel("draken_embed_query")[0],
+    )
+    _run(copied, "CREATE TABLE ws.other (id BIGINT, body VARCHAR)")
+    _run(copied, "CREATE EMBEDDING INDEX vec ON ws.other (body)")
+    _run(copied, "INSERT INTO ws.other SELECT * FROM ws.docs")
+    assert [(f.carried, f.embedded) for f in fills] == [(3, 3)]
+
+
+def test_a_copied_table_that_has_no_index_embeds(tmp_path, embedder, fills):
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'alpha')")
+    _run(session, "CREATE TABLE ws.copy (id BIGINT, body VARCHAR)")
+    _run(session, "CREATE EMBEDDING INDEX vec ON ws.copy (body)")
+    _run(session, "INSERT INTO ws.copy SELECT * FROM ws.docs")
+    assert [f.embedded for f in fills] == [1]

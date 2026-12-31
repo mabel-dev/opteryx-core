@@ -176,6 +176,38 @@ def test_a_catalog_too_old_to_answer_fails_closed(connector):
         old_connector.egress_verdict("old.mart.copy", ["landing.events.raw"])
 
 
+class _ExternalCatalog:
+    """An Iceberg workspace's: it holds tables, and knows no other workspace."""
+
+    serves_catalog_records = False
+
+    def __init__(self, workspace=None, **kwargs):
+        pass
+
+
+def test_an_external_workspace_asks_its_catalog_entry(connector, monkeypatch):
+    from opteryx import connectors
+    from opteryx.connectors import Resolution
+
+    register_workspace("ice", OpteryxConnector, catalog=_ExternalCatalog)
+    entry = Resolution(OpteryxConnector, {"catalog": _FakeCatalog})
+    monkeypatch.setattr(connectors, "_workspace_settings_resolver", lambda name: entry)
+    ice = connector_factory("ice.mart.copy", telemetry=None)
+
+    assert ice.egress_verdict("ice.mart.copy", ["landing.events.raw"]) == []
+    _FakeCatalog.restricted_workspaces = {"landing"}
+    [refusal] = ice.egress_verdict("ice.mart.copy", ["landing.events.raw"])
+    assert refusal.workspace == "landing"
+    assert _FakeCatalog.calls[-1][:2] == (["landing"], "ice")
+
+
+def test_an_external_workspace_with_no_entry_fails_closed():
+    register_workspace("ice", OpteryxConnector, catalog=_ExternalCatalog)
+    ice = connector_factory("ice.mart.copy", telemetry=None)
+    with pytest.raises(EgressRestrictedError, match="cannot evaluate egress protection"):
+        ice.egress_verdict("ice.mart.copy", ["landing.events.raw"])
+
+
 def test_writable_default_refuses_nothing():
     """A connector with no workspace concept has no boundary to cross, so the
     base capability answers rather than raising NotImplementedError like its
