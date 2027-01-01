@@ -2147,6 +2147,14 @@ def _types_compatible(src, tgt) -> bool:
     return False
 
 
+def _replace_compatible(src, tgt) -> bool:
+    """`_types_compatible`, and one string type for the other: a replace has always taken it."""
+    from opteryx.types.logical_type import LogicalCategory
+
+    strings = {LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR}
+    return _types_compatible(src, tgt) or {src.category, tgt.category} <= strings
+
+
 def _conform_written_columns(feeder, target_types, plan_context) -> None:
     """CAST each column a write sink receives to the type its target column DECLARES.
 
@@ -2829,9 +2837,6 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
             # write a new schema version outside create_dataset's internal
             # path) - a changed column set fails loud here rather than
             # silently committing data the declared schema can't describe.
-            # Column-name comparison only, not full type fidelity - the
-            # catalog's stored schema and Opteryx's RelationSchema are two
-            # independent type representations with no bridge between them yet.
             new_names = [c.name for c in target_columns]
             if set(new_names) != set(existing_column_names) or len(new_names) != len(
                 existing_column_names
@@ -2841,6 +2846,26 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                     f"({new_names}) differ from the existing relation's columns "
                     f"({existing_column_names}) - schema-changing REPLACE is not yet supported"
                 )
+            # The relation keeps its declared types, so the files must hold them, as an
+            # INSERT's do. A SELECT's types can change under an unchanged statement: an
+            # engine release that settles an expression as INT64 and not FLOAT64 made the
+            # next REFRESH of a view write a file its own schema could not read.
+            declared = {c.name: c for c in existing_schema.columns}
+            for column in target_columns:
+                if not _replace_compatible(column.column_type, declared[column.name].column_type):
+                    statement = (
+                        "**REFRESH MATERIALIZED VIEW**" if node.is_refresh else "**CREATE OR REPLACE**"
+                    )
+                    raise UnsupportedSyntaxError(
+                        f"{statement} {node.relation_name}: column `{column.name}` is "
+                        f"{declared[column.name].column_type} and the **SELECT** now gives "
+                        f"{column.column_type}, which cannot be stored in it. Drop and create "
+                        "it again to change the type."
+                    )
+            target_columns = [declared[c.name] for c in target_columns]
+            _conform_written_columns(
+                feeder, [c.column_type for c in target_columns], context.plan_context
+            )
 
         written_names = [c.name for c in target_columns]
         texts = {

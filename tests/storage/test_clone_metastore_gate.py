@@ -24,6 +24,7 @@ import sys
 
 import pytest
 
+import opteryx.connectors as connectors
 from opteryx.connectors import connector_factory
 from opteryx.connectors import register_workspace
 from opteryx.connectors.base.base_connector import BaseConnector
@@ -57,7 +58,9 @@ class _UndeclaredCatalog:
 
 
 @pytest.fixture
-def workspaces():
+def workspaces(monkeypatch):
+    # a copy, so these names do not outlive the test and shadow another file's workspaces
+    monkeypatch.setattr(connectors, "_storage_prefixes", dict(connectors._storage_prefixes))
     register_workspace("native", OpteryxConnector, catalog=_NativeCatalog)
     register_workspace("external", OpteryxConnector, catalog=_ExternalCatalog)
     register_workspace("undeclared", OpteryxConnector, catalog=_UndeclaredCatalog)
