@@ -21,6 +21,8 @@ _ROWS = {
     6: "I don't know",
     7: "...",
     8: None,
+    9: "it fails, a failure: gate_7a",
+    10: "failed gate-7b",
 }
 
 
@@ -71,6 +73,21 @@ def _found(session, against):
         ("'don''t' IN BOOLEAN MODE", [6]),
         ("'+cve-2026-10039 +fixed' IN BOOLEAN MODE", [3]),
         ("'' IN BOOLEAN MODE", []),
+        ("'fail*'", [9, 10]),
+        ("'FAIL* red'", [1, 9, 10]),
+        ("'fails* authentication-by*'", [4, 9]),  # cut: `authentication-b`, `authentication`, `by*`
+        ("'cve-2026-1*'", [3]),
+        ("'cve-*'", [3]),
+        ("'gate_7*'", [9]),  # the `_` is itself, not LIKE's any character
+        ("'gate-7*'", [10]),
+        ("'gate*'", [9, 10]),
+        ("'don''t*' IN BOOLEAN MODE", [6]),
+        ("'fail *'", []),
+        ("'*'", []),
+        ("'fail*' IN BOOLEAN MODE", [9, 10]),
+        ("'+fail* -failure' IN BOOLEAN MODE", [10]),
+        ("'+fail* +gate_7a' IN BOOLEAN MODE", [9]),
+        ("'+gate -fail*' IN BOOLEAN MODE", []),
     ],
 )
 def test_rows_found(session, against, ids):
@@ -81,7 +98,8 @@ def test_rows_found(session, against, ids):
     "against, message",
     [
         ("'\"red planet\"' IN BOOLEAN MODE", "does not support phrases"),
-        ("'plan*' IN BOOLEAN MODE", "does not support phrases"),
+        ("'*' IN BOOLEAN MODE", "does not support phrases"),
+        ("'pl*an' IN BOOLEAN MODE", "does not support phrases"),
         ("'+(red blue)' IN BOOLEAN MODE", "does not support phrases"),
         ("'+ red' IN BOOLEAN MODE", "does not support phrases"),
         ("'-red' IN BOOLEAN MODE", "not only words to leave out"),
@@ -112,6 +130,19 @@ def test_it_is_a_yes_or_no_value_anywhere_an_expression_goes(session):
         "SELECT b.id FROM ws.docs a JOIN ws.docs b ON a.id = b.id "
         "WHERE MATCH (b.body) AGAINST ('red') AND MATCH (a.body) AGAINST ('planet')",
     ) == [(1,)]
+
+
+def test_a_prefix_search_goes_where_any_expression_does(session):
+    match = "MATCH (body) AGAINST ('fail* red')"
+    assert _rows(session, f"SELECT id, {match} AS m FROM ws.docs WHERE {match} ORDER BY m, id") == [
+        (1, True), (9, True), (10, True),
+    ]
+    assert _rows(session, f"SELECT COUNT(*) FROM ws.docs GROUP BY {match} ORDER BY 1") == [(1,), (3,), (6,)]
+    assert _rows(session, f"SELECT id FROM ws.docs WHERE id > 7 AND NOT {match}") == []
+    assert _rows(
+        session,
+        "SELECT id FROM ws.docs WHERE MATCH (body) AGAINST ('fail*') ORDER BY BM25(body, 'fail*') DESC",
+    ) == [(9,), (10,)]
 
 
 def test_two_modes_over_the_same_words_are_two_searches(session):

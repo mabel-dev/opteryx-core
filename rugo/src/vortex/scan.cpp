@@ -107,6 +107,7 @@ namespace {
 struct VortexScanOpen {
     const std::string* path = nullptr;
     const std::string* url = nullptr;
+    const std::string* version = nullptr;
     uint64_t size = 0;
     std::vector<uint8_t> tail;
 };
@@ -120,7 +121,7 @@ void open_remote_tails(std::vector<VortexScanOpen>& open, const RemoteAccess& ac
     for (size_t i = 0; i < open.size(); ++i) {
         if (open[i].url->empty()) continue;
         const uint64_t size = open[i].size;
-        reads.push_back(RangeRead{open[i].url, open[i].path, size - std::min<uint64_t>(size, kTailRead), size});
+        reads.push_back(RangeRead{open[i].url, open[i].path, open[i].version, size - std::min<uint64_t>(size, kTailRead), size});
         who.push_back(i);
     }
     if (reads.empty()) return;
@@ -139,7 +140,7 @@ void open_remote_tails(std::vector<VortexScanOpen>& open, const RemoteAccess& ac
         if (start >= reads[k].start) {
             o.tail.assign(first.bytes(k), first.bytes(k) + len);
         } else {
-            again.push_back(RangeRead{o.url, o.path, start, o.size});
+            again.push_back(RangeRead{o.url, o.path, o.version, start, o.size});
             again_who.push_back(who[k]);
         }
     }
@@ -158,14 +159,15 @@ VortexScan::VortexScan(std::vector<std::string> paths, ScanSources sources, std:
     for (const PruneTerm& t : terms)
         if (t.column >= columns_.size() || t.values.empty() || static_cast<uint8_t>(t.op) > 6) fail("a malformed prune term");
     if (unit_rows == 0 || unit_rows % 8192 != 0) fail("a scan unit must be a positive multiple of 8192 rows");
-    if (sources.urls.size() != paths.size() || sources.sizes.size() != paths.size())
+    if (sources.urls.size() != paths.size() || sources.sizes.size() != paths.size() ||
+        sources.versions.size() != paths.size())
         fail("the scan's sources are not parallel to its paths");
 #ifdef RUGO_ENABLE_HTTP
     access_ = sources.access;
 #endif
     std::vector<VortexScanOpen> open(paths.size());
     for (size_t i = 0; i < paths.size(); ++i) {
-        open[i] = VortexScanOpen{&paths[i], &sources.urls[i], sources.sizes[i], {}};
+        open[i] = VortexScanOpen{&paths[i], &sources.urls[i], &sources.versions[i], sources.sizes[i], {}};
         if (sources.urls[i].empty()) continue;
 #ifndef RUGO_ENABLE_HTTP
         fail(paths[i] + " is remote, and this build of rugo reads local files only");
@@ -180,6 +182,7 @@ VortexScan::VortexScan(std::vector<std::string> paths, ScanSources sources, std:
         OpenFile f;
         f.path = paths[i];
         f.url = sources.urls[i];
+        f.version = sources.versions[i];
         try {
             if (f.url.empty()) {
                 f.handle = LocalFileTable::instance().get(f.path);
@@ -306,7 +309,7 @@ void VortexScan::segments_for(const OpenFile& f, const std::vector<uint32_t>& wa
         if (id >= f.tail->segments.size()) fail(f.path + ": no segment " + std::to_string(id));
         const SegmentSpec& s = f.tail->segments[id];
         if (s.length == 0) continue;   // nothing to read; any non-null pointer serves
-        reads.push_back(RangeRead{&f.url, &f.path, s.offset, s.offset + s.length});
+        reads.push_back(RangeRead{&f.url, &f.path, &f.version, s.offset, s.offset + s.length});
     }
     if (!reads.empty()) out.held = fetch_ranges(reads, access_);
     static const uint8_t kEmpty = 0;

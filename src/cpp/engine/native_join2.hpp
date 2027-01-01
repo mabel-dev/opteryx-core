@@ -13,6 +13,9 @@
 //                 matches-out (NULL NOT IN <non-empty> is NULL → drop); if the build
 //                 side contained ANY NULL key, NOTHING passes; an EMPTY build side
 //                 passes every probe row (NOT IN () is TRUE).
+//                 CORRELATED NOT IN (`correlated_not_in`): key 0 is the membership
+//                 test, keys 1.. the correlation, and those rules apply to each probe
+//                 row's own correlation group, not to the whole build side.
 //   ANTI        — plain anti (NOT EXISTS / EXCEPT / a full outer's unmatched leg):
 //                 emit probe rows with NO match. NULLs are NOT special here — a NULL
 //                 key simply never equals anything, so a NULL on EITHER side is a
@@ -34,6 +37,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>   // CorrelationSet
 
 #include "fork_join.hpp"   // fork_join — exception-safe fan-out
 #include "operator.hpp"
@@ -137,11 +142,18 @@ inline bool build_rows_fit(uint64_t rows, ErrCtx& err) {
 // bespoke per-type materializer that has to be taught every new type.
 // K: the join key id — the 64-bit draken hash (K64) or the E39 KeyId128 (K128).
 template <class K>
+using CorrelationSet = ankerl::unordered_dense::set<
+    K, std::conditional_t<std::is_same_v<K, draken::ops::KeyId128>, KeyIdHash,
+                          ankerl::unordered_dense::hash<uint64_t>>>;
+
+template <class K>
 struct Join2BuildLocal : LocalSinkState {
     std::vector<MorselPtr> morsels;    // payload-column views, in arrival order
     std::vector<uint32_t> row_m;       // build row id -> index into `morsels`
     std::vector<uint32_t> row_r;       // build row id -> row within that morsel
     std::vector<K> row_hashes;         // parallel to build rows: the key id
+    // Correlated NOT IN only: correlation ids that have any row / a NULL member.
+    CorrelationSet<K> groups, null_groups;
     // row_m/row_r and row_hashes are std::vectors, which the account never sees;
     // these charge their capacity so the chunk cache's give-way does (see
     // draken::MemCharge). Handed to the global state with the vectors in combine().
@@ -511,6 +523,10 @@ struct Join2BuildGlobal : Join2BuildGlobalBase {
     opteryx::carchar::BasicCarcharIndex<K> asof_index;   // ASOF: key id -> asof_sorted
     JoinCsr<K> csr;
     std::vector<std::vector<K>> hash_chunks;   // per-worker key ids, queued O(1)
+    // Correlated NOT IN only (see Join2BuildSinkBase::correlated_not_in).
+    bool correlated_not_in = false;
+    CorrelationSet<K> groups, null_groups;
+    draken::MemCharge groups_charge;
     RadixJoinTable<K> radix;
 
     void probe_append(const K& key, uint32_t probe_row,
@@ -1029,6 +1045,10 @@ struct Join2BuildSinkBase : Sink {
     // folds its null mask into the id, so (2, NULL) is alike on both sides and apart
     // from (2, v); a 128-bit key's NULL is an id no value has (E39).
     bool null_equal = false;
+    // Correlated NOT IN: key_idx[0] is the membership column, key_idx[1..] the
+    // correlation. NULLs are then recorded per correlation group, never in saw_null_key.
+    // Set by Engine::set_join2_correlated_not_in.
+    bool correlated_not_in = false;
     // RUNTIME MIN/MAX JOIN FILTER (docs/RUNTIME_MINMAX_FILTER_DESIGN.md).
     // Parallel to `key_idx`: the engine-owned RuntimeKeyBound slot this key
     // column's observed ordinal range should be published into, or -1 for "no
@@ -1118,6 +1138,7 @@ struct Join2BuildSink : Join2BuildSinkBase {
         auto g = std::make_unique<Join2BuildGlobal<K>>();
         g->schema_morsel = make_schema_morsel();
         g->asof_kind = asof_kind;
+        g->correlated_not_in = correlated_not_in;
         return g;
     }
     std::unique_ptr<LocalSinkState> make_local(GlobalSinkState&) override {
@@ -1153,6 +1174,12 @@ struct Join2BuildSink : Join2BuildSinkBase {
         // the key columns (not the hash) so NULL keys are excluded as before.
         std::vector<K> rowh;
         if (!compute_key_ids(in, key_idx, rowh, err)) return SinkResult::CONTINUE;
+
+        std::vector<K> corr;
+        if (correlated_not_in
+                && !compute_key_ids(in, std::vector<size_t>(key_idx.begin() + 1, key_idx.end()),
+                                    corr, err))
+            return SinkResult::CONTINUE;
 
         // RUNTIME MIN/MAX capture. One batched draken call per bounded key
         // column per morsel — NOT free, and not pretended to be: the hash above
@@ -1195,7 +1222,18 @@ struct Join2BuildSink : Join2BuildSinkBase {
             // (set operations) there is nothing to exclude — NULL is a value that
             // matches itself, so the row is inserted on the ordinary path below.
             bool any_null = false;
-            if (!null_equal) {
+            if (correlated_not_in) {
+                // A NULL correlation key puts the row in no group at all.
+                bool in_group = true;
+                for (size_t k = 1; k < key_idx.size(); ++k)
+                    if (!sort_row_valid(in->columns[key_idx[k]].view, i)) { in_group = false; break; }
+                if (!in_group) continue;
+                l.groups.insert(corr[i]);
+                if (!sort_row_valid(in->columns[key_idx[0]].view, i)) {
+                    l.null_groups.insert(corr[i]);
+                    continue;
+                }
+            } else if (!null_equal) {
                 for (size_t k : key_idx) {
                     if (!sort_row_valid(in->columns[k].view, i)) { any_null = true; break; }
                 }
@@ -1263,6 +1301,12 @@ struct Join2BuildSink : Join2BuildSinkBase {
                                 + g.null_row_m.size() + l.null_row_m.size(), err))
             return;
         g.saw_null_key = g.saw_null_key || l.saw_null_key;
+        if (correlated_not_in) {
+            g.groups.insert(l.groups.begin(), l.groups.end());
+            g.null_groups.insert(l.null_groups.begin(), l.null_groups.end());
+            g.groups_charge.set(static_cast<int64_t>(
+                (g.groups.size() + g.null_groups.size()) * (sizeof(K) + sizeof(uint64_t))));
+        }
         // Runtime min/max: two scalars per bounded key column, O(1) under the
         // lock. A worker that saw no non-null value for a column contributes
         // nothing rather than a sentinel.
@@ -2544,7 +2588,30 @@ struct SemiAntiProbeOperator : Join2ProbeOperator<K>, EmitSubset {
                             bool build_empty, uint32_t n, MorselPtr& out, ErrCtx& err) {
         std::vector<uint32_t> survivors;
         survivors.reserve(n);
+        const Join2BuildGlobal<K>& g = static_cast<const Join2BuildGlobal<K>&>(*ref->g);
+        std::vector<K> corr;
+        if (g.correlated_not_in
+                && !compute_key_ids(in,
+                                    std::vector<size_t>(probe_key_idx.begin() + 1,
+                                                        probe_key_idx.end()),
+                                    corr, err))
+            return OpResult::NEED_INPUT;
         for (uint32_t i = 0; i < n; ++i) {
+            if (g.correlated_not_in) {
+                // NOT IN over this row's own group: empty group (a NULL correlation key
+                // has one) passes; else a NULL probe value, a match or a NULL member drops.
+                bool in_group = true;
+                for (size_t k = 1; k < probe_key_idx.size(); ++k)
+                    if (!sort_row_valid(in->columns[probe_key_idx[k]].view, i)) {
+                        in_group = false;
+                        break;
+                    }
+                if (!in_group || !g.groups.contains(corr[i])
+                        || (sort_row_valid(in->columns[probe_key_idx[0]].view, i)
+                            && !found_of(i) && !g.null_groups.contains(corr[i])))
+                    survivors.push_back(i);
+                continue;
+            }
             bool any_null = false;
             if (keys_nullable) {
                 for (size_t k : probe_key_idx) {

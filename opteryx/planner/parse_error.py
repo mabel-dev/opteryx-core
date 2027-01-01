@@ -92,11 +92,11 @@ _KEYWORDS: List[str] = [
     # keywords above. Sorted, because none of them is the more common reading of
     # any near-miss - the ordering rule only decides ties.
     "ACCOUNT", "ACCOUNTS", "ANTI", "CLONE", "CREDENTIALS", "DETACH", "EFFECTIVE",
-    "GRANT", "LINEAGE", "LOAD",
+    "EMBEDDING", "GRANT", "INDEX", "LINEAGE", "LOAD",
     "MATERIALIZED", "MINIMUM", "NATURAL", "OPTIMIZE", "OWNER", "QUALIFY",
     "REFRESH", "MERGE", "RESUME", "RESYNC", "REVOKE", "SAMPLE", "SECRET", "SECRETS",
     "SEMI", "SERVICE", "SIGNAL",
-    "SNAPSHOTS", "SOURCES", "SUSPEND", "TASK", "TOP", "TRIGGERS", "VERSION",
+    "SNAPSHOTS", "SOURCES", "SUSPEND", "TASK", "TEXT", "TOP", "TRIGGERS", "VERSION",
     "WINDOW",
 ]
 

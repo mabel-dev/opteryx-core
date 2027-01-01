@@ -234,34 +234,8 @@ REGISTER: List[RegisteredDefect] = [
     # CODEPOINT rather than by byte over an NVARCHAR operand so a multibyte
     # character can never be split. `_sql92_spelling` emits it now.
     #
-    # Its second half did NOT close with it, so it is registered below on its own
-    # rather than deleted alongside — the entry said the two would "close
-    # together", and that turned out to be wrong.
-    RegisteredDefect(
-        id="trim-with-no-trim-character-is-unparseable",
-        repro="SELECT TRIM(BOTH FROM name) AS x FROM testdata.planets",
-        error_type="QueryParseError",
-        signature="Expected: ), found: name",
-        detail=(
-            "SQL-92 allows the direction WITHOUT a character — `TRIM(BOTH FROM str)` — which "
-            "means the same as `TRIM(str)`: strip whitespace at the named end. The dialect's "
-            "TRIM production requires a `trim_what` expression before FROM, so all three "
-            "directions are unparseable in that spelling:\n"
-            "  TRIM(BOTH FROM name)      -> QueryParseError 'Expected: ), found: name'\n"
-            "  TRIM(LEADING FROM name)   -> the same\n"
-            "  TRIM(TRAILING FROM name)  -> the same\n"
-            "\n"
-            "This is PARSER-ONLY and the capability behind it is complete: the one-argument "
-            "kernel arm this would lower to has always existed (`TRIM(name)` works, and "
-            "LTRIM/RTRIM reach the leading/trailing variants by name). It was recorded inside "
-            "trim-rejects-the-sql-92-trim-character-form, on the expectation that both halves "
-            "would close at once. The binder half closed; this did not, so it is its own entry.\n"
-            "\n"
-            "The catalog does not overstate it — `reference/function_signatures.json` describes "
-            "the FUNCTION's arity, and nothing there claims a surface spelling. "
-            "single_table_grammar._sql92_spelling emits the trim-character form and not this one."
-        ),
-    ),
+    # `trim-with-no-trim-character-is-unparseable` (`TRIM(BOTH FROM str)`) was
+    # registered here. FIXED in the dialect's TRIM production.
     # ─────────────────────────────────────────────────────────────────────────
     # CATALOG DISAGREED WITH THE ENGINE — this section is EMPTY, and the reason
     # it is empty is worth recording, because "no entries" and "nobody looked"

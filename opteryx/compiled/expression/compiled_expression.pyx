@@ -3732,9 +3732,39 @@ cdef Py_ssize_t _linearize(
     if nt == _NT_CAST:
         if node.left == NULL:
             raise ValueError("compiled_expression: CAST missing source operand")
-        sub_depth = _linearize(node.left, bc, depth)
 
         cast_py_node = <object>node.source_node
+        # A NULL-typed operand holds no value to convert and has no kernel: the cast is the
+        # target type's NULL constant.
+        # An optimizer-built cast carries no bound column of its own.
+        source_column = None
+        if node.left.schema_column != NULL:
+            source_column = <object>node.left.schema_column
+        if source_column is not None and cast_py_node.schema_column is not None:
+            null_ct = source_column.column_type
+            res_ct = cast_py_node.schema_column.column_type
+            if (
+                null_ct is not None
+                and res_ct is not None
+                and null_ct.physical == _draken_native.DrakenType.NULL
+                and res_ct.physical != _draken_native.DrakenType.NULL
+            ):
+                res_lg = res_ct.logical
+                is_decimal = res_ct.physical in (
+                    _draken_native.DrakenType.DECIMAL, _draken_native.DrakenType.DECIMAL128)
+                const_lit = _materialise_constant_literal(
+                    None, int(res_ct.physical.value),
+                    int(res_lg.precision) if is_decimal else -1,
+                    int(res_lg.scale) if is_decimal else -1,
+                    res_lg, res_ct)
+                slot = bc._push_instr()
+                slot.opcode = BC_LOAD_LIT_CONST
+                slot.flags = 0
+                bc._hold(const_lit)
+                slot.literal_obj = <PyObject*>const_lit
+                return depth + 1
+
+        sub_depth = _linearize(node.left, bc, depth)
         cast_target_type = cast_py_node.value
         cast_is_try = cast_target_type.startswith("TRY_")
         if cast_is_try:
@@ -3766,6 +3796,7 @@ cdef Py_ssize_t _linearize(
         # so read it here and hand it over explicitly.
         _ensure_sql_types()
         source_phys_name = None
+        source_sql = None
         source_is_ipv4 = False
         if node.left.schema_column != NULL:
             src_sc = <object>node.left.schema_column
@@ -3797,6 +3828,16 @@ cdef Py_ssize_t _linearize(
             # without a bound column (`NOT (x > 3)` -> `x <= 3`, see
             # boolean_simplication._inverted), which left the cast's source untyped.
             source_phys_name = "BOOL"
+
+        # A cast to the operand's own type is the operand, and has no kernel. The optimizer
+        # only removes these from some plan steps (redundant_cast.py), so it is settled here.
+        if (
+            cast_py_node.format is None
+            and source_sql is not None
+            and cast_py_node.schema_column is not None
+            and source_sql == cast_py_node.schema_column.column_type
+        ):
+            return sub_depth
 
         slot = bc._push_instr()
         slot.opcode = BC_CAST

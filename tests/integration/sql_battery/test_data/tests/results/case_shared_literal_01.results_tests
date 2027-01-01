@@ -1,0 +1,39 @@
+{
+    "summary": "One literal in two CASEs with different result types",
+    "statement": "SELECT CASE WHEN id > 7 THEN gravity ELSE 0 END AS a, CASE WHEN id > 7 THEN id ELSE 0 END AS b, CASE WHEN id > 7 THEN mass ELSE 0 END AS c FROM $planets ORDER BY id",
+    "result": {
+        "a": [
+            "0.0",
+            "0.0",
+            "0.0",
+            "0.0",
+            "0.0",
+            "0.0",
+            "0.0",
+            "11.0",
+            "0.7"
+        ],
+        "b": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            8,
+            9
+        ],
+        "c": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            102.0,
+            0.0146
+        ]
+    }
+}

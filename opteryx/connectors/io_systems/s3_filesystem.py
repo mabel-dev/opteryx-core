@@ -26,12 +26,15 @@ Resolved lazily, on the first signature rather than at construction: the
 router builds a filesystem per scan (`resolve_scan_filesystem`), so
 construction must stay free of network calls. The chain is the conventional
 one - environment, web identity, shared credentials file, container endpoint,
-instance metadata - and its result is cached for the process, since every
+instance metadata. A source that is not configured is skipped; one that is
+configured and cannot be used fails the read, because the next source is a
+different identity. The result is cached for the process, since every
 source is process-wide. Temporary credentials carry their expiry and are
 re-resolved a few minutes ahead of it, so a rotating role is picked up without
 rebuilding anything.
 """
 
+import re
 import threading
 import time
 import urllib.parse
@@ -50,6 +53,9 @@ from opteryx.exceptions import md_cause
 from opteryx.exceptions import md_code
 
 _DEFAULT_REGION = "us-east-1"
+# Wider than S3's own rule, which S3 applies: this keeps a name, which SQL text can give,
+# from ending the host early (`localhost:9000#`) or climbing out of its path (`..`).
+_BUCKET = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # Re-resolve a temporary credential this far ahead of its expiry - see
 # `AWSCredentials.is_stale` for why the margin is not optional.
 _REFRESH_MARGIN_SECONDS = 300
@@ -110,8 +116,11 @@ def endpoint_parts(bucket: str, endpoint: str, region: str) -> Tuple[str, str, s
     rather than returning data.
 
     Module-level so the signed filesystem and the anonymous one used by bare
-    dataset functions (anonymous_s3_filesystem) address a bucket identically.
+    dataset functions (anonymous_s3_filesystem) address a bucket identically,
+    and neither sends a request for a name that is not a bucket's.
     """
+    if not _BUCKET.fullmatch(bucket):
+        raise DatasetReadError(f"{md_code(bucket)} is not a valid S3 bucket name.")
     if endpoint:
         parts = urllib.parse.urlsplit(endpoint)
         scheme = parts.scheme or "https"
@@ -199,22 +208,16 @@ def _parse_expiry(value) -> Optional[float]:
 
 
 def _http(url: str, headers=None, timeout=_METADATA_TIMEOUT_SECONDS, method="GET", data=None):
-    """One stdlib HTTP call for the credential chain, or None on any failure.
+    """One stdlib HTTP call for the credential chain. A failure raises `OSError`.
 
     Not the compiled client: that one speaks GET and HEAD only, and IMDSv2's
     token handshake is a PUT. These are rare control-plane calls on a
     link-local address, so `urllib` is the right size of tool - it keeps the
     chain dependency-free, which is the whole point.
 
-    Every failure returns None rather than raising. A credential source that is
-    not present (no instance metadata on a laptop, no container endpoint
-    outside ECS) must fall through to the next source, not end the chain.
-
-    The one exception is a URL that is not http(s): that is a misconfiguration
-    (AWS_CONTAINER_CREDENTIALS_FULL_URI and AWS_EC2_METADATA_SERVICE_ENDPOINT
-    are operator-supplied), not an absent source, and it raises.
+    A URL that is not http(s) raises ValueError: AWS_CONTAINER_CREDENTIALS_FULL_URI
+    and AWS_EC2_METADATA_SERVICE_ENDPOINT are operator-supplied.
     """
-    import urllib.error
     import urllib.request
 
     # urllib would open file:/ or data: for a misconfigured endpoint and hand
@@ -226,13 +229,31 @@ def _http(url: str, headers=None, timeout=_METADATA_TIMEOUT_SECONDS, method="GET
         )
 
     request = urllib.request.Request(url, headers=headers or {}, data=data, method=method)
+    # nosec B310 - scheme is restricted to http(s) above; the hosts are AWS's
+    # link-local metadata addresses and STS, never user data.
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
+        return response.read()
+
+
+def _unusable(problem: str) -> DatasetReadError:
+    """The refusal of a credential that is configured and cannot be used."""
+    return DatasetReadError(
+        f"The configured AWS credential can't be used. {problem} "
+        "No other credential was tried, because it could belong to a different identity."
+    )
+
+
+def _read_token_file(setting: str, path: str) -> str:
     try:
-        # nosec B310 - scheme is restricted to http(s) above; the hosts are AWS's
-        # link-local metadata addresses and STS, never user data.
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
-            return response.read()
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
+        with open(path, "r", encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except OSError as err:
+        raise _unusable(
+            f"The file {md_code(setting)} names can't be read: {md_cause(err)}."
+        ) from err
+    if not token:
+        raise _unusable(f"The file {md_code(setting)} names, {md_code(path)}, is empty.")
+    return token
 
 
 def _from_environment() -> Optional[AWSCredentials]:
@@ -243,6 +264,10 @@ def _from_environment() -> Optional[AWSCredentials]:
     secret_key = config.get("AWS_SECRET_ACCESS_KEY")
     if access_key and secret_key:
         return AWSCredentials(access_key, secret_key, config.get("AWS_SESSION_TOKEN"))
+    if access_key:
+        raise _unusable("`AWS_ACCESS_KEY_ID` is set and `AWS_SECRET_ACCESS_KEY` is not.")
+    if secret_key:
+        raise _unusable("`AWS_SECRET_ACCESS_KEY` is set and `AWS_ACCESS_KEY_ID` is not.")
     return None
 
 
@@ -266,16 +291,13 @@ def _from_web_identity(region: str) -> Optional[AWSCredentials]:
 
     token_file = config.get("AWS_WEB_IDENTITY_TOKEN_FILE")
     role_arn = config.get("AWS_ROLE_ARN")
-    if not token_file or not role_arn:
+    if not token_file and not role_arn:
         return None
-
-    try:
-        with open(token_file, "r", encoding="utf-8") as handle:
-            web_identity_token = handle.read().strip()
-    except OSError:
-        return None
-    if not web_identity_token:
-        return None
+    if not token_file:
+        raise _unusable("`AWS_ROLE_ARN` is set and `AWS_WEB_IDENTITY_TOKEN_FILE` is not.")
+    if not role_arn:
+        raise _unusable("`AWS_WEB_IDENTITY_TOKEN_FILE` is set and `AWS_ROLE_ARN` is not.")
+    web_identity_token = _read_token_file("AWS_WEB_IDENTITY_TOKEN_FILE", token_file)
 
     body = urllib.parse.urlencode(
         {
@@ -289,64 +311,119 @@ def _from_web_identity(region: str) -> Optional[AWSCredentials]:
 
     # POST, not GET: an OIDC token is comfortably long enough to run into URL
     # length limits, and the token would then sit in access logs besides.
-    raw = _http(
-        f"https://sts.{region}.amazonaws.com/",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=_STS_TIMEOUT_SECONDS,
-        method="POST",
-        data=body,
-    )
-    if not raw:
-        return None
+    host = f"sts.{region}.amazonaws.com"
+    exchange = f"{md_code(host)} did not exchange the web identity for the role `AWS_ROLE_ARN` names, {md_code(role_arn)}"
+    try:
+        raw = _http(
+            f"https://{host}/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=_STS_TIMEOUT_SECONDS,
+            method="POST",
+            data=body,
+        )
+    except OSError as err:
+        raise _unusable(f"{exchange}: {md_cause(err)}.") from err
 
     try:
         # nosec B314 - see the import above.
         root = ElementTree.fromstring(raw)  # nosec B314
-    except ElementTree.ParseError:  # pragma: no cover - STS returned non-XML
-        return None
-
-    element = root.find(f".//{_STS_NAMESPACE}Credentials")
-    if element is None:
-        return None
+    except ElementTree.ParseError:
+        raise _unusable(f"{exchange}: the reply was not XML.") from None
 
     def _text(name):
-        found = element.find(f"{_STS_NAMESPACE}{name}")
-        return found.text if found is not None else None
+        return root.findtext(f".//{_STS_NAMESPACE}Credentials/{_STS_NAMESPACE}{name}")
 
     access_key, secret_key = _text("AccessKeyId"), _text("SecretAccessKey")
     if not access_key or not secret_key:
-        return None
+        raise _unusable(f"{exchange}: the reply held no access key.")
     return AWSCredentials(
         access_key, secret_key, _text("SessionToken"), _parse_expiry(_text("Expiration"))
     )
 
 
-def _from_shared_file() -> Optional[AWSCredentials]:
-    """The profile in ~/.aws/credentials - the developer-machine case."""
+# Profile settings that name a credential this chain does not implement.
+_REFUSED_PROFILE_SETTINGS = ("role_arn", "sso_session", "sso_start_url", "login_session")
+
+
+def _read_profile(setting: str, default: str, section: str) -> Optional[Dict[str, str]]:
+    """One section of an AWS shared file; None when it, or the default file, is not there."""
     import configparser
     import os
 
     from opteryx import config
 
-    path = config.get("AWS_SHARED_CREDENTIALS_FILE") or os.path.expanduser("~/.aws/credentials")
-    if not os.path.exists(path):
-        return None
+    path = config.get(setting)
+    if not path:
+        path = os.path.expanduser(default)
+        if not os.path.exists(path):
+            return None
 
-    profile = config.get("AWS_PROFILE") or "default"
     parser = configparser.RawConfigParser()
     try:
-        parser.read(path)
-    except configparser.Error:
-        return None
-    if not parser.has_section(profile):
-        return None
+        with open(path, "r", encoding="utf-8") as handle:
+            parser.read_file(handle)
+    except OSError as err:
+        raise _unusable(
+            f"The shared file {md_code(path)} can't be read: {md_cause(err)}. "
+            f"{md_code(setting)} sets where it is."
+        ) from err
+    except (configparser.Error, UnicodeDecodeError):
+        # Not chained: the parser's error quotes the line, which can hold a secret.
+        raise _unusable(
+            f"The shared file {md_code(path)} is not a valid AWS profile file. "
+            f"{md_code(setting)} sets where it is."
+        ) from None
+    return dict(parser[section]) if parser.has_section(section) else None
 
-    section = parser[profile]
-    access_key = section.get("aws_access_key_id")
-    secret_key = section.get("aws_secret_access_key")
-    if not access_key or not secret_key:
+
+def _from_shared_file() -> Optional[AWSCredentials]:
+    """The profile in ~/.aws/credentials - the developer-machine case.
+
+    ~/.aws/config is read only to refuse a profile that gets its credential another way.
+    """
+    from opteryx import config
+
+    named = config.get("AWS_PROFILE")
+    profile = named or "default"
+    keys = _read_profile("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials", profile)
+    settings = _read_profile(
+        "AWS_CONFIG_FILE",
+        "~/.aws/config",
+        "default" if profile == "default" else f"profile {profile}",
+    )
+    if keys is None and settings is None:
+        if named:
+            raise _unusable(
+                f"`AWS_PROFILE` is {md_code(named)}, and neither shared file has that profile."
+            )
         return None
-    return AWSCredentials(access_key, secret_key, section.get("aws_session_token"))
+    keys, settings = keys or {}, settings or {}
+
+    access_key = keys.get("aws_access_key_id")
+    secret_key = keys.get("aws_secret_access_key")
+    for refused in _REFUSED_PROFILE_SETTINGS:
+        if refused in keys or refused in settings:
+            raise _unusable(
+                f"Profile {md_code(profile)} uses {md_code(refused)}, which Opteryx doesn't support."
+            )
+    if access_key and secret_key:
+        return AWSCredentials(access_key, secret_key, keys.get("aws_session_token"))
+    # After the keys: AWS's own tools use a profile's keys ahead of its process.
+    if "credential_process" in keys or "credential_process" in settings:
+        raise _unusable(
+            f"Profile {md_code(profile)} uses `credential_process`, which Opteryx doesn't support."
+        )
+    if "aws_access_key_id" in settings or "aws_secret_access_key" in settings:
+        raise _unusable(
+            f"Profile {md_code(profile)} has its keys in the shared config file. Opteryx reads "
+            "them only from the credentials file, `AWS_SHARED_CREDENTIALS_FILE`."
+        )
+    if named or access_key or secret_key:
+        missing = "aws_secret_access_key" if access_key else "aws_access_key_id"
+        raise _unusable(
+            f"Profile {md_code(profile)} has no {md_code(missing)} in the shared credentials file."
+        )
+    return None
 
 
 def _from_container() -> Optional[AWSCredentials]:
@@ -358,19 +435,35 @@ def _from_container() -> Optional[AWSCredentials]:
     url = full_uri or (f"{_CONTAINER_METADATA_HOST}{relative_uri}" if relative_uri else None)
     if not url:
         return None
+    setting = md_code(
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI"
+        if full_uri
+        else "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+    )
 
     headers = {}
     token_file = config.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+    token = config.get("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+    token_setting = "AWS_CONTAINER_AUTHORIZATION_TOKEN"
     if token_file:
-        try:
-            with open(token_file, "r", encoding="utf-8") as handle:
-                headers["Authorization"] = handle.read().strip()
-        except OSError:
-            return None
-    elif config.get("AWS_CONTAINER_AUTHORIZATION_TOKEN"):
-        headers["Authorization"] = config.get("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+        token_setting = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"
+        token = _read_token_file(token_setting, token_file)
+    if token:
+        # urllib refuses such a header with an error that quotes the token.
+        if not (token.isascii() and token.isprintable()):
+            raise _unusable(
+                f"The token {md_code(token_setting)} gives holds a character a header can't carry."
+            )
+        headers["Authorization"] = token
 
-    return _credentials_from_json(_http(url, headers=headers))
+    try:
+        raw = _http(url, headers=headers)
+    except OSError as err:
+        raise _unusable(f"The endpoint {setting} names failed: {md_cause(err)}.") from err
+    credentials = _credentials_from_json(raw)
+    if credentials is None:
+        raise _unusable(f"The endpoint {setting} names answered without an access key.")
+    return credentials
 
 
 def _from_instance_metadata() -> Optional[AWSCredentials]:
@@ -390,29 +483,34 @@ def _from_instance_metadata() -> Optional[AWSCredentials]:
     endpoint = config.get("AWS_EC2_METADATA_SERVICE_ENDPOINT") or _DEFAULT_METADATA_ENDPOINT
     endpoint = endpoint.rstrip("/")
 
-    token = _http(
-        f"{endpoint}/latest/api/token",
-        headers={"X-aws-ec2-metadata-token-ttl-seconds": str(_IMDS_TOKEN_TTL_SECONDS)},
-        method="PUT",
-    )
-    if not token:
-        return None
-    headers = {"X-aws-ec2-metadata-token": token.decode("utf-8")}
-
-    role = _http(f"{endpoint}/latest/meta-data/iam/security-credentials/", headers=headers)
-    if not role:
-        return None
-    # The listing can name more than one role; only the first is attached.
-    role_name = role.decode("utf-8").splitlines()[0].strip()
-    if not role_name:
-        return None
-
-    return _credentials_from_json(
-        _http(
-            f"{endpoint}/latest/meta-data/iam/security-credentials/{role_name}",
-            headers=headers,
+    try:
+        token = _http(
+            f"{endpoint}/latest/api/token",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": str(_IMDS_TOKEN_TTL_SECONDS)},
+            method="PUT",
         )
-    )
+        if not token:
+            return None
+        headers = {"X-aws-ec2-metadata-token": token.decode("utf-8")}
+
+        role = _http(f"{endpoint}/latest/meta-data/iam/security-credentials/", headers=headers)
+        if not role:
+            return None
+        # The listing can name more than one role; only the first is attached.
+        role_name = role.decode("utf-8").splitlines()[0].strip()
+        if not role_name:
+            return None
+
+        return _credentials_from_json(
+            _http(
+                f"{endpoint}/latest/meta-data/iam/security-credentials/{role_name}",
+                headers=headers,
+            )
+        )
+    except OSError:
+        # Not an instance, or one with no role. This is the last source, so nothing is hidden:
+        # the chain reports that it found no credential.
+        return None
 
 
 def _credentials_from_json(raw) -> Optional[AWSCredentials]:
@@ -549,11 +647,13 @@ class S3File:
 
     __slots__ = ("_data",)
 
-    def __init__(self, url: str, http_client, auth, refusal=None):
+    def __init__(self, url: str, http_client, auth, refusal=None, version: Optional[str] = None):
         from opteryx.compiled.http_client import HttpStatusError
 
         try:
-            self._data = http_client.get(url, headers={"Accept-Encoding": "identity"}, auth=auth)
+            self._data = http_client.get(
+                url, headers={"Accept-Encoding": "identity"}, auth=auth, version=version
+            )
         except HttpStatusError as err:
             reason = refusal(err.status) if refusal else None
             raise DatasetReadError(
@@ -584,8 +684,8 @@ class OpteryxS3FileSystem:
     these and a query touching S3 and GCS datasets gets one of each. What an
     instance does NOT carry is a caller - credentials come from the process's
     own chain, so every `s3://` read in this process authenticates as the same
-    identity. Per-workspace or per-bucket credentials would have to arrive
-    through the router, which today passes only a protocol string.
+    identity. A table read with its workspace's own key brings its own filesystem
+    (`workspace_s3_filesystem`), which the router uses as it is.
     """
 
     def __init__(self, bucket=None, region: Optional[str] = None, credentials=None, **kwargs):
@@ -700,7 +800,13 @@ class OpteryxS3FileSystem:
         # CURLM event loop, one GIL release for the whole call) rather than a
         # Python thread pool, matching the GCS filesystem.
         requests = [(self.fetch_url(path), {}) for path in paths]
-        headers_list = self.http_client.head_many(requests, auth=self.request_auth())
+        try:
+            headers_list = self.http_client.head_many(requests, auth=self.request_auth())
+        except HttpStatusError as err:
+            reason = self._refusal(err.status)
+            raise DatasetReadError(
+                f"Unable to stat {len(paths)} S3 objects{f': {reason}' if reason else f'. {md_cause(err)}'}"
+            ) from err
         return [
             FileInfo(
                 path=path,
@@ -711,7 +817,9 @@ class OpteryxS3FileSystem:
             for path, headers in zip(paths, headers_list)
         ]
 
-    def read_ranges(self, path: str, ranges: List[Tuple[int, int]]) -> List[bytes]:
+    def read_ranges(
+        self, path: str, ranges: List[Tuple[int, int]], version: Optional[str] = None
+    ) -> List[bytes]:
         """Read multiple byte ranges from an S3 object using HTTP range requests.
 
         All ranges are fetched concurrently via a single get_many() call, so the
@@ -721,6 +829,7 @@ class OpteryxS3FileSystem:
         Args:
             path: S3 object path, with or without the ``s3://`` prefix.
             ranges: List of (offset, length) tuples specifying byte ranges.
+            version: The version the object must still be at (_file_info.pinned_version).
 
         Returns:
             List of byte buffers in the same order as ranges.
@@ -734,7 +843,7 @@ class OpteryxS3FileSystem:
         ]
 
         try:
-            return self.http_client.get_many(requests, auth=self.request_auth())
+            return self.http_client.get_many(requests, auth=self.request_auth(), version=version)
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 
@@ -763,14 +872,16 @@ class OpteryxS3FileSystem:
             total += min(chunk_size, len(data) - start)
         return total
 
-    def open_input_stream(self, path: str, columns=None, filters=None):
-        """Open an S3 object for reading as a stream."""
+    def open_input_stream(self, path: str, columns=None, filters=None, version=None):
+        """Open an S3 object for reading as a stream, at `version` if one is given."""
         if columns or filters:
             raise NotImplementedError(
                 "Column projection and filtering are not supported for S3 open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        return S3File(self.fetch_url(path), self.http_client, self.request_auth(), self._refusal)
+        return S3File(
+            self.fetch_url(path), self.http_client, self.request_auth(), self._refusal, version
+        )
 
     def open_input_file(self, path: str, columns=None, filters=None):
         """Open an S3 object for random access reading."""

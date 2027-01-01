@@ -80,6 +80,9 @@ struct OrcScanSpec {
 
     // Per DECODED column: the reader column's name, once.
     std::vector<std::string> decode_names;
+    // What a file's rows hold in a decoded column it leaves out, per entry of `files` and
+    // `decode_names`; unset = NULL.
+    AbsentValues absent;
     // Per EMITTED column (parallel vectors, emit order): one decoded column can feed
     // several identities.
     std::vector<std::string> out_identities;
@@ -402,8 +405,9 @@ private:
         g.cv_room.notify_one();
     }
 
-    // The reader columns, as rugo's reader takes them.
-    std::vector<rugo::orc::ReaderColumn> reader_columns() const {
+    // The reader columns of file `file`, as rugo's reader takes them. A required column it may leave out is not an error
+    // when the table says what its rows hold in it.
+    std::vector<rugo::orc::ReaderColumn> reader_columns(size_t file) const {
         std::vector<rugo::orc::ReaderColumn> out(spec_->reader_names.size());
         for (size_t i = 0; i < out.size(); ++i) {
             out[i].name = spec_->reader_names[i];
@@ -415,6 +419,9 @@ private:
             out[i].array_depth = static_cast<uint8_t>(spec_->reader_array_depths[i]);
             out[i].declared = spec_->reader_declared[i];
             out[i].nullable = spec_->reader_nullable[i] != 0;
+            for (size_t d = 0; d < spec_->decode_names.size(); ++d)
+                if (spec_->decode_names[d] == spec_->reader_names[i] && spec_->absent.at(file, d) != nullptr)
+                    out[i].nullable = true;
         }
         return out;
     }
@@ -440,7 +447,7 @@ private:
         }
         try {
             f->orc = std::make_unique<rugo::orc::OrcFile>(f->bytes.ptr, f->bytes.len);
-            f->orc->bind(reader_columns(), spec_->decode_names, spec_->match_by_id);
+            f->orc->bind(reader_columns(i), spec_->decode_names, spec_->match_by_id);
             f->orc->use_chunk_cache(path, spec_->chunk_cache_admit);
             if (!prune_terms_.empty()) f->orc->load_stripe_statistics();
         } catch (const std::exception& e) {
@@ -577,7 +584,7 @@ private:
             rugo::avro::AvroBatch batch = cursor.next(n);
             std::vector<CxxColumn> decoded(batch.columns.size());
             for (size_t c = 0; c < batch.columns.size(); ++c)
-                avro_detail::build_column(batch.columns[c], decoded[c]);
+                decoded[c] = avro_detail::file_column(batch.columns[c], spec_->absent, file.index, c);
             auto morsel = std::make_shared<CxxMorsel>();
             morsel->columns.reserve(spec_->emit_index.size());
             for (const uint32_t d : spec_->emit_index) morsel->columns.push_back(decoded[d]);
@@ -589,10 +596,12 @@ private:
         return true;
     }
 
-    // A batch's columns as the engine's carrier.
-    static std::vector<CxxColumn> build_columns(rugo::avro::AvroBatch& batch) {
+    // A batch of file `file` as the engine's carrier; `cols` are its columns' decode_names entries.
+    std::vector<CxxColumn> build_columns(rugo::avro::AvroBatch& batch, size_t file,
+                                         const std::vector<uint32_t>& cols) const {
         std::vector<CxxColumn> out(batch.columns.size());
-        for (size_t c = 0; c < batch.columns.size(); ++c) avro_detail::build_column(batch.columns[c], out[c]);
+        for (size_t c = 0; c < batch.columns.size(); ++c)
+            out[c] = avro_detail::file_column(batch.columns[c], spec_->absent, file, cols[c]);
         return out;
     }
 
@@ -676,7 +685,7 @@ private:
             const uint32_t at = r.first;
             const uint32_t n = r.n;
             rugo::avro::AvroBatch one = first.read(at, n, r.run_end);
-            std::vector<CxxColumn> decoded1 = build_columns(one);
+            std::vector<CxxColumn> decoded1 = build_columns(one, file.index, pass1_cols_);
             CxxMorsel probe;
             probe.columns.reserve(pass1_emit_.size() + 1);
             for (const uint32_t k : pass1_emit_) {
@@ -711,7 +720,7 @@ private:
                 rugo::avro::AvroBatch two = rest->read(from, to - from, run_end);
                 g.pass2_rows.fetch_add(to - from, std::memory_order_relaxed);
                 CxxMorsel second;
-                second.columns = build_columns(two);
+                second.columns = build_columns(two, file.index, pass2_cols_);
                 second.names.assign(second.columns.size(), std::string());
                 std::vector<int32_t> idx(rows.size());
                 for (size_t i = 0; i < rows.size(); ++i) idx[i] = static_cast<int32_t>(at + rows[i] - from);
@@ -907,7 +916,7 @@ private:
             rugo::avro::AvroBatch two = rest.read(from, to - from, run_end);
             g.pass2_rows.fetch_add(to - from, std::memory_order_relaxed);
             CxxMorsel second;
-            second.columns = build_columns(two);
+            second.columns = build_columns(two, c.file, pass2_cols_);
             second.names.assign(second.columns.size(), std::string());
             std::unique_ptr<CxxMorsel, void (*)(CxxMorsel*)> taken(
                 cxx_take_c(&second, p2_idx.data(), static_cast<uint32_t>(p2_idx.size())), cxx_morsel_delete);

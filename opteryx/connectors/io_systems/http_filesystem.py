@@ -187,7 +187,9 @@ class OpteryxHttpFileSystem:
 
         return infos[0] if single_path else infos
 
-    def read_ranges(self, path: str, ranges: List[Tuple[int, int]]) -> List[bytes]:
+    def read_ranges(
+        self, path: str, ranges: List[Tuple[int, int]], version: Optional[str] = None
+    ) -> List[bytes]:
         """Read multiple byte ranges from HTTP resource using Range requests.
 
         All ranges are fetched concurrently via a single get_many() call.
@@ -197,6 +199,7 @@ class OpteryxHttpFileSystem:
         Args:
             path: HTTP(S) URL or relative path (requires base_url if relative)
             ranges: List of (offset, length) tuples specifying byte ranges to read
+            version: The version the file must still be at (_file_info.pinned_version)
 
         Returns:
             List of byte buffers in the same order as ranges
@@ -211,7 +214,7 @@ class OpteryxHttpFileSystem:
         ]
 
         try:
-            return self.http_client.get_many(requests)
+            return self.http_client.get_many(requests, version=version)
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 
@@ -241,13 +244,14 @@ class OpteryxHttpFileSystem:
             total += chunk_size if i + chunk_size <= len(data) else len(data) - i
         return total
 
-    def open_input_stream(self, path: str, columns=None, filters=None):
+    def open_input_stream(self, path: str, columns=None, filters=None, version=None):
         """Open HTTP resource for sequential reading as file-like object.
 
         Args:
             path: HTTP(S) URL or relative path (requires base_url if relative)
             columns: Not supported for HTTP
             filters: Not supported for HTTP
+            version: The version the file must still be at (_file_info.pinned_version)
 
         Returns:
             BytesIO-like object with read(), seek(), tell() methods
@@ -260,7 +264,7 @@ class OpteryxHttpFileSystem:
 
         url = self._normalize_url(path)
         try:
-            data = self.http_client.get(url)
+            data = self.http_client.get(url, version=version)
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 

@@ -925,14 +925,17 @@ public:
     // each file lacks (fetch paths; `absent` flat, one flag per projected column per
     // file, files in order) and every projected column's declared type, as the
     // (kind, unit, precision, scale, dimension) arrays intern_logical_vec takes. The
-    // scan emits each absent column as an all-NULL constant of that type.
+    // scan emits each absent column as a constant of that type: the value `value_of`
+    // (laid out as `absent`) names among `values`, or NULL where it is -1.
     void set_native_scan_absent_columns(size_t p, std::vector<std::string> files,
                                         std::vector<uint8_t> absent,
                                         std::vector<DrakenType> types,
                                         std::vector<int> lk, std::vector<int> lu,
                                         std::vector<int> lp, std::vector<int> ls,
                                         std::vector<int> ld,
-                                        std::vector<std::vector<int>> elem_chain) {
+                                        std::vector<std::vector<int>> elem_chain,
+                                        std::shared_ptr<CxxMorsel> values,
+                                        std::vector<int32_t> value_of) {
         auto* src = dynamic_cast<NativeParquetScanSource*>(pipelines[p]->source.get());
         if (src == nullptr)
             throw std::runtime_error(
@@ -945,8 +948,10 @@ public:
         for (size_t f = 0; f < files.size(); ++f)
             per_file[f].assign(absent.begin() + static_cast<std::ptrdiff_t>(f * ncols),
                                absent.begin() + static_cast<std::ptrdiff_t>((f + 1) * ncols));
+        AbsentValues filled;
+        filled.set(std::move(values), std::move(value_of), files.size(), ncols);
         src->set_absent_columns(files, per_file, types, intern_logical_vec(lk, lu, lp, ls, ld),
-                                decode_elem_chains(elem_chain, ncols));
+                                decode_elem_chains(elem_chain, ncols), std::move(filled));
     }
     // Arm pipeline `p`'s native parquet scan as the CONSUMER, testing `column` (the
     // leading key's PHYSICAL name) under its NULL placement.
@@ -1027,6 +1032,16 @@ public:
             /*asof=*/-1, /*asof_type=*/0, track_matches, null_equal,
             est_output_rows));
         pipelines[p]->fill_join2_ref = static_cast<int>(ref);
+    }
+    // Correlated NOT IN: the sink's first key is the membership column, the rest the
+    // correlation — NULLs are then judged per correlation group (native_join2.hpp).
+    void set_join2_correlated_not_in(size_t p) {
+        auto* sink = dynamic_cast<Join2BuildSinkBase*>(pipelines[p]->sink.get());
+        if (sink == nullptr || sink->key_idx.size() < 2)
+            throw std::runtime_error(
+                "set_join2_correlated_not_in: needs a join build sink with a membership "
+                "key and at least one correlation key");
+        sink->correlated_not_in = true;
     }
     // RUNTIME MIN/MAX JOIN FILTER: arm bound capture on an ALREADY-CREATED build
     // sink. Separate from set_join2_build_sink because the compiler cannot know

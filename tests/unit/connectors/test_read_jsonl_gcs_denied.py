@@ -79,7 +79,7 @@ class _FakeAnonymousHttpClient:
     denied_listings = ()   # listing-URL prefixes answered 403
     requested = []
 
-    def get(self, url):
+    def get(self, url, version=None):
         type(self).requested.append(url)
         for prefix in type(self).denied_listings:
             if url.startswith(prefix):
@@ -241,7 +241,7 @@ class _FakeGcsListHttpClient:
         self._items = items
         self.requested = []
 
-    def get(self, url, auth):
+    def get(self, url, auth, version=None):
         self.requested.append(url)
         return json.dumps({"items": self._items}).encode("utf-8")
 

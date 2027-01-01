@@ -30,6 +30,8 @@ draken-native spellings):
 - DATE / DATE32
 - TIMESTAMP / TIMESTAMP64
 - TIME / TIME32
+- TIME64 (microseconds)
+- UUID
 - INTERVAL
 - DECIMAL — uses default precision=18, scale=6 unless the caller passes
   precision/scale explicitly via `vector_decimal_from_sequence` directly.
@@ -74,9 +76,11 @@ _DTYPE_DISPATCH = {
     "TIMESTAMP64": _draken_native.vector_timestamp_from_sequence,
     "TIME": _draken_native.vector_time32_from_sequence,
     "TIME32": _draken_native.vector_time32_from_sequence,
+    "TIME64": _draken_native.vector_time64_from_sequence,
     "INTERVAL": _draken_native.vector_interval_from_sequence,
     # Unicode strings
     "NVARCHAR": _draken_native.vector_from_nvarchar_sequence,
+    "UUID": _draken_native.vector_uuid_from_sequence,
     # Containers
     "ARRAY": _draken_native.vector_array_from_sequence,
 }

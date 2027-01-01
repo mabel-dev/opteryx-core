@@ -176,7 +176,7 @@ def test_pruned_units_are_cut_on_the_chunk_grid(tmp_path):
     path.write_bytes(vortex.write_vortex(Morsel.from_vectors(["id"], [ids])))
     at_least, below = 3, 4   # rugo::vortex::PruneOp GtEq, Lt
     plan = VortexScanPlan(
-        [str(path)], [""], [0], RequestAuth(), (0.0, 0, 0), ["id"], ["id"], [0], [0], [0], False, 65_536,
+        [str(path)], [""], [0], [""], RequestAuth(), (0.0, 0, 0), ["id"], ["id"], [0], [0], [0], False, 65_536,
         [(0, at_least, [57_344]), (0, below, [122_880])])
     assert plan.total_rows - plan.rows_pruned == 65_536
     assert plan.unit_count == 2

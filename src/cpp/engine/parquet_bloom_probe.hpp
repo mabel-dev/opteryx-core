@@ -67,7 +67,7 @@ inline std::unique_ptr<ParquetBloomRound> start_bloom_round(
         if (p.offset < 0 || p.length <= 0 || p.needles.empty())
             throw std::logic_error("bloom probe without a sized bloom or a needle");
         const std::string& path = work_items[static_cast<size_t>(p.item)].first;
-        round->cached[i] = cache.lookup(path, p.offset, p.length);
+        round->cached[i] = cache.lookup(pipe.chunk_cache_key(path), p.offset, p.length);
         if (round->cached[i]) {
             ++hits;
             continue;

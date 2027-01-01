@@ -3445,6 +3445,9 @@ void test_draken__bm25_term() {
     const double first = std::log(1.0 + 2.5 / 1.5) * 2.0 / (2.0 + 1.2 * (0.25 + 0.75 * 3.0 / 2.0));
     // Twice in row 0; row 1 is a NULL list; row 2 is empty; a NULL element is no word.
     expect_f64(call(fn, nullptr, {a, term, holding, rows, words, child}), {first, NUL, 0.0, 0.0});
+    // `re*` is the words starting `re`: the same two as `red`, and never the NULL element.
+    DrakenVector* open = p.s(make_string_constant("re*", 4, DRAKEN_VARCHAR));
+    expect_f64(call(fn, nullptr, {a, open, holding, rows, words, child}), {first, NUL, 0.0, 0.0});
     // The counts are read per row, and a NULL one makes the score NULL.
     DrakenVector* two = p.f(make_array_parent({0, 3, 6}, kIdent, 2));
     DrakenVector* twice = p.s(strs({"red", "planet", "red", "red", "planet", "red"}));

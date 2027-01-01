@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
-from opteryx.compiled.nanobind.vectors import split_words
+from opteryx.compiled.nanobind.vectors import search_words, split_words
 
 
 def terms(text):
@@ -88,6 +88,22 @@ def test_fuzz_matches_reference():
     for _ in range(20000):
         text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
         assert terms(text) == _reference(text), repr(text)
+
+
+def test_a_star_after_a_searched_word_leaves_it_open():
+    def terms(text):
+        return [found for _, found, _ in search_words(text.encode("utf-8"))]
+
+    assert terms("Fail* red") == [[b"fail*"], [b"red"]]
+    assert terms("cve-* cve-2026*") == [[b"cve-*"], [b"cve-2026*"]]
+    assert terms("fail * *red") == [[b"fail"], [b"red"]]
+    # 15 characters leave room; at 16 the stored term is already as long as it gets.
+    assert terms("a" * 15 + "*") == [[b"a" * 15 + b"*"]]
+    assert terms("a" * 16 + "*") == terms("a" * 17 + "-*") == [[b"a" * 16]]
+    assert terms("a" * 15 + "-*") == [[b"a" * 15 + b"-"]]
+    assert terms("authentication-byp*") == [[b"authentication-b", b"authentication", b"byp*"]]
+    assert terms("authentication-bypass-*") == [[b"authentication-b", b"authentication", b"bypass"]]
+    assert split_words(b"fail*") == [b"fail"]
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -64,6 +64,7 @@ from opteryx.planner.logical_planner import LogicalPlan
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner import PlanStep
 
+from .decorrelate_subquery import _null_propagates
 from .optimization_strategy import OptimizationStrategy
 from .optimization_strategy import OptimizerContext
 
@@ -145,7 +146,7 @@ def _leg_of(identifier, left_names, right_names) -> Optional[str]:
 
 
 def _aggregates_eligible(
-    aggregates, operand_leg, left_names, right_names, allow_avg=True
+    aggregates, operand_leg, left_names, right_names, allow_avg=True, padded=False
 ) -> Optional[str]:
     """None when every aggregate can be fused reading only `operand_leg`; otherwise
     the reason it cannot."""
@@ -164,6 +165,14 @@ def _aggregates_eligible(
             continue
         if operand.schema_column is None:
             return f"{agg.value} over an unbound operand"
+        # The emit gives a partnerless preserved row NULL operands and never evaluates
+        # them; that is only right for an operand that is NULL over the padded row (a
+        # column, or arithmetic over one) — COALESCE or CASE need not be.
+        if padded and not any(
+            _null_propagates(operand, ref.schema_column)
+            for ref in get_all_nodes_of_type(operand, (NodeType.IDENTIFIER,))
+        ):
+            return f"{agg.value} over an expression on a LEFT OUTER join"
         if operand_leg is not None:
             # Every column the operand reads must come from the streamed leg. `.source`
             # is the alias the column was written with — what the join's relation
@@ -303,7 +312,8 @@ class GroupJoinStrategy(OptimizationStrategy):
             return
         stream = "right" if build == "left" else "left"
         reason = _aggregates_eligible(
-            agg.aggregates, stream, left_names, right_names, allow_avg=per_key
+            agg.aggregates, stream, left_names, right_names, allow_avg=per_key,
+            padded=join.type == "left outer",
         )
         if reason is not None:
             self.record_decision(label, f"declined: {reason}")

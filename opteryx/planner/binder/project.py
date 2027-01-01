@@ -621,9 +621,22 @@ def visit_project(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSt
     # decorrelate_subquery.py) rederives the true value column from the
     # subquery's own plan directly — so it is enough to let it stand in for
     # itself here.
+    # A bare OUTER column in a subquery's SELECT list (`SELECT t0.k FROM t2`) is in
+    # no schema of this scope either; decorrelation replaces or refuses it.
     for column in top_level_columns:
-        if column.node_type == NodeType.SUBQUERY:
+        if column.node_type == NodeType.SUBQUERY or (
+            column.node_type == NodeType.IDENTIFIER and column.is_outer_reference
+        ):
             bound_columns.setdefault(column.schema_column.identity, column)
+    # A derived relation (subquery, CTE) builds its schema from the columns in scope, so a
+    # projected scalar subquery has to be one of them or the boundary drops it.
+    scalar_values = [c.schema_column for c in top_level_columns if c.node_type == NodeType.SUBQUERY]
+    if scalar_values:
+        schema = context.schemas.get("$project")
+        if schema is None:
+            context.schemas["$project"] = RelationSchema(name="$project", columns=scalar_values)
+        else:
+            context.rebind_schema(schema, schema.with_columns([*schema.columns, *scalar_values]))
     node.columns = [bound_columns[c.schema_column.identity] for c in node.columns]
     node.passthrough_columns = [bound_columns[c.schema_column.identity] for c in node.passthrough_columns]
 

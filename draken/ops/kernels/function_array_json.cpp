@@ -1696,6 +1696,7 @@ VecResult draken_sort(void* ctx, const DrakenVector* const* args, uint32_t nargs
 
 // _BM25_TERM(words, term, rows_with_term, rows, total_words) -> FLOAT64: one term's part of
 // a row's BM25 score (Lucene's formula, k1 = 1.2, b = 0.75). args[5] is the words' elements.
+// A term ending in `*`, which no stored word does, is every word starting with what precedes it.
 // The three counts are the same on every row of a query, but are read per row like any
 // operand; what depends on them alone is recomputed only when one changes.
 VecResult draken__bm25_term(void* /*ctx*/, const DrakenVector* const* args, uint32_t nargs) {
@@ -1754,10 +1755,20 @@ VecResult draken__bm25_term(void* /*ctx*/, const DrakenVector* const* args, uint
         }
         const uint32_t row = words->selection[i];
         const DrakenStringSlot* wanted = &terms->slots[term->selection[i]];
+        const uint8_t* text = str_data(wanted, terms->arena);
+        const uint32_t size = str_length(wanted);
         uint32_t found = 0u;
-        for (int32_t j = offsets[row]; j < offsets[row + 1u]; ++j)
-            found += draken::ops::str_eq_slots(&elements->slots[child->selection[j]], elements->arena, wanted, terms->arena) != 0
-                && aj_row_valid(child, static_cast<uint32_t>(j));
+        if (size > 0u && text[size - 1u] == '*') {
+            for (int32_t j = offsets[row]; j < offsets[row + 1u]; ++j) {
+                if (!aj_row_valid(child, static_cast<uint32_t>(j))) continue;
+                const DrakenStringSlot* word = &elements->slots[child->selection[j]];
+                found += str_length(word) >= size - 1u && memcmp(str_data(word, elements->arena), text, size - 1u) == 0;
+            }
+        } else {
+            for (int32_t j = offsets[row]; j < offsets[row + 1u]; ++j)
+                found += draken::ops::str_eq_slots(&elements->slots[child->selection[j]], elements->arena, wanted, terms->arena) != 0
+                    && aj_row_valid(child, static_cast<uint32_t>(j));
+        }
         if (found == 0u) continue;
         const double length = static_cast<double>(offsets[row + 1u] - offsets[row]);
         const double times = static_cast<double>(found);

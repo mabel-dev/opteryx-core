@@ -1,6 +1,7 @@
 // src/cpp/pg/pg_client.cpp — see pg_client.hpp.
 
 #include "pg/pg_client.hpp"
+#include "public_address.hpp"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -256,7 +257,7 @@ public:
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
     }
 
-    void connect_tcp(const std::string& host, int port, int timeout_s) {
+    void connect_tcp(const std::string& host, int port, int timeout_s, bool deny_private) {
         addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
         addrinfo* res = nullptr;
         const std::string port_s = std::to_string(port);
@@ -264,6 +265,13 @@ public:
         if (rc != 0) fail("postgres: cannot resolve host '" + host + "': " + gai_strerror(rc));
         int last_errno = 0;
         for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+            std::string address;
+            if (deny_private && is_non_public_address(ai->ai_addr, address)) {
+                freeaddrinfo(res);
+                fail("postgres: refused to connect to '" + host + "' at non-public address " + address +
+                     " (loopback, private, link-local or reserved). Set the ALLOW_LOCAL_READS=1 "
+                     "environment variable to allow connections to this machine's network.");
+            }
             int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
             if (s < 0) { last_errno = errno; continue; }
             timeval tv{}; tv.tv_sec = timeout_s;
@@ -500,7 +508,7 @@ PgConnection::PgConnection(const PgConfig& config) : t_(std::make_unique<Transpo
     if (config.host.empty()) fail("postgres: host is required");
     if (config.dbname.empty()) fail("postgres: dbname is required");
     if (config.user.empty()) fail("postgres: user is required");
-    t_->connect_tcp(config.host, config.port, config.timeout_s);
+    t_->connect_tcp(config.host, config.port, config.timeout_s, config.deny_private_addresses);
     if (config.sslmode == "require") t_->start_tls(config.host, false);
     else if (config.sslmode == "verify-full") t_->start_tls(config.host, true);
     else if (config.sslmode != "disable")

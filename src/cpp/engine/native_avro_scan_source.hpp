@@ -78,6 +78,7 @@
 #include "disk_io.h"                       // read_all_mmap / unmap_memory_c
 #include "http_client.hpp"                 // HttpClient — remote files, whole-object GET
 #include "native_expression.hpp"           // ExprProgram / ExprFilterFn — the prefilter
+#include "null_constant_column.hpp"        // AbsentValues
 #include "native_scan_prefilter.hpp"        // add_prefilter_row_column / run_prefilter / prefilter_survivors
 
 // rugo's Avro reader (rugo/src/avro) — pure C++.
@@ -104,6 +105,10 @@ struct AvroScanSpec {
     // several identities.
     std::vector<std::string> out_identities;
     std::vector<uint32_t>    emit_index;     // index into decode_names
+
+    // What a file's rows hold in a decoded column it leaves out, per entry of `files` and
+    // `decode_names`; unset = NULL.
+    AbsentValues absent;
 
     bool zero_columns = false;  // COUNT(*)-shaped scan: zero-column morsels, row count only
     // A catalog table's data files (Iceberg): the reader schema matches fields by
@@ -234,6 +239,16 @@ inline void build_column(rugo::avro::AvroColumn& c, CxxColumn& out) {
     c.disown();
 }
 
+// Column `column` of file `file`. The readers produce a constant only for a column the file
+// does not hold: that is the value the table gives it, when it gives one.
+inline CxxColumn file_column(rugo::avro::AvroColumn& c, const AbsentValues& absent, size_t file, size_t column) {
+    if (c.kind == rugo::avro::OutKind::ConstRaw || c.kind == rugo::avro::OutKind::ConstString)
+        if (const CxxColumn* value = absent.at(file, column)) return constant_column(*value, c.length);
+    CxxColumn out;
+    build_column(c, out);
+    return out;
+}
+
 }  // namespace avro_detail
 
 struct NativeAvroScanGlobal : GlobalSourceState {
@@ -317,13 +332,17 @@ public:
         prefilter_fn_ = fn;
         pass1_names_.clear();
         decode_pos_.assign(pass1.size(), 0);
+        pass_columns_[0].clear();
+        pass_columns_[1].clear();
         uint32_t n1 = 0, n2 = 0;
         for (size_t d = 0; d < pass1.size(); ++d) {
             if (pass1[d]) {
                 pass1_names_.push_back(spec_->decode_names[d]);
                 decode_pos_[d] = n1++;
+                pass_columns_[0].push_back(d);
             } else {
                 decode_pos_[d] = n2++;
+                pass_columns_[1].push_back(d);
             }
         }
         if (n1 == 0) throw std::runtime_error("set_prefilter: the predicate reads no column");
@@ -593,7 +612,7 @@ private:
         } else {
             std::vector<CxxColumn> decoded(batch.columns.size());
             for (size_t c = 0; c < batch.columns.size(); ++c)
-                avro_detail::build_column(batch.columns[c], decoded[c]);
+                decoded[c] = avro_detail::file_column(batch.columns[c], spec_->absent, file.index, c);
             morsel->columns.reserve(spec_->emit_index.size());
             for (const uint32_t d : spec_->emit_index) morsel->columns.push_back(decoded[d]);
             morsel->names = spec_->out_identities;
@@ -629,7 +648,7 @@ private:
             rugo::avro::AvroBatch first = worker.decode_pass1(range);
             std::vector<CxxColumn> decoded1(first.columns.size());
             for (size_t c = 0; c < first.columns.size(); ++c)
-                avro_detail::build_column(first.columns[c], decoded1[c]);
+                decoded1[c] = avro_detail::file_column(first.columns[c], spec_->absent, file.index, pass_columns_[0][c]);
             CxxMorsel probe;
             probe.columns.reserve(pass1_emit_.size() + 1);
             for (const uint32_t k : pass1_emit_) {
@@ -650,7 +669,7 @@ private:
                 rugo::avro::AvroBatch second = worker.decode_pass2(rows.data(), static_cast<uint32_t>(rows.size()));
                 decoded2.resize(second.columns.size());
                 for (size_t c = 0; c < second.columns.size(); ++c)
-                    avro_detail::build_column(second.columns[c], decoded2[c]);
+                    decoded2[c] = avro_detail::file_column(second.columns[c], spec_->absent, file.index, pass_columns_[1][c]);
             }
             size_t at1 = 0;
             for (size_t k = 0; k < spec_->emit_index.size(); ++k) {
@@ -662,7 +681,7 @@ private:
             rugo::avro::AvroBatch batch = worker.decode(range);
             std::vector<CxxColumn> decoded(batch.columns.size());
             for (size_t c = 0; c < batch.columns.size(); ++c)
-                avro_detail::build_column(batch.columns[c], decoded[c]);
+                decoded[c] = avro_detail::file_column(batch.columns[c], spec_->absent, file.index, c);
             CxxMorsel probe;
             probe.columns.reserve(spec_->emit_index.size() + 1);
             for (size_t k = 0; k < spec_->emit_index.size(); ++k) {
@@ -697,6 +716,7 @@ private:
     std::vector<uint8_t> pass1_;          // per decode_names: decoded in pass 1
     std::vector<std::string> pass1_names_;
     std::vector<uint32_t> decode_pos_;    // per decode_names: position in its pass's batch
+    std::vector<size_t> pass_columns_[2]; // per pass: the decode_names entry of each batch column
     std::vector<uint32_t> pass1_emit_;    // emitted columns (emit order) decoded in pass 1
 };
 

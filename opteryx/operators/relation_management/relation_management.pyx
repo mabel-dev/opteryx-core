@@ -45,6 +45,27 @@ def _trigger_holder_exists(connector, holder: str) -> bool:
     return connector.relation_exists(holder) or connector.is_task(holder)
 
 
+def _declare_constraint(connector, declaration, author) -> None:
+    """Record a foreign key or, where it references nothing, a unique key."""
+    if declaration["references_relation_parts"] is None:
+        connector.declare_unique_key(
+            relation_parts=declaration["relation_parts"],
+            column_name=declaration["column_name"],
+            constraint_name=declaration["constraint_name"],
+            author=author,
+        )
+        return
+    connector.declare_relationship(
+        relation_parts=declaration["relation_parts"],
+        column_name=declaration["column_name"],
+        references_relation_parts=declaration["references_relation_parts"],
+        references_column_name=declaration["references_column_name"],
+        constraint_name=declaration["constraint_name"],
+        cardinality=declaration["cardinality"],
+        author=author,
+    )
+
+
 def _names(values) -> str:
     """A comma-separated list of object names, each in a code span."""
     return ", ".join(md_code(value) for value in values or ())
@@ -91,7 +112,7 @@ class RelationManagementNode(BasePlanNode):
         if self.action == "create_relation" and self.step.relationships:
             return (
                 f"create {self.step.relation_name} with "
-                f"{len(self.step.relationships)} declared relationship(s)"
+                f"{len(self.step.relationships)} declared constraint(s)"
             )
         if self.action == "create_collection":
             return f"create collection {self.step.collection_name}"
@@ -118,6 +139,11 @@ class RelationManagementNode(BasePlanNode):
         if self.action == "alter_column_type":
             return f"alter column {self.step.column_name} on {self.step.relation_name} to {self.step.new_column_type}"
         if self.action == "add_relationship":
+            if self.step.references_relation_name is None:
+                return (
+                    f"add constraint {self.step.constraint_name} on {self.step.relation_name} "
+                    f"unique ({self.step.column_name}) not enforced"
+                )
             return (
                 f"add constraint {self.step.constraint_name} on {self.step.relation_name} "
                 f"({self.step.column_name}) references {self.step.references_relation_name} "
@@ -492,15 +518,7 @@ class RelationManagementNode(BasePlanNode):
             # already authorized every far end and checked both columns, so
             # what is left here is the write.
             for relationship in self.step.relationships or []:
-                self.step.connector.declare_relationship(
-                    relation_parts=relationship["relation_parts"],
-                    column_name=relationship["column_name"],
-                    references_relation_parts=relationship["references_relation_parts"],
-                    references_column_name=relationship["references_column_name"],
-                    constraint_name=relationship["constraint_name"],
-                    cardinality=relationship["cardinality"],
-                    author=self._author,
-                )
+                _declare_constraint(self.step.connector, relationship, self._author)
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
 
         elif self.action == "drop_relation":
@@ -630,15 +648,7 @@ class RelationManagementNode(BasePlanNode):
             # The workspace's own store, not the relation's catalog entry -
             # see Writable.declare_relationship. Both ends are in this
             # workspace; the logical planner refused the statement otherwise.
-            self.step.connector.declare_relationship(
-                relation_parts=self.step.relation_parts,
-                column_name=self.step.column_name,
-                references_relation_parts=self.step.references_relation_parts,
-                references_column_name=self.step.references_column_name,
-                constraint_name=self.step.constraint_name,
-                cardinality=self.step.cardinality,
-                author=self._author,
-            )
+            _declare_constraint(self.step.connector, self.step.field_values(), self._author)
             return NonTabularResult(record_count=1, status=QueryStatus.SQL_SUCCESS)
 
         elif self.action == "drop_relationship":

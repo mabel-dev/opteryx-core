@@ -63,27 +63,30 @@ def _column_type(column: dict) -> ColumnType:
     return ColumnType(physical)
 
 
-def read_tail(filesystem, path: str, size: int) -> bytes:
+def read_tail(filesystem, path: str, size: int, version: Optional[str] = None) -> bytes:
     """The tail of the Vortex file at `path` (`size` bytes) - what the rugo readers take with
-    `file_size` - in at most two ranged reads."""
+    `file_size` - in at most two ranged reads. `version` is the one the file must still be at
+    (_file_info.pinned_version), None for a write-once file."""
     from rugo.rugo_native import VORTEX_TAIL_READ
     from rugo.rugo_native import vortex_tail_start
 
     if size <= 0:
         raise RuntimeError(f"its size is not known ({size} bytes)")
     first = min(size, VORTEX_TAIL_READ)
-    tail = bytes(filesystem.read_ranges(path, [(size - first, first)])[0])
+    tail = bytes(filesystem.read_ranges(path, [(size - first, first)], version=version)[0])
     start = vortex_tail_start(tail, size)
     if start < size - first:
-        tail = bytes(filesystem.read_ranges(path, [(start, size - start)])[0])
+        tail = bytes(filesystem.read_ranges(path, [(start, size - start)], version=version)[0])
     return tail
 
 
-def read_segments(filesystem, path: str, wanted: Dict[int, Tuple[int, int]]) -> Dict[int, bytes]:
+def read_segments(
+    filesystem, path: str, wanted: Dict[int, Tuple[int, int]], version: Optional[str] = None
+) -> Dict[int, bytes]:
     """The segments `wanted` ({segment index: (offset, length)}, as rugo names them) of the file
-    at `path`, in one batch of ranged reads."""
+    at `path`, in one batch of ranged reads. `version`: as `read_tail`."""
     ids = [i for i, (_, length) in wanted.items() if length > 0]
-    got = filesystem.read_ranges(path, [wanted[i] for i in ids]) if ids else []
+    got = filesystem.read_ranges(path, [wanted[i] for i in ids], version=version) if ids else []
     segments = {i: b"" for i, (_, length) in wanted.items() if length == 0}
     segments.update({i: bytes(data) for i, data in zip(ids, got, strict=True)})
     return segments

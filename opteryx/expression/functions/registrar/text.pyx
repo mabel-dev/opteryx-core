@@ -936,12 +936,11 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             lifecycle=LifecycleSpec(status="active"),
             summary="Rank rows by how well a column matches some words, by its text index.",
             documentation=(
-                "The column must have a text index (CREATE TEXT INDEX). A higher score is a "
-                "better match: rarer words count for more, repeats add less each time, and a "
-                "word in a short text counts for more than in a long one. A row with none of "
-                "the words scores 0, and a row with no text is NULL. Rarity and length are "
-                "measured over the whole table, whatever the query filters. Only the first "
-                "16 characters of a word are indexed and searched."
+                "Needs a text index (CREATE TEXT INDEX). A higher score is a better match: rare "
+                "words count for more, and so does a word in a short text. `word*` scores every "
+                "word that starts that way as one. No match scores 0, and no text is NULL. The "
+                "whole table is measured, whatever the query filters. Only the first 16 "
+                "characters of a word are searched."
             ),
             overloads=(
                 # The binder makes it the sum of a `_BM25_TERM` for each word.
@@ -1001,8 +1000,9 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
             summary="Search a column by its text index or its embedding index.",
             documentation=(
                 "The column must have a search index. Over a text index (CREATE TEXT INDEX), "
-                "true when the row holds any of the words; IN BOOLEAN MODE takes `+word` "
-                "(must be there) and `-word` (must not be). Only the first 16 characters of "
+                "true when the row holds any of the words, and `word*` is any word that starts "
+                "that way; IN BOOLEAN MODE takes `+word` (must be there) and `-word` (must not "
+                "be). Only the first 16 characters of "
                 "a word are indexed and searched. Over an embedding index (CREATE EMBEDDING "
                 "INDEX), true when the cosine similarity of the stored embedding and the "
                 "query's >= the `match_threshold` session variable (default 0.5); only the "

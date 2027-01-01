@@ -1,11 +1,12 @@
 """
-The reference oracle: run one generated query on Opteryx and on DuckDB, compare.
+The reference oracle: run one generated query on Opteryx, DuckDB and DataFusion, compare.
 
 WHY THIS EXISTS
 ---------------
 Every other oracle in this directory compares the engine with itself, so an engine
 that is CONSISTENTLY wrong — `0.0 = 0` false everywhere, an overflow that wraps on
-every plan — passes all of them. DuckDB is an independent answer.
+every plan — passes all of them. DuckDB and DataFusion are independent answers
+(DataFusion shares Opteryx's SQL parser, so not independent of a parsing mistake).
 
 THE ONE PLACE IN THIS DIRECTORY THAT CATCHES
 --------------------------------------------
@@ -29,10 +30,24 @@ OUTCOMES
   Opteryx raised, DuckDB answered -> finding, unless a registered refusal
   Opteryx answered, DuckDB raised -> finding, unless a registered divergence
   both raised                     -> agree (messages are not compared)
+
+THREE WAYS
+----------
+The verdict above is against DuckDB. `Verdict.three_way` adds DataFusion, so that
+DuckDB's behaviour is not taken as the truth. It is not a majority vote:
+
+  agree          both references agree with Opteryx
+  split          exactly one does: the references disagree, a dialect choice to
+                 check against the rulings, reported and not failed
+  opteryx_alone  neither does, and they agree with each other
+  all_differ     neither does, and they disagree with each other
+
+A DataFusion refusal is not support for an Opteryx refusal that DuckDB answered.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import decimal
 import math
@@ -42,10 +57,12 @@ import tempfile
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+import datafusion
 import duckdb
 
 import opteryx
 from opteryx.exceptions import Error as OpteryxError
+from tests.fuzzing.reference_grammar import DATAFUSION
 from tests.fuzzing.reference_grammar import DUCKDB
 from tests.fuzzing.reference_grammar import OPTERYX
 from tests.fuzzing.reference_grammar import Query
@@ -55,6 +72,9 @@ from tests.fuzzing.reference_grammar import write_parquet
 
 OPTERYX_REJECTIONS = (OpteryxError, ValueError, ZeroDivisionError, RuntimeError)
 DUCKDB_REJECTIONS = (duckdb.Error,)
+# DataFusion's binding raises bare Exception / ValueError; a Rust panic is a
+# BaseException and still propagates.
+DATAFUSION_REJECTIONS = (Exception,)
 
 # Significant digits for float comparison. Plain projections are compared at 15
 # (a double's round-trip precision is 17, so 15 absorbs only last-bit formatting);
@@ -81,6 +101,8 @@ class Verdict:
     opteryx: Outcome
     reference: Outcome
     detail: str = ""
+    datafusion: Optional[Outcome] = None
+    three_way: str = ""  # set by compare(); see THREE WAYS
 
     @property
     def agrees(self) -> bool:
@@ -106,6 +128,28 @@ def run_duckdb(sql: str) -> Outcome:
         return Outcome(None, error)
     finally:
         connection.close()
+
+
+def run_datafusion(sql: str, tables: Sequence[Tuple[str, str]] = ()) -> Outcome:
+    """`tables` is (name, parquet path) pairs to register before the query."""
+    context = datafusion.SessionContext()
+    for name, path in tables:
+        context.register_parquet(name, path)
+    try:
+        rows: List[Tuple] = []
+        for batch in context.sql(sql).collect():
+            rows.extend(zip(*(column.to_pylist() for column in batch.columns)))
+        return Outcome(rows, None)
+    except DATAFUSION_REJECTIONS as error:
+        return Outcome(None, error)
+
+
+def classify(matches_duckdb: bool, matches_datafusion: bool, references_match: bool) -> str:
+    if matches_duckdb and matches_datafusion:
+        return "agree"
+    if matches_duckdb or matches_datafusion:
+        return "split"
+    return "opteryx_alone" if references_match else "all_differ"
 
 
 def canonical(value, digits: int) -> str:
@@ -156,7 +200,7 @@ def canonical_rows(rows: Sequence[Tuple], aggregate_columns: Sequence[bool]) -> 
 
 
 def compare(query: Query) -> Tuple[Verdict, str, str]:
-    """Execute `query` on both engines over freshly written copies of its tables."""
+    """Execute `query` on all three engines over freshly written copies of its tables."""
     with tempfile.TemporaryDirectory(prefix="opteryx_reference_") as directory:
         paths = []
         for table in query.tables:
@@ -165,7 +209,18 @@ def compare(query: Query) -> Tuple[Verdict, str, str]:
             paths.append(path)
         opteryx_sql = query.render(OPTERYX, paths)
         duckdb_sql = query.render(DUCKDB, paths)
-        verdict = judge(run_opteryx(opteryx_sql), run_duckdb(duckdb_sql), query)
+        ours = run_opteryx(opteryx_sql)
+        verdict = judge(ours, run_duckdb(duckdb_sql), query)
+        other = run_datafusion(
+            query.render(DATAFUSION, paths), [(t.alias, path) for t, path in zip(query.tables, paths)]
+        )
+        against_other = judge(ours, other, query)
+        three_way = classify(
+            verdict.agrees,
+            against_other.agrees and (ours.error is None or verdict.agrees),
+            judge(verdict.reference, other, query).agrees,
+        )
+        verdict = dataclasses.replace(verdict, datafusion=other, three_way=three_way)
     return verdict, opteryx_sql, duckdb_sql
 
 
@@ -222,7 +277,7 @@ def same_failure(a: Verdict, b: Verdict) -> bool:
     """Whether a shrink step preserved the failure: same outcome class, and for an
     error, the same exception type and message stem on the side that raised —
     without the stem a shrink drifts from one refusal to an unrelated one."""
-    if a.kind != b.kind:
+    if a.kind != b.kind or a.three_way != b.three_way:
         return False
     if a.kind == "opteryx_error":
         return _error_identity(a.opteryx.error) == _error_identity(b.opteryx.error)
@@ -265,6 +320,8 @@ def report(query: Query, verdict: Verdict) -> str:
         f"opteryx:   {verdict.opteryx.describe()}",
         f"reference: {verdict.reference.describe()}",
     ]
+    if verdict.datafusion is not None:
+        lines.append(f"datafusion: {verdict.datafusion.describe()}  -> {verdict.three_way}")
     if verdict.detail:
         lines.append(verdict.detail)
     lines += [

@@ -232,6 +232,7 @@ from opteryx.connectors.parquet_io.footer_remote_cache import remote_footer_cach
 # Instance-local footer cache on disk: survives a process restart, probed before the
 # cross-instance tier.
 from opteryx.connectors.parquet_io.footer_disk_cache import footer_disk_cache
+from opteryx.connectors.io_systems._file_info import pinned_version
 from opteryx.exceptions import DatasetDataReadError
 from opteryx.logging import get_logger
 
@@ -1227,10 +1228,10 @@ cdef extern from *:
 
     static inline FooterFetchOutcome fetch_footers_many(
             const std::vector<std::string>& paths, const std::vector<int64_t>& sizes,
-            const RequestAuth& auth) {
+            const RequestAuth& auth, const std::vector<std::string>& versions = {}) {
         FooterFetchOutcome out;
         try {
-            out.results = rugo::FetchParquetFootersMany(paths, sizes, auth);
+            out.results = rugo::FetchParquetFootersMany(paths, sizes, auth, versions);
         } catch (const HttpError& err) {
             out.http_failed = true;
             out.http_status = err.http_status;
@@ -1252,6 +1253,11 @@ cdef extern from *:
     FooterFetchOutcome _fetch_footers_many_outcome "opteryx_pool_footer::fetch_footers_many"(
         const vector[string]& paths, const vector[int64_t]& sizes,
         const CRequestAuth& auth) except + nogil
+    FooterFetchOutcome _fetch_footers_many_outcome "opteryx_pool_footer::fetch_footers_many"(
+        const vector[string]& paths, const vector[int64_t]& sizes,
+        const CRequestAuth& auth, const vector[string]& versions) except + nogil
+    long kObjectChanged
+    string object_changed_message(const string& error) except +
 
 
 cdef FileStats _parse_footer_nogil(const uint8_t* buf, size_t size) except *:
@@ -1267,7 +1273,11 @@ cdef int _raise_footer_read_error(const FooterFetchOutcome& outcome) except -1:
 
     The native message names the object (bucket and path), which is operational
     detail: it is logged in full and the user-facing text carries only what the
-    status says about the cause."""
+    status says about the cause. A file that changed during the query is one the caller
+    named or whose catalog they own, so that error names it."""
+    if outcome.http_status == kObjectChanged:
+        raise DatasetDataReadError(
+            f"Unable to read a Parquet footer: {outcome.message.decode('utf-8', 'replace')}")
     _logger.error(
         "Parquet footer fetch failed (HTTP %d): %s",
         outcome.http_status,
@@ -1345,16 +1355,18 @@ cdef tuple _read_footer_payload(
     return envelope, result.bytes_fetched
 
 
-cdef list _fetch_footers_many(list urls, list sizes, RequestAuth auth):
+cdef list _fetch_footers_many(list urls, list sizes, RequestAuth auth, list versions=None):
     """Concurrently fetch footer envelopes for many remote files (one get_many
     batch in C++). `urls` are the already-rewritten fetch URLs; `sizes` are the
     known file sizes (no per-file HEAD). Returns envelopes (bytes) in input order.
 
     `auth` authenticates the remote fetches (`_request_auth`); without one a request
-    is anonymous and a private bucket answers 403.
+    is anonymous and a private bucket answers 403. `versions`, parallel to `urls`: the
+    object version each must still be at (`_object_versions`); another one fails the read.
     """
     cdef vector[string] cpp_paths
     cdef vector[int64_t] cpp_sizes
+    cdef vector[string] cpp_versions
     cdef Py_ssize_t i, n = len(urls)
     cdef str url
     cpp_paths.reserve(n)
@@ -1363,10 +1375,12 @@ cdef list _fetch_footers_many(list urls, list sizes, RequestAuth auth):
         url = urls[i]
         cpp_paths.push_back(url.encode("utf-8"))
         cpp_sizes.push_back(<int64_t>sizes[i])
+    for version in versions or ():
+        cpp_versions.push_back((<str>version).encode("utf-8"))
 
     cdef FooterFetchOutcome outcome
     with nogil:
-        outcome = _fetch_footers_many_outcome(cpp_paths, cpp_sizes, auth.value)
+        outcome = _fetch_footers_many_outcome(cpp_paths, cpp_sizes, auth.value, cpp_versions)
     if outcome.http_failed:
         _raise_footer_read_error(outcome)
     cdef vector[ParquetFooterResult] results
@@ -2306,6 +2320,7 @@ cdef class IpcRowGroupSource:
         submission order) or None on exhaustion. Direct (WP-6b) columns are wrapped
         zero-copy; pool-path columns are deserialized and slotted positionally."""
         cdef MorselRef result
+        cdef string changed
         cdef bint got
         cdef list vectors
         cdef dict ref_ids
@@ -2363,6 +2378,9 @@ cdef class IpcRowGroupSource:
                 "Parquet pipeline error: %s",
                 result.error.decode('utf-8'),
             )
+            changed = object_changed_message(result.error)
+            if changed.size():
+                raise DatasetDataReadError(f"Unable to read data: {changed.decode('utf-8', 'replace')}")
             raise DatasetDataReadError(
                 "Unable to read data from storage, the read did not complete. "
                 "The cause has been logged."
@@ -2715,7 +2733,8 @@ cdef dict _object_versions(object filesystem, object paths):
     records it; see binder/dataset.py READ_PARQUET). Its presence switches every tier
     to (path, version) keys for this scan (`_vkey`, `chunk_cache_key`), so a cached
     entry is served only for the exact object version this caller has proven it can
-    read. A path the binder did not HEAD is HEADed here, with the same filesystem,
+    read. Every remote read must come from that version too, or the query fails: an
+    object rewritten during a scan is never mixed with itself, nor enters a cache. A path the binder did not HEAD is HEADed here, with the same filesystem,
     before any cache is consulted - there is no unversioned fallback. Filesystems
     without the attribute (platform storage) keep path-only keys: None here."""
     versions = getattr(filesystem, "object_versions", None)
@@ -2727,7 +2746,7 @@ cdef dict _object_versions(object filesystem, object paths):
         if not isinstance(infos, list):
             infos = [infos]
         for p, info in zip(missing, infos):
-            versions[p] = getattr(info, "version", None) or f"s:{getattr(info, 'size', 0) or 0}"
+            versions[p] = pinned_version(info)
     return versions
 
 
@@ -2935,7 +2954,9 @@ cdef tuple _acquire_remote_footers(
         raise_if_cancelled()
         chunk_urls = batch_urls[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK]
         envelopes = _fetch_footers_many(
-            chunk_urls, batch_sizes[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK], auth)
+            chunk_urls, batch_sizes[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK], auth,
+            None if versions is None else
+            [versions[p] for p in batch_orig[chunk_start:chunk_start + _FOOTER_FETCH_CHUNK]])
         pending_remote = []
         for bi in range(len(chunk_urls)):
             path = batch_orig[chunk_start + bi]

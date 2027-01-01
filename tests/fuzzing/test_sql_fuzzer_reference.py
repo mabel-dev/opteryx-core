@@ -1,5 +1,5 @@
 """
-Reference fuzzer: random tables and queries, run on Opteryx and on DuckDB, compared.
+Reference fuzzer: random tables and queries, run on Opteryx, DuckDB and DataFusion, compared.
 
 Modelled on Jepsen's `compare` workload (ParticleDB 1.1.4 analysis), which found
 most of that database's bugs by checking it against PostgreSQL. The other fuzzers
@@ -32,9 +32,11 @@ from tests.fuzzing.harness import iterations
 from tests.fuzzing.reference_grammar import random_query
 from tests.fuzzing.reference_oracle import Outcome
 from tests.fuzzing.reference_oracle import canonical
+from tests.fuzzing.reference_oracle import classify
 from tests.fuzzing.reference_oracle import compare
 from tests.fuzzing.reference_oracle import judge
 from tests.fuzzing.reference_oracle import report
+from tests.fuzzing.reference_oracle import run_datafusion
 from tests.fuzzing.reference_oracle import run_opteryx
 from tests.fuzzing.reference_oracle import shrink
 
@@ -59,8 +61,11 @@ def test_reference_fuzzing(seed):
         print(f"  known crash: {gap.id}")
         return
     print(opteryx_sql)
-    HITS[verdict.kind] += 1
-    if verdict.agrees:
+    HITS[verdict.three_way] += 1
+    if verdict.three_way == "agree":
+        return
+    if verdict.three_way == "split":
+        print(f"  references disagree:\n{report(query, verdict)}")
         return
 
     if verdict.kind != "wrong_answer":
@@ -72,7 +77,7 @@ def test_reference_fuzzing(seed):
 
     shrunk, shrunk_verdict, executions = shrink(query, verdict)
     pytest.fail(
-        f"seed {seed}: Opteryx and DuckDB disagree (shrunk in {executions} executions)\n"
+        f"seed {seed}: {shrunk_verdict.three_way} (shrunk in {executions} executions)\n"
         f"{report(shrunk, shrunk_verdict)}",
         pytrace=False,
     )
@@ -118,6 +123,16 @@ def test_withheld_shapes_cite_live_entries():
     assert not missing, f"reference_grammar.py cites gap ids with no register entry: {missing}"
 
 
+def test_three_way_classification():
+    assert classify(True, True, True) == "agree"
+    assert classify(True, False, False) == "split"
+    assert classify(False, True, False) == "split"
+    assert classify(False, False, True) == "opteryx_alone"
+    assert classify(False, False, False) == "all_differ"
+    assert run_datafusion("SELECT 1, 2").rows == [(1, 2)]
+    assert run_datafusion("SELECT nope").error is not None
+
+
 def test_oracle_is_falsifiable():
     """The comparison must be able to fail: different values, a missing row and a
     duplicated row all count as wrong answers; equal values in different Python
@@ -149,6 +164,7 @@ if __name__ == "__main__":  # pragma: no cover
     for _gap in known_gaps.REGISTER:
         test_registered_gap_still_reproduces(_gap)
     test_withheld_shapes_cite_live_entries()
+    test_three_way_classification()
     test_oracle_is_falsifiable()
     test_zz_fuzzing_actually_ran()
     print("\n✅ okay")

@@ -95,9 +95,9 @@ def _emitted_schema_columns(plan: LogicalPlan, nid: str) -> Optional[List]:
     """
     node = plan[nid]
     kind = node.node_type
-    if kind in steps_with("schema"):
-        schema = node.schema
-        return list(schema.columns) if schema is not None else None
+    # A Join declares `schema` too and leaves it empty, so it must reach its own branch.
+    if kind in steps_with("schema") and node.schema is not None:
+        return list(node.schema.columns)
     if kind == LogicalPlanStepType.Project:
         cols = list(node.columns or []) + list(node.passthrough_columns or [])
         return [c.schema_column for c in cols if c.schema_column is not None]

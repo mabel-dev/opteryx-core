@@ -8,7 +8,7 @@
 // per-file lists: field_ids, ordinal min/max keys, null counts.
 //
 // Input, per manifest entry: `data_file.lower_bounds` / `upper_bounds` /
-// `null_value_counts`, Iceberg map<int, *> stored as array<record{key, value}>,
+// `null_value_counts` / `nan_value_counts`, Iceberg map<int, *> stored as array<record{key, value}>,
 // which rugo renders as JSON text `[{"key":1,"value":...},...]` (binary values
 // base64). Parsed here with yyjson and decoded with mabel base64, both resolved
 // from draken_native at load.
@@ -27,6 +27,9 @@
 //                       column's own scale, so the unscaled value IS the key
 //   DECIMAL128          refused — draken has no ordinal key for it (as
 //                       ColumnType.ordinalize refuses)
+// Iceberg leaves NaN out of a float's bounds, and an ordinal max covers it (NaN is the
+// largest key). So a float's max is NaN's key unless `nan_value_counts` says the file
+// has none: a missing count means NaN is possible.
 // A wrong-length value or a string bound that is not UTF-8 is refused, as
 // `from_bytes` refuses them. Field ids are the
 // sorted union of both bound maps' keys; a field the type table does not carry
@@ -38,6 +41,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -150,7 +154,7 @@ inline void count_map(const DrakenVector* v, uint32_t row, std::unordered_map<in
     yyjson_arr_foreach(root, i, max, entry) {
         const int32_t key = entry_key(entry);
         yyjson_val* value = yyjson_obj_get(entry, "value");
-        if (value == nullptr || !yyjson_is_int(value)) corrupt("a null count is not an integer");
+        if (value == nullptr || !yyjson_is_int(value)) corrupt("a value count is not an integer");
         out[key] = yyjson_get_sint(value);
     }
 }
@@ -218,12 +222,14 @@ struct Scratch {
     std::vector<std::pair<int32_t, std::string>> lower;
     std::vector<std::pair<int32_t, std::string>> upper;
     std::unordered_map<int32_t, int64_t> nulls;
+    std::unordered_map<int32_t, int64_t> nans;
 };
 
-// One manifest entry's bounds (row `row` of the three JSON columns; any may be
+// One manifest entry's bounds (row `row` of the four JSON columns; any may be
 // nullptr when the manifest lacks the column) into `out`.
 inline void decode_row(const DrakenVector* lower, const DrakenVector* upper,
-                       const DrakenVector* nulls, uint32_t row, const TypeTable& types,
+                       const DrakenVector* nulls, const DrakenVector* nans, uint32_t row,
+                       const TypeTable& types,
                        Scratch& s, FileBounds& out) {
     out.field_ids.clear();
     out.min_values.clear();
@@ -235,6 +241,7 @@ inline void decode_row(const DrakenVector* lower, const DrakenVector* upper,
     detail::binary_map(lower, row, s.lower);
     detail::binary_map(upper, row, s.upper);
     detail::count_map(nulls, row, s.nulls);
+    detail::count_map(nans, row, s.nans);
 
     size_t li = 0, ui = 0;
     while (li < s.lower.size() || ui < s.upper.size()) {
@@ -258,7 +265,13 @@ inline void decode_row(const DrakenVector* lower, const DrakenVector* upper,
         out.has_min.push_back(typed && lo != nullptr);
         out.min_values.push_back(typed && lo != nullptr ? ordinal(type->second, *lo, fid) : 0);
         out.has_max.push_back(typed && hi != nullptr);
-        out.max_values.push_back(typed && hi != nullptr ? ordinal(type->second, *hi, fid) : 0);
+        int64_t max_value = typed && hi != nullptr ? ordinal(type->second, *hi, fid) : 0;
+        if (typed && (type->second == DRAKEN_FLOAT32 || type->second == DRAKEN_FLOAT64)) {
+            const auto nan_count = s.nans.find(fid);
+            if (nan_count == s.nans.end() || nan_count->second != 0)
+                max_value = draken::ops::ordinalize_scalar_f64(std::numeric_limits<double>::quiet_NaN());
+        }
+        out.max_values.push_back(max_value);
         const auto count = s.nulls.find(fid);
         out.has_null_count.push_back(count != s.nulls.end());
         out.null_counts.push_back(count != s.nulls.end() ? count->second : 0);

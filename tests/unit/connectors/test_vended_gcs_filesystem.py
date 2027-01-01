@@ -37,7 +37,7 @@ class _Http:
     def __init__(self):
         self.sent = []
 
-    def get(self, url, headers=None, *, auth):
+    def get(self, url, headers=None, *, auth, version=None):
         self.sent.append(auth)
         return b"data"
 
@@ -45,7 +45,7 @@ class _Http:
         self.sent.append(auth)
         return {"content-length": "4", "x-goog-generation": "7"}
 
-    def get_many(self, requests, *, auth):
+    def get_many(self, requests, *, auth, version=None):
         self.sent.append(auth)
         return [b"data" for _ in requests]
 
@@ -209,3 +209,8 @@ def test_a_decoded_manifest_is_not_served_to_another_workspace(monkeypatch):
 
     with pytest.raises(PermissionError, match="may not open"):
         table(_Dataset(), "other")._decoded_manifest(True)
+    # nor to the same workspace, once it is read with another credential
+    rebound = _Dataset()
+    rebound.read_as = object()
+    with pytest.raises(PermissionError, match="may not open"):
+        table(rebound, "owner")._decoded_manifest(True)

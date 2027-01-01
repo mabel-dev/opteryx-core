@@ -737,6 +737,16 @@ def find_compatible_type(types: list) -> Optional["ColumnType"]:
     if not non_null:
         return None
 
+    # DATE with TIMESTAMP is the TIMESTAMP, the DATE read as its midnight (as join keys
+    # are, ruled 2026-12-28). TIMESTAMPs of different units meet at the finer one.
+    if set(non_null) == {LogicalCategory.DATE, LogicalCategory.TIMESTAMP}:
+        units = [
+            t.logical.unit
+            for t in types
+            if isinstance(t, ColumnType) and t.category == LogicalCategory.TIMESTAMP
+        ]
+        return TIMESTAMP(max(units, key=lambda unit: unit.value))
+
     # Every non-null input the SAME ColumnType: pass it through unchanged instead
     # of collapsing to the category's canonical instance. The collapse is lossy in
     # two ways at once. IPV4 is UINT32 refined by a LogicalKind.IPV4 descriptor

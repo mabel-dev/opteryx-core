@@ -23,6 +23,7 @@ CLAUSE_DEFINITIONS = {
             "ALTER TABLE [IF EXISTS] table_name CREATE TAG tag_name [AS OF VERSION snapshot_id | CURRENT | PREVIOUS]",
             "ALTER TABLE [IF EXISTS] table_name DROP TAG tag_name",
             "ALTER TABLE [IF EXISTS] table_name ADD CONSTRAINT constraint_name FOREIGN KEY (column) REFERENCES table_name (column) NOT ENFORCED",
+            "ALTER TABLE [IF EXISTS] table_name ADD CONSTRAINT constraint_name UNIQUE (column) NOT ENFORCED",
             "ALTER TABLE [IF EXISTS] table_name DROP CONSTRAINT [IF EXISTS] constraint_name",
         ],
         "summary": (
@@ -60,16 +61,20 @@ CLAUSE_DEFINITIONS = {
             "cross-family changes, no-ops and USING. SET DEFAULT, DROP DEFAULT and SET "
             "NOT NULL are rejected at plan time - the engine enforces no constraints, so "
             "accepting them would imply behaviour it does not have. ADD CONSTRAINT admits "
-            "exactly one form on that same reasoning: 'FOREIGN KEY (column) REFERENCES "
-            "table (column) NOT ENFORCED', which says on its face that nothing is checked "
-            "and so implies nothing. It records that two columns hold corresponding values, "
-            "for tooling and discovery; a write that breaks the relationship still "
-            "succeeds, and the engine never uses the declaration to plan or rewrite a "
-            "query. NOT ENFORCED is never defaulted - a bare FOREIGN KEY is an enforcing "
-            "one and stays rejected, as do PRIMARY KEY, UNIQUE and CHECK, along with ON "
+            "two forms on that same reasoning: 'FOREIGN KEY (column) REFERENCES "
+            "table (column) NOT ENFORCED' and 'UNIQUE (column) NOT ENFORCED', which say on "
+            "their face that nothing is checked and so imply nothing. The first records that "
+            "two columns hold corresponding values and the second that a column holds no "
+            "value twice, for tooling and discovery; a write that breaks one still "
+            "succeeds, and the engine never uses either to plan or rewrite a "
+            "query. A foreign key on a column with a unique key is listed as one_to_one, "
+            "and any other as many_to_one. NOT ENFORCED is never defaulted - a bare FOREIGN "
+            "KEY or UNIQUE is an enforcing one and stays rejected, as do PRIMARY KEY and "
+            "CHECK, along with ON "
             "DELETE/ON UPDATE/MATCH, DEFERRABLE and NOT VALID. The constraint must be "
-            "named (DROP CONSTRAINT has no other handle) and takes one column on each "
-            "side. DROP CONSTRAINT removes it by name and rejects CASCADE/RESTRICT."
+            "named (DROP CONSTRAINT has no other handle) and takes one column, on each "
+            "side of a foreign key. A column with either on it cannot be dropped, and a "
+            "renamed one keeps them. DROP CONSTRAINT removes it by name and rejects CASCADE/RESTRICT."
         ),
     },
     "alter_view": {
@@ -375,6 +380,27 @@ CLAUSE_DEFINITIONS = {
             "comes into existence with the first relation placed in it."
         ),
     },
+    "create_embedding_index": {
+        "canonical_name": "CREATE EMBEDDING INDEX",
+        "planner_entry": "plan_alter_table",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "CREATE EMBEDDING INDEX index_name ON table_name (column_name)",
+        ],
+        "summary": "Index a text column so it can be searched by meaning.",
+        "documentation": (
+            "Adds an invisible column called index_name holding an embedding of each row's "
+            "text, left out of SELECT * and filled as rows are written. Search it with MATCH ... AGAINST."
+        ),
+        "notes": (
+            "Requires ALTER on the table. The column must be VARCHAR or NVARCHAR. A table has "
+            "one embedding index, and a column has one search index, of either type. The index "
+            "keeps the embedder it was created with. Rows written before the index are not "
+            "embedded until their text is written again; OPTIMIZE TABLE does not embed them. "
+            "There is no IF NOT EXISTS."
+        ),
+    },
     "create_materialized_view": {
         "canonical_name": "CREATE MATERIALIZED VIEW",
         "planner_entry": "plan_create_view",
@@ -454,27 +480,27 @@ CLAUSE_DEFINITIONS = {
         "scope": "statement",
         "status": "supported",
         "syntax_forms": [
-            "CREATE TABLE [IF NOT EXISTS] table_name (column_name column_type [NOT NULL] [CONSTRAINT constraint_name REFERENCES table_name (column) NOT ENFORCED], ...)",
-            "CREATE TABLE [IF NOT EXISTS] table_name (column_name column_type, ..., CONSTRAINT constraint_name FOREIGN KEY (column) REFERENCES table_name (column) NOT ENFORCED)",
+            "CREATE TABLE [IF NOT EXISTS] table_name (column_name column_type [NOT NULL] [CONSTRAINT constraint_name {REFERENCES table_name (column) | UNIQUE} NOT ENFORCED], ...)",
+            "CREATE TABLE [IF NOT EXISTS] table_name (column_name column_type, ..., CONSTRAINT constraint_name {FOREIGN KEY (column) REFERENCES table_name (column) | UNIQUE (column)} NOT ENFORCED)",
             "CREATE [OR REPLACE] TABLE table_name AS query",
         ],
         "summary": "Create a table, optionally from a query result.",
         "documentation": (
             "The explicit-column form builds a RelationSchema, resolving each declared "
             "type exactly as a CAST target resolves, and records any declared "
-            "relationships once the relation exists. The AS query form (CTAS) plans the "
+            "constraints once the relation exists. The AS query form (CTAS) plans the "
             "SELECT and attaches an Insert sink, deriving the target schema at bind time."
         ),
         "notes": (
             "OR REPLACE applies to the CTAS form only. EXTERNAL, TEMPORARY, TRANSIENT, "
             "VOLATILE and ICEBERG are rejected, as is a column list on a CTAS. A column "
-            "declares a name, a type, nullability and informational foreign keys and "
-            "nothing else: DEFAULT, PRIMARY KEY, UNIQUE, CHECK, COLLATE and a column "
+            "declares a name, a type, nullability and informational foreign and unique keys "
+            "and nothing else: DEFAULT, PRIMARY KEY, CHECK, COLLATE and a column "
             "COMMENT are each refused by name - they parse, and none of them has anywhere "
-            "to be stored. A CONSTRAINT takes the same one form ALTER TABLE ... ADD "
+            "to be stored. A CONSTRAINT takes the same two forms ALTER TABLE ... ADD "
             "CONSTRAINT takes, validated by the same rules and stored in the same place: "
-            "named, one column each side, NOT ENFORCED written out, both ends in one "
-            "workspace. Both columns are checked and the referenced relation is gated at "
+            "named, one column each side, NOT ENFORCED written out, both ends of a foreign "
+            "key in one workspace. Both columns are checked and the referenced relation is gated at "
             "READ. The CTAS form cannot carry one - its columns are not known until the "
             "SELECT binds - and clustering has no CREATE TABLE spelling at all, so a table "
             "with a sort order is recreated as a CREATE followed by an ALTER TABLE ... "
@@ -506,6 +532,27 @@ CLAUSE_DEFINITIONS = {
             "so a task that is not valid SQL is refused now, but one that reads or writes "
             "the author does not have grants for is checked on every registration - see "
             "ALTER TASK for redefining the statement without touching the trigger."
+        ),
+    },
+    "create_text_index": {
+        "canonical_name": "CREATE TEXT INDEX",
+        "planner_entry": "plan_alter_table",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "CREATE TEXT INDEX index_name ON table_name (column_name)",
+        ],
+        "summary": "Index a text column so its words can be searched.",
+        "documentation": (
+            "Adds an invisible column called index_name holding each row's words, left out of "
+            "SELECT * and filled as rows are written. Search it with MATCH ... AGAINST and rank "
+            "with BM25."
+        ),
+        "notes": (
+            "Requires ALTER on the table. The column must be VARCHAR or NVARCHAR, and a column "
+            "has one search index, of either type. Only the first 16 characters of a word are "
+            "indexed and searched. Rows written before the index are not found until "
+            "OPTIMIZE TABLE fills them in. There is no IF NOT EXISTS."
         ),
     },
     "create_trigger": {
@@ -597,6 +644,25 @@ CLAUSE_DEFINITIONS = {
         "notes": (
             "The collection must already be empty - the drop never cascades. CASCADE, "
             "RESTRICT and PURGE are rejected rather than accepted and ignored."
+        ),
+    },
+    "drop_index": {
+        "canonical_name": "DROP INDEX",
+        "planner_entry": "plan_alter_table",
+        "scope": "statement",
+        "status": "supported",
+        "syntax_forms": [
+            "DROP INDEX index_name ON table_name",
+            "DROP EMBEDDING INDEX index_name ON table_name",
+            "DROP TEXT INDEX index_name ON table_name",
+        ],
+        "summary": "Drop a search index.",
+        "documentation": (
+            "Removes the index and its invisible column. The text it was made from is kept."
+        ),
+        "notes": (
+            "Requires ALTER on the table. Naming the type is optional; when it is named, the "
+            "index must be of that type. There is no IF EXISTS."
         ),
     },
     "drop_materialized_view": {
@@ -836,8 +902,9 @@ CLAUSE_DEFINITIONS = {
         "notes": (
             "Only the current snapshot's files are copied. Older snapshots of the fork "
             "keep naming the source's paths and may stop resolving once the source moves "
-            "on, which is the trade DETACH makes. The copied bytes are stored - and "
-            "billed - as the caller's own from then on."
+            "on, which is the trade DETACH makes. The copied files are "
+            "stored as the caller's own from then on; the fork was already billed for "
+            "its full size, so its storage bill does not change."
         ),
     },
     "explain": {
@@ -1212,7 +1279,7 @@ CLAUSE_DEFINITIONS = {
             "showing one returns that statement verbatim rather than a re-printed "
             "normalisation of it. A TABLE kept none - its shape is the catalog's, not a "
             "statement anybody stored - so its DDL is RECONSTRUCTED from the columns, "
-            "their nullability, the relationships declared on it and its clustering. The "
+            "their nullability, the constraints declared on it and its clustering. The "
             "reconstruction recreates the table's shape and is not the statement that was "
             "typed: a table created by CTAS renders as an explicit-column CREATE TABLE, "
             "because the defining query was never kept. Column types are rendered in the "

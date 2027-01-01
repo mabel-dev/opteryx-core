@@ -45,7 +45,7 @@ public:
     // Bytes that are not valid UTF-8 separate words.
     template <typename Emit>
     void split(std::string_view raw, Emit&& emit) {
-        each_string(raw, [&](std::string_view whole, bool joined) {
+        each_string(raw, [&](std::string_view whole, bool joined, std::string_view) {
             emit_term(whole, emit);
             if (joined) emit_segments(whole, emit);
         });
@@ -55,19 +55,37 @@ public:
     // joined string is looked up whole, so `CVE-2026-10039` does not find every `2026`; its
     // segments are looked up too only when the whole is cut, to tell apart strings that start
     // the same.
+    //
+    // `*` straight after a string finds what starts with it: `fail*` is the term `fail*`, and
+    // `cve-*` the term `cve-*`. No stored term holds a `*`. A term already at the full length
+    // has nothing after it to leave open, so a cut one carries no `*`.
     template <typename Visit>
     void search(std::string_view raw, Visit&& visit) {
         std::vector<std::string> terms;
         auto keep = [&](std::string_view term) { terms.emplace_back(term); };
-        each_string(raw, [&](std::string_view whole, bool joined) {
+        each_string(raw, [&](std::string_view whole, bool joined, std::string_view after) {
             terms.clear();
             const bool cut = emit_term(whole, keep);
             if (cut && joined) emit_segments(whole, keep);
+            const bool open = after.starts_with('*');
+            const bool open_joiner = after.size() > 1 && is_joiner(after[0]) && after[1] == '*';
+            if (cut ? joined && open : open || open_joiner) {
+                std::string& last = terms.back();
+                if (open_joiner && chars_in(last) < kMaxTermChars) last += after[0];
+                if (chars_in(last) < kMaxTermChars) last += '*';
+            }
             visit(whole, terms, cut);
         });
     }
 
 private:
+    static std::size_t chars_in(std::string_view term) {
+        std::size_t chars = 0;
+        for (std::size_t i = 0; i < term.size(); ++chars) unicode_text::decode(term, i);
+        return chars;
+    }
+
+    // Calls visit(string, whether it is joined, the text after it).
     template <typename Visit>
     void each_string(std::string_view raw, Visit&& visit) {
         std::string_view text = raw;
@@ -88,7 +106,7 @@ private:
                 if (next == end + 1) break;  // a joiner with no word after it joins nothing
                 end = next;
             }
-            visit(text.substr(i, end - i), end != first);
+            visit(text.substr(i, end - i), end != first, text.substr(end));
             i = end;
         }
     }

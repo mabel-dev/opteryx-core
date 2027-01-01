@@ -109,10 +109,13 @@ def _projection_head(body: LogicalPlan):
     that carries columns, provided it is a Project — Order/Limit heads carry no
     columns of their own and are walked through. Returns (None, None) when the
     head with columns is not a Project (an aggregate head prunes via its own
-    optimization instead)."""
+    optimization instead), or sits under a DISTINCT, whose row count depends on
+    every column it was given."""
     nid = body.exit_point()
     while True:
         node = body[nid]
+        if node.node_type == LogicalPlanStepType.Distinct:
+            return None, None
         if node.columns:
             if node.node_type == LogicalPlanStepType.Project:
                 return nid, node

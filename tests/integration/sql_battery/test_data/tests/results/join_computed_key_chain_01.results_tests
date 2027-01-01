@@ -1,0 +1,63 @@
+{
+    "summary": "Two joins in a row on computed keys",
+    "statement": "SELECT a.id, b.id AS b, c.id AS c FROM $planets a INNER JOIN $planets b ON a.id + 1 = b.id + 1 INNER JOIN $planets c ON ABS(a.id - 5) = ABS(c.id - 5) ORDER BY a.id, c.id",
+    "result": {
+        "b": [
+            1,
+            1,
+            2,
+            2,
+            3,
+            3,
+            4,
+            4,
+            5,
+            6,
+            6,
+            7,
+            7,
+            8,
+            8,
+            9,
+            9
+        ],
+        "c": [
+            1,
+            9,
+            2,
+            8,
+            3,
+            7,
+            4,
+            6,
+            5,
+            4,
+            6,
+            3,
+            7,
+            2,
+            8,
+            1,
+            9
+        ],
+        "id": [
+            1,
+            1,
+            2,
+            2,
+            3,
+            3,
+            4,
+            4,
+            5,
+            6,
+            6,
+            7,
+            7,
+            8,
+            8,
+            9,
+            9
+        ]
+    }
+}

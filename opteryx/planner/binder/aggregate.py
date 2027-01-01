@@ -22,6 +22,7 @@ from opteryx.expression import get_all_nodes_of_type
 from opteryx.managers.virtual_datasets import derived
 from opteryx.models import LogicalColumn
 from opteryx.planner.binder.binder import inner_binder
+from opteryx.planner.binder.binder import locate_identifier_in_loaded_schemas
 from opteryx.planner.binder.binding_context import BindingContext
 from opteryx.models import current_name_of
 
@@ -100,6 +101,12 @@ def visit_aggregate_and_group(
         Tuple[Node, Dict[str, Any]]
         The modified node and the updated context.
     """
+    # Refuse a name written unqualified above the grouping that more than one input
+    # relation has, before the trim below leaves only the grouped one.
+    if node.node_type in steps_with("read_names"):
+        for name in node.read_names or ():
+            locate_identifier_in_loaded_schemas(name, context.schemas)
+
     tmp_aggregates: tuple = tuple()
     if node.aggregates:
         tmp_aggregates, _ = zip(

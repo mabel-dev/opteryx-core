@@ -9,7 +9,7 @@ Render the DDL that recreates an object, for `SHOW CREATE`.
 A VIEW, a MATERIALIZED VIEW and a TASK each kept the statement that defined
 them, so showing one is a read. A TABLE did not - its shape is the catalog's,
 not a statement anybody stored - so its DDL is RECONSTRUCTED here from what the
-catalog holds: columns, nullability, declared relationships and clustering.
+catalog holds: columns, nullability, declared constraints and clustering.
 
 The reconstruction is a statement that recreates the table's SHAPE. It is not
 the statement that was typed, and two things follow from that which callers
@@ -96,6 +96,13 @@ def _render_constraint(relationship: Dict) -> str:
     )
 
 
+def _render_unique_key(key: Dict) -> str:
+    return (
+        f"  CONSTRAINT {quote_identifier(key['constraint_name'])} "
+        f"UNIQUE ({quote_identifier(key['column_name'])}) NOT ENFORCED"
+    )
+
+
 # The table properties SHOW CREATE TABLE re-issues, in this order: the ones
 # `SET TBLPROPERTIES` takes. The embedding properties are rendered by
 # CREATE EMBEDDING INDEX instead.
@@ -108,6 +115,7 @@ def render_create_table(
     relationships: Optional[List[Dict]] = None,
     cluster_columns: Optional[List[str]] = None,
     properties: Optional[Dict[str, str]] = None,
+    unique_keys: Optional[List[Dict]] = None,
 ) -> str:
     """The DDL that recreates a table's shape.
 
@@ -123,6 +131,7 @@ def render_create_table(
     name = quote_qualified_name(relation_name)
 
     body = [_render_column(column) for column in schema.columns if not search_index_type(column)]
+    body.extend(_render_unique_key(key) for key in unique_keys or [])
     body.extend(_render_constraint(relationship) for relationship in relationships or [])
 
     statements = ["CREATE TABLE {} (\n{}\n)".format(name, ",\n".join(body))]

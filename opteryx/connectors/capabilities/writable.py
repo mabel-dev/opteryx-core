@@ -807,7 +807,8 @@ class Writable:
             references_relation_parts: the referenced relation, as parts
             references_column_name: its column, the far end
             constraint_name: the handle DROP CONSTRAINT removes it by
-            cardinality: declared, never derived from the data
+            cardinality: what the statement says, never derived from the data. Listed
+                as one_to_one where the near column has a unique key
             author: session user the declaration is attributed to (see
                 create_relation)
 
@@ -821,6 +822,27 @@ class Writable:
             f"{self.__class__.__name__} does not support ALTER TABLE ... ADD CONSTRAINT"
         )
 
+    def declare_unique_key(
+        self,
+        relation_parts: "List[str]",
+        column_name: str,
+        constraint_name: str,
+        author: Optional[str] = None,
+    ) -> None:
+        """Record that a column holds no value twice.
+
+        `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE (column) NOT ENFORCED`. Nothing is
+        checked, as for `declare_relationship`, and it is kept beside the relationships.
+        While the column has one, a many_to_one relationship declared on it is listed as
+        one_to_one, whichever of the two was declared first.
+
+        Raises:
+            ValueError: if a constraint of that name, of either kind, is on the relation
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support ALTER TABLE ... ADD CONSTRAINT"
+        )
+
     def drop_relationship(
         self,
         relation_parts: "List[str]",
@@ -828,7 +850,7 @@ class Writable:
         if_exists: bool = False,
         author: Optional[str] = None,
     ) -> bool:
-        """Remove one declared relationship by name.
+        """Remove one declared relationship or unique key by name.
 
         Returns True if one was removed, False if there was none and
         `if_exists` allowed that. Raises otherwise - a DROP that silently
@@ -841,7 +863,8 @@ class Writable:
     def relationships_through_column(
         self, relation_name: str, column_name: str
     ) -> "List[dict]":
-        """Declared relationships that would point at nothing if a column went.
+        """Declared constraints that would point at nothing if a column went: relationships,
+        and the unique keys on it (`kind="unique"`, outbound, with no `references`).
 
         Read at PLAN TIME by `ALTER TABLE ... DROP COLUMN`, so that someone is
         told before the damage rather than after it. Both directions are
@@ -871,7 +894,8 @@ class Writable:
     def break_relationships_through_column(
         self, relation_name: str, column_name: str, author: Optional[str] = None
     ) -> "List[dict]":
-        """Mark broken every relationship that ran through a dropped column.
+        """Mark broken every relationship that ran through a dropped column, and remove the
+        unique keys on it.
 
         Called AFTER the column is gone, by whoever executed the drop. What
         reaches here is what the plan-time guard let through: proposals, and
@@ -1510,6 +1534,11 @@ class Writable:
         Args:
             relation_name: Fully-qualified relation name
         """
+        return []
+
+    def list_unique_keys(self, relation_name: str) -> "List[dict]":
+        """The unique keys declared on this relation, as `constraint_name` and
+        `column_name`, for `SHOW CREATE TABLE`."""
         return []
 
 

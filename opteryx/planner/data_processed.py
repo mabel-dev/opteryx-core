@@ -121,6 +121,9 @@ The billed figure, per statement:
     report; they do not run work on anyone's data. SHOW COLUMNS scans the
     relation it describes, and SHOW VARIABLES scans `$variables`, so this is
     decided by the STATEMENT TYPE, not by what the plan contains.
+  * CREATE TABLE | COLLECTION ... CLONE bills ZERO (architect, 2026-12-31): making
+    a clone is free, and from then on it is an ordinary dataset. Its statement
+    type is an ordinary CREATE's, so this one is decided by the plan's clone step.
   * Otherwise each DISTINCT RELATION bills max(MINIMUM_BILLED_BYTES, the sum
     of its scans' read bytes), and each FunctionDataset bills
     max(MINIMUM_BILLED_BYTES, its read bytes). The minimum is per dataset, not per query and not
@@ -200,6 +203,13 @@ _UNBILLED_STATEMENTS = frozenset({"Explain", "ExplainTable", "Set", "Use"})
 # these names is a stored one, and is read.
 _ROW_ADDRESS_COLUMNS = ROW_IDENTITY_COLUMNS + (ROW_ID,)
 
+_UNBILLED_NODE_TYPES = frozenset(
+    {
+        LogicalPlanStepType.Explain,
+        LogicalPlanStepType.CloneRelation,
+        LogicalPlanStepType.CloneCollection,
+    }
+)
 _METERED_NODE_TYPES = frozenset({LogicalPlanStepType.Scan, LogicalPlanStepType.FunctionDataset})
 
 
@@ -214,10 +224,11 @@ def is_unbilled_statement(statement_type: Optional[str]) -> bool:
     return statement_type in _UNBILLED_STATEMENTS or statement_type.startswith("Show")
 
 
-def _is_explain(plan: LogicalPlan) -> bool:
-    """An EXPLAIN plan, for a caller that has no statement type (a logical plan
-    submitted without SQL) — EXPLAIN bills nothing either way."""
-    return any(node.node_type == LogicalPlanStepType.Explain for _, node in plan.nodes(True))
+def _is_unbilled_plan(plan: LogicalPlan) -> bool:
+    """A plan that bills zero because of a step in it: EXPLAIN, for a caller that has no
+    statement type (a logical plan submitted without SQL), and CLONE, whose statement type
+    is the CREATE it is spelled with."""
+    return any(node.node_type in _UNBILLED_NODE_TYPES for _, node in plan.nodes(True))
 
 
 def _function_bytes(node) -> int:
@@ -364,7 +375,7 @@ def _folded_scans(plan: LogicalPlan) -> list:
     nothing and bills the minimum, like the `$one_row` a direct statistics-only
     answer leaves (docs/WATERMARK_PLAN_TIME_FOLD_DESIGN.md D9). None for an
     EXPLAIN, which touches nothing."""
-    if _is_explain(plan):
+    if _is_unbilled_plan(plan):
         return []
     return plan.plan_context.folded_scans
 
@@ -521,7 +532,7 @@ def measure_data_processed(
         billed += node_billed
         metered += 1
         free += node_free
-    if is_unbilled_statement(statement_type) or _is_explain(plan):
+    if is_unbilled_statement(statement_type) or _is_unbilled_plan(plan):
         return int(read), 0
     if metered and free == metered:
         return int(read), 0
@@ -552,7 +563,7 @@ def record_data_processed(
     telemetry.increase("billing_bytes", billed)
 
     by_node = data_processed_by_scan(plan, shared_ctes, unbilled_workspaces)
-    unbilled = is_unbilled_statement(statement_type) or _is_explain(plan)
+    unbilled = is_unbilled_statement(statement_type) or _is_unbilled_plan(plan)
     telemetry._reading["read_bytes_by_scan"] = {uuid: r for uuid, (r, _) in by_node.items()}
     telemetry._reading["billing_bytes_by_scan"] = {
         uuid: (0 if unbilled else b) for uuid, (_, b) in by_node.items()

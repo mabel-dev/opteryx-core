@@ -3,6 +3,7 @@
 # See the License at http://www.apache.org/licenses/LICENSE-2.0
 # Distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
 
+import datetime
 import fnmatch
 from typing import Tuple
 
@@ -535,7 +536,7 @@ def _values_column_type(cells):
                 f"A {md_syntax('VALUES')} column holds {types[0]} in one row and "
                 f"{next(ct for ct in types if ct != types[0])} in another - every row of a "
                 "column must share a compatible type (all BOOLEAN, all string, all "
-                "numeric/DECIMAL, all DATE, all TIME, or all TIMESTAMP). Use CAST to align them."
+                "numeric/DECIMAL, all DATE or TIMESTAMP, or all TIME). Use CAST to align them."
             )
         )
     unified = compute_selection_result_type([(cell.type, cell.value) for cell in decided])
@@ -554,7 +555,13 @@ def _conform_values_cells(cells, column_type) -> None:
     for cell in cells:
         if cell.value is None or cell.type == column_type:
             continue
-        cell.value = native_literal_value(parse_value(column_type.category, cell.value), column_type)
+        value = cell.value
+        if (
+            cell.type.category == LogicalCategory.DATE
+            and column_type.category == LogicalCategory.TIMESTAMP
+        ):
+            value = datetime.date(1970, 1, 1) + datetime.timedelta(days=value)  # held as days
+        cell.value = native_literal_value(parse_value(column_type.category, value), column_type)
         cell.type = column_type
 
 
@@ -1245,6 +1252,7 @@ def visit_function_dataset(
         # path's scheme. No predicate is pushed into the reader, so no connector.
         node.orc_credentialed_filesystem = filesystem if credential is not None else None
     elif node.function == "READ_VORTEX":
+        from opteryx.connectors.io_systems._file_info import pinned_version
         from opteryx.connectors.vortex_io import VortexPredicatePushable
         from opteryx.connectors.vortex_io import header_schema
         from opteryx.connectors.vortex_io import read_tail
@@ -1263,16 +1271,21 @@ def visit_function_dataset(
         # that type, and fails the query naming the file that does not. A column rugo does not
         # decode binds untyped and is refused only by a scan that reads it. Each file's size is
         # fixed here: a remote file's tail is read from its end.
+        # So is its version: a file rewritten before the query's last read of it fails the query.
         try:
-            vortex_file_sizes = [info.size for info in filesystem.get_file_info(vortex_files)]
-            tail = read_tail(filesystem, vortex_files[0], vortex_file_sizes[0])
+            file_infos = filesystem.get_file_info(vortex_files)
+            vortex_file_sizes = [info.size for info in file_infos]
+            vortex_file_versions = [pinned_version(info) for info in file_infos]
+            tail = read_tail(
+                filesystem, vortex_files[0], vortex_file_sizes[0], vortex_file_versions[0]
+            )
             columns = header_schema(tail, vortex_file_sizes[0])
             sampled_columns = unsized(columns)
             wanted = vortex_sample_segments(tail, vortex_file_sizes[0], sampled_columns)
             first_rows, sampled_sizes = read_vortex_sample(
                 tail,
                 vortex_file_sizes[0],
-                read_segments(filesystem, vortex_files[0], wanted),
+                read_segments(filesystem, vortex_files[0], wanted, vortex_file_versions[0]),
                 sampled_columns,
             )
         except RuntimeError as err:
@@ -1302,6 +1315,7 @@ def visit_function_dataset(
         node.dataset = path
         node.vortex_files = vortex_files
         node.vortex_file_sizes = vortex_file_sizes
+        node.vortex_file_versions = vortex_file_versions
         node.column_bytes = column_bytes(
             schema_columns,
             first_rows,
@@ -1319,6 +1333,7 @@ def visit_function_dataset(
         from opteryx.connectors._rugo_schema import rugo_to_relation_schema
         from opteryx.connectors.filesystem_connector import FileSystemTable
         from opteryx.connectors.io_systems import create_filesystem
+        from opteryx.connectors.io_systems._file_info import pinned_version
         from opteryx.connectors.parquet_io import fetch_column_stats_many
         from opteryx.exceptions import DatasetNotFoundError
         from opteryx.exceptions import DatasetReadError
@@ -1412,12 +1427,33 @@ def visit_function_dataset(
             parquet_files = [path]
         _check_credential_scope("READ_PARQUET", credential, parquet_files)
 
+        try:
+            file_infos = filesystem.get_file_info(parquet_files)
+        except RuntimeError as err:
+            raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
+        # SECURITY + CORRECTNESS: a READ_* path is the CUSTOMER's object - mutable,
+        # and readable only with the caller's own credential. Every Parquet cache tier
+        # (parsed/bytes/disk/shared footers, the chunk cache) keys a file by path, so
+        # record the version THIS caller's authorised HEAD just observed: its presence
+        # on the filesystem makes pool_reader key every tier by (path, version) for
+        # this scan. A cached entry is then served only for the exact object version
+        # this caller proved it can read - never a rewritten file's stale footer or
+        # bytes, never another tenant's object at a reused path. Every read of the file
+        # in this query, the schema's first, must then come from that version, or the
+        # query fails. A store that sent no version header falls back to the HEAD's size
+        # (weak, but never shared with a different-size object).
+        filesystem.object_versions = {
+            f: pinned_version(info) for f, info in zip(parquet_files, file_infos)
+        }
+
         # Bind-time schema comes from the first file's own footer (Parquet's schema
         # is embedded and unambiguous, unlike READ_JSONL's sample-row inference) --
         # a real rugo metadata read, same primitive FileSystemTable.read_blob(...,
         # just_schema=True) uses for catalog/ad-hoc Parquet scans.
         schema_source_path = parquet_files[0]
-        stream = filesystem.open_input_stream(schema_source_path)
+        stream = filesystem.open_input_stream(
+            schema_source_path, version=filesystem.object_versions[schema_source_path]
+        )
         try:
             rugo_metadata = read_metadata_from_memoryview(stream.memoryview)
         except RuntimeError as err:
@@ -1454,21 +1490,6 @@ def visit_function_dataset(
 
         # Manifest: each file with its row counts and its own footer statistics, as a
         # folder of Parquet files gets them (FileSystemTable._native_manifest).
-        file_infos = filesystem.get_file_info(parquet_files)
-        # SECURITY + CORRECTNESS: a READ_* path is the CUSTOMER's object - mutable,
-        # and readable only with the caller's own credential. Every Parquet cache tier
-        # (parsed/bytes/disk/shared footers, the chunk cache) keys a file by path, so
-        # record the version THIS caller's authorised HEAD just observed: its presence
-        # on the filesystem makes pool_reader key every tier by (path, version) for
-        # this scan. A cached entry is then served only for the exact object version
-        # this caller proved it can read - never a rewritten file's stale footer or
-        # bytes, never another tenant's object at a reused path. A store that sent
-        # no version header falls back to the HEAD's size (weak, but never shared
-        # with a different-size object).
-        filesystem.object_versions = {
-            f: (getattr(info, "version", None) or f"s:{info.size or 0}")
-            for f, info in zip(parquet_files, file_infos)
-        }
         # Every file's footer, for the meter. The scan reads the same ones and finds them cached.
         try:
             footers = fetch_column_stats_many(

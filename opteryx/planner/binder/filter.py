@@ -12,9 +12,28 @@ from opteryx.expression import NodeType, get_all_nodes_of_type
 from opteryx.planner.binder.binder import inner_binder
 from opteryx.planner.binder.binding_context import BindingContext
 from opteryx.types.logical_type import LogicalCategory
+from opteryx.planner.binder.binder import locate_identifier_in_loaded_schemas
+
+
+def _apply_select_aliases(tree, items: dict, schemas: dict):
+    """A QUALIFY name no input column has, but a SELECT item is aliased as, means that item."""
+    if tree.node_type == NodeType.IDENTIFIER:
+        item = None if tree.source else items.get(tree.source_column.lower())
+        if item is None or locate_identifier_in_loaded_schemas(tree.source_column, schemas)[0] is not None:
+            return tree
+        return item.copy()
+    tree.map_children(lambda child: _apply_select_aliases(child, items, schemas))
+    return tree
 
 
 def visit_filter(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
+    if node.select_items:
+        node.condition = _apply_select_aliases(
+            node.condition,
+            {item.alias.lower(): item for item in node.select_items},
+            context.schemas,
+        )
+        node.select_items = None
     # We don't update the context, otherwise we'd be adding the predicates as columns
     original_context = context.copy()
     node.condition, context = inner_binder(node.condition, context)

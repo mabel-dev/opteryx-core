@@ -4,6 +4,7 @@ Checked on 30 December 2026. Covers opteryx.app, not the open-source engine. Not
 submitted or changed.
 
 **Decided 30 December 2026:** go ahead with Cyber Essentials at the discounted price, once the gaps are closed.
+**Decided 31 December 2026:** the certificate will be in the operator's own name, as a sole trader, not a company's.
 
 This repository is public. Where a gap would help an attacker, this page gives a reference such as **N1** and
 the detail is in a private note outside the repository.
@@ -176,8 +177,8 @@ The earlier upper figures (£15,000 for ISO 27001 and $30,500 for SOC 2) were no
 
 ### Decide
 
-1. **Which legal entity should the certificate name?** The service is run in an individual's name. If a company is
-   planned, form it first, because the certificate and any contract should match.
+1. **Decided: the operator's own name.** The form accepts sole traders, who enter "none" as the company number, and
+   the certificate can add a trading name [S12]. We couldn't confirm whether it could move to a company later.
 2. **Which devices stay?** We recommend retiring the Raspberry Pi and listing every other machine.
 3. **Is STAR Level 1 worth publishing?** It shows buyers our weak answers as well as our strong ones.
 4. **Who could be the outside reviewer and emergency cover?** Naming someone helps with the one-person risk even
@@ -225,6 +226,8 @@ All read on 30 December 2026 unless marked.
 - [S10] DSIT, [Cyber Essentials process evaluation][S10], 22 June 2023, section 8.1.
 - [S11] CSA, [CCM v4.1 transition timeline][S11], 19 February 2026. CSA accepts questionnaire versions 4.0 and 4.1 until
   December 2027; use 4.1.
+- [S12] IASME's Danzell question set, questions A1.1 to A1.4, in a
+  [copy hosted by a certification adviser](https://www.ukcybersecurity.co.uk/wp-content/uploads/CE-2026_Danzell-Question-Set.pdf), read 31 December 2026.
 
 **Vendors and advisers, who sell related services**
 

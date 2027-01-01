@@ -52,10 +52,13 @@ def _reference(terms, rows=_ROWS):
     for i, row in words.items():
         scores[i] = 0.0
         for term in terms:
-            holding = sum(term in other for other in words.values())
+            if term.endswith(b"*"):
+                times = {j: sum(w.startswith(term[:-1]) for w in other) for j, other in words.items()}
+            else:
+                times = {j: other.count(term) for j, other in words.items()}
+            holding = sum(count > 0 for count in times.values())
             idf = math.log(1 + (len(words) - holding + 0.5) / (holding + 0.5))
-            times = row.count(term)
-            scores[i] += idf * times / (times + 1.2 * (0.25 + 0.75 * len(row) / average))
+            scores[i] += idf * times[i] / (times[i] + 1.2 * (0.25 + 0.75 * len(row) / average))
     return scores
 
 
@@ -74,6 +77,10 @@ def _same(found, expected):
         ("cve-2026-10039", [b"cve-2026-10039"]),
         ("authentication-bypass", [b"authentication-b", b"authentication", b"bypass"]),
         ("zebra", [b"zebra"]),
+        ("plan*", [b"plan*"]),
+        ("a* red", [b"a*", b"red"]),
+        ("cve-*", [b"cve-*"]),
+        ("authentication-byp*", [b"authentication-b", b"authentication", b"byp*"]),
         ("...", []),
     ],
 )

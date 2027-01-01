@@ -7,6 +7,7 @@
 
 Plain and IN NATURAL LANGUAGE MODE match a row holding any of the words. IN BOOLEAN MODE
 matches a row holding every `+word`, or any plain word when none has a `+`, and no `-word`.
+A term ending in `*` (word_splitter.hpp) is any word that starts with what precedes it.
 
 BM25 is one `_BM25_TERM` a word, added up.
 """
@@ -20,15 +21,39 @@ from opteryx.compiled.structures.expressions import (
     Comparison,
     Expression,
     Function,
+    Lambda,
     Literal,
     Not,
     Or,
 )
 from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
-from opteryx.types.logical_type import ARRAY, NVARCHAR
+from opteryx.models import LogicalColumn
+from opteryx.types.logical_type import ARRAY, INT64, NVARCHAR
 
-_REFUSED_BOOLEAN_CHARACTERS = '"()<>~*'
+_REFUSED_BOOLEAN_CHARACTERS = '"()<>~'
+
+
+def holds_term(words: Any, term: bytes, arena: Any) -> Expression:
+    """Whether the list `words` holds `term`, unbound."""
+    if not term.endswith(b"*"):
+        needles = Literal(type=ARRAY(NVARCHAR), value=(term,), arena=arena)
+        return Comparison("AtArrow", words, needles, arena=arena)
+    start = term[:-1]
+    word = LogicalColumn(NodeType.IDENTIFIER, "word", arena=arena)
+    if b"_" in start:
+        # LIKE would read the `_` as any character, and is six times faster than LEFT.
+        size = Literal(type=INT64, value=len(start.decode("utf-8")), arena=arena)
+        word = Function(value="LEFT", parameters=[word, size], arena=arena)
+        operator, wanted = "Eq", start
+    else:
+        operator, wanted = "Like", start + b"%"
+    starts = Comparison(
+        operator, word, Literal(type=NVARCHAR, value=wanted, arena=arena), arena=arena
+    )
+    return Function(
+        value="ANY_MATCH", parameters=[words, Lambda("word", starts, arena=arena)], arena=arena
+    )
 
 
 def text_index_search(node: Expression, index_operand: Any, context: Any) -> Tuple[Expression, list]:
@@ -45,11 +70,29 @@ def text_index_search(node: Expression, index_operand: Any, context: Any) -> Tup
             arena=arena,
         )
 
+    def contains_all(terms) -> Expression:
+        exact = tuple(dict.fromkeys(term for term in terms if not term.endswith(b"*")))
+        found = [contains("ArrayContainsAll", exact)] if exact else []
+        found += starting(terms)
+        search = found[0]
+        for other in found[1:]:
+            search = And(left=search, right=other, arena=arena)
+        return search
+
+    def starting(terms) -> List[Expression]:
+        return [
+            holds_term(index_operand(), term, arena)
+            for term in dict.fromkeys(terms)
+            if term.endswith(b"*")
+        ]
+
     def contains_any(words: List[List[bytes]]) -> Expression:
         """A row holding any of `words`; a word of several terms needs all of them."""
-        single = tuple(dict.fromkeys(terms[0] for terms in words if len(terms) == 1))
-        several = [contains("ArrayContainsAll", tuple(t)) for t in words if len(t) > 1]
-        found = several if several and not single else [contains("AtArrow", single), *several]
+        single = [terms[0] for terms in words if len(terms) == 1]
+        exact = tuple(dict.fromkeys(term for term in single if not term.endswith(b"*")))
+        found = starting(single) + [contains_all(terms) for terms in words if len(terms) > 1]
+        if exact or not found:
+            found.insert(0, contains("AtArrow", exact))
         search = found[0]
         for other in found[1:]:
             search = Or(left=search, right=other, arena=arena)
@@ -69,11 +112,15 @@ def text_index_search(node: Expression, index_operand: Any, context: Any) -> Tup
         sign = part[0] if boolean and part[0] in "+-" else ""
         part = part[len(sign) :]
         if boolean and (
-            not part or part[0] in "+-" or any(c in part for c in _REFUSED_BOOLEAN_CHARACTERS)
+            not part
+            or part[0] in "+-*"
+            or "*" in part[:-1]
+            or any(c in part for c in _REFUSED_BOOLEAN_CHARACTERS)
         ):
             raise UnsupportedSyntaxError(
-                "MATCH `IN BOOLEAN MODE` takes words, `+word` (must be there) and `-word` "
-                "(must not be). It does not support phrases, `*` prefixes, weights or brackets."
+                "MATCH `IN BOOLEAN MODE` takes words, `+word` (must be there), `-word` "
+                "(must not be) and `word*` (starts with). It does not support phrases, weights "
+                "or brackets."
             )
         words = search_words(part.encode("utf-8"))
         cut += [(word, terms) for word, terms, was_cut in words if was_cut]
@@ -90,8 +137,7 @@ def text_index_search(node: Expression, index_operand: Any, context: Any) -> Tup
             "MATCH `IN BOOLEAN MODE` needs a word to find, not only words to leave out."
         )
     if found["+"]:
-        every = tuple(dict.fromkeys(term for terms in found["+"] for term in terms))
-        search = contains("ArrayContainsAll", every)
+        search = contains_all([term for terms in found["+"] for term in terms])
     else:
         search = contains_any(found[""])
     if found["-"]:

@@ -477,9 +477,8 @@ def _match_null_safe_eq(condition):
     Only matched when both branches name the SAME pair of columns, so an unrelated
     disjunction is never mistaken for one.
 
-    NOTE: the returned key is a plain equality, so two NULL keys do NOT match — the
-    `IS NULL AND IS NULL` branch is not reproduced by the join. See the module
-    docstring; this mirrors what the pre-bind rewrite did.
+    The returned `Eq` alone is NOT the predicate: it only keys a join that compares
+    NULL equal to NULL (see `_null_safe_correlations`).
     """
     condition = _unwrap(condition)
     if condition is None or condition.node_type != NodeType.OR:
@@ -522,6 +521,26 @@ def _match_null_safe_eq(condition):
     return equality
 
 
+def _null_safe_correlations(condition):
+    """
+    The `Eq` parts when `condition` is nothing but null-safe correlations, else None.
+
+    Only then can they be join keys: the not-distinct join modes apply NULL = NULL to
+    EVERY key, so one ordinary equality beside them keeps them on the residual.
+    """
+    condition = _unwrap(condition)
+    if condition is None:
+        return None
+    if condition.node_type == NodeType.AND:
+        and_left, and_right = binary_operands(condition)
+        left, right = _null_safe_correlations(and_left), _null_safe_correlations(and_right)
+        return None if left is None or right is None else left + right
+    equality = _match_null_safe_eq(condition)
+    if equality is None or _is_outer(equality.left) == _is_outer(equality.right):
+        return None
+    return [equality]
+
+
 def _split_correlations(condition):
     """
     Split a conjunction into (correlations, remaining).
@@ -532,10 +551,6 @@ def _split_correlations(condition):
     condition = _unwrap(condition)
     if condition is None:
         return [], None
-
-    null_safe = _match_null_safe_eq(condition)
-    if null_safe is not None and _is_outer(null_safe.left) != _is_outer(null_safe.right):
-        return [null_safe], None
 
     if condition.node_type == NodeType.AND:
         and_left, and_right = binary_operands(condition)
@@ -1365,6 +1380,12 @@ def _output_column(plan: LogicalPlan):
     if len(columns) != 1:
         raise UnsupportedSyntaxError(
             f"A scalar subquery must return exactly one column, this one returns {len(columns)}."
+        )
+    outer = _find_outer_reference(columns[0])
+    if outer is not None:
+        raise UnsupportedSyntaxError(
+            f"A subquery cannot return a column of the outer query: `{outer.source_column}` in "
+            "its **SELECT** list is not one of the subquery's own columns."
         )
     return columns[0].schema_column
 
@@ -2448,6 +2469,17 @@ _CORRELATED_LIMIT_REFUSAL = (
 )
 
 
+def _key_pair(inner_plan: LogicalPlan, correlation):
+    """`(inner_key, outer_key)` for a correlated equality."""
+    if _is_outer(correlation.left):
+        inner_key, outer_key = correlation.right, correlation.left
+    else:
+        inner_key, outer_key = correlation.left, correlation.right
+    # An inner side that is an expression cannot name a leg; project it as a
+    # real column of the subquery so every consumer sees an ordinary key.
+    return _materialize_inner_key(inner_plan, inner_key), outer_key
+
+
 def _lift_correlations(inner_plan: LogicalPlan, *, per_binding_limit_handled: bool = False):
     """
     Pull correlated equalities out of a subquery's own filters.
@@ -2484,15 +2516,7 @@ def _lift_correlations(inner_plan: LogicalPlan, *, per_binding_limit_handled: bo
                 if not column.is_outer_reference
             ]
 
-    key_pairs = []
-    for correlation in correlations:
-        if _is_outer(correlation.left):
-            inner_key, outer_key = correlation.right, correlation.left
-        else:
-            inner_key, outer_key = correlation.left, correlation.right
-        # An inner side that is an expression cannot name a leg; project it as a
-        # real column of the subquery so every consumer sees an ordinary key.
-        key_pairs.append((_materialize_inner_key(inner_plan, inner_key), outer_key))
+    key_pairs = [_key_pair(inner_plan, correlation) for correlation in correlations]
 
     # Whatever still points outwards is a correlated non-equality. Only that part
     # becomes the residual: a filter can mix a correlated conjunct with purely
@@ -2508,7 +2532,14 @@ def _lift_correlations(inner_plan: LogicalPlan, *, per_binding_limit_handled: bo
         if _find_outer_reference(inner_node.condition) is None:
             continue
         correlated, local = _split_outer_referencing(inner_node.condition)
-        residual = correlated if residual is None else residual
+        # Every filter's correlated part gates the match, not just the first one met.
+        if residual is None:
+            residual = correlated
+        else:
+            joined = And(do_not_create_column=True, arena=residual.arena)
+            joined.left = residual
+            joined.right = correlated
+            residual = joined
         if local is None:
             inner_plan.remove_node(inner_nid, heal=True)
         else:
@@ -2544,6 +2575,12 @@ def _decorrelate_in(plan: LogicalPlan, filter_nid: str, telemetry, *, plan_conte
     negated = bool(in_node.negated)
     inner_plan = _consumable(in_node.right.value)
 
+    if _returns_outer_value(inner_plan):
+        return _decorrelate_in_of_outer_value(
+            plan, filter_nid, inner_plan, in_node, replace_fn, telemetry,
+            plan_context=plan_context,
+        )
+
     # The subquery's single output column is one side of the membership test. This
     # is also the "exactly one column" rule for an IN subquery.
     membership_column = _output_column(inner_plan)
@@ -2561,7 +2598,26 @@ def _decorrelate_in(plan: LogicalPlan, filter_nid: str, telemetry, *, plan_conte
         )
 
     key_pairs, residual = _lift_correlations(inner_plan)
-    key_pairs = [(_reference_to(membership_column, plan_context.expressions), in_node.left)] + key_pairs
+    membership = _reference_to(membership_column, plan_context.expressions)
+    join_type = "left anti null-aware" if negated else "left semi"
+
+    if negated and residual is not None:
+        # The engine judges NULLs per group of equality keys, and a non-equality narrows
+        # the group further. So the membership test joins the residual: an inner row
+        # rules the outer row out unless `x = y` is known to be false.
+        equals = Comparison(
+            value="Eq", do_not_create_column=True, arena=plan_context.expressions)
+        # Marked as outer so it is not asked of the subquery's projection.
+        equals.left = _mark_outer(in_node.left)
+        equals.right = _local_copy(membership)
+        both = And(do_not_create_column=True, arena=plan_context.expressions)
+        both.left = residual
+        both.right = _unless_false(equals, plan_context)
+        residual = both
+        join_type = "left anti"
+    else:
+        # The membership pair is FIRST: the compiler reads it as such.
+        key_pairs = [(membership, in_node.left)] + key_pairs
 
     return _build_filter_join(
         plan,
@@ -2569,12 +2625,113 @@ def _decorrelate_in(plan: LogicalPlan, filter_nid: str, telemetry, *, plan_conte
         inner_plan,
         remove=in_node,
         replace_fn=replace_fn,
-        join_type="left anti null-aware" if negated else "left semi",
+        join_type=join_type,
         key_pairs=key_pairs,
         residual=residual,
         telemetry=telemetry,
         counter="optimization_decorrelate_in_subquery",
         replace_projection=False, plan_context=plan_context)
+
+
+def _returns_outer_value(inner_plan: LogicalPlan) -> bool:
+    """
+    Is this a plain `SELECT <expression reading the outer row> FROM ...`?
+
+    Grouped, aggregated, set-operation and `LIMIT n`/`OFFSET` subqueries are not: their
+    rows depend on the value being returned, so `_output_column` refuses them.
+    """
+    projection = _projecting_node(inner_plan)
+    if projection is None or projection.node_type != LogicalPlanStepType.Project:
+        return False
+    if len(projection.columns) != 1 or _find_outer_reference(projection.columns[0]) is None:
+        return False
+    if _aggregate_node(inner_plan)[1] is not None:
+        return False
+    # `LIMIT 0` is empty whatever the rows hold, so it alone is safe.
+    return all(
+        node.limit == 0 and not node.offset
+        for _nid, node in inner_plan.nodes(True)
+        if node.node_type == LogicalPlanStepType.Limit
+    )
+
+
+def _mark_outer(node):
+    """Flag every column under `node` as the enclosing query's, for a join residual."""
+    if node.node_type == NodeType.IDENTIFIER:
+        return node.replace(is_outer_reference=True)
+    return rewrite_children(node, _mark_outer, share=True)
+
+
+def _decorrelate_in_of_outer_value(
+    plan: LogicalPlan, filter_nid: str, inner_plan, in_node, replace_fn, telemetry, *, plan_context
+) -> LogicalPlan:
+    """
+    `x IN (SELECT f(outer, inner) FROM ...)`: the returned value reads the outer row,
+    so it cannot be a key of the subquery's relation. The membership test rides the
+    join as a residual, checked per (outer row, inner row) pair:
+
+        x IN (...)      ->  SEMI  JOIN ON <correlations> AND x = f
+        x NOT IN (...)  ->  ANTI  JOIN ON <correlations> AND (x = f OR x IS NULL OR f IS NULL)
+
+    The plain anti join is right for NOT IN: a pair matches exactly when `x <> f` is
+    not TRUE. With no correlation there is no key, and every pair is compared.
+    """
+    arena = plan_context.expressions
+    value = _projecting_node(inner_plan).columns[0]
+    key_pairs, residual = _lift_correlations(inner_plan)
+
+    membership = Comparison(value="Eq", do_not_create_column=True, arena=arena)
+    membership.left = _mark_outer(in_node.left)
+    membership.right = value
+    if in_node.negated:
+        membership = _unless_false(membership, plan_context)
+
+    if residual is None:
+        residual = membership
+    else:
+        joined = And(do_not_create_column=True, arena=arena)
+        joined.left = residual
+        joined.right = membership
+        residual = joined
+
+    # Nothing of the inner relation is read (`SELECT outer.x FROM t`): only whether
+    # it has rows matters, and the returned value must not stay projected inside it.
+    if not key_pairs and not _inner_columns_of(residual):
+        for nid, node in list(inner_plan.nodes(True)):
+            if node is _projecting_node(inner_plan):
+                inner_plan.remove_node(nid, heal=True)
+                break
+
+    return _build_filter_join(
+        plan,
+        filter_nid,
+        inner_plan,
+        remove=in_node,
+        replace_fn=replace_fn,
+        join_type="left anti" if in_node.negated else "left semi",
+        key_pairs=key_pairs,
+        residual=residual,
+        telemetry=telemetry,
+        counter="optimization_decorrelate_in_subquery",
+        replace_projection=True, plan_context=plan_context)
+
+
+def _unless_false(membership, plan_context):
+    """
+    `x = y OR x IS NULL OR y IS NULL`: the pairs that rule an outer row out of a
+    `NOT IN`, for a plain anti join whose residual carries the membership test.
+    """
+    arena = plan_context.expressions
+    test = membership
+    for operand in (membership.left, membership.right):
+        is_null = UnaryOperator(arena=arena)
+        is_null.value = "IsNull"
+        is_null.centre = operand.copy()
+        either = Or(do_not_create_column=True, arena=arena)
+        either.left = test
+        either.right = is_null
+        test = either
+    return test
 
 
 def _decorrelate_exists(
@@ -2598,6 +2755,14 @@ def _decorrelate_exists(
     inner_plan = _consumable(subquery.value)
 
     key_pairs, residual = _lift_correlations(inner_plan)
+    join_type = "left anti" if negated else "left semi"
+
+    if not key_pairs:
+        null_safe = _null_safe_correlations(residual)
+        if null_safe is not None:
+            key_pairs = [_key_pair(inner_plan, equality) for equality in null_safe]
+            residual = None
+            join_type += " not-distinct"
 
     if not key_pairs:
         raise UnsupportedSyntaxError(
@@ -2612,7 +2777,7 @@ def _decorrelate_exists(
         inner_plan,
         remove=exists_node,
         replace_fn=replace_fn,
-        join_type="left anti" if negated else "left semi",
+        join_type=join_type,
         key_pairs=key_pairs,
         residual=residual,
         telemetry=telemetry,
@@ -3036,7 +3201,8 @@ def _materialize_boolean_value(
     """
     filter_node = plan[filter_nid]
 
-    if join_type == "left anti null-aware":
+    # The LEFT JOIN below compares with `=`, so it cannot carry a null-safe key either.
+    if join_type == "left anti null-aware" or join_type.endswith("not-distinct"):
         raise _not_top_level_error(remove)
     if residual is not None:
         raise _not_top_level_error(remove)

@@ -157,7 +157,7 @@ def write_parquet(table: Table, path: str) -> None:
 # Expressions
 # ─────────────────────────────────────────────────────────────────────────────
 
-OPTERYX, DUCKDB = 0, 1
+OPTERYX, DUCKDB, DATAFUSION = 0, 1, 2
 
 
 class Node:
@@ -175,7 +175,7 @@ class Node:
 
 def _sql_literal(ty: Ty, value, dialect: int) -> str:
     opteryx_type, duckdb_type = _CAST_NAMES[ty]
-    type_name = duckdb_type if dialect == DUCKDB else opteryx_type
+    type_name = opteryx_type if dialect == OPTERYX else duckdb_type
     if value is None:
         return f"CAST(NULL AS {type_name})"
     if ty == Ty.INT:
@@ -349,7 +349,7 @@ class Cast(Node):
     ty: Ty
 
     def render(self, dialect: int) -> str:
-        return f"CAST({self.operand.render(dialect)} AS {_CAST_NAMES[self.ty][dialect]})"
+        return f"CAST({self.operand.render(dialect)} AS {_CAST_NAMES[self.ty][min(dialect, DUCKDB)]})"
 
     def children(self):
         return (self.operand,)
@@ -518,7 +518,10 @@ class Query:
         sql = f"SELECT {'DISTINCT ' if self.distinct else ''}{select}"
         if self.tables:
             reader = "READ_PARQUET" if dialect == OPTERYX else "read_parquet"
-            sources = [f"{reader}('{path}') AS {t.alias}" for t, path in zip(self.tables, paths)]
+            if dialect == DATAFUSION:  # registered under the alias; it has no table function
+                sources = [t.alias for t in self.tables]
+            else:
+                sources = [f"{reader}('{path}') AS {t.alias}" for t, path in zip(self.tables, paths)]
             sql += f" FROM {sources[0]}"
             if self.join is not None:
                 if self.join.kind == "CROSS":

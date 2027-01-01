@@ -43,6 +43,8 @@ jellyfish  # SOUNDEX reference for tests/unit/functions/test_soundex.py
 # Pinned: also the reference engine for tests/fuzzing/test_sql_fuzzer_reference.py, whose
 # register of known differences is only meaningful against one DuckDB version.
 duckdb==2.0.1
+# Second reference engine for the same fuzzer, pinned for the same reason.
+datafusion==56.0.0
 # Avro oracles for tests/rugo/test_avro_reader.py and test_avro_corpus.py (pyarrow has no Avro reader);
 # python-snappy is the reference `avro` package's snappy codec.
 # Pinned: the tests assert how this version decodes (1.16.0 began reading fixed(16) uuids as UUID).

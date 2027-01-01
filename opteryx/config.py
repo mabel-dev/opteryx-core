@@ -90,8 +90,9 @@ ALLOW_LOCAL_READS: bool = get_bool("ALLOW_LOCAL_READS", True)
 """Let READ_* table functions reach this machine and its private network: a local
 path (no scheme), and http(s) hosts that resolve to loopback, private, link-local
 or other non-public addresses (checked natively at connect time, so redirects and
-DNS tricks are covered too). On by default for local use; a shared deployment MUST
-set ALLOW_LOCAL_READS=0, because there those reads expose the server's own files,
+DNS tricks are covered too). A PostgreSQL workspace's host is held to the same
+check. On by default for local use; a shared deployment MUST set
+ALLOW_LOCAL_READS=0, because there those reads expose the server's own files,
 environment and internal services."""
 
 FIRESTORE_AMBIENT_PROJECTS: frozenset = frozenset(

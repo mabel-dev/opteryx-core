@@ -10,7 +10,7 @@ information_schema
 Minimum information_schema surface. Backed by the real Opteryx catalog
 (opteryx_catalog) via list_collections()/list_datasets()/list_views() -
 NOT a static/generated snapshot. Currently implements `tables`, `columns`,
-`views`, `schemata`, `triggers`, `tasks`, `column_relationships`, `grants`,
+`views`, `schemata`, `triggers`, `tasks`, `column_relationships`, `unique_keys`, `grants`,
 `maintenance` and `listeners`.
 
 information_schema is a reserved nested schema inside a catalog workspace,
@@ -94,6 +94,7 @@ caller is owner of some datasets and reader of others in the same workspace:
   tables, columns, schemata      READ      existence and shape are what a
                                            reader needs to write a query
   column_relationships           READ      on BOTH ends - see the class
+  unique_keys                    READ      names one table, so one check
   views                          READ      for the row; `view_definition` is
                                            NULL unless WRITE holds, because the
                                            SQL names relations the reader may
@@ -1549,6 +1550,91 @@ class InformationSchemaColumnRelationshipsTable(BaseTable, _KeyColumnPredicatePu
         yield Morsel.from_vectors(list(self._COLUMNS), vectors)
 
 
+class InformationSchemaUniqueKeysTable(BaseTable, _KeyColumnPredicatePushable):
+    """Reads `information_schema.unique_keys`: the columns declared, and never checked, to
+    hold no value twice. They are why `column_relationships` calls a foreign key one_to_one.
+
+    Read as `column_relationships` is, one table's or the whole workspace's at once, with
+    one READ check, because a row names one table.
+    """
+
+    __mode__ = "Internal"
+    interal_only = True  # routes through the generic "Reader" physical node, like $planets/$one_row
+    self_governs_permissions = True  # read_dataset() filters rows by READ access itself
+    # BaseTable also declares this (False) and comes first in the MRO
+    supports_predicate_pushdown = True
+
+    _COLUMNS = {
+        "constraint_catalog": _lt.VARCHAR,
+        "constraint_collection": _lt.VARCHAR,
+        "constraint_name": _lt.VARCHAR,
+        "table_name": _lt.VARCHAR,
+        "column_name": _lt.VARCHAR,
+        "asserted_by": _lt.VARCHAR,
+        "asserted_at": _lt.TIMESTAMP(),
+    }
+
+    _pushable_columns = frozenset(
+        {"constraint_catalog", "constraint_collection", "table_name", "constraint_name"}
+    )
+
+    def __init__(self, *, dataset, catalog, workspace, telemetry, execution_context=None, **kwargs):
+        BaseTable.__init__(self, dataset=dataset, telemetry=telemetry, **kwargs)
+        PredicatePushable.__init__(self, **kwargs)
+        self.catalog = catalog
+        self.workspace = workspace
+        self.execution_context = execution_context
+
+    def get_dataset_schema(self) -> RelationDescriptor:
+        self.schema = RelationDescriptor(
+            name="information_schema.unique_keys",
+            columns=[
+                ColumnDescriptor(name=name, column_type=column_type)
+                for name, column_type in self._COLUMNS.items()
+            ],
+        )
+        return self.schema
+
+    def _declared(self, compiled) -> Iterable[dict]:
+        if not _key_predicates_allow(compiled, {"constraint_catalog": self.workspace}):
+            return []
+        if not hasattr(self.catalog, "list_workspace_unique_keys"):  # an older catalog
+            return []
+        pinned_table = _pinned_equality(compiled, "table_name")
+        if pinned_table is None:
+            return self.catalog.list_workspace_unique_keys()
+        return self.catalog.list_unique_keys(pinned_table) if "." in pinned_table else []
+
+    def read_dataset(self, predicates=None, **kwargs) -> Iterable[Morsel]:
+        compiled = _compile_key_predicates(predicates, self._pushable_columns)
+
+        rows = []
+        for key in self._declared(compiled):
+            collection, name = key["collection"], key["dataset"]
+            shown = {
+                "constraint_catalog": self.workspace,
+                "constraint_collection": collection,
+                "constraint_name": key["name"],
+                "table_name": f"{collection}.{name}",
+                "column_name": key["column"],
+                "asserted_by": key.get("asserted-by"),
+                "asserted_at": _ms_to_datetime(key.get("asserted-at-ms")),
+            }
+            if _key_predicates_allow(
+                compiled, {column: shown[column] for column in self._pushable_columns}
+            ) and _readable(self.execution_context, self.workspace, collection, name):
+                rows.append(shown)
+
+        vectors = [
+            vector_from_sequence(
+                [row[column] for row in rows],
+                dtype=DrakenType.TIMESTAMP64 if column == "asserted_at" else DrakenType.VARCHAR,
+            )
+            for column in self._COLUMNS
+        ]
+        yield Morsel.from_vectors(list(self._COLUMNS), vectors)
+
+
 class InformationSchemaSchemataTable(BaseTable, _KeyColumnPredicatePushable):
     """Reads `information_schema.schemata` from the catalog's collection listing.
 
@@ -2294,6 +2380,7 @@ _TABLE_CLASSES = {
     "triggers": InformationSchemaTriggersTable,
     "tasks": InformationSchemaTasksTable,
     "column_relationships": InformationSchemaColumnRelationshipsTable,
+    "unique_keys": InformationSchemaUniqueKeysTable,
     "grants": InformationSchemaGrantsTable,
     "maintenance": InformationSchemaMaintenanceTable,
     "listeners": InformationSchemaListenersTable,

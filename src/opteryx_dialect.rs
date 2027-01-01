@@ -33,6 +33,7 @@ pub struct OpteryxDialect {}
 /// ```sql
 /// TRIM(str)                                -- strip whitespace, both ends
 /// TRIM([BOTH|LEADING|TRAILING] chars FROM str)   -- SQL-92
+/// TRIM(BOTH|LEADING|TRAILING FROM str)     -- SQL-92, strip whitespace
 /// TRIM(str, chars)                         -- Postgres / DuckDB / Snowflake / BigQuery
 /// ```
 ///
@@ -105,6 +106,18 @@ fn parse_opteryx_trim(parser: &mut Parser) -> Result<Expr, ParserError> {
         if [Keyword::BOTH, Keyword::LEADING, Keyword::TRAILING].contains(&word.keyword) {
             trim_where = Some(parser.parse_trim_where()?);
         }
+    }
+
+    // TRIM(direction FROM string): no characters, strip whitespace
+    if trim_where.is_some() && parser.parse_keyword(Keyword::FROM) {
+        let string = parser.parse_expr()?;
+        parser.expect_token(&Token::RParen)?;
+        return Ok(Expr::Trim {
+            expr: Box::new(string),
+            trim_where,
+            trim_what: None,
+            trim_characters: None,
+        });
     }
 
     let expr = parser.parse_expr()?;

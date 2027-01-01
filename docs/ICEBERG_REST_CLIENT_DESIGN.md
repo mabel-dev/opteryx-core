@@ -50,7 +50,7 @@ nor `pydantic`.
 | `errors.py` | The catalog exceptions, each carrying `.status_code` | 60 |
 | `metadata.py` | `Table`, `Metadata`, `Schema`, `Field`, types, `Snapshot`, parsed from JSON | 250 |
 | `rest.py` | `RestCatalog`: session, sign-in, config, the calls in §4 | 350 |
-| `sigv4.py` | The AWS request signer (D2), imported on use | 60 |
+| `sigv4.py` | The AWS request signer (D2), imported on use | 150 |
 | `pyiceberg_catalog.py` | Adapter for SQL / Hive / Glue; the only module importing `pyiceberg` | 200 |
 
 `RestCatalog` and the adapter offer the same methods, so nothing above them knows which it has:
@@ -194,7 +194,7 @@ conversion per table load on those catalogs, which will show slightly in the loc
 | # | Question | Ruling |
 |---|---|---|
 | D1 | SQL, Hive and Glue catalogs | **Keep `pyiceberg` for these rare cases**, through the adapter, as an optional install. |
-| D2 | AWS request signing, used only by our AIStor benchmarks | **`botocore`'s signer** in a small `requests` adapter. It already comes with the `[s3]` extra. |
+| D2 | AWS request signing, used only by our AIStor benchmarks | **`botocore`'s signer** in a small `requests` adapter. It already comes with the `[s3]` extra. *Replaced 2026-12-31: our own signer, standard library only (`HOSTED_AWS_ICEBERG_READS_DESIGN.md`, D7).* |
 | D3 | Timeouts; `pyiceberg` sets none, so an unresponsive catalog hangs the query | **10 s**, applied to connecting and to each wait for data. A commit that times out is treated as unknown, as in §4.3. |
 
 ## 10. Testing

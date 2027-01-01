@@ -257,6 +257,9 @@ def _nc_promote_fixed(a, b):
     """Mirrors nc_promote_fixed; None is its DRAKEN_NULL "cannot promote" sentinel."""
     if a == b:
         return a
+    # The binder casts the DATE branch to TIMESTAMP before the kernel sees it.
+    if {a, b} == {DrakenType.DATE32, DrakenType.TIMESTAMP64}:
+        return DrakenType.TIMESTAMP64
     if a in _NC_SIGNED_INT and b in _NC_SIGNED_INT:
         return DrakenType.INT64
     # Two unsigned widths widen to the WIDER of the two, never through INT64 —

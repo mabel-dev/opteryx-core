@@ -28,7 +28,7 @@ below the lowest step that ranks.
 """
 
 from opteryx.compiled.nanobind.vectors import search_words
-from opteryx.compiled.structures.expressions import Aggregator, Comparison, Function, Literal
+from opteryx.compiled.structures.expressions import Aggregator, Function, Literal
 from opteryx.compiled.structures.plan_steps import WindowStep
 from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType, get_all_nodes_of_type
@@ -40,7 +40,7 @@ from opteryx.planner.plan_rewriter.strategies.rewrite_strategy import (
     PlanRewriteStrategy,
 )
 from opteryx.planner.plan_rewriter.strategies.window_to_join import WINDOW_RESULT_ALIAS_PREFIX
-from opteryx.types.logical_type import ARRAY, INT64, NULL, NVARCHAR
+from opteryx.types.logical_type import INT64, NULL
 
 
 def _rankings_in(step: PlanStep) -> list:
@@ -106,6 +106,7 @@ def _ranked_relation(plan: LogicalPlan, scope: list, column) -> int:
 
 def _counts(column_name: str, terms: tuple, arena) -> list:
     """The aggregates BM25 needs: indexed rows, words in all, and rows holding each term."""
+    from opteryx.planner.binder.text_search import holds_term
 
     def words():
         column = LogicalColumn(NodeType.IDENTIFIER, column_name, arena=arena)
@@ -122,12 +123,7 @@ def _counts(column_name: str, terms: tuple, arena) -> list:
         aggregate("SUM", Function(value="LENGTH", parameters=[words()], arena=arena), "$words"),
     ]
     for i, term in enumerate(terms):
-        holds = Comparison(
-            "AtArrow",
-            words(),
-            Literal(type=ARRAY(NVARCHAR), value=(term,), arena=arena),
-            arena=arena,
-        )
+        holds = holds_term(words(), term, arena)
         one = Literal(type=INT64, value=1, arena=arena)
         nothing = Literal(type=NULL, value=None, arena=arena)
         found = Function(value="IIF", parameters=[holds, one, nothing], arena=arena)

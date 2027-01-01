@@ -2,18 +2,17 @@
 // Process-wide cache of REMOTE parquet bloom-filter bytes.
 //
 // The native scan's bloom round (src/cpp/engine/parquet_bloom_probe.hpp) reads
-// each probed bloom filter (header + bitset) with a range GET. Files are
-// immutable for the life of the process (the C7 ruling), so a bloom read once
-// is the same bytes forever: the round looks each probe up here first and
+// each probed bloom filter (header + bitset) with a range GET. A bloom read once
+// is the same bytes forever: platform files are immutable for the life of the
+// process (the C7 ruling) and any other file's key holds its version. The round looks each probe up here first and
 // fetches only the misses, and the fetch ticket inserts every bloom it read
 // (ParquetIOPipeline::fetch_ranges_async, `cache_slices`). A round whose blooms
 // are all cached issues no GET and has landed before the scan walks its first
 // unit, so it prunes before anything is submitted and leaves nothing in flight
 // for teardown to wait on.
 //
-// Key: (object, offset, length) of one bloom filter, where the object is the
-// path up to any '?' — the chunk cache's rule: a pre-signed fetch URL carries
-// its credential and expiry in the query string, which changes per query.
+// Key: (file, offset, length) of one bloom filter, where the file is the chunk
+// cache's own key for it (ParquetIOPipeline::chunk_cache_key).
 // Bounded by kCapacityBytes,
 // least-recently-used out. The bytes are NOT in the draken memory account: they
 // are neither query bytes nor chunk-cache bytes (the chunk cache's give-way
@@ -24,7 +23,6 @@
 // header). Lookups (start_bloom_round) and inserts (the fetch ticket inside
 // fetch_ranges_async, instantiated by its only caller, start_bloom_round) are
 // compiled into the same extension, so they always meet the same instance.
-#include <algorithm>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -44,8 +42,8 @@ public:
     static constexpr int64_t kCapacityBytes = int64_t{128} << 20;
 
     // The bloom's bytes, or nullptr. A hit becomes most recently used.
-    Bytes lookup(const std::string& path, int64_t offset, int64_t length) {
-        const std::string k = key(path, offset, length);
+    Bytes lookup(const std::string& file, int64_t offset, int64_t length) {
+        const std::string k = key(file, offset, length);
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = map_.find(k);
         if (it == map_.end()) return nullptr;
@@ -53,12 +51,12 @@ public:
         return it->second.bytes;
     }
 
-    // Copy `length` bytes at `data` in as the bloom at (path, offset). A bloom
+    // Copy `length` bytes at `data` in as the bloom at (file, offset). A bloom
     // larger than the whole cache is not kept; an existing key is left as is
     // (same immutable file, same bytes).
-    void insert(const std::string& path, int64_t offset, int64_t length, const uint8_t* data) {
+    void insert(const std::string& file, int64_t offset, int64_t length, const uint8_t* data) {
         if (length <= 0 || length > kCapacityBytes) return;
-        std::string k = key(path, offset, length);
+        std::string k = key(file, offset, length);
         auto bytes = std::make_shared<const std::vector<uint8_t>>(data, data + length);
         std::lock_guard<std::mutex> lk(mtx_);
         if (map_.find(k) != map_.end()) return;
@@ -84,11 +82,10 @@ private:
         std::list<std::string>::iterator pos;
     };
 
-    static std::string key(const std::string& path, int64_t offset, int64_t length) {
-        const size_t object_len = std::min(path.find('?'), path.size());
+    static std::string key(const std::string& file, int64_t offset, int64_t length) {
         std::string k;
-        k.reserve(object_len + 2 * sizeof(int64_t));
-        k.append(path, 0, object_len);
+        k.reserve(file.size() + 2 * sizeof(int64_t));
+        k.append(file);
         k.append(reinterpret_cast<const char*>(&offset), sizeof(offset));
         k.append(reinterpret_cast<const char*>(&length), sizeof(length));
         return k;

@@ -990,30 +990,40 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
     # to add one row. It is also the row-oriented shape the catalog stores, so
     # the two do not diverge.
     _RELATIONSHIP_STORE_FILE = "relationships.jsonl"
+    _UNIQUE_KEY_STORE_FILE = "unique_keys.jsonl"
 
-    def _relationship_store_path(self, relation_parts: List[str]) -> str:
-        """Where this relation keeps the relationships declared ON it."""
-        return os.path.join(
-            self._relation_dir(".".join(relation_parts)), self._RELATIONSHIP_STORE_FILE
-        )
+    def _relationship_store_path(
+        self, relation_parts: List[str], store: str = _RELATIONSHIP_STORE_FILE
+    ) -> str:
+        """Where this relation keeps the relationships, or the unique keys, declared ON it."""
+        return os.path.join(self._relation_dir(".".join(relation_parts)), store)
 
-    def _read_relationships(self, relation_parts: List[str]) -> List[dict]:
-        path = self._relationship_store_path(relation_parts)
+    def _read_relationships(
+        self, relation_parts: List[str], store: str = _RELATIONSHIP_STORE_FILE
+    ) -> List[dict]:
+        path = self._relationship_store_path(relation_parts, store)
         if not os.path.isfile(path):
             return []
         with open(path) as f:
             return [json.loads(line) for line in f if line.strip()]
 
-    def _append_relationship(self, relation_parts: List[str], row: dict) -> None:
+    def _read_unique_keys(self, relation_parts: List[str]) -> List[dict]:
+        return self._read_relationships(relation_parts, self._UNIQUE_KEY_STORE_FILE)
+
+    def _append_relationship(
+        self, relation_parts: List[str], row: dict, store: str = _RELATIONSHIP_STORE_FILE
+    ) -> None:
         """Add one row without touching the ones already there."""
-        path = self._relationship_store_path(relation_parts)
+        path = self._relationship_store_path(relation_parts, store)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a") as f:
             f.write(json.dumps(row) + "\n")
 
-    def _rewrite_relationships(self, relation_parts: List[str], rows: List[dict]) -> None:
+    def _rewrite_relationships(
+        self, relation_parts: List[str], rows: List[dict], store: str = _RELATIONSHIP_STORE_FILE
+    ) -> None:
         """Replace the whole store. Only a removal needs this; an add appends."""
-        path = self._relationship_store_path(relation_parts)
+        path = self._relationship_store_path(relation_parts, store)
         if not rows:
             if os.path.isfile(path):
                 os.remove(path)
@@ -1025,6 +1035,35 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
                 f.write(json.dumps(row) + "\n")
         os.replace(tmp_path, path)
 
+    def _require_new_constraint(self, relation_parts: List[str], constraint_name: str) -> None:
+        # A constraint name is the only handle DROP CONSTRAINT has, so two of
+        # them on one relation would make a drop ambiguous. Scoped to the
+        # relation, not the workspace: two tables may each have an `owner_fk`.
+        rows = self._read_relationships(relation_parts) + self._read_unique_keys(relation_parts)
+        if any(row["constraint_name"] == constraint_name for row in rows):
+            raise ValueError(
+                f"constraint already exists: {constraint_name} on {'.'.join(relation_parts)}"
+            )
+
+    def declare_unique_key(
+        self,
+        relation_parts: List[str],
+        column_name: str,
+        constraint_name: str,
+        author: Optional[str] = None,
+    ) -> None:
+        self._require_new_constraint(relation_parts, constraint_name)
+        self._append_relationship(
+            relation_parts,
+            {
+                "constraint_name": constraint_name,
+                "column": column_name,
+                "asserted_by": author,
+                "asserted_at": datetime.now(timezone.utc).isoformat(),
+            },
+            self._UNIQUE_KEY_STORE_FILE,
+        )
+
     def declare_relationship(
         self,
         relation_parts: List[str],
@@ -1035,20 +1074,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         cardinality: str,
         author: Optional[str] = None,
     ) -> None:
-        rows = self._read_relationships(relation_parts)
-
-        # A constraint name is the only handle DROP CONSTRAINT has, so two of
-        # them on one relation would make a drop ambiguous. Scoped to the
-        # relation, not the workspace: two tables may each have an `owner_fk`.
-        # Scoped to this relation because the store is: two relations may each
-        # carry an `owner_fk`, and neither can see the other's.
-        for row in rows:
-            if row["constraint_name"] == constraint_name:
-                raise ValueError(
-                    f"constraint already exists: {constraint_name} on "
-                    f"{'.'.join(relation_parts)}"
-                )
-
+        self._require_new_constraint(relation_parts, constraint_name)
         self._append_relationship(
             relation_parts,
             {
@@ -1083,15 +1109,15 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         if_exists: bool = False,
         author: Optional[str] = None,
     ) -> bool:
-        rows = self._read_relationships(relation_parts)
-        remaining = [row for row in rows if row["constraint_name"] != constraint_name]
-        if len(remaining) == len(rows):
-            if if_exists:
-                return False
-            raise ValueError(
-                f"There is no constraint {constraint_name} on {'.'.join(relation_parts)}."
-            )
-        self._rewrite_relationships(relation_parts, remaining)
+        for store in (self._RELATIONSHIP_STORE_FILE, self._UNIQUE_KEY_STORE_FILE):
+            rows = self._read_relationships(relation_parts, store)
+            remaining = [row for row in rows if row["constraint_name"] != constraint_name]
+            if len(remaining) < len(rows):
+                self._rewrite_relationships(relation_parts, remaining, store)
+                return True
+        if if_exists:
+            return False
+        raise ValueError(f"There is no constraint {constraint_name} on {'.'.join(relation_parts)}.")
 
     def relationships_through_column(
         self, relation_name: str, column_name: str
@@ -1107,7 +1133,18 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         of the gap is bounded: an inbound reference here is left stale, which
         is what the catalog did for everything until §9.
         """
-        rows = []
+        rows = [
+            {
+                "constraint_name": key["constraint_name"],
+                "origin": "asserted",
+                "status": "active",
+                "kind": "unique",
+                "inbound": False,
+                "references": None,
+            }
+            for key in self.list_unique_keys(relation_name)
+            if key["column_name"] == column_name
+        ]
         for row in self._read_relationships(relation_name.split(".")):
             if row.get("from_column") != column_name:
                 continue
@@ -1145,8 +1182,28 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             broken.append(dict(row))
         if changed:
             self._rewrite_relationships(relation_parts, rows)
+
+        keys = self._read_unique_keys(relation_parts)
+        kept = [key for key in keys if key["column"] != column_name]
+        if len(kept) < len(keys):
+            self._rewrite_relationships(relation_parts, kept, self._UNIQUE_KEY_STORE_FILE)
         return broken
-        return True
+
+    def _rename_constrained_column(self, relation_name: str, column: str, new_column: str) -> None:
+        """Make the constraints declared on this relation follow a renamed column. One
+        declared elsewhere is left stale: see `relationships_through_column`."""
+        relation_parts = relation_name.split(".")
+        for store, field in (
+            (self._RELATIONSHIP_STORE_FILE, "from_column"),
+            (self._UNIQUE_KEY_STORE_FILE, "column"),
+        ):
+            rows = self._read_relationships(relation_parts, store)
+            for row in rows:
+                if row[field] == column:
+                    row[field] = new_column
+                if row.get("to_relation") == relation_parts and row["to_column"] == column:
+                    row["to_column"] = new_column
+            self._rewrite_relationships(relation_parts, rows, store)
 
     def drop_trigger(
         self,
@@ -1955,6 +2012,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
             new_columns=new_columns,
             rename={old_column_name: new_column_name},
         )
+        self._rename_constrained_column(relation_name, old_column_name, new_column_name)
 
     def alter_column_type(
         self, relation_name: str, column_name: str, new_type, author: Optional[str] = None
@@ -2024,6 +2082,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         rendering one into a CREATE TABLE would produce a statement that names a
         column the CREATE does not declare.
         """
+        keyed = {key["column_name"] for key in self.list_unique_keys(relation_name)}
         declarations = []
         for row in self._read_relationships(relation_name.split(".")):
             if row.get("status") == "broken":
@@ -2034,10 +2093,19 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
                     "column_name": row["from_column"],
                     "references_relation_parts": list(row["to_relation"]),
                     "references_column_name": row["to_column"],
-                    "cardinality": row.get("cardinality"),
+                    "cardinality": "one_to_one"
+                    if row["from_column"] in keyed and row.get("cardinality") == "many_to_one"
+                    else row.get("cardinality"),
                 }
             )
         return declarations
+
+    def list_unique_keys(self, relation_name: str) -> List[dict]:
+        """Unique keys declared on this relation - see Writable.list_unique_keys."""
+        return [
+            {"constraint_name": key["constraint_name"], "column_name": key["column"]}
+            for key in self._read_unique_keys(relation_name.split("."))
+        ]
 
     def relation_column_types(self, relation_name: str) -> Dict[str, "ColumnType"]:
         """Return the relation's current column name -> ColumnType mapping."""

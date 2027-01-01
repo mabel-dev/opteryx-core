@@ -67,7 +67,7 @@ class StoreFileSystem:
     def get_file_info(self, paths):
         return [FileInfoLike(path=p, size=len(self.store.objects[p.split("://", 1)[1]])) for p in paths]
 
-    def read_ranges(self, path, ranges):
+    def read_ranges(self, path, ranges, version=None):
         out = []
         for offset, length in ranges:
             request = urllib.request.Request(
@@ -94,7 +94,7 @@ class UrlFileSystem(StoreFileSystem):
     def get_file_info(self, paths):
         return [FileInfoLike(path=p, size=len(self.store.objects[p[len(self.store.base) + 1:]])) for p in paths]
 
-    def read_ranges(self, path, ranges):
+    def read_ranges(self, path, ranges, version=None):
         out = []
         for offset, length in ranges:
             request = urllib.request.Request(path, headers={"Range": f"bytes={offset}-{offset + length - 1}"})

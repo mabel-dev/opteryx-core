@@ -51,11 +51,12 @@ struct ScanUnit {
 };
 
 // Where a scan's files are read from: parallel to its paths, the URL to GET ("" = the path is
-// local and is mapped) and the file's size in bytes (required for a remote file); with
-// RUGO_ENABLE_HTTP, how the GETs authenticate and coalesce.
+// local and is mapped), the file's size in bytes (required for a remote file) and the version a
+// remote file must still be at when it is read ("" = it is write-once); with RUGO_ENABLE_HTTP, how the GETs authenticate and coalesce.
 struct ScanSources {
     std::vector<std::string> urls;
     std::vector<uint64_t> sizes;
+    std::vector<std::string> versions;
 #ifdef RUGO_ENABLE_HTTP
     RemoteAccess access;
 #endif
@@ -112,6 +113,7 @@ private:
     struct OpenFile {
         std::string path;
         std::string url;                                // "" = local
+        std::string version;
         std::shared_ptr<LocalFileTable::File> handle;   // local: keeps the mapping alive
         uint64_t size = 0;
         std::unique_ptr<FileTail> tail;

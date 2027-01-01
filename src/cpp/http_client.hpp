@@ -42,6 +42,24 @@ struct HttpError : std::runtime_error {
         : std::runtime_error(what), retryable(retryable_), http_status(status) {}
 };
 
+// The HttpError::http_status of a response that came from another version of the object than
+// the read was given (object_version): what a store answers a failed precondition with.
+constexpr long kObjectChanged = 412;
+inline constexpr char kObjectChangedText[] =
+    "the file changed while the query was reading it, so the query was stopped. Run it again: ";
+
+// The part of a scan's error that says a file changed, or "". A scan reports its failure as
+// text, its class and status gone, and only this cause is the reader's to act on.
+inline std::string object_changed_message(const std::string& error) {
+    const size_t at = error.find(kObjectChangedText);
+    return at == std::string::npos ? std::string() : error.substr(at);
+}
+
+// The version of the object a response states, from its headers (lower-case keys); "" when it
+// states none. A HEAD and every ranged GET of one unchanged object give the same answer.
+// opteryx/connectors/io_systems/_file_info.py version_from_headers says what each form means.
+std::string object_version(const std::map<std::string, std::string>& headers);
+
 // Per-call tuning for get()/get_many(). A null tuning pointer at the call site
 // means "use HttpClient::default_tuning()" (the process-wide env-derived
 // values, resolved once). A non-null pointer is a query-scoped override —
@@ -157,6 +175,9 @@ public:
      * @param headers  Optional request headers (e.g. Range)
      * @param auth     The credential; a request signed with AWS keys never follows a redirect
      * @param tuning   Optional per-call override; nullptr uses default_tuning()
+     * @param version  The object_version() the response must state ("" = any), or
+     *                 "s:<size>" for an object whose store states none; a response from another
+     *                 version throws HttpError with status kObjectChanged
      * @return Response body bytes
      * @throws HttpError on network error, timeout, or HTTP 4xx/5xx
      */
@@ -165,7 +186,8 @@ public:
         const std::map<std::string, std::string>& headers = {},
         const RequestAuth& auth = {},
         const HttpTuning* tuning = nullptr,
-        HttpCallStats* stats = nullptr
+        HttpCallStats* stats = nullptr,
+        const std::string& version = {}
     );
 
     /**
@@ -223,6 +245,7 @@ public:
      * @param requests  Vector of (url, headers) pairs
      * @param auth      The one credential every request carries, as get()
      * @param tuning    Optional per-call override; nullptr uses default_tuning()
+     * @param versions  Parallel to requests, each as get()'s `version`; empty = any
      * @return Vector of response bodies in the same order as requests
      * @throws HttpError on any network error, timeout, or HTTP 4xx/5xx
      */
@@ -230,7 +253,8 @@ public:
         const std::vector<std::pair<std::string, std::map<std::string, std::string>>>& requests,
         const RequestAuth& auth = {},
         const HttpTuning* tuning = nullptr,
-        HttpCallStats* stats = nullptr
+        HttpCallStats* stats = nullptr,
+        const std::vector<std::string>& versions = {}
     );
 
     /**

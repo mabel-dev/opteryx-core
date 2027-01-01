@@ -38,16 +38,26 @@ def _map(entries):
 
 
 def _run(rows, types):
-    """rows: [(lower entries, upper entries, null entries)] - each a list of
-    (key, value) or None."""
-    names = [b"lower", b"upper", b"nulls"]
+    """rows: [(lower entries, upper entries, null entries[, NaN entries])] - each a list
+    of (key, value) or None."""
+    names = [b"lower", b"upper", b"nulls", b"nans"]
+    rows = [(*r, None) if len(r) == 3 else r for r in rows]
     vectors = [
-        vector_from_sequence([_map(r[i]) for r in rows], DrakenType.NVARCHAR) for i in range(3)
+        vector_from_sequence([_map(r[i]) for r in rows], DrakenType.NVARCHAR) for i in range(4)
     ]
     morsel = Morsel.from_vectors(names, vectors)
-    return iceberg_bounds(
-        len(rows), morsel.column(b"lower"), morsel.column(b"upper"), morsel.column(b"nulls"), types
-    )
+    return iceberg_bounds(len(rows), *(morsel.column(name) for name in names), types)
+
+
+@pytest.mark.parametrize("dtype, layout", [(DrakenType.FLOAT32, "<f"), (DrakenType.FLOAT64, "<d")])
+def test_a_float_max_covers_nan_unless_the_file_has_none(dtype, layout):
+    """Iceberg bounds leave NaN out; the engine ranks it above every number."""
+    low, high = [(1, struct.pack(layout, 1.0))], [(1, struct.pack(layout, 4.0))]
+    rows = [(low, high, None, nans) for nans in (None, [], [(2, 0)], [(1, 3)], [(1, 0)])]
+    got = _run(rows, {1: dtype})
+    assert [mins for _, mins, _, _ in got] == [[dtype.ordinalize(1.0)]] * 5
+    nan = dtype.ordinalize(float("nan"))
+    assert [maxs for _, _, maxs, _ in got] == [[nan]] * 4 + [[dtype.ordinalize(4.0)]]
 
 
 def test_each_type_decodes_to_its_ordinal_key():
@@ -64,7 +74,8 @@ def test_each_type_decodes_to_its_ordinal_key():
     ]
     types = {fid: t for fid, t, _, _ in cases}
     lower = [(fid, raw) for fid, _, raw, _ in cases]
-    ((field_ids, mins, maxs, nulls),) = _run([(lower, lower, [(2, 3)])], types)
+    no_nans = [(6, 0), (7, 0)]
+    ((field_ids, mins, maxs, nulls),) = _run([(lower, lower, [(2, 3)], no_nans)], types)
     assert field_ids == [fid for fid, _, _, _ in cases]
     for (fid, t, _, value), got in zip(cases, mins):
         if t in (DrakenType.DATE32, DrakenType.TIMESTAMP64):
@@ -142,8 +153,8 @@ def test_text_that_is_not_a_json_array_is_refused():
     ]
     morsel = Morsel.from_vectors([b"l", b"u", b"n"], vectors)
     with pytest.raises(ValueError, match="not valid JSON"):
-        iceberg_bounds(2, morsel.column(b"l"), morsel.column(b"u"), morsel.column(b"n"), {})
+        iceberg_bounds(2, morsel.column(b"l"), morsel.column(b"u"), morsel.column(b"n"), None, {})
 
 
 def test_absent_columns_mean_no_bounds():
-    assert iceberg_bounds(2, None, None, None, {}) == [([], [], [], []), ([], [], [], [])]
+    assert iceberg_bounds(2, None, None, None, None, {}) == [([], [], [], []), ([], [], [], [])]

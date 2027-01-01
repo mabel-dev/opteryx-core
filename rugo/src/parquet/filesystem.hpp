@@ -336,15 +336,19 @@ static constexpr long kFooterMaxHostConnections = 32;
  * `file_sizes` when a size is unknown.
  *
  * `auth` authenticates every remote fetch; none is an anonymous request, which a
- * private bucket refuses.
+ * private bucket refuses. `versions`, when not empty, is parallel to `paths`: the version each
+ * remote file must still be at (HttpClient::get's `version`).
  *
  * Returns one ParquetFooterResult per input path, in input order.
  */
 inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
         const std::vector<std::string>& paths,
         const std::vector<int64_t>& file_sizes,
-        const RequestAuth& auth = {}) {
+        const RequestAuth& auth = {},
+        const std::vector<std::string>& versions = {}) {
     const size_t count = paths.size();
+    if (!versions.empty() && versions.size() != count)
+        throw std::logic_error("FetchParquetFootersMany: versions must be parallel to paths");
     std::vector<ParquetFooterResult> results(count);
 
     auto headers_for = [](std::string range) {
@@ -353,6 +357,7 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
 
     std::vector<size_t> remote_idx;
     std::vector<std::pair<std::string, std::map<std::string, std::string>>> reqs;
+    std::vector<std::string> req_versions;
     remote_idx.reserve(count);
     reqs.reserve(count);
 
@@ -363,6 +368,7 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
             continue;
         }
         remote_idx.push_back(i);
+        if (!versions.empty()) req_versions.push_back(versions[i]);
         // Sized from the file when the caller knows it (a suffix range itself
         // needs no size): see footer_suffix_bytes.
         const int64_t size = (i < file_sizes.size()) ? file_sizes[i] : -1;
@@ -417,12 +423,13 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
     // Every round runs under the footer batch's own connection cap.
     HttpTuning tuning = HttpClient::default_tuning();
     tuning.max_host_connections = kFooterMaxHostConnections;
-    std::vector<std::vector<uint8_t>> tails = footer_http_client().get_many(reqs, auth, &tuning);
+    std::vector<std::vector<uint8_t>> tails = footer_http_client().get_many(reqs, auth, &tuning, nullptr, req_versions);
 
     // Round 2: footers larger than the suffix window (footer_suffix_bytes) — fetch footer+suffix
     // exactly, again via a suffix range so no file size is needed.
     std::vector<size_t> extra_remote;  // index into remote_idx
     std::vector<uint32_t> extra_len;
+    std::vector<std::string> extra_versions;
     std::vector<std::pair<std::string, std::map<std::string, std::string>>> extra_reqs;
 
     for (size_t k = 0; k < remote_idx.size(); ++k) {
@@ -437,13 +444,15 @@ inline std::vector<ParquetFooterResult> FetchParquetFootersMany(
         } else {
             extra_remote.push_back(k);
             extra_len.push_back(fl);
+            if (!versions.empty()) extra_versions.push_back(versions[i]);
             extra_reqs.emplace_back(footer_http_url(paths[i]),
                                     headers_for("bytes=-" + std::to_string(total)));
         }
     }
 
     if (!extra_reqs.empty()) {
-        std::vector<std::vector<uint8_t>> extras = footer_http_client().get_many(extra_reqs, auth, &tuning);
+        std::vector<std::vector<uint8_t>> extras =
+            footer_http_client().get_many(extra_reqs, auth, &tuning, nullptr, extra_versions);
         for (size_t e = 0; e < extra_remote.size(); ++e) {
             size_t k = extra_remote[e];
             size_t i = remote_idx[k];

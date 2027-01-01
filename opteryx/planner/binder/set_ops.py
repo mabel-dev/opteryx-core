@@ -23,6 +23,7 @@ from opteryx.types.logical_type import LogicalCategory, ColumnType, find_compati
 from opteryx.types.logical_type import uint64_signed_key_type
 from opteryx.types import logical_type as _lt
 from opteryx.types.schema import RelationSchema
+from opteryx.utils import random_string
 from opteryx.compiled.structures.expressions import And
 from opteryx.compiled.structures.expressions import Comparison
 from opteryx.compiled.structures.expressions import Literal
@@ -89,11 +90,9 @@ def _setop_leg_columns(self, node: PlanStep, relation_names: List[str], context:
     and for a leg over two relations it interleaves columns the projection never
     named.
 
-    Returns None when any output column cannot be tied to a relation on this side -
-    a computed or literal projection (`SELECT id + 1`, `SELECT 1`) is bound into the
-    shared `$project` key and carries no source, and `extract_join_fields` keys the
-    join by relation name. The caller then leaves the node alone rather than
-    building a join whose keys silently do not resolve.
+    A column no single relation of this side supplies (`SELECT 1`, `a.x + b.y`) has
+    None for its relation; the caller names the side for it. Returns None when the
+    leg's output cannot be determined at all.
 
     ONLY a node that states a PROJECTION counts. Most nodes carry a `.columns` list
     and almost none of them are an output list: a Filter's is the predicate's
@@ -166,12 +165,9 @@ def _setop_leg_columns(self, node: PlanStep, relation_names: List[str], context:
                         # expression resolves to. Only trust it when it names exactly
                         # ONE relation on this side — a bare `SELECT 1` (no
                         # identifiers) leaves it empty, and a genuinely cross-relation
-                        # computed column leaves it ambiguous; both must still decline
-                        # rather than guess.
+                        # computed column leaves it ambiguous.
                         relations = [r for r in (column.relations or ()) if r in names]
                         source = relations[0] if len(relations) == 1 else None
-                    if source is None:
-                        return None
                     leg_columns.append((source, schema_column))
                 return leg_columns or None
 
@@ -301,14 +297,20 @@ def _rewrite_setop_to_join(self, node: PlanStep, context: BindingContext, join_t
     if len(left_columns) != len(right_columns):
         return None
 
+    # `extract_join_fields` tells the two sides apart by relation name, so a column
+    # with no relation of its own is filed under a name that stands for its side.
+    left_name, right_name = f"$setop-{random_string(6)}", f"$setop-{random_string(6)}"
+    left_keys = [(source or left_name, column) for source, column in left_columns]
+    right_keys = [(source or right_name, column) for source, column in right_columns]
+
     join_node = JoinStep()
     join_node.type = join_type
     join_node.on = _positional_setop_on_condition(
-        left_columns, right_columns, context.plan_context.expressions
+        left_keys, right_keys, context.plan_context.expressions
     )
     join_node.using = None
-    join_node.left_relation_names = node.left_relation_names
-    join_node.right_relation_names = node.right_relation_names
+    join_node.left_relation_names = [*node.left_relation_names, left_name]
+    join_node.right_relation_names = [*node.right_relation_names, right_name]
     join_node.columns = []
     # What this node exports, for an ENCLOSING set operation to read instead of
     # re-deriving it from a node that is no longer a projection. A semi/anti join
@@ -669,29 +671,30 @@ def _retype_declared_columns(columns: List[Expression], context: BindingContext,
     for i, column in enumerate(columns):
         target = coerced_types[i]
         schema_column = column.schema_column
-        if target is None or schema_column is None or schema_column.column_type == target:
+        if target is None or schema_column is None:
             continue
-        # A retyped output column is a retyped ALIAS row: its own slot and type,
-        # the leg column's identity (architect ruling 2026-09-27).
-        replacement = context.plan_context.columns.alias(
-            schema_column,
-            schema_column.name,
-            aliases=schema_column.aliases,
-            origin=schema_column.origin,
-            column_type=target,
-        )
-        column.schema_column = replacement
-        retyped_by_identity[schema_column.identity] = replacement
+        if schema_column.column_type != target:
+            # A retyped output column is a retyped ALIAS row: its own slot and type,
+            # the leg column's identity (architect ruling 2026-09-27).
+            schema_column = context.plan_context.columns.alias(
+                schema_column,
+                schema_column.name,
+                aliases=schema_column.aliases,
+                origin=schema_column.origin,
+                column_type=target,
+            )
+            column.schema_column = schema_column
+        retyped_by_identity[schema_column.identity] = schema_column
 
-    if not retyped_by_identity:
-        return
-
+    # Judged by what each SCHEMA declares, not by what the output column already says:
+    # a NULL-literal leg is retyped where it is projected, so the column can carry the
+    # target while the schema still says NULL (and a reader above binds against that).
     for schema in list(context.schemas.values()):
         retyped = []
         changed = False
         for schema_column in schema.columns:
             replacement = retyped_by_identity.get(schema_column.identity)
-            if replacement is not None and replacement.identity == schema_column.identity:
+            if replacement is not None and schema_column.column_type != replacement.column_type:
                 retyped.append(replacement)
                 changed = True
             else:
@@ -959,6 +962,18 @@ def visit_union(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     # was, rather than half-coerced.
     left_project = _branch_project_node(self, node, node.left_relation_names)
     right_project = _branch_project_node(self, node, node.right_relation_names)
+    # Read before the coercion below swaps cast columns into the leg.
+    left_outputs = (
+        None
+        if left_project is None
+        else [column.schema_column for column in left_project.columns]
+    )
+    right_only = (
+        set()
+        if left_outputs is None or right_project is None
+        else {column.schema_column.identity for column in right_project.columns}
+        - {schema_column.identity for schema_column in left_outputs}
+    )
     leg_coerced_types = None
     if left_project is not None and right_project is not None:
         left_cols, right_cols = left_project.columns, right_project.columns
@@ -976,22 +991,24 @@ def visit_union(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep
     for relation in node.right_relation_names:
         context.schemas.pop(relation, None)
     context.relations = {n: "union" for n in node.left_relation_names}
+    # A right-leg column can sit under a key that is no relation's (a USING join's
+    # `$shared` column), and a wildcard above the union would expand it.
+    for schema in list(context.schemas.values()):
+        kept = [column for column in schema.columns if column.identity not in right_only]
+        if len(kept) != len(schema.columns):
+            context.rebind_schema(schema, schema.with_columns(kept))
 
     if len(node.columns) == 1 and node.columns[0].node_type == NodeType.WILDCARD:
-        columns = []
-        for schema_name in node.left_relation_names:
-            for schema_column in context.schemas[schema_name].columns:
-                if schema_column.identity in context.invisible_identities:
-                    continue
-                columns.append(
-                    LogicalColumn(
-                        node_type=NodeType.IDENTIFIER,  # column type
-                        source_column=schema_column.name,  # the source column
-                        schema_column=schema_column,
-                        arena=context.plan_context.expressions,
-                    )
-                )
-        node.columns = columns
+        # The left leg's own projection, in its order: the union matches by position.
+        node.columns = [
+            LogicalColumn(
+                node_type=NodeType.IDENTIFIER,  # column type
+                source_column=schema_column.name,  # the source column
+                schema_column=schema_column,
+                arena=context.plan_context.expressions,
+            )
+            for schema_column in left_outputs
+        ]
 
     from opteryx.planner.binder.project import visit_exit
 

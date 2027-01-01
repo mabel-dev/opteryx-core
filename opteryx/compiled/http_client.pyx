@@ -115,13 +115,21 @@ cdef void _raise_http_error() except *:
 
 
 cdef extern from "http_client.hpp":
+    cdef cppclass CHttpTuning "HttpTuning":
+        pass
+    cdef cppclass CHttpCallStats "HttpCallStats":
+        pass
+    string c_object_version "object_version"(const cpp_map[string, string]& headers) except +
     # Alias the C++ class as CHttpClient to avoid collision with the Python cdef class below
     cdef cppclass CHttpClient "HttpClient":
         CHttpClient(int max_connections, bint deny_private_addresses) except +_raise_http_error
         vector[unsigned char] get(
             string url,
             cpp_map[string, string] headers,
-            const CRequestAuth& auth
+            const CRequestAuth& auth,
+            const CHttpTuning* tuning,
+            CHttpCallStats* stats,
+            const string& version
         ) except +_raise_http_error nogil
         cpp_map[string, string] head(
             string url,
@@ -130,12 +138,24 @@ cdef extern from "http_client.hpp":
         ) except +_raise_http_error nogil
         vector[vector[unsigned char]] get_many(
             vector[pair[string, cpp_map[string, string]]] requests,
-            const CRequestAuth& auth
+            const CRequestAuth& auth,
+            const CHttpTuning* tuning,
+            CHttpCallStats* stats,
+            const vector[string]& versions
         ) except +_raise_http_error nogil
         vector[cpp_map[string, string]] head_many(
             vector[pair[string, cpp_map[string, string]]] requests,
             const CRequestAuth& auth
         ) except +_raise_http_error nogil
+
+
+def object_version(dict headers not None):
+    """The version of the object a response states, from its headers with lower-case names;
+    "" when it states none (http_client.hpp)."""
+    cdef cpp_map[string, string] c_headers
+    for k, v in headers.items():
+        c_headers[<string>k.encode('utf-8')] = <string>v.encode('utf-8')
+    return c_object_version(c_headers).decode("utf-8")
 
 
 cdef class RequestAuth:
@@ -224,8 +244,9 @@ cdef class HttpClient:
         self._client = new CHttpClient(max_connections, deny_private_addresses)
         self._closed = False
 
-    def get(self, str url, dict headers=None, RequestAuth auth not None=NO_AUTH):
-        """HTTP GET. Returns bytes. Raises RuntimeError on failure.
+    def get(self, str url, dict headers=None, RequestAuth auth not None=NO_AUTH, str version=None):
+        """HTTP GET. Returns bytes. Raises RuntimeError on failure, and when the response is
+        from another version of the object than `version` (_file_info.pinned_version).
 
         GIL is released for the network call — safe to call from many threads.
         """
@@ -239,9 +260,10 @@ cdef class HttpClient:
             for k, v in headers.items():
                 cpp_headers[<string>k.encode('utf-8')] = <string>v.encode('utf-8')
 
+        cdef string c_version = (version or "").encode('utf-8')
         cdef vector[unsigned char] result
         with nogil:
-            result = self._client.get(c_url, cpp_headers, auth.value)
+            result = self._client.get(c_url, cpp_headers, auth.value, NULL, NULL, c_version)
         return bytes(result)
 
     def head(self, str url, dict headers=None, RequestAuth auth not None=NO_AUTH):
@@ -262,12 +284,13 @@ cdef class HttpClient:
             result = self._client.head(c_url, c_headers, auth.value)
         return {k.decode('utf-8'): v.decode('utf-8') for k, v in result}
 
-    def get_many(self, list requests, RequestAuth auth not None=NO_AUTH):
+    def get_many(self, list requests, RequestAuth auth not None=NO_AUTH, str version=None):
         """Batch HTTP GET. Returns list of bytes in the same order as requests.
 
         Args:
             requests: list of (url: str, headers: dict) tuples
             auth: the one credential every request carries
+            version: as get(), for a batch that reads one object
 
         GIL is released for the entire batch — all N transfers run concurrently
         in C++ via the calling thread's CURLM event loop. No Python thread-pool overhead.
@@ -289,9 +312,12 @@ cdef class HttpClient:
             cpp_req.second = cpp_headers
             cpp_requests.push_back(cpp_req)
 
+        cdef vector[string] versions
+        if version:
+            versions.assign(cpp_requests.size(), <string>version.encode('utf-8'))
         cdef vector[vector[unsigned char]] results
         with nogil:
-            results = self._client.get_many(cpp_requests, auth.value)
+            results = self._client.get_many(cpp_requests, auth.value, NULL, NULL, versions)
 
         return [bytes(r) for r in results]
 

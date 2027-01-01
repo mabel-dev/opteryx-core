@@ -48,6 +48,7 @@ struct PgConfig {
     std::string password;
     std::string sslmode = "require";  // disable | require | verify-full
     int         timeout_s = 30;
+    bool        deny_private_addresses = false;  // refuse a host that is not public
 
     // Pool key: everything that selects a distinct server session. The password
     // is part of it so a rotated credential never reuses a session opened under

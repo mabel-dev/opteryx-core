@@ -44,7 +44,7 @@ class _FakeAnonymousHttpClient:
     objects = {}
     requested = []
 
-    def get(self, url):
+    def get(self, url, version=None):
         type(self).requested.append(url)
         if url in type(self).objects:
             return type(self).objects[url]

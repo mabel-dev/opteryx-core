@@ -2037,6 +2037,7 @@ cdef extern from "planner/iceberg_bounds.hpp" namespace "opteryx::planner::icebe
         const DrakenVector* lower,
         const DrakenVector* upper,
         const DrakenVector* nulls,
+        const DrakenVector* nans,
         uint32_t row,
         const unordered_map[int32_t, DrakenType]& types,
         IcebergScratch& scratch,
@@ -2053,18 +2054,19 @@ cdef inline const DrakenVector* _json_column(vector_object, uint32_t rows) excep
     return v
 
 
-def iceberg_bounds(uint32_t rows, lower, upper, null_counts, dict ordinal_types):
+def iceberg_bounds(uint32_t rows, lower, upper, null_counts, nan_counts, dict ordinal_types):
     """An Iceberg manifest's per-entry bounds as the opteryx manifest's lists.
 
-    `lower` / `upper` / `null_counts` are rugo's vectors for `data_file.lower_bounds`
-    / `upper_bounds` / `null_value_counts` (JSON text; None when the manifest lacks
-    the column). `ordinal_types` maps a field id to the DrakenType of the column it
+    `lower` / `upper` / `null_counts` / `nan_counts` are rugo's vectors for
+    `data_file.lower_bounds` / `upper_bounds` / `null_value_counts` / `nan_value_counts`
+    (JSON text; None when the manifest lacks the column). `ordinal_types` maps a field id to the DrakenType of the column it
     is bound to; a field id it lacks gets no bound. Returns one
     (field_ids, min_values, max_values, null_counts) tuple per entry, None where a
     value is absent (src/cpp/planner/iceberg_bounds.hpp)."""
     cdef const DrakenVector* lower_v = _json_column(lower, rows)
     cdef const DrakenVector* upper_v = _json_column(upper, rows)
     cdef const DrakenVector* nulls_v = _json_column(null_counts, rows)
+    cdef const DrakenVector* nans_v = _json_column(nan_counts, rows)
     cdef unordered_map[int32_t, DrakenType] types
     for field_id, draken_type in ordinal_types.items():
         types[<int32_t?>field_id] = <DrakenType><int>draken_type.value
@@ -2074,7 +2076,7 @@ def iceberg_bounds(uint32_t rows, lower, upper, null_counts, dict ordinal_types)
     cdef uint32_t row
     cdef size_t k, n
     for row in range(rows):
-        iceberg_decode_row(lower_v, upper_v, nulls_v, row, types, scratch, bounds)
+        iceberg_decode_row(lower_v, upper_v, nulls_v, nans_v, row, types, scratch, bounds)
         n = bounds.field_ids.size()
         field_ids = [bounds.field_ids[k] for k in range(n)]
         min_values = [bounds.min_values[k] if bounds.has_min[k] else None for k in range(n)]

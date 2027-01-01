@@ -90,6 +90,7 @@ class ShowCreateNode(BasePlanNode):
             self.object_name,
             self.connector.relation_schema(self.object_name),
             relationships=self.connector.list_relationships(self.object_name),
+            unique_keys=self.connector.list_unique_keys(self.object_name),
             cluster_columns=self.connector.cluster_by_columns(self.object_name),
             properties=self._table_properties(),
         )

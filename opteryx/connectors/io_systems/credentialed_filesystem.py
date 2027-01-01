@@ -77,14 +77,16 @@ class _ScopeGuard:
     def get_file_info(self, paths):
         return super().get_file_info(self._guard_all(paths))
 
-    def read_ranges(self, path, ranges):
-        return super().read_ranges(self._guard(path), ranges)
+    def read_ranges(self, path, ranges, version=None):
+        return super().read_ranges(self._guard(path), ranges, version=version)
 
     def stream_to(self, path, sink, chunk_size: int = 1 << 20) -> int:
         return super().stream_to(self._guard(path), sink, chunk_size=chunk_size)
 
-    def open_input_stream(self, path, columns=None, filters=None):
-        return super().open_input_stream(self._guard(path), columns=columns, filters=filters)
+    def open_input_stream(self, path, columns=None, filters=None, version=None):
+        return super().open_input_stream(
+            self._guard(path), columns=columns, filters=filters, version=version
+        )
 
     def open_input_file(self, path, columns=None, filters=None):
         return super().open_input_file(self._guard(path), columns=columns, filters=filters)

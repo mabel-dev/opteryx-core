@@ -164,7 +164,9 @@ def _predicate_column_ids(predicate):
     reads that aggregate's output from the stream. Counting identifiers alone left
     `COUNT(*)` invisible, so `HAVING COUNT(*) > (SELECT MIN(..) ..)` looked like it
     read only the subquery's value - the ungrouped aggregate on the subquery's leg
-    emits that, and the HAVING filter was placed there, away from the COUNT."""
+    emits that, and the HAVING filter was placed there, away from the COUNT.
+
+    A LAMBDA's parameter is one element of an array, which no step emits."""
     cond = (
         predicate.condition
         if predicate.node_type in steps_with("condition") and predicate.condition is not None
@@ -175,6 +177,8 @@ def _predicate_column_ids(predicate):
         sc = ident.schema_column
         if sc is not None and sc.identity is not None:
             out.add(sc.identity)
+    for lambda_node in get_all_nodes_of_type(cond, (NodeType.LAMBDA,)):
+        out.discard(lambda_node.parameter_column.identity)
     return out
 
 

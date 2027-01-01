@@ -563,3 +563,10 @@ SELECT id, FILTER(ints, LAMBDA p : p > 0) FROM testdata.flat.array_types ORDER B
 5 [7,9]
 6 [9223372036854775807]
 7 []
+
+# A lambda in a filter below a window: its parameter is not a column of either leg of the join
+# the window becomes.
+query II
+SELECT id, MAX(id) OVER () FROM testdata.flat.array_types WHERE ANY_MATCH(ints, LAMBDA p : p BETWEEN 7 AND 9) ORDER BY id
+----
+5 5

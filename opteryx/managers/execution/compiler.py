@@ -633,6 +633,36 @@ def _null_fill_type(sc):
     return pt.value, _logical_tuple(sc.column_type)
 
 
+def _absent_values(connector, files, columns):
+    """(values, value_of) for the native scans: what the rows of each of `files` hold in
+    each of `columns` ((name, ColumnType)) when the file leaves the column out. `values` has
+    one column of one row per distinct value, and `value_of[file][column]` is its index, or
+    -1 for NULL."""
+    from draken.interop.vector_sequence import vector_from_sequence
+    from draken.morsels.morsel import Morsel
+
+    held = {} if connector is None else connector.absent_column_values([name for name, _ in columns])
+    vectors = []
+    index: dict = {}
+    value_of = [[-1] * len(columns) for _ in files]
+    for k, (name, column_type) in enumerate(columns):
+        by_file = held.get(name)
+        if by_file is None:
+            continue
+        for f, path in enumerate(files):
+            value = by_file.get(path)
+            if value is None:
+                continue
+            # By its text: 0.0 equals -0.0, and NaN does not equal itself.
+            key = (k, repr(value))
+            if key not in index:
+                index[key] = len(vectors)
+                vectors.append(
+                    vector_from_sequence([value], column_type.physical, column_type.logical))
+            value_of[f][k] = index[key]
+    return Morsel.from_vectors([str(i) for i in range(len(vectors))], vectors), value_of
+
+
 def _element_chain(ct):
     """An ARRAY ColumnType's element subtree, flattened for the native wire.
 
@@ -2957,13 +2987,20 @@ class _Compiler:
                 # joins still run exactly once.
                 #
                 # This must come AFTER _project_agg_operands and _parse_aggregates: both
-                # index into `layout`, and the expand only APPENDS grouping_id, so every
-                # index resolved above stays valid.
-                self.nplan.add_grouping_expand(p, key_idx, set_masks, _GROUPING_ID_IDENTITY)
+                # index into `layout`, and everything here only APPENDS, so every index
+                # resolved above stays valid.
+                #
+                # The expand masks a COPY of each key (zero-copy) and the sink groups
+                # on the copies: an aggregate over a key (`SUM(k) ... ROLLUP(k)`) reads
+                # the rows' values in every set, not the rolled-up NULL.
+                keys = [layout[i] for i in key_idx]
+                copies = list(range(len(layout), len(layout) + len(keys)))
+                self.nplan.add_select(p, list(range(len(layout))) + key_idx, list(layout) + keys)
+                self.nplan.add_grouping_expand(p, copies, set_masks, _GROUPING_ID_IDENTITY)
                 # a rolled-up key is NULL in its subtotal rows
-                self._non_null.difference_update(layout[i] for i in key_idx)
-                layout = list(layout) + [_GROUPING_ID_IDENTITY]
-                key_idx = list(key_idx) + [len(layout) - 1]
+                self._non_null.difference_update(keys)
+                layout = list(layout) + keys + [_GROUPING_ID_IDENTITY]
+                key_idx = copies + [len(layout) - 1]
                 # grouping_id is a KEY, not a passenger: without it the rolled-up NULLs
                 # of two different sets are one group. Emitted only when a GROUPING()
                 # call needs to read it back post-aggregate (see below) — otherwise the
@@ -4843,7 +4880,9 @@ class _Compiler:
                 files, flags,
                 [0 if f is None else f[0] for f in fill],
                 [None if f is None else f[1] for f in fill],
-                [_element_chain(sc.column_type) for sc in read_scs])
+                [_element_chain(sc.column_type) for sc in read_scs],
+                *_absent_values(scan.connector, list(absent),
+                                [(name, sc.column_type) for name, sc in zip(names, read_scs)]))
         if coverage is not None and splan.covered_items:
             # (request, seed): the aggregate above shapes the seed - ungrouped, one
             # partial per aggregate; grouped, (key tuple, partials) per group.
@@ -5684,7 +5723,14 @@ class _Compiler:
         # theta predicate. A MIXED equi+theta join still has real keys here and takes
         # the normal keyed path, with the untouched theta conjunct applied as the same
         # residual filter.
-        zero_key = is_cross or (join_type == "nested_loop" and not left_cols and not right_cols)
+        # A SEMI/ANTI with a residual and no key (`x IN (SELECT <outer value> FROM t)`)
+        # is the same shape: every pair is a candidate and the residual decides.
+        keyless_existence = (
+            mode in (2, 4) and node.step.residual is not None and not left_cols and not right_cols
+        )
+        zero_key = is_cross or keyless_existence or (
+            join_type == "nested_loop" and not left_cols and not right_cols
+        )
         if zero_key:
             left_cols, right_cols = [], []
         elif not left_cols or len(left_cols) != len(right_cols):
@@ -5942,6 +5988,11 @@ class _Compiler:
                                             est_rows,
                                             f"output-row estimate for the {join_type} join"),
                                         null_equal)
+
+        # NOT IN with more than one key is a correlated one: decorrelation writes the
+        # membership pair first, the correlation pairs after it.
+        if mode == 3 and len(build_key_idx) > 1:
+            self.nplan.set_join2_correlated_not_in(bp)
 
         pp, playout = self.compile_node(probe_id)
         self.nplan.set_current_identity(node.identity)  # probe op belongs to the join
@@ -7475,6 +7526,18 @@ class _Compiler:
         if terms:
             plan.set_prune_terms(terms)
 
+    @staticmethod
+    def _set_absent_values(plan, scan, files, physical, decode_names):
+        """Give an Avro or ORC `plan` the values of the columns its files may leave out.
+        `physical` names the decoded column behind each scan column. Which files do leave
+        one out is known only when they are opened, so the values of every file are given."""
+        columns = {name: column.schema_column for name, column in zip(physical, scan.columns or [])}
+        values, value_of = _absent_values(
+            scan.connector, files,
+            [(columns[name].name, columns[name].column_type) for name in decode_names])
+        if values.num_columns:
+            plan.set_absent_values(values, value_of)
+
     def _compile_avro_scan(self, scan):
         """READ_AVRO: an AvroScanPlan and a NativeAvroScanSource.
 
@@ -7511,6 +7574,7 @@ class _Compiler:
             scan.avro_require_field_ids,
             auth,
         )
+        self._set_absent_values(plan, scan, scan.avro_files, physical, decode_names)
         plan.scan_identity = scan.identity
         self.scan_sources[scan.identity] = "NativeAvroScanSource"
         self.scan_facts[scan.identity] = {
@@ -7558,6 +7622,7 @@ class _Compiler:
             scan.orc_match_by_id,
             max(1, cpu_count() or 1),
         )
+        self._set_absent_values(plan, scan, scan.orc_files, physical, decode_names)
         plan.scan_identity = scan.identity
         self.scan_sources[scan.identity] = "NativeOrcScanSource"
         self.scan_facts[scan.identity] = {
@@ -7677,7 +7742,8 @@ class _Compiler:
         for sc in scs:
             if sc.column_type is None:
                 probe = VortexScanPlan(
-                    list(scan.vortex_files[:1]), urls[:1], list(scan.vortex_file_sizes[:1]), auth,
+                    list(scan.vortex_files[:1]), urls[:1], list(scan.vortex_file_sizes[:1]),
+                    list(scan.vortex_file_versions[:1]), auth,
                     coalesce, [sc.name], [sc.identity], [0], [0], [0], False, unit_rows, [])
                 refusal = probe.column_refusal(0)
                 if not refusal:
@@ -7699,6 +7765,7 @@ class _Compiler:
             list(scan.vortex_files),
             urls,
             list(scan.vortex_file_sizes),
+            list(scan.vortex_file_versions),
             auth,
             coalesce,
             decode_names,

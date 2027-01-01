@@ -6,12 +6,15 @@ Uses memory-mapped files and stream wrappers for high-performance local file acc
 
 import os
 from typing import List
+from typing import Optional
 from typing import Tuple
 
 # Compiled disk IO (in the vectors module) is required — fail fast if unavailable
 from opteryx.compiled.nanobind.vectors import list_directory
 from opteryx.compiled.nanobind.vectors import list_files_info
 from opteryx.compiled.nanobind.vectors import unmap_memory
+from opteryx.exceptions import DatasetReadError
+from opteryx.exceptions import md_code
 
 
 class MemoryMappedFile:
@@ -188,7 +191,13 @@ class OpteryxLocalFileSystem:
 
         return infos[0] if single_path else infos
 
-    def read_ranges(self, path: str, ranges: List[Tuple[int, int]]) -> List[memoryview]:
+    def _check_version(self, path: str, version: Optional[str]) -> None:
+        if version is not None and self.get_file_info(path).version != version:
+            raise DatasetReadError(f"The file {md_code(path)} changed while the query was reading it.")
+
+    def read_ranges(
+        self, path: str, ranges: List[Tuple[int, int]], version: Optional[str] = None
+    ) -> List[memoryview]:
         """Read multiple byte ranges from a local file.
 
         Delegates to the C++ batched reader, which opens the file once, fans
@@ -198,6 +207,7 @@ class OpteryxLocalFileSystem:
         Args:
             path: Absolute or relative path to the local file.
             ranges: List of (offset, length) tuples specifying byte ranges to read.
+            version: The version the file must still be at (_file_info.pinned_version).
 
         Returns:
             List of memoryview buffers in the same order as ranges. A buffer
@@ -206,7 +216,9 @@ class OpteryxLocalFileSystem:
         if not ranges:
             return []
         from opteryx.compiled.nanobind.vectors import read_file_ranges
-        return read_file_ranges(path, ranges)
+        data = read_file_ranges(path, ranges)
+        self._check_version(path, version)
+        return data
 
     def stream_to(self, path: str, sink, chunk_size: int = 1 << 20) -> int:
         """Stream a local file directly into *sink* without an intermediate buffer.
@@ -233,7 +245,7 @@ class OpteryxLocalFileSystem:
                 total += len(chunk)
         return total
 
-    def open_input_stream(self, path: str, columns=None, filters=None):
+    def open_input_stream(self, path: str, columns=None, filters=None, version=None):
         """
         Open a file for reading as a stream.
 
@@ -241,6 +253,7 @@ class OpteryxLocalFileSystem:
             path: Path to the file
             columns: Not supported on local filesystem
             filters: Not supported on local filesystem
+            version: The version the file must still be at (_file_info.pinned_version)
 
         Returns:
             Stream wrapper backed by memory views
@@ -249,7 +262,9 @@ class OpteryxLocalFileSystem:
             raise NotImplementedError(
                 "Column projection and filtering are not supported for local filesystem reads."
             )
-        return MemoryMappedFile(path)
+        stream = MemoryMappedFile(path)
+        self._check_version(path, version)
+        return stream
 
     def open_input_file(self, path: str, columns=None, filters=None):
         """

@@ -541,7 +541,7 @@ ids meet, and must use one spec object:
 |---|---|---|
 | joins: inner, outer, semi, anti, null-aware anti, not-distinct, ASOF and band keys, GROUPJOIN | build vs probe (`native_join2.hpp`, `compute_row_hashes` in `native_key_hash.hpp`) | one spec on the join ref, used by both sides; pair widths per §8.12 |
 | IN-subquery | decorrelated to a semi join | as joins |
-| INTERSECT, EXCEPT | rewritten to semi and anti joins (`_set_op_join_common.py`); legs already cast to one type | as joins |
+| INTERSECT, EXCEPT | rewritten to semi and anti joins (`binder/set_ops.py`, `intersect_except_all_to_window_join.py`); legs already cast to one type | as joins |
 | UNION DISTINCT, DISTINCT | one DistinctSink (CarcharSet 128) | one spec |
 | GROUP BY: tables, the six modes, partitions, cross-worker merge, spill | one producer per row; ids spill in-process (§2.4 rule 2) | one spec per sink |
 | COUNT(DISTINCT *) | `GBDedup` | one spec |

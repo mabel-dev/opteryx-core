@@ -57,6 +57,8 @@ def visit_create_relation(self, node: PlanStep, context: BindingContext) -> Tupl
             )
 
         references_relation_name = relationship["references_relation_name"]
+        if references_relation_name is None:  # a unique key has no far end
+            continue
         if not can_perform_action(
             context.execution_context, references_relation_name, action="READ"
         ):
@@ -574,7 +576,9 @@ def visit_rename_column(self, node: PlanStep, context: BindingContext) -> Tuple[
 
 
 def visit_add_relationship(self, node: PlanStep, context: BindingContext) -> Tuple[PlanStep, BindingContext]:
-    """Bind `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ... NOT ENFORCED`.
+    """Bind `ALTER TABLE ... ADD CONSTRAINT ... {FOREIGN KEY ... | UNIQUE ...} NOT ENFORCED`.
+
+    A unique key is the near half of what follows: it names no second dataset.
 
     This is the first statement in the engine that names two datasets, so it is
     the first that has to authorize two, and the two ends are not the same
@@ -614,7 +618,7 @@ def visit_add_relationship(self, node: PlanStep, context: BindingContext) -> Tup
             f"User does not have permission to alter table {node.relation_name}"
         )
 
-    if not can_perform_action(
+    if node.references_relation_name is not None and not can_perform_action(
         context.execution_context, node.references_relation_name, action="READ"
     ):
         raise PermissionError(
@@ -638,13 +642,14 @@ def visit_add_relationship(self, node: PlanStep, context: BindingContext) -> Tup
 
     _require_column(node.connector, node.relation_name, node.column_name)
 
-    # Read-only is enough for the far end: nothing is written there.
-    references_connector = connector_factory(
-        node.references_relation_name, telemetry=context.telemetry
-    )
-    _require_column(
-        references_connector, node.references_relation_name, node.references_column_name
-    )
+    if node.references_relation_name is not None:
+        # Read-only is enough for the far end: nothing is written there.
+        references_connector = connector_factory(
+            node.references_relation_name, telemetry=context.telemetry
+        )
+        _require_column(
+            references_connector, node.references_relation_name, node.references_column_name
+        )
 
     node.columns = []
     return node, context
@@ -2202,7 +2207,7 @@ def _guard_relationships_through_dropped_column(node, context) -> None:
                    dataset. It does NOT contradict "nothing is enforced, ever"
                    (§6.1): that rule is about DML, a write whose VALUES break a
                    relationship, which still succeeds. This is DDL removing the
-                   object a declaration names.
+                   object a declaration names. A unique key is refused the same way.
 
       INFERRED  -> WARNED. A proposal is a machine's guess that nobody has
                    answered. Blocking a schema change on one would let the
@@ -2245,7 +2250,7 @@ def _guard_relationships_through_dropped_column(node, context) -> None:
         names = ", ".join(sorted(str(row.get("constraint_name")) for row in asserted))
         raise UnsupportedSyntaxError(
             f"{node.relation_name}.{node.column_name} is referenced by declared "
-            f"relationship(s) {names}, which would be left pointing at nothing. "
+            f"constraint(s) {names}, which would be left pointing at nothing. "
             f"Remove them first with **ALTER TABLE {node.relation_name} DROP "
             "CONSTRAINT <name>**, then drop the column."
         )

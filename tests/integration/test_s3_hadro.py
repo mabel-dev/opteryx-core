@@ -359,6 +359,44 @@ def test_a_read_with_a_stored_secret_is_signed_with_that_secret(s3, monkeypatch,
     assert got and _sorted(got) == _sorted(_rows(f"SELECT * FROM {function}('{TESTDATA}/{local}')"))
 
 
+def test_a_signed_read_fails_when_the_object_is_replaced_during_the_query(
+    s3, s3_root, monkeypatch
+):
+    """Replaced straight after the HEAD that records which object the query reads."""
+    from opteryx.connectors.io_systems import credentialed_filesystem
+
+    target = s3_root / "planets" / "planets.parquet"
+    original = target.read_bytes()
+    filesystem = credentialed_filesystem.CredentialedS3FileSystem
+    real = filesystem.get_file_info
+
+    def replaced_afterwards(self, paths):
+        infos = real(self, paths)
+        target.write_bytes(original)
+        os.utime(target, (1, 1))
+        return infos
+
+    register_secret_resolver(
+        lambda context, reference, path: ObjectStoreCredential(
+            kind="aws_access_key",
+            reference=reference,
+            secret={"access_key_id": ACCESS_KEY, "secret_access_key": SECRET_KEY, "region": "eu-west-2"},
+            admits=lambda path: True,
+        )
+    )
+    sql = "SELECT * FROM READ_PARQUET('s3://planets/planets.parquet', credentials => 'lake.reader')"
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(filesystem, "get_file_info", replaced_afterwards)
+            with pytest.raises(DatasetReadError, match="changed while") as refusal:
+                _rows(sql)
+        assert "planets.parquet" in str(refusal.value)
+        assert SECRET_KEY not in str(refusal.value)
+        assert _sorted(_rows(sql)) == _sorted(_rows(f"SELECT * FROM READ_PARQUET('{TESTDATA}/planets/planets.parquet')"))
+    finally:
+        register_secret_resolver(None)
+
+
 # ── Catalog table with s3:// data files (the production route) ──────────────
 
 

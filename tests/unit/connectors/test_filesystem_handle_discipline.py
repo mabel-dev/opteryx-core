@@ -80,12 +80,15 @@ class RecordingFileSystem:
         self.opened.append(opened)
         return handle
 
-    def open_input_stream(self, path, columns=None, filters=None):
-        return self._record(path, self._inner.open_input_stream(path, columns=columns, filters=filters))
+    def open_input_stream(self, path, columns=None, filters=None, version=None):
+        return self._record(
+            path,
+            self._inner.open_input_stream(path, columns=columns, filters=filters, version=version),
+        )
 
-    def read_ranges(self, path, ranges):
+    def read_ranges(self, path, ranges, version=None):
         self.ranges_read.extend((path, off, ln) for off, ln in ranges)
-        return self._inner.read_ranges(path, ranges)
+        return self._inner.read_ranges(path, ranges, version=version)
 
     def open_input_file(self, path, columns=None, filters=None):
         return self._record(path, self._inner.open_input_file(path, columns=columns, filters=filters))

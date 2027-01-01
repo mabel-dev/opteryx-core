@@ -1,0 +1,263 @@
+# Defects found by LLM-written queries compared against DuckDB and DataFusion (2026-12-31).
+
+# null-safe correlated EXISTS answered as plain equality
+query I rowsort
+SELECT l.k FROM (VALUES (1, 'a'), (2, NULL), (3, 'c'), (NULL, NULL)) AS l(k, s) WHERE EXISTS (SELECT 1 FROM (VALUES (1, 'a'), (2, NULL), (3, 'x')) AS r(k, name) WHERE r.k = l.k AND (r.name = l.s OR (r.name IS NULL AND l.s IS NULL)))
+----
+1
+2
+
+# IN over a LIMIT 0 subquery returning an outer column: KeyError
+query I rowsort
+SELECT l.k FROM (VALUES (1, 'a'), (2, NULL), (3, 'c'), (NULL, NULL)) AS l(k, s) WHERE 'a' IN (SELECT s FROM (VALUES (1, 'a'), (2, NULL), (3, 'x')) AS r(k, name) LIMIT 0)
+----
+
+# INTERSECT of literal columns: internal error
+query I rowsort
+SELECT 1 AS x FROM (VALUES (1, 'a'), (2, NULL), (3, 'c'), (NULL, NULL)) AS l(k, s) INTERSECT SELECT 1 AS x FROM (VALUES (1, 'a'), (2, NULL), (3, 'x')) AS r(k, name)
+----
+1
+
+# OVER on a scalar function: AttributeError instead of a refusal
+statement error UnsupportedSyntaxError.*OVER
+SELECT COALESCE(SUM(k), 0) OVER () FROM (VALUES (1, 'a'), (2, NULL), (3, 'c'), (NULL, NULL)) AS l(k, s)
+
+# correlated NOT IN judges NULLs per outer row, not over the whole subquery
+query II rowsort
+SELECT o.g, o.x FROM (VALUES (1, 1), (1, 2), (2, 1), (3, NULL), (4, 5)) AS o(g, x) WHERE o.x NOT IN (SELECT i.y FROM (VALUES (1, 1), (2, NULL), (3, 7)) AS i(g, y) WHERE i.g = o.g)
+----
+1	2
+4	5
+
+# framed AVG over DECIMAL ignored the scale
+query IR rowsort
+SELECT id, AVG(d) OVER (ORDER BY id) FROM (SELECT id, CAST(CAST(id - 0.5 AS VARCHAR) AS DECIMAL(12, 3)) AS d FROM (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS t) AS p
+----
+1	0.500
+2	1.000
+3	1.500
+4	2.000
+
+# NULLIF over a window crashed
+query I rowsort
+SELECT NULLIF(COUNT(id) OVER (), 0) FROM (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS t
+----
+4
+4
+4
+4
+
+# ORDER BY the other side's column of a selected name: column not found
+query I
+WITH c AS (SELECT * FROM (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS t) SELECT a.id FROM c AS a JOIN c AS b ON a.grp = b.grp AND a.id <> b.id ORDER BY b.id, a.grp
+----
+2
+1
+4
+3
+
+# window alias in a CTE colliding with a source column
+query II rowsort
+WITH r AS (SELECT a.id, SUM(a.id) OVER (ORDER BY a.grp) AS s FROM (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS a) SELECT r.id, r.s FROM r
+----
+1	3
+2	3
+3	10
+4	10
+
+# bare name two relations hold, over a GROUP BY, is ambiguous
+statement error AmbiguousIdentifierError
+SELECT grp, COUNT(*) FROM (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS a JOIN (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS b ON a.grp = b.grp GROUP BY a.grp
+
+# QUALIFY naming a window's alias
+query II rowsort
+SELECT id, SUM(id) OVER (PARTITION BY grp) AS total FROM (SELECT id, CASE WHEN id <= 2 THEN 1 ELSE 2 END AS grp, name AS s FROM $planets WHERE id <= 4) AS t QUALIFY total > 3
+----
+3	7
+4	7
+
+# window over VALUES was refused
+query II rowsort
+SELECT x, SUM(x) OVER (ORDER BY x) FROM (VALUES (1), (2), (3)) AS v (x)
+----
+1	1
+2	3
+3	6
+
+# one literal shared by CASEs of different result types
+query RIR rowsort
+SELECT CASE WHEN id > 7 THEN gravity ELSE 0 END AS a, CASE WHEN id > 7 THEN id ELSE 0 END AS b, CASE WHEN id > 7 THEN mass ELSE 0 END AS c FROM $planets
+----
+0.000	0	0.000
+0.000	0	0.000
+0.000	0	0.000
+0.000	0	0.000
+0.000	0	0.000
+0.000	0	0.000
+0.000	0	0.000
+0.700	9	0.015
+11.000	8	102.000
+
+# CAST to a column's own type inside a window
+query IR
+SELECT SUM(CAST(id AS INT64)) OVER (ORDER BY CAST(id AS INT64)) AS s, AVG(CAST(mass AS FLOAT64)) OVER (ORDER BY id) AS a FROM $planets ORDER BY CAST(id AS INT64) + 1 LIMIT 3
+----
+1	0.330
+3	2.600
+6	3.723
+
+# two windows over different computed PARTITION BY keys
+query III rowsort
+SELECT id, COUNT(*) OVER (PARTITION BY number_of_moons > 1) AS a, SUM(id) OVER (PARTITION BY ABS(id - 5)) AS b FROM $planets
+----
+1	3	10
+2	3	10
+3	3	10
+4	6	10
+5	6	5
+6	6	10
+7	6	10
+8	6	10
+9	6	10
+
+# two joins in a row on computed keys
+query III rowsort
+SELECT a.id, b.id AS b, c.id AS c FROM $planets a INNER JOIN $planets b ON a.id + 1 = b.id + 1 INNER JOIN $planets c ON ABS(a.id - 5) = ABS(c.id - 5)
+----
+1	1	1
+1	1	9
+2	2	2
+2	2	8
+3	3	3
+3	3	7
+4	4	4
+4	4	6
+5	5	5
+6	6	4
+6	6	6
+7	7	3
+7	7	7
+8	8	2
+8	8	8
+9	9	1
+9	9	9
+
+# UNION of SELECT * legs in another column order: segfault
+query RT rowsort
+SELECT * FROM (SELECT mass, name FROM $planets WHERE id < 3) AS a UNION SELECT * FROM (SELECT gravity, name FROM $planets WHERE id < 3) AS b
+----
+0.330	Mercury
+3.700	Mercury
+4.870	Venus
+8.900	Venus
+
+# SELECT * legs over shared CTEs were not coerced
+query TR rowsort
+WITH a AS (SELECT mass AS val FROM $planets WHERE id < 3), b AS (SELECT gravity AS val FROM $planets WHERE id < 3), u AS (SELECT * FROM a UNION SELECT * FROM b), e AS (SELECT * FROM b EXCEPT SELECT * FROM a) SELECT 'u' AS src, val FROM u UNION ALL SELECT 'e', val FROM e
+----
+e	3.700
+e	8.900
+u	0.330
+u	3.700
+u	4.870
+u	8.900
+
+# DATE with TIMESTAMP in a set operation gave text
+query T rowsort
+SELECT CAST('2020-01-02' AS DATE) UNION ALL SELECT CAST('2020-01-01 03:00:00' AS TIMESTAMP)
+----
+2020-01-01 03:00:00+00:00
+2020-01-02 00:00:00+00:00
+
+# CAST of a NULL column was refused
+query R rowsort
+WITH a AS (SELECT NULL AS x FROM $planets WHERE id < 3) SELECT CAST(x AS DECIMAL(10,2)) FROM a
+----
+NULL
+NULL
+
+# scalar subquery read through a CTE was dropped
+query II rowsort
+WITH c AS (SELECT (SELECT COUNT(*) FROM $planets) AS a, (SELECT MAX(id) FROM $planets WHERE id < 3) AS b) SELECT * FROM c
+----
+9	2
+
+# UNION over SELECT * from a USING join
+query TRI rowsort
+SELECT * FROM (SELECT id, name FROM $planets WHERE id < 3) AS p JOIN (SELECT id, mass FROM $planets WHERE id < 3) AS q USING (id) UNION ALL SELECT * FROM (SELECT id, name FROM $planets WHERE id < 3) AS p JOIN (SELECT id, mass FROM $planets WHERE id < 3) AS q USING (id)
+----
+Mercury	0.330	1
+Mercury	0.330	1
+Venus	4.870	2
+Venus	4.870	2
+
+# DATE beside TIMESTAMP in CASE is a TIMESTAMP
+query T rowsort
+SELECT CASE WHEN id > 1 THEN CAST('2040-01-04 03:00:00' AS TIMESTAMP) ELSE CAST('2000-01-02' AS DATE) END FROM $planets WHERE id < 3
+----
+2000-01-02 00:00:00+00:00
+2040-01-04 03:00:00+00:00
+
+# a partnerless row of a LEFT JOIN lost a non-NULL expression over the other side (groupjoin)
+query II rowsort
+SELECT p.id, SUM(COALESCE(s.id, 7)) FROM $planets AS p LEFT JOIN testdata.satellites AS s ON s.planetId = p.id WHERE p.id < 5 GROUP BY p.id
+----
+1	7
+2	7
+3	1
+4	5
+
+# arithmetic over the other side stays NULL on a partnerless row, so it may be fused
+query IIII rowsort
+SELECT p.id, SUM(s.id * 2), COUNT(s.id + 1), SUM((s.id + 1) * s.id) FROM $planets AS p LEFT JOIN testdata.satellites AS s ON s.planetId = p.id WHERE p.id < 5 GROUP BY p.id
+----
+1	NULL	0	NULL
+2	NULL	0	NULL
+3	2	1	2
+4	10	2	18
+
+# a shared CTE's DISTINCT was narrowed to the columns read, dropping rows
+query I rowsort
+WITH a AS (SELECT DISTINCT x, y FROM (VALUES (1, 1), (1, 2), (2, 1)) AS v(x, y)) SELECT x FROM a UNION ALL SELECT x FROM a
+----
+1
+1
+1
+1
+2
+2
+
+# a NULL column unioned with a DECIMAL still declared itself NULL to readers above
+query R rowsort
+SELECT COALESCE(a, 0) FROM (SELECT NULL AS a UNION ALL SELECT CAST(1.5 AS DECIMAL(12, 3))) AS x
+----
+0.000
+1.500
+
+# a window over a computed GROUP BY key with qualified names: column not found
+query II rowsort
+SELECT p.id + p.number_of_moons, ROW_NUMBER() OVER (ORDER BY p.id + p.number_of_moons) FROM $planets AS p GROUP BY p.id + p.number_of_moons
+----
+1	1
+14	5
+2	2
+22	6
+34	7
+4	3
+6	4
+84	8
+88	9
+
+# a window over an aggregate of a qualified column: column not found
+query III rowsort
+SELECT p.id, MIN(p.id), SUM(MIN(p.id)) OVER () FROM $planets AS p WHERE p.id < 4 GROUP BY p.id
+----
+1	1	6
+2	2	6
+3	3	6
+
+# TRIM with a direction and no trim character did not parse
+query TTT
+SELECT CONCAT('[', TRIM(BOTH FROM '  a  '), ']'), CONCAT('[', TRIM(LEADING FROM '  a  '), ']'), CONCAT('[', TRIM(TRAILING FROM '  a  '), ']')
+----
+[a]	[a  ]	[  a]

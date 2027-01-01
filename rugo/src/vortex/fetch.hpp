@@ -31,6 +31,7 @@ struct RemoteAccess {
 struct RangeRead {
     const std::string* url;
     const std::string* name;
+    const std::string* version;   // HttpClient::get's `version`
     uint64_t start, end;   // [start, end)
 };
 
@@ -63,6 +64,7 @@ inline Fetched fetch_ranges(const std::vector<RangeRead>& reads, const RemoteAcc
     std::vector<std::pair<std::string, std::map<std::string, std::string>>> requests;
     std::vector<CoalesceGroup> groups;
     std::vector<const std::string*> group_name;
+    std::vector<std::string> versions;
     for (size_t o = 0; o < urls.size(); ++o) {
         std::vector<CoalesceGroup> object_groups;
         coalesce_ranges(extents[o], access.waste_ratio, access.max_bytes, access.gap_bytes, object_groups);
@@ -72,11 +74,12 @@ inline Fetched fetch_ranges(const std::vector<RangeRead>& reads, const RemoteAcc
             requests.emplace_back(*urls[o], std::move(headers));
             for (size_t& x : g.extents) x = extents[o][x].slot;   // extent index -> read index
             group_name.push_back(reads[g.extents[0]].name);
+            versions.push_back(*reads[g.extents[0]].version);
             groups.push_back(std::move(g));
         }
     }
     Fetched out;
-    out.buffers = vortex_http_client().get_many(requests, access.auth);
+    out.buffers = vortex_http_client().get_many(requests, access.auth, nullptr, nullptr, versions);
     out.at.resize(reads.size());
     for (size_t g = 0; g < groups.size(); ++g) {
         const uint64_t want = static_cast<uint64_t>(groups[g].end - groups[g].start);

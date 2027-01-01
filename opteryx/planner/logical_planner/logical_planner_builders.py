@@ -2039,6 +2039,8 @@ def _ordered_set_aggregate(
 
 def function(branch, alias: Optional[List[str]] = None, key=None, *, plan_context):
     func = ".".join(build(p, plan_context=plan_context).value for p in branch["name"]).upper()
+    # `func` is rewritten below for some spellings; refusals name what was written.
+    written_name = func
     # The whole dotted name, first part to last - that is what the error names.
     name_span = _span_of(branch["name"][0].get("Identifier", {}), branch["name"][-1].get("Identifier", {}))
 
@@ -2334,6 +2336,15 @@ def function(branch, alias: Optional[List[str]] = None, key=None, *, plan_contex
                 )
             )
         raise _unknown_function(func, name_span)
+
+    # Refused before the folds below: `NULLIF(x, y) OVER ()` returned early and
+    # dropped the OVER without a word.
+    if node_type == NodeType.FUNCTION and branch.get("over") not in (None, "None"):
+        raise UnsupportedSyntaxError(
+            f"**OVER** applies to aggregate and window functions, and {written_name} is neither. "
+            "Put the **OVER** on the aggregate inside it, for example "
+            "`COALESCE(SUM(x) OVER (...), 0)`."
+        )
 
     # rewrite the DISTINCT spellings (COUNT_DISTINCT() -> COUNT(DISTINCT)) — the
     # map is DISTINCT_SPELLINGS, next to the aggregate registry it rewrites into,

@@ -247,6 +247,20 @@ cdef inline list _map_window_expressions(object fn, tuple window_functions):
     ]
 
 
+# A window's `outputs` entry is (kind, SchemaColumn, argument list[, frame]); before
+# binding the argument list is the only place the arguments are held.
+cdef inline void _extend_output_expressions(list out, tuple outputs):
+    if outputs is not None:
+        for item in outputs:
+            out.extend(item[2])
+
+
+cdef inline list _map_output_expressions(object fn, tuple outputs):
+    if outputs is None:
+        return None
+    return [(item[0], item[1], [fn(e) for e in item[2]]) + item[3:] for item in outputs]
+
+
 # ---------------------------------------------------------------------------
 # copying
 # ---------------------------------------------------------------------------
@@ -979,6 +993,7 @@ cdef class AggregateStep(PlanStep):
 cdef class AggregateAndGroupStep(PlanStep):
     """The AggregateAndGroup logical plan step."""
 
+    cdef tuple _read_names
     cdef tuple _aggregates
     cdef tuple _grouping_set_identities
     cdef tuple _grouping_sets
@@ -993,9 +1008,10 @@ cdef class AggregateAndGroupStep(PlanStep):
         _row_keys(self._row, self._groups, self._row.groups)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, aggregates=None, grouping_set_identities=None, grouping_sets=None, groups=None, having_condition=None, projection=None, schema=None, groupjoin=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, aggregates=None, grouping_set_identities=None, grouping_sets=None, groups=None, having_condition=None, projection=None, schema=None, groupjoin=None, read_names=None):
         self.node_type = _step_types().AggregateAndGroup
         self._init_common(columns, all_relations, pre_update_columns, uuid)
+        self.read_names = read_names
         self.aggregates = aggregates
         self.grouping_set_identities = grouping_set_identities
         self.grouping_sets = grouping_sets
@@ -1063,6 +1079,15 @@ cdef class AggregateAndGroupStep(PlanStep):
         self._projection = _require_expression_list("AggregateAndGroupStep.projection", value)
 
     @property
+    def read_names(self):
+        return self._read_names
+
+    @read_names.setter
+    def read_names(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._read_names = _frozen_list("AggregateAndGroupStep.read_names", value)
+
+    @property
     def schema(self):
         return self._schema
 
@@ -1109,6 +1134,7 @@ cdef class AggregateAndGroupStep(PlanStep):
         out["projection"] = self._projection
         out["schema"] = self._schema
         out["groupjoin"] = self._groupjoin
+        out["read_names"] = self._read_names
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -1129,6 +1155,7 @@ cdef class AggregateAndGroupStep(PlanStep):
         new._projection = _copy_field(self._projection, memo)
         new._schema = _copy_field(self._schema, memo)
         new._groupjoin = _copy_field(self._groupjoin, memo)
+        new._read_names = _copy_field(self._read_names, memo)
         new._sync_row()
         return new
 
@@ -1136,6 +1163,7 @@ cdef class AggregateAndGroupStep(PlanStep):
         cdef AggregateAndGroupStep new = AggregateAndGroupStep.__new__(AggregateAndGroupStep)
         new.node_type = self.node_type
         self._share_common_into(new)
+        new._read_names = self._read_names
         new._aggregates = self._aggregates
         new._grouping_set_identities = self._grouping_set_identities
         new._grouping_sets = self._grouping_sets
@@ -5844,6 +5872,7 @@ cdef class ExplainStep(PlanStep):
 cdef class FilterStep(PlanStep):
     """The Filter logical plan step."""
 
+    cdef tuple _select_items
     cdef str _alias
     cdef object _condition
     cdef object _deep_restore_target
@@ -5859,9 +5888,10 @@ cdef class FilterStep(PlanStep):
         self._row.condition = _row_expr(self._row, self._condition)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, condition=None, deep_restore_target=None, from_join_on=None, pre_inline_columns=None, pre_inline_condition=None, pre_inline_relations=None, relations=None, sources=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, condition=None, deep_restore_target=None, from_join_on=None, pre_inline_columns=None, pre_inline_condition=None, pre_inline_relations=None, relations=None, sources=None, select_items=None):
         self.node_type = _step_types().Filter
         self._init_common(columns, all_relations, pre_update_columns, uuid)
+        self.select_items = select_items
         self.alias = alias
         self.condition = condition
         self.deep_restore_target = deep_restore_target
@@ -5951,6 +5981,15 @@ cdef class FilterStep(PlanStep):
         self._relations = value
 
     @property
+    def select_items(self):
+        return self._select_items
+
+    @select_items.setter
+    def select_items(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._select_items = _require_expression_list("FilterStep.select_items", value)
+
+    @property
     def sources(self):
         return self._sources
 
@@ -5966,6 +6005,7 @@ cdef class FilterStep(PlanStep):
         _append_expression(out, self._condition)
         _extend_expressions(out, self._pre_inline_columns)
         _append_expression(out, self._pre_inline_condition)
+        _extend_expressions(out, self._select_items)
         return tuple(out)
 
     cpdef map_expressions(self, object fn):
@@ -5973,6 +6013,7 @@ cdef class FilterStep(PlanStep):
         self.condition = _map_expression(fn, self._condition)
         self.pre_inline_columns = _map_expressions(fn, self._pre_inline_columns)
         self.pre_inline_condition = _map_expression(fn, self._pre_inline_condition)
+        self.select_items = _map_expressions(fn, self._select_items)
 
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
@@ -5985,6 +6026,7 @@ cdef class FilterStep(PlanStep):
         out["pre_inline_relations"] = self._pre_inline_relations
         out["relations"] = self._relations
         out["sources"] = self._sources
+        out["select_items"] = self._select_items
         return out
 
     cpdef PlanStep copy(self, dict memo=None):
@@ -6006,6 +6048,7 @@ cdef class FilterStep(PlanStep):
         new._pre_inline_relations = _copy_field(self._pre_inline_relations, memo)
         new._relations = _copy_field(self._relations, memo)
         new._sources = _copy_field(self._sources, memo)
+        new._select_items = _copy_field(self._select_items, memo)
         new._sync_row()
         return new
 
@@ -6013,6 +6056,7 @@ cdef class FilterStep(PlanStep):
         cdef FilterStep new = FilterStep.__new__(FilterStep)
         new.node_type = self.node_type
         self._share_common_into(new)
+        new._select_items = self._select_items
         new._alias = self._alias
         new._condition = self._condition
         new._deep_restore_target = self._deep_restore_target
@@ -6096,6 +6140,7 @@ cdef class FramedWindowStep(PlanStep):
         _extend_order_expressions(out, self._order_by)
         _extend_expressions(out, self._partition_by)
         _extend_window_expressions(out, self._window_functions)
+        _extend_output_expressions(out, self._outputs)
         return tuple(out)
 
     cpdef map_expressions(self, object fn):
@@ -6103,6 +6148,7 @@ cdef class FramedWindowStep(PlanStep):
         self.order_by = _map_order_expressions(fn, self._order_by)
         self.partition_by = _map_expressions(fn, self._partition_by)
         self.window_functions = _map_window_expressions(fn, self._window_functions)
+        self.outputs = _map_output_expressions(fn, self._outputs)
 
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
@@ -6161,6 +6207,7 @@ cdef class FunctionDatasetStep(PlanStep):
     cdef tuple _orc_reader_columns
     cdef object _vortex_credentialed_filesystem
     cdef tuple _vortex_file_sizes
+    cdef tuple _vortex_file_versions
     cdef tuple _vortex_files
     cdef tuple _column_aliases
     cdef dict _column_bytes
@@ -6206,7 +6253,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self._row.limit = _row_int(self._limit)
         self._check_row_arena()
 
-    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, vortex_credentialed_filesystem=None, vortex_file_sizes=None, vortex_files=None, column_aliases=None, column_bytes=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None, whole_file_bytes=None):
+    def __init__(self, *, columns=None, all_relations=None, pre_update_columns=None, uuid=None, alias=None, args=None, avro_credentialed_filesystem=None, avro_files=None, avro_physical_by_identity=None, avro_physical_columns=None, avro_reader_schema=None, orc_credentialed_filesystem=None, orc_files=None, orc_physical_by_identity=None, orc_physical_columns=None, orc_reader_columns=None, vortex_credentialed_filesystem=None, vortex_file_sizes=None, vortex_file_versions=None, vortex_files=None, column_aliases=None, column_bytes=None, connector=None, csv_fail_on_error=None, csv_files=None, csv_has_header_row=None, csv_infer_sample_size=None, csv_physical_by_identity=None, csv_physical_columns=None, csv_separator=None, dataset=None, function=None, hints=None, jsonl_fail_on_error=None, jsonl_files=None, jsonl_infer_sample_size=None, jsonl_physical_by_identity=None, jsonl_physical_columns=None, jsonl_whole_record=None, limit=None, manifest=None, named_args=None, parquet_physical_by_identity=None, parquet_typed_paths=None, predicates=None, relation=None, relation_name=None, schema=None, series_column=None, topn_boundary_key=None, unnest_target=None, values=None, whole_file_bytes=None):
         self.node_type = _step_types().FunctionDataset
         self._init_common(columns, all_relations, pre_update_columns, uuid)
         self.alias = alias
@@ -6223,6 +6270,7 @@ cdef class FunctionDatasetStep(PlanStep):
         self.orc_reader_columns = orc_reader_columns
         self.vortex_credentialed_filesystem = vortex_credentialed_filesystem
         self.vortex_file_sizes = vortex_file_sizes
+        self.vortex_file_versions = vortex_file_versions
         self.vortex_files = vortex_files
         self.column_aliases = column_aliases
         self.column_bytes = column_bytes
@@ -6384,6 +6432,15 @@ cdef class FunctionDatasetStep(PlanStep):
     def vortex_file_sizes(self, value):
         self.write_count += 1  # a written field (auto-stale, ruling Q2)
         self._vortex_file_sizes = _frozen_list("FunctionDatasetStep.vortex_file_sizes", value)
+
+    @property
+    def vortex_file_versions(self):
+        return self._vortex_file_versions
+
+    @vortex_file_versions.setter
+    def vortex_file_versions(self, value):
+        self.write_count += 1  # a written field (auto-stale, ruling Q2)
+        self._vortex_file_versions = _frozen_list("FunctionDatasetStep.vortex_file_versions", value)
 
     @property
     def vortex_files(self):
@@ -6748,6 +6805,7 @@ cdef class FunctionDatasetStep(PlanStep):
         out["orc_reader_columns"] = self._orc_reader_columns
         out["vortex_credentialed_filesystem"] = self._vortex_credentialed_filesystem
         out["vortex_file_sizes"] = self._vortex_file_sizes
+        out["vortex_file_versions"] = self._vortex_file_versions
         out["vortex_files"] = self._vortex_files
         out["column_aliases"] = self._column_aliases
         out["column_bytes"] = self._column_bytes
@@ -6808,6 +6866,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._orc_reader_columns = _copy_field(self._orc_reader_columns, memo)
         new._vortex_credentialed_filesystem = _copy_field(self._vortex_credentialed_filesystem, memo)
         new._vortex_file_sizes = _copy_field(self._vortex_file_sizes, memo)
+        new._vortex_file_versions = _copy_field(self._vortex_file_versions, memo)
         new._vortex_files = _copy_field(self._vortex_files, memo)
         new._column_aliases = _copy_field(self._column_aliases, memo)
         new._column_bytes = _copy_field(self._column_bytes, memo)
@@ -6863,6 +6922,7 @@ cdef class FunctionDatasetStep(PlanStep):
         new._orc_reader_columns = self._orc_reader_columns
         new._vortex_credentialed_filesystem = self._vortex_credentialed_filesystem
         new._vortex_file_sizes = self._vortex_file_sizes
+        new._vortex_file_versions = self._vortex_file_versions
         new._vortex_files = self._vortex_files
         new._column_aliases = self._column_aliases
         new._column_bytes = self._column_bytes
@@ -12037,6 +12097,7 @@ cdef class WindowStep(PlanStep):
         _extend_order_expressions(out, self._order_by)
         _extend_expressions(out, self._partition_by)
         _extend_window_expressions(out, self._window_functions)
+        _extend_output_expressions(out, self._outputs)
         return tuple(out)
 
     cpdef map_expressions(self, object fn):
@@ -12045,6 +12106,7 @@ cdef class WindowStep(PlanStep):
         self.order_by = _map_order_expressions(fn, self._order_by)
         self.partition_by = _map_expressions(fn, self._partition_by)
         self.window_functions = _map_window_expressions(fn, self._window_functions)
+        self.outputs = _map_output_expressions(fn, self._outputs)
 
     cpdef dict field_values(self):
         cdef dict out = self._common_values()
@@ -12136,6 +12198,7 @@ cpdef frozenset steps_with(str field):
             "orc_reader_columns": frozenset({T.FunctionDataset}),
             "vortex_credentialed_filesystem": frozenset({T.FunctionDataset}),
             "vortex_file_sizes": frozenset({T.FunctionDataset}),
+            "vortex_file_versions": frozenset({T.FunctionDataset}),
             "vortex_files": frozenset({T.FunctionDataset}),
             "arguments": frozenset({T.CallProcedure}),
             "asof_condition": frozenset({T.Join}),
@@ -12292,6 +12355,7 @@ cpdef frozenset steps_with(str field):
             "relation_name": frozenset({T.CreateIndex, T.DropIndex, T.AddColumn, T.AddRelationship, T.AlterColumnType, T.AlterMaterializedViewOwner, T.AlterMaterializedViewSuspended, T.AlterRelation, T.CloneRelation, T.CompactionCommit, T.CreateRelation, T.CreateTag, T.DetachRelation, T.DropColumn, T.DropRelationship, T.DropTag, T.SetProperty, T.UnsetProperty, T.Exit, T.FunctionDataset, T.Insert, T.Merge, T.RenameColumn, T.RenameRelation, T.ResyncRelation, T.RollbackRelation, T.TruncateRelation}),
             "relation_names": frozenset({T.DropRelation, T.Join}),
             "relation_parts": frozenset({T.AddRelationship, T.DropRelationship}),
+            "read_names": frozenset({T.AggregateAndGroup}),
             "relations": frozenset({T.Filter}),
             "relationships": frozenset({T.CreateRelation}),
             "request": frozenset({T.ServiceAccount}),
@@ -12325,6 +12389,7 @@ cpdef frozenset steps_with(str field):
             "source_relations": frozenset({T.Subquery}),
             "source_tables": frozenset({T.AlterTask, T.CreateTask, T.Insert}),
             "source_tail_id": frozenset({T.CompactionCommit, T.Insert, T.Merge}),
+            "select_items": frozenset({T.Filter}),
             "sources": frozenset({T.Filter, T.Project, T.ShowSources, T.Union}),
             "start_date": frozenset({T.Scan}),
             "definition": frozenset({T.CreatePropertyGraph}),

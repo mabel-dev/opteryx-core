@@ -85,11 +85,13 @@ class AnonymousS3FileSystem:
     def open_input_file(self, path: str, columns=None, filters=None):
         return self._http.open_input_file(self._to_public_url(path), columns=columns, filters=filters)
 
-    def open_input_stream(self, path: str, columns=None, filters=None):
-        return self._http.open_input_stream(self._to_public_url(path), columns=columns, filters=filters)
+    def open_input_stream(self, path: str, columns=None, filters=None, version=None):
+        return self._http.open_input_stream(
+            self._to_public_url(path), columns=columns, filters=filters, version=version
+        )
 
-    def read_ranges(self, path: str, ranges):
-        return self._http.read_ranges(self._to_public_url(path), ranges)
+    def read_ranges(self, path: str, ranges, version=None):
+        return self._http.read_ranges(self._to_public_url(path), ranges, version=version)
 
     def get_file_info(self, paths):
         if isinstance(paths, str):

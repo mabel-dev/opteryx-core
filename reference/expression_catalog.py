@@ -322,18 +322,27 @@ EXPRESSION_DEFINITIONS: dict[str, dict[str, Any]] = {
     "MATCH_AGAINST": {
         "ast_symbols": ["MatchAgainst"],
         "category": "pattern",
-        "documentation": "Similarity match of a column against a query string.",
+        "documentation": (
+            "Search a column by the index it has. Over a text index, true when the row holds "
+            "any of the words, and `word*` is any word that starts that way; over an embedding index, true when the text is similar in meaning."
+        ),
         "implementation": f"{_BUILDERS_MODULE}.match_against",
         "lowering": "the _MATCH_AGAINST function",
         "node_type": "FUNCTION",
         "notes": (
-            "Matching is by embedding cosine similarity, tuned with `SET match_threshold` "
-            "- NOT MySQL full-text search. Exactly one column is accepted, and MySQL's "
-            "search modifiers are refused rather than ignored."
+            "The column needs a text index (CREATE TEXT INDEX) or an embedding index (CREATE "
+            "EMBEDDING INDEX). The modes are for a text index only: IN NATURAL LANGUAGE MODE is "
+            "the default, and IN BOOLEAN MODE takes `+word` (must be there) and `-word` (must "
+            "not be). An embedding match is tuned with `SET match_threshold`. Exactly one column "
+            "is accepted, and WITH QUERY EXPANSION is refused."
         ),
         "status": "active",
-        "summary": "Embedding similarity match.",
-        "syntax_forms": ["MATCH (column) AGAINST ('text')"],
+        "summary": "Search a column by its text or embedding index.",
+        "syntax_forms": [
+            "MATCH (column) AGAINST ('text')",
+            "MATCH (column) AGAINST ('text' IN NATURAL LANGUAGE MODE)",
+            "MATCH (column) AGAINST ('text' IN BOOLEAN MODE)",
+        ],
     },
     "NESTED": {
         "ast_symbols": ["Nested"],

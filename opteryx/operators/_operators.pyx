@@ -306,6 +306,7 @@ cdef extern from "pg/pg_client.hpp" namespace "opteryx::pg":
         string password
         string sslmode
         int timeout_s
+        bint deny_private_addresses
     cdef cppclass PgField:
         string name
         uint32_t oid
@@ -364,6 +365,10 @@ cdef extern from "engine/native_jsonl_scan_source.hpp" namespace "opteryx::engin
         int64_t records_too_deep
     void jsonl_scan_spec_set_context(JsonlScanSpec* spec, const void* context)
 
+cdef extern from "engine/null_constant_column.hpp" namespace "opteryx::engine" nogil:
+    cdef cppclass AbsentValues:
+        void set(shared_ptr[CxxMorsel] values, cppvector[int32_t] value_of, size_t files, size_t ncols) except +
+
 cdef extern from "engine/native_avro_scan_source.hpp" namespace "opteryx::engine" nogil:
     cdef cppclass AvroScanSpec:
         cppvector[string] files
@@ -373,6 +378,7 @@ cdef extern from "engine/native_avro_scan_source.hpp" namespace "opteryx::engine
         cppvector[string] decode_names
         cppvector[string] out_identities
         cppvector[uint32_t] emit_index
+        AbsentValues absent
         bint zero_columns
         bint require_field_ids
         CRequestAuth auth
@@ -396,6 +402,7 @@ cdef extern from "vortex/scan.hpp" namespace "rugo::vortex" nogil:
     cdef cppclass VortexScanSources "rugo::vortex::ScanSources":
         cppvector[string] urls
         cppvector[uint64_t] sizes
+        cppvector[string] versions
         VortexRemoteAccess access
     cdef cppclass VortexScan:
         size_t unit_count()
@@ -451,6 +458,7 @@ cdef extern from "engine/native_orc_scan_source.hpp" namespace "opteryx::engine"
         cppvector[string] decode_names
         cppvector[string] out_identities
         cppvector[uint32_t] emit_index
+        AbsentValues absent
         bint zero_columns
         bint match_by_id
         int decode_workers
@@ -718,7 +726,9 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                             cppvector[int] lk, cppvector[int] lu,
                                             cppvector[int] lp, cppvector[int] ls,
                                             cppvector[int] ld,
-                                            cppvector[cppvector[int]] elem_chain) except +
+                                            cppvector[cppvector[int]] elem_chain,
+                                            shared_ptr[CxxMorsel] values,
+                                            cppvector[int32_t] value_of) except +
         void set_native_postgres_scan_source(size_t p, const PgScanSpec* spec)
         void set_native_jsonl_scan_source(size_t p, const JsonlScanSpec* spec)
         void set_native_avro_scan_source(size_t p, const AvroScanSpec* spec)
@@ -863,6 +873,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                   cppvector[cppvector[int]] elem_chain,
                                   bint track_matches, int64_t est_output_rows,
                                   bint null_equal)
+        void set_join2_correlated_not_in(size_t p) except +
         void set_join2_bound_slots(size_t p, cppvector[int] slots)
         void set_band_bound_slots(size_t p, cppvector[int] slots) except +
         void set_runtime_bound_ends(size_t idx, int ends) except +
@@ -1953,6 +1964,8 @@ cdef void _fill_payload_types(list types, object logical, object element,
 cdef void _pg_config_from_dict(PgConfig* cfg, dict config) except *:
     """Copy the connector's connection config into the C++ PgConfig. Every key
     is required except sslmode/timeout_s, which carry the client's defaults."""
+    from opteryx import config as settings
+
     cfg.host = (<str>config["host"]).encode("utf-8")
     cfg.port = <int>config["port"]
     cfg.dbname = (<str>config["dbname"]).encode("utf-8")
@@ -1960,6 +1973,7 @@ cdef void _pg_config_from_dict(PgConfig* cfg, dict config) except *:
     cfg.password = (<str>config["password"]).encode("utf-8")
     cfg.sslmode = (<str>config.get("sslmode", "require")).encode("utf-8")
     cfg.timeout_s = <int>config.get("timeout_s", 30)
+    cfg.deny_private_addresses = not settings.ALLOW_LOCAL_READS
 
 
 cdef class PostgresScanPlan:
@@ -2116,6 +2130,17 @@ cdef class JsonlScanPlan:
         return self.spec.records_too_deep
 
 
+cdef cppvector[int32_t] _value_indexes(list value_of):
+    """`value_of`, one list per file, as the flat run AbsentValues takes."""
+    cdef cppvector[int32_t] flat
+    cdef int32_t at
+    for per_file in value_of:
+        for index in per_file:
+            at = index
+            flat.push_back(at)
+    return flat
+
+
 cdef class OrcScanPlan:
     """Owns the C++ OrcScanSpec NativeOrcScanSource borrows for one ORC scan.
 
@@ -2126,6 +2151,7 @@ cdef class OrcScanPlan:
     """
 
     cdef OrcScanSpec spec
+    cdef Morsel values   # what spec.absent reads
     cdef public object scan_identity
 
     def __init__(self, list files, list urls, RequestAuth auth not None, list reader_columns,
@@ -2210,6 +2236,12 @@ cdef class OrcScanPlan:
         self.spec.topn_kept_rows = -1
         self.spec.chunk_cache_admit = True
         self.scan_identity = None
+
+    def set_absent_values(self, Morsel values not None, list value_of):
+        """As AvroScanPlan.set_absent_values. Before the run."""
+        self.values = values
+        self.spec.absent.set(morsel_to_cxx(values), _value_indexes(value_of),
+                             self.spec.files.size(), self.spec.decode_names.size())
 
     def set_chunk_cache_admit(self, bint admit):
         """Whether this scan fills the chunk cache on a miss (docs/ORC_CHUNK_CACHE_DESIGN.md);
@@ -2298,12 +2330,13 @@ cdef class VortexScanPlan:
     cdef VortexScanSpec spec
     cdef public object scan_identity
 
-    def __init__(self, list files, list urls, list sizes, RequestAuth auth not None, tuple coalesce,
-                 list decode_names, list out_identities, list emit_index,
+    def __init__(self, list files, list urls, list sizes, list versions, RequestAuth auth not None,
+                 tuple coalesce, list decode_names, list out_identities, list emit_index,
                  list string_types, list logical_coerce, bint zero_columns, uint64_t unit_rows,
                  list prune_terms):
-        """`urls` / `sizes`: parallel to `files`, the URL each is read from ("" = local, mapped)
-        and its size in bytes; `auth` the credential every remote GET carries; `coalesce` the range coalescer's (waste_ratio, max_bytes, gap_bytes)
+        """`urls` / `sizes` / `versions`: parallel to `files`, the URL each is read from ("" =
+        local, mapped), its size in bytes, and the version a remote one must still be at (""
+        = it is write-once); `auth` the credential every remote GET carries; `coalesce` the range coalescer's (waste_ratio, max_bytes, gap_bytes)
         (docs/VORTEX_FORMAT_PROPOSAL.md §9.17). `prune_terms`: (decode_names index, op code,
         [stored int64 values]) — the WHERE's conjuncts tested against each column's zone bounds;
         the op code a rugo::vortex::PruneOp."""
@@ -2322,8 +2355,8 @@ cdef class VortexScanPlan:
             raise ValueError("VortexScanPlan: the column plan must be parallel to decode_names")
         if not files:
             raise ValueError("VortexScanPlan: no files to read")
-        if len(urls) != len(files) or len(sizes) != len(files):
-            raise ValueError("VortexScanPlan: urls and sizes must be parallel to files")
+        if len(urls) != len(files) or len(sizes) != len(files) or len(versions) != len(files):
+            raise ValueError("VortexScanPlan: urls, sizes and versions must be parallel to files")
         cdef cppvector[string] paths
         cdef cppvector[string] columns
         cdef VortexScanSources sources
@@ -2333,6 +2366,8 @@ cdef class VortexScanPlan:
             sources.urls.push_back((<str>url).encode("utf-8"))
         for size in sizes:
             sources.sizes.push_back(<uint64_t>size)
+        for version in versions:
+            sources.versions.push_back((<str>version).encode("utf-8"))
         sources.access.auth = auth.value
         sources.access.waste_ratio = <double>coalesce[0]
         sources.access.max_bytes = <int64_t>coalesce[1]
@@ -2436,6 +2471,7 @@ cdef class AvroScanPlan:
     """
 
     cdef AvroScanSpec spec
+    cdef Morsel values   # what spec.absent reads
     cdef public object scan_identity
 
     def __init__(self, list files, list urls, str reader_schema, list decode_names,
@@ -2487,6 +2523,14 @@ cdef class AvroScanPlan:
         self.spec.two_pass_batches = -1
         self.spec.single_pass_batches = -1
         self.scan_identity = None
+
+    def set_absent_values(self, Morsel values not None, list value_of):
+        """What the rows of each file hold in a decoded column the file leaves out: per
+        file, per decoded column, the column of `values` (one row each) that is its value,
+        or -1 for NULL. Before the run."""
+        self.values = values
+        self.spec.absent.set(morsel_to_cxx(values), _value_indexes(value_of),
+                             self.spec.files.size(), self.spec.decode_names.size())
 
     @property
     def two_pass_batches(self):
@@ -3406,6 +3450,11 @@ cdef class NativePlan:
         self._e.set_join2_build_sink(p, keys, pay, ref, ts, lk, lu, lp, lsc, ld, ec,
                                      track_matches, est_output_rows, null_equal)
 
+    def set_join2_correlated_not_in(self, size_t p):
+        """Correlated NOT IN: the build sink's first key is the membership column,
+        the rest the correlation; NULLs are judged per correlation group."""
+        self._e.set_join2_correlated_not_in(p)
+
     def set_join2_bound_slots(self, size_t p, list slots):
         """RUNTIME MIN/MAX JOIN FILTER: arm ordinal min/max capture on the build
         sink already wired to pipeline ``p``.
@@ -3805,9 +3854,11 @@ cdef class NativePlan:
         self._e.set_native_scan_row_identity(p, c_files, c_index, c_base, c_kinds, c_names)
 
     def set_native_scan_absent_columns(self, size_t p, list files, list absent, list types,
-                                       list logical, list elem_chains):
+                                       list logical, list elem_chains, Morsel values not None,
+                                       list value_of):
         """Schema evolution: pipeline `p`'s native parquet scan emits, for each file in
-        `files` (fetch paths), the projected columns it lacks as all-NULL constants.
+        `files` (fetch paths), the projected columns it lacks as constants: the value
+        `value_of` (shaped as `absent`) gives it, as AvroScanPlan.set_absent_values, or NULL.
         `absent[f]` is one 0/1 flag per projected column for files[f]; `types` (DrakenType
         ints) and `logical` ((kind, unit, precision, scale, dimension) tuples or None) are
         every projected column's declared type, in projection order. `elem_chains[i]` is
@@ -3838,7 +3889,9 @@ cdef class NativePlan:
             for value in chain:
                 c_one.push_back(<int>value)
             c_elem.push_back(c_one)
-        self._e.set_native_scan_absent_columns(p, c_files, c_absent, c_types, lk, lu, lp, ls, ld, c_elem)
+        self.held.append(values)
+        self._e.set_native_scan_absent_columns(p, c_files, c_absent, c_types, lk, lu, lp, ls, ld, c_elem,
+                                               morsel_to_cxx(values), _value_indexes(value_of))
 
     def set_native_scan_admission(self, size_t p, size_t admission, object holder):
         """Give pipeline `p`'s native parquet scan its row admission (the address of
@@ -4196,7 +4249,7 @@ cdef class NativePlan:
         ``arg_idx`` = the INPUT column the function reads, -1 only for COUNT(*);
         ``out_type`` = the DrakenType to emit; ``out_logical`` = a
         (kind, unit, precision, scale, dimension) int tuple or None — only
-        DECIMAL/DECIMAL128 passthrough and AVG's decimal scale need one (same shape
+        DECIMAL/DECIMAL128 passthrough needs one (same shape
         as :meth:`add_expr_project`'s ``logical``); ``frame`` =
         (units, start_kind, start_offset, end_kind, end_offset) — FrameUnits /
         FrameBoundKind int codes, offset meaningful only for Preceding/Following.
@@ -4412,6 +4465,10 @@ cdef class CancelToken:
         return cancel_flag_is_set(self._flag.get())
 
 
+cdef extern from "http_client.hpp":
+    string object_changed_message(const string& error) except +
+
+
 cdef class NativeErrorSlot:
     """Native terminal-error channel for the plan driver — replaces the borrowed
     Python ``errors`` list the detached driver used to append to. The driver records
@@ -4445,6 +4502,7 @@ def build_terminal_exc(NativePlan nplan, NativeErrorSlot errslot):
     the reader is looking at an engine error already (the class and the bracketed
     code say so), and leading with the internals pushed the part they can act on,
     the message, to the far right of the line."""
+    cdef string changed
     if errslot.code == 0:
         return None
     # Code 2 (kErrCodeDataError, operator.hpp) marks a USER-FACING data error: the
@@ -4468,6 +4526,10 @@ def build_terminal_exc(NativePlan nplan, NativeErrorSlot errslot):
         from opteryx.logging import get_logger
 
         get_logger(__name__).error("Native scan read error: %s", errslot.message() or "unknown read error")
+        # A file that changed during the query is the reader's to act on, so it is named.
+        changed = object_changed_message(errslot.msg)
+        if changed.size():
+            return DatasetDataReadError(f"Unable to read data: {changed.decode('utf-8', 'replace')}")
         return DatasetDataReadError(
             "Unable to read data from storage, the read did not complete. "
             "The cause has been logged."

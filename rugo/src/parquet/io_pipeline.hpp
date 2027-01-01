@@ -1444,7 +1444,8 @@ class ParquetIOPipeline {
     int64_t cc_filled_ = 0;
     // Object version per FETCH path, for files whose bytes can change under the
     // same path (a customer's bucket, read by READ_*). Empty for platform files,
-    // which are write-once. See chunk_cache_key.
+    // which are write-once. It joins the file's cache keys (chunk_cache_key), and every
+    // remote read must come from it (HttpClient::get's `version`).
     std::unordered_map<std::string, std::string> cache_versions_;
 
     // Pushed per-value predicates (ValuePredicate, decode.hpp), keyed by parquet
@@ -2213,14 +2214,21 @@ class ParquetIOPipeline {
         if (gcs_grpc_connections_ > 0 && path.compare(0, 5, "gs://") == 0)
             return gcs_grpc::directpath_get_many(
                 path, ranges, auth_.bearer, gcs_grpc_connections_,
-                http_tuning_set_ ? http_tuning_ : HttpClient::default_tuning(), &rec.stats);
+                http_tuning_set_ ? http_tuning_ : HttpClient::default_tuning(), &rec.stats, version_of(path));
         const std::string url = fetch_url_for(path);
         std::vector<std::pair<std::string, std::map<std::string, std::string>>> reqs;
         reqs.reserve(ranges.size());
         for (const auto& r : ranges)
             reqs.emplace_back(url, std::map<std::string, std::string>{
                 {"Range", "bytes=" + std::to_string(r.first) + "-" + std::to_string(r.first + r.second - 1)}});
-        return tl_http_client().get_many(reqs, auth_, http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
+        return tl_http_client().get_many(reqs, auth_, http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats,
+                                         std::vector<std::string>(reqs.size(), version_of(path)));
+    }
+
+    // The version `path` is read at, "" for a write-once file (cache_versions_).
+    std::string version_of(const std::string& path) const {
+        const auto it = cache_versions_.find(path);
+        return it == cache_versions_.end() ? std::string() : it->second;
     }
 #endif
 
@@ -2280,7 +2288,7 @@ class ParquetIOPipeline {
             FetchTrack track(*this, 1);
             CallRecord rec{*this, {}};
             bytes = tl_http_client().get(url, {{"Range", range_hdr}}, auth_,
-                                          http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
+                                          http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats, version_of(path));
 
         } else if (path.substr(0, 7) == "http://" || path.substr(0, 8) == "https://") {
             is_remote = true;
@@ -2289,7 +2297,7 @@ class ParquetIOPipeline {
             FetchTrack track(*this, 1);
             CallRecord rec{*this, {}};
             bytes = tl_http_client().get(path, {{"Range", range_hdr}}, auth_,
-                                          http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats);
+                                          http_tuning_set_ ? &http_tuning_ : nullptr, &rec.stats, version_of(path));
 
         } else
 #else
@@ -4106,7 +4114,7 @@ class ParquetIOPipeline {
                                 std::to_string(bufs[k].size()));
                         bytes_fetched_.fetch_add(bufs[k].size(), std::memory_order_relaxed);
                         for (const auto& [off, len] : (*slices_by_req)[ix[k]])
-                            bloom_bytes_cache().insert(r.path, off, len, bufs[k].data() + (off - r.start));
+                            bloom_bytes_cache().insert(chunk_cache_key(r.path), off, len, bufs[k].data() + (off - r.start));
                         fetch->bufs[ix[k]] = std::move(bufs[k]);
                     }
                     if (has_slices)

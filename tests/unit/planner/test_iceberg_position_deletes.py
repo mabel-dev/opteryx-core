@@ -52,16 +52,18 @@ def test_repeated_rows_of_one_delete_file_count_once():
 
 
 @pytest.mark.parametrize(
-    "morsel, reason",
+    "rows, pos_type, reason",
     [
-        (_morsel([(A, -1)]), "deletes row -1"),
-        (_morsel([(A, 2**32)]), "deletes row 4294967296"),
-        (_morsel([(A, None)]), "null file_path or pos"),
-        (_morsel([(None, 1)]), "null file_path or pos"),
-        (_morsel([(A, 1)], DrakenType.INT32), "not \\(file_path string, pos long\\)"),
+        ([(A, -1)], "INT64", "deletes row -1"),
+        ([(A, 2**32)], "INT64", "deletes row 4294967296"),
+        ([(A, None)], "INT64", "null file_path or pos"),
+        ([(None, 1)], "INT64", "null file_path or pos"),
+        ([(A, 1)], "INT32", "not \\(file_path string, pos long\\)"),
     ],
 )
-def test_a_malformed_delete_file_is_refused_by_name(morsel, reason):
+def test_a_malformed_delete_file_is_refused_by_name(rows, pos_type, reason):
+    # built here: pytest keeps parametrize values to exit, which nanobind reports as a leak
+    morsel = _morsel(rows, getattr(DrakenType, pos_type))
     with pytest.raises(ValueError, match=f"d1 cannot be read: .*{reason}"):
         _run(("d1", [0], [morsel]))
 

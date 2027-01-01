@@ -8,15 +8,19 @@ them in tests/integration/test_s3_hadro.py.
 import json
 import os
 import pickle
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from unittest.mock import Mock
 
 import pytest
+
+import opteryx
 
 from opteryx.compiled.http_client import HttpStatusError
 from opteryx.compiled.http_client import RequestAuth
@@ -62,8 +66,10 @@ def clean_env(monkeypatch, tmp_path):
     for name in _AWS_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_REGION", "eu-west-2")
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent-credentials"))
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent-config"))
+    for name in ("AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"):
+        empty = tmp_path / f"empty-{name}"
+        empty.touch()
+        monkeypatch.setenv(name, str(empty))
     reset_credential_cache()
     yield monkeypatch
     reset_credential_cache()
@@ -156,6 +162,29 @@ def test_the_keys_have_no_text_form_and_cannot_be_serialised():
 )
 def test_fetch_url_is_the_plain_object_url(fs, path, url):
     assert fs.fetch_url(path) == url
+
+
+@pytest.mark.parametrize("endpoint", ["", "http://minio.internal:9000"])
+@pytest.mark.parametrize("bucket", ["localhost:9000#", "h?", "u@h", "a\\b", "a%23", "é", "..", "a b"])
+def test_a_name_that_is_not_a_buckets_gets_no_url(bucket, endpoint):
+    """SQL text can give the bucket, and it is the start of the host name."""
+    for build in (
+        lambda: s3_module.object_url(f"s3://{bucket}/k", endpoint, "eu-west-2"),
+        lambda: s3_module.listing_url(bucket, {}, endpoint, "eu-west-2"),
+    ):
+        with pytest.raises(DatasetReadError, match="not a valid S3 bucket name"):
+            build()
+
+
+@pytest.mark.parametrize("pattern", ["x.parquet", "d/*.parquet"])
+def test_read_functions_make_no_request_for_a_name_that_is_not_a_buckets(pattern):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(0.2)
+        path = f"s3://localhost:{server.getsockname()[1]}#/{pattern}"
+        with pytest.raises(DatasetReadError, match="not a valid S3 bucket name"):
+            list(opteryx.session().execute_to_morsels(f"SELECT * FROM READ_PARQUET('{path}')"))
+        with pytest.raises(TimeoutError):
+            server.accept()
 
 
 def test_endpoint_override_uses_path_style(aws_env):
@@ -488,6 +517,201 @@ def test_chain_refreshes_before_expiry(clean_env):
 
 def test_chain_without_any_source_fails_the_read(clean_env):
     clean_env.setattr(s3_module, "_http", lambda *args, **kwargs: None)
+    with pytest.raises(DatasetReadError, match="No AWS credentials"):
+        CredentialChain().frozen()
+
+
+# A source that is configured but unusable ends the chain. Falling through would read as
+# another identity - the shared file's default key, or the instance's role.
+
+_ROLE = "arn:aws:iam::123456789012:role/opteryx"
+_KEYS = f"aws_access_key_id = {ACCESS_KEY}\naws_secret_access_key = {SECRET_KEY}\n"
+
+
+@pytest.fixture
+def other_identities(clean_env, tmp_path):
+    """Every later source works, so only a refusal can stop a fall-through."""
+    credentials_file = tmp_path / "credentials"
+    credentials_file.write_text("[default]\naws_access_key_id = OTHER\naws_secret_access_key = OTHER\n")
+    clean_env.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    clean_env.setattr(
+        s3_module, "_from_instance_metadata", lambda: s3_module.AWSCredentials("ROLE", "ROLE")
+    )
+    return clean_env
+
+
+def _refused(*named):
+    with pytest.raises(DatasetReadError) as refusal:
+        CredentialChain().frozen()
+    message = str(refusal.value)
+    for name in named:
+        assert name in message, message
+    assert SECRET_KEY not in message
+    return message
+
+
+@pytest.mark.parametrize(
+    "settings,missing",
+    [
+        ({"AWS_ACCESS_KEY_ID": ACCESS_KEY}, "AWS_SECRET_ACCESS_KEY"),
+        ({"AWS_SECRET_ACCESS_KEY": SECRET_KEY}, "AWS_ACCESS_KEY_ID"),
+        ({"AWS_WEB_IDENTITY_TOKEN_FILE": "/some/token"}, "AWS_ROLE_ARN"),
+        ({"AWS_ROLE_ARN": _ROLE}, "AWS_WEB_IDENTITY_TOKEN_FILE"),
+    ],
+)
+def test_chain_refuses_half_a_credential(other_identities, settings, missing):
+    for name, value in settings.items():
+        other_identities.setenv(name, value)
+    _refused(*settings, missing)
+
+
+@pytest.mark.parametrize("content", [None, "", "\n"])
+def test_chain_refuses_a_web_identity_without_a_token(other_identities, tmp_path, content):
+    token_file = tmp_path / "token"
+    if content is not None:
+        token_file.write_text(content)
+    other_identities.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token_file))
+    other_identities.setenv("AWS_ROLE_ARN", _ROLE)
+    _refused("AWS_WEB_IDENTITY_TOKEN_FILE")
+
+
+def _http_error(code):
+    def fail(url, **kwargs):
+        raise urllib.error.HTTPError(url, code, "Forbidden", {}, None)
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    "answer", [_http_error(403), lambda *a, **k: b"not xml", lambda *a, **k: b"<Empty/>"]
+)
+def test_chain_refuses_a_rejected_web_identity(other_identities, tmp_path, answer):
+    token_file = tmp_path / "token"
+    token_file.write_text("oidc-token-value")
+    other_identities.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token_file))
+    other_identities.setenv("AWS_ROLE_ARN", _ROLE)
+    other_identities.setattr(s3_module, "_http", answer)
+    assert "oidc-token-value" not in _refused("AWS_ROLE_ARN", _ROLE)
+
+
+@pytest.mark.parametrize("answer", [_http_error(500), lambda *a, **k: b"{}", lambda *a, **k: b"<"])
+@pytest.mark.parametrize(
+    "setting,value",
+    [
+        ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/abc"),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:1/abc"),
+    ],
+)
+def test_chain_refuses_a_failing_container_endpoint(other_identities, tmp_path, setting, value, answer):
+    other_identities.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "empty-AWS_CONFIG_FILE"))
+    other_identities.setenv(setting, value)
+    other_identities.setattr(s3_module, "_http", answer)
+    _refused(setting)
+
+
+def test_chain_refuses_an_unusable_container_token(other_identities, tmp_path):
+    other_identities.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "empty-AWS_CONFIG_FILE"))
+    other_identities.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/abc")
+    # urllib's own refusal of this header quotes its value.
+    other_identities.setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", f"{SECRET_KEY}\nX: y")
+    _refused("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+    other_identities.setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", str(tmp_path / "absent"))
+    _refused("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+
+
+@pytest.mark.parametrize("profile", ["work", "default"])
+@pytest.mark.parametrize(
+    "setting", ["role_arn", "sso_session", "sso_start_url", "login_session", "credential_process"]
+)
+@pytest.mark.parametrize("where", ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"])
+def test_chain_refuses_a_profile_kind_it_cannot_use(
+    other_identities, tmp_path, where, setting, profile
+):
+    config_heading = "default" if profile == "default" else f"profile {profile}"
+    for name, heading in (
+        ("AWS_SHARED_CREDENTIALS_FILE", profile),
+        ("AWS_CONFIG_FILE", config_heading),
+    ):
+        path = tmp_path / f"{name}-file"
+        path.write_text(f"[{heading}]\n{setting} = {SECRET_KEY}\n" if name == where else "")
+        other_identities.setenv(name, str(path))
+    if profile != "default":
+        other_identities.setenv("AWS_PROFILE", profile)
+    _refused(setting, profile)
+
+
+def test_chain_refuses_a_role_assumed_from_static_keys(other_identities, tmp_path):
+    """AWS's own tools assume the role here; the base keys are a different identity."""
+    credentials_file, config_file = tmp_path / "keys", tmp_path / "roles"
+    credentials_file.write_text(f"[work]\n{_KEYS}")
+    config_file.write_text(f"[profile work]\nrole_arn = {_ROLE}\nsource_profile = work\n")
+    other_identities.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    other_identities.setenv("AWS_CONFIG_FILE", str(config_file))
+    other_identities.setenv("AWS_PROFILE", "work")
+    _refused("role_arn", "work")
+
+
+@pytest.mark.parametrize(
+    "section,named",
+    [
+        ("", "AWS_PROFILE"),
+        ("[work]\nregion = eu-west-2\n", "aws_access_key_id"),
+        (f"[work]\naws_access_key_id = {ACCESS_KEY}\n", "aws_secret_access_key"),
+        (f"[work]\naws_secret_access_key = {SECRET_KEY}\n", "aws_access_key_id"),
+    ],
+)
+def test_chain_refuses_a_named_profile_without_keys(other_identities, tmp_path, section, named):
+    credentials_file = tmp_path / "work-credentials"
+    credentials_file.write_text(section)
+    other_identities.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    other_identities.setenv("AWS_PROFILE", "work")
+    _refused("work", named)
+
+
+def test_chain_refuses_half_a_default_profile(other_identities, tmp_path):
+    credentials_file = tmp_path / "half"
+    credentials_file.write_text(f"[default]\naws_access_key_id = {ACCESS_KEY}\n")
+    other_identities.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    _refused("default", "aws_secret_access_key")
+
+
+def test_chain_refuses_keys_in_the_config_file(other_identities, tmp_path):
+    config_file = tmp_path / "config"
+    config_file.write_text(f"[profile work]\n{_KEYS}")
+    other_identities.setenv("AWS_CONFIG_FILE", str(config_file))
+    other_identities.setenv("AWS_PROFILE", "work")
+    _refused("work", "AWS_SHARED_CREDENTIALS_FILE")
+
+
+@pytest.mark.parametrize("setting", ["AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"])
+def test_chain_refuses_an_unreadable_shared_file(other_identities, tmp_path, setting):
+    other_identities.setenv(setting, str(tmp_path / "absent"))
+    _refused(setting)
+    # configparser's own error quotes the line, which can be a secret.
+    malformed = tmp_path / "malformed"
+    malformed.write_text(f"aws_secret_access_key = {SECRET_KEY}\n")
+    other_identities.setenv(setting, str(malformed))
+    _refused(setting)
+
+
+def test_chain_skips_a_default_profile_that_only_sets_a_region(other_identities, tmp_path):
+    config_file = tmp_path / "config"
+    config_file.write_text("[default]\nregion = eu-west-2\n")
+    other_identities.setenv("AWS_CONFIG_FILE", str(config_file))
+    assert CredentialChain().resolve().access_key == "OTHER"
+    other_identities.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "empty-AWS_CONFIG_FILE"))
+    assert CredentialChain().resolve().access_key == "ROLE"
+
+
+def test_environment_keys_win_over_an_unusable_profile(other_identities):
+    other_identities.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    other_identities.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    other_identities.setenv("AWS_PROFILE", "absent")
+    assert CredentialChain().resolve().access_key == ACCESS_KEY
+
+
+def test_chain_skips_an_instance_without_a_metadata_service(clean_env):
+    clean_env.setattr(s3_module, "_http", _http_error(404))
     with pytest.raises(DatasetReadError, match="No AWS credentials"):
         CredentialChain().frozen()
 

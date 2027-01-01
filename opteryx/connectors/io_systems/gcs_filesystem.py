@@ -62,13 +62,14 @@ class GcsFile:
 
     __slots__ = ("_data",)
 
-    def __init__(self, path: str, http_client, auth):
+    def __init__(self, path: str, http_client, auth, version: Optional[str] = None):
         """Initialize GCS file by reading entire object."""
         try:
             self._data = http_client.get(
                 OpteryxGcsFileSystem.object_url(path),
                 headers={"Accept-Encoding": "identity"},
                 auth=auth,
+                version=version,
             )
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
@@ -290,7 +291,9 @@ class OpteryxGcsFileSystem:
 
         return infos[0] if single_path else infos
 
-    def read_ranges(self, path: str, ranges: List[Tuple[int, int]]) -> List[bytes]:
+    def read_ranges(
+        self, path: str, ranges: List[Tuple[int, int]], version: Optional[str] = None
+    ) -> List[bytes]:
         """Read multiple byte ranges from a GCS object using HTTP range requests.
 
         All ranges are fetched concurrently via a single get_many() call.
@@ -300,6 +303,7 @@ class OpteryxGcsFileSystem:
         Args:
             path: GCS object path, with or without the ``gs://`` prefix.
             ranges: List of (offset, length) tuples specifying byte ranges to read.
+            version: The version the object must still be at (_file_info.pinned_version).
 
         Returns:
             List of byte buffers in the same order as ranges.
@@ -313,7 +317,7 @@ class OpteryxGcsFileSystem:
         ]
 
         try:
-            return self.http_client.get_many(requests, auth=self._bearer_auth())
+            return self.http_client.get_many(requests, auth=self._bearer_auth(), version=version)
         except RuntimeError as err:
             raise DatasetReadError(f"Unable to read {md_code(path)}. {md_cause(err)}") from err
 
@@ -416,20 +420,21 @@ class OpteryxGcsFileSystem:
             access_token=creds.token,
         )
 
-    def open_input_stream(self, path: str, columns=None, filters=None):
+    def open_input_stream(self, path: str, columns=None, filters=None, version=None):
         """Open a GCS object for reading as a stream.
 
         Args:
             path: GCS object path
             columns: Not supported on GCS
             filters: Not supported on GCS
+            version: The version the object must still be at (_file_info.pinned_version)
         """
         if columns or filters:
             raise NotImplementedError(
                 "Column projection and filtering are not supported for GCS open_input_stream/file. "
                 "Column-selective reads go through the native Parquet scan path."
             )
-        return GcsFile(path, self.http_client, self._bearer_auth())
+        return GcsFile(path, self.http_client, self._bearer_auth(), version)
 
     def open_input_file(self, path: str, columns=None, filters=None):
         """Open a GCS object for random access reading.

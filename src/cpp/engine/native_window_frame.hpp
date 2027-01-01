@@ -306,6 +306,23 @@ struct FramedWindowSink : Sink, EmitSubset {
                 res_row[f].assign(n, kNoRow);
             }
 
+            // AVG over DECIMAL sums the raw unscaled integers; the scale is the
+            // ARGUMENT's (the FLOAT64 output carries none).
+            double avg_divisor = 1.0;
+            if (fs.kind == WinAggFn::Avg) {
+                const CxxColumn& arg = src.front()->columns[static_cast<size_t>(fs.arg_col)];
+                if (arg.view.type == DRAKEN_DECIMAL || arg.view.type == DRAKEN_DECIMAL128) {
+                    const LogicalType* lt = arg.own ? arg.own->logical_type : nullptr;
+                    if (lt == nullptr) {
+                        err.code = 1;
+                        err.msg = "AVG(DECIMAL): operand carries no scale descriptor — "
+                                  "fail loud, never a mis-scaled average";
+                        return;
+                    }
+                    avg_divisor = std::pow(10.0, static_cast<double>(lt->scale));
+                }
+            }
+
             std::vector<int64_t> lo(n), hi(n);
             for (size_t i = 0; i < n; ++i) {
                 lo[i] = bound_pos(i, fs.frame.start, fs.frame.units, true);
@@ -486,24 +503,13 @@ struct FramedWindowSink : Sink, EmitSubset {
                         res_i64[f][i] = static_cast<int64_t>(sum_i128);
                     }
                 } else {   // Avg — always FLOAT64
-                    double total;
-                    if (is_i128) {
-                        if (sum_i128 == kI128SumPoison) {
-                            err.code = 1;
-                            err.msg = kDecimal128AvgOverflowMsg;
-                            return;
-                        }
-                        int scale = (fs.out_logical != nullptr &&
-                                    fs.out_logical->kind == LogicalKind::DECIMAL)
-                            ? fs.out_logical->scale : 0;
-                        double divisor = 1.0;
-                        for (int s = 0; s < scale; ++s) divisor *= 10.0;
-                        total = static_cast<double>(sum_i128) / divisor;
-                    } else if (is_float) {
-                        total = sum_f64;
-                    } else {
-                        total = static_cast<double>(sum_i128);
+                    if (is_i128 && sum_i128 == kI128SumPoison) {
+                        err.code = 1;
+                        err.msg = kDecimal128AvgOverflowMsg;
+                        return;
                     }
+                    double total = is_float ? sum_f64
+                                            : static_cast<double>(sum_i128) / avg_divisor;
                     res_f64[f][i] = total / static_cast<double>(count);
                 }
             }

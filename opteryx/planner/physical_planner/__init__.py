@@ -455,6 +455,7 @@ def _create_function_dataset_node(logical_node, query_properties, registry):
             vortex_physical_columns=[column.schema_column.name for column in (logical_node.columns or [])],
             vortex_files=list(logical_node.vortex_files),
             vortex_file_sizes=list(logical_node.vortex_file_sizes),
+            vortex_file_versions=list(logical_node.vortex_file_versions),
             vortex_credentialed_filesystem=logical_node.vortex_credentialed_filesystem,
             vortex_function_scan=True,
         )
@@ -759,6 +760,7 @@ def _build_scan_node(logical_node, query_properties, registry):
                 vortex_physical_columns=[column.name for column in columns],
                 vortex_files=logical_node.manifest.get_file_paths(),
                 vortex_file_sizes=logical_node.manifest.file_sizes(),
+                vortex_file_versions=[""] * len(logical_node.manifest.get_file_paths()),
                 vortex_credentialed_filesystem=None,
                 vortex_function_scan=False,
             )

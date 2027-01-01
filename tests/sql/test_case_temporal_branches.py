@@ -1,12 +1,9 @@
 """
-CASE refuses branches of different temporal types, as IIF and COALESCE do.
+A DATE beside a TIMESTAMP in CASE, COALESCE, IFNULL, IIF or VALUES is a TIMESTAMP, the
+DATE read as its midnight. TIME blends only with TIME.
 
-DATE, TIME and TIMESTAMP were one CASE blend family, but nothing aligned a mixed
-pair: the result resolved to a string type and the literal branches were stringified
-from their native values, so `CASE WHEN c THEN <timestamp> ELSE CURRENT_DATE END`
-answered `'2209248000000000'` and `'20770'` (microseconds and days, as text). Found
-while checking the single-table fuzzer's ledger, 2026-11-13. Each temporal category
-now blends only with itself.
+The mix first resolved to text (`'20770'` and `'2209248000000000'`, days and
+microseconds) and was then refused.
 """
 
 import datetime
@@ -28,26 +25,39 @@ def _values(sql):
 @pytest.mark.parametrize(
     "then,otherwise",
     [
-        ("'2040-01-04'::TIMESTAMP", "CURRENT_DATE"),
-        ("'2040-01-04'::TIMESTAMP", "'2000-01-01'::DATE"),
-        ("TRUNC('2040-01-04'::DATE, 'month')", "'2000-01-01'::DATE"),
         ("CURRENT_TIME", "CURRENT_DATE"),
         ("CURRENT_TIMESTAMP", "CURRENT_TIME"),
     ],
 )
-def test_mixed_temporal_branches_are_refused(then, otherwise):
+def test_time_beside_a_date_or_timestamp_is_refused(then, otherwise):
     for a, b in ((then, otherwise), (otherwise, then)):
         with pytest.raises(IncompatibleTypesError, match="CASE"):
             _values(f"SELECT CASE WHEN id > 1 THEN {a} ELSE {b} END FROM $planets")
 
 
-def test_case_agrees_with_iif_and_coalesce_on_the_mix():
-    for sql in (
-        "SELECT IIF(id > 1, '2040-01-04'::TIMESTAMP, CURRENT_DATE) FROM $planets",
-        "SELECT COALESCE(NULL, CURRENT_DATE, '2040-01-04'::TIMESTAMP) FROM $planets",
-    ):
-        with pytest.raises(IncompatibleTypesError):
-            _values(sql)
+STAMP = "CAST('2040-01-04 03:00:00' AS TIMESTAMP)"
+DAY = "CAST('2000-01-02' AS DATE)"
+AS_STAMP = datetime.datetime(2040, 1, 4, 3, tzinfo=datetime.timezone.utc)
+AS_MIDNIGHT = datetime.datetime(2000, 1, 2, tzinfo=datetime.timezone.utc)
+# a DATE that is a column, not a literal
+DAY_COLUMN = f"(SELECT {DAY} AS d, id FROM $planets WHERE id < 3) AS t"
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        (f"SELECT CASE WHEN id > 1 THEN {STAMP} ELSE {DAY} END FROM $planets WHERE id < 3", [AS_MIDNIGHT, AS_STAMP]),
+        (f"SELECT CASE WHEN id > 1 THEN {STAMP} ELSE d END FROM {DAY_COLUMN}", [AS_MIDNIGHT, AS_STAMP]),
+        (f"SELECT IIF(id > 1, {STAMP}, {DAY}) FROM $planets WHERE id < 3", [AS_MIDNIGHT, AS_STAMP]),
+        (f"SELECT COALESCE(NULL, d, {STAMP}) FROM {DAY_COLUMN}", [AS_MIDNIGHT, AS_MIDNIGHT]),
+        (f"SELECT COALESCE({STAMP}, d) FROM {DAY_COLUMN}", [AS_STAMP, AS_STAMP]),
+        (f"SELECT IFNULL(d, {STAMP}) FROM {DAY_COLUMN}", [AS_MIDNIGHT, AS_MIDNIGHT]),
+        (f"SELECT * FROM (VALUES ({DAY}), ({STAMP})) AS v(x)", [AS_MIDNIGHT, AS_STAMP]),
+        (f"SELECT * FROM (VALUES ({STAMP}), ({DAY})) AS v(x)", [AS_MIDNIGHT, AS_STAMP]),
+    ],
+)
+def test_date_beside_timestamp_is_timestamp(sql, expected):
+    assert sorted(_values(sql)) == expected
 
 
 def test_same_temporal_type_still_blends():

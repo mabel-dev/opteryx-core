@@ -70,7 +70,6 @@ Limitations (Phase 1):
 
 from opteryx.compiled.planner.plan_graph import EdgeRole
 from opteryx.compiled.structures.expressions import Expression
-from opteryx.compiled.structures.expressions import expressions_with
 from opteryx.exceptions import InvalidInternalStateError
 from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
@@ -92,6 +91,8 @@ from opteryx.compiled.structures.plan_steps import SubqueryStep
 
 # Alias prefix for the CTE's copy of the window's source relation. Minted, never typed.
 WINDOW_SOURCE_ALIAS_PREFIX = "$win_src-"
+# ... and for the CTE's name for a PARTITION BY key that is an expression, not a column.
+WINDOW_KEY_PREFIX = "$win_key-"
 # ... and for the relation of its results.
 WINDOW_RESULT_ALIAS_PREFIX = "$win-"
 
@@ -232,6 +233,13 @@ def _and_conditions(conditions: list) -> Expression:
     return result
 
 
+def _column_name(partition_key: Expression):
+    """A column key's name, or None for a computed key (`k + 1`, `CAST(k AS ...)`)."""
+    if partition_key.node_type != NodeType.IDENTIFIER:
+        return None
+    return partition_key.source_column
+
+
 def _window_source(plan: LogicalPlan, win_nid: str) -> str:
     """The node id feeding a Window node."""
     providers = plan.ingoing_edges(win_nid)
@@ -247,8 +255,9 @@ def _build_window_cte(
 *, plan_context) -> tuple:
     """Build one aggregate CTE for one partition spec and merge it into `plan`.
 
-    Returns `(subquery_wrapper_nid, subquery_alias)`. The caller wires it as the right
-    leg of the join that replaces the Window node.
+    Returns `(subquery_wrapper_nid, subquery_alias, key_names)`: the name the CTE exposes
+    each partition key under. The caller wires the CTE as the right leg of the join that
+    replaces the Window node.
 
     `source_subplan` is the window CHAIN's input — the sub-plan below the lowest Window
     node, so every spec in the chain aggregates the same rows and the source is copied
@@ -289,7 +298,8 @@ def _build_window_cte(
         # and has no such guarantee. That one row is what makes the cross join below a
         # broadcast rather than a multiplication of the outer rows.
         agg_step = AggregateStep()
-    agg_step.groups = []
+    # A computed key goes in here too, so the rename remaps the columns it reads.
+    agg_step.groups = [pb.copy() for pb in partition_by if _column_name(pb) is None]
     agg_step.aggregates = list(agg_nodes)
     agg_nid = inner_plan.add_node(agg_step)
     inner_plan.add_edge(cte_root_nid, agg_nid)
@@ -298,35 +308,47 @@ def _build_window_cte(
     cte_src_alias = _source_relation(inner_plan).alias
     agg_step = inner_plan[agg_nid]
     cte_aggregates = list(agg_step.aggregates)
+    computed_keys = iter(list(agg_step.groups))
 
     # --- Build partition column refs for the CTE inner plan ---
     # These carry cte_src_alias so the binder resolves them within the CTE scope.
-    inner_partition_by = []
+    inner_partition_by = []  # the GROUP BY keys
+    projected_keys = []  # the same keys, under the names the join reads
+    key_names = []
     for pb in partition_by:
-        col_name = (pb.source_column if type(pb) in expressions_with("source_column") else None) or (
-            pb.value if type(pb) in expressions_with("value") else None
-        )
-        inner_pb = LogicalColumn(
-            node_type=NodeType.IDENTIFIER,
-            source=cte_src_alias,
-            source_column=col_name,
-            arena=plan_context.expressions,
-        )
-        inner_pb.query_column = col_name
+        col_name = _column_name(pb)
+        if col_name is None:
+            inner_pb = next(computed_keys)
+            col_name = f"{WINDOW_KEY_PREFIX}{random_string(6)}"
+            # The CTE's wildcard names a column by its own name, which is the query column.
+            inner_pb.alias = col_name
+            inner_pb.query_column = col_name
+            projected = inner_pb.copy()
+        else:
+            inner_pb = LogicalColumn(
+                node_type=NodeType.IDENTIFIER,
+                source=cte_src_alias,
+                source_column=col_name,
+                arena=plan_context.expressions,
+            )
+            inner_pb.query_column = col_name
+            projected = inner_pb
         inner_partition_by.append(inner_pb)
+        projected_keys.append(projected)
+        key_names.append(col_name)
 
     if inner_partition_by:
         # AggregateAndGroup: GROUP BY partition columns, compute window aggregates.
         # projection exposes both partition cols and aggregate results for the join.
         agg_step.groups = inner_partition_by
-        agg_step.projection = inner_partition_by + cte_aggregates
+        agg_step.projection = projected_keys + cte_aggregates
 
     # Project node above the AggAndGroup — required so the binder renames $derived to
     # $project before the Subquery wrapper's visit_exit runs. Without it, aggregate
     # columns added to $derived by the AggAndGroup binder are popped by visit_exit and
     # never appear in the subquery's output schema.
     project_step = ProjectStep()
-    project_step.columns = list(inner_partition_by) + cte_aggregates
+    project_step.columns = projected_keys + cte_aggregates
     project_step.passthrough_columns = []
     project_step.except_columns = None
     project_nid = inner_plan.add_node(project_step)
@@ -342,7 +364,7 @@ def _build_window_cte(
     subquery_wrapper_nid = plan.add_node(subquery_wrapper)
     plan.add_edge(project_nid, subquery_wrapper_nid)
 
-    return subquery_wrapper_nid, subquery_alias
+    return subquery_wrapper_nid, subquery_alias, key_names
 
 
 def _rewrite_window_chain(plan: LogicalPlan, chain: list, *, plan_context) -> LogicalPlan:
@@ -385,12 +407,13 @@ def _rewrite_window_chain(plan: LogicalPlan, chain: list, *, plan_context) -> Lo
     left_nid = source_nid
     for win_nid in chain:
         win_node = plan[win_nid]
-        subquery_wrapper_nid, subquery_alias = _build_window_cte(
+        subquery_wrapper_nid, subquery_alias, key_names = _build_window_cte(
             plan, source_subplan, win_node,
             plan_context=plan_context,
         )
         _replace_window_with_join(
-            plan, win_nid, win_node, left_nid, subquery_wrapper_nid, subquery_alias, source_alias
+            plan, win_nid, win_node, left_nid, subquery_wrapper_nid, subquery_alias, source_alias,
+            key_names,
         )
         for agg in win_node.aggregates:
             win_ref = LogicalColumn(
@@ -421,6 +444,7 @@ def _replace_window_with_join(
     subquery_wrapper_nid: str,
     subquery_alias: str,
     source_alias: str,
+    key_names: list,
 ) -> None:
     """Replace a Window node in place with the inner join onto its CTE."""
     partition_by = win_node.partition_by
@@ -431,20 +455,22 @@ def _replace_window_with_join(
     # addressable above the earlier joins, and its partition column is the one being
     # matched — the earlier joins added window results, they did not rename anything.
     on_parts = []
-    for pb in partition_by:
-        col_name = (pb.source_column if type(pb) in expressions_with("source_column") else None) or (
-            pb.value if type(pb) in expressions_with("value") else None
-        )
-        outer_col = LogicalColumn(
-            node_type=NodeType.IDENTIFIER,
-            source=source_alias,
-            source_column=col_name,
-            arena=plan.plan_context.expressions,
-        )
+    for pb, key_name in zip(partition_by, key_names):
+        if _column_name(pb) is None:
+            # The same expression over the outer leg; its columns resolve against the
+            # source, the only side that has them.
+            outer_col = pb.copy()
+        else:
+            outer_col = LogicalColumn(
+                node_type=NodeType.IDENTIFIER,
+                source=source_alias,
+                source_column=key_name,
+                arena=plan.plan_context.expressions,
+            )
         inner_col = LogicalColumn(
             node_type=NodeType.IDENTIFIER,
             source=subquery_alias,
-            source_column=col_name,
+            source_column=key_name,
             arena=plan.plan_context.expressions,
         )
         on_parts.append(_build_eq_condition(outer_col, inner_col))

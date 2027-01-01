@@ -31,6 +31,8 @@ What this node fixes at plan time:
   s3://); READ_VORTEX's from its path (also http(s)://).
 - `vortex_file_sizes`: each file's size in bytes, parallel to `vortex_files` (a remote file's
   tail is read from its end).
+- `vortex_file_versions`: the version each file must still be at when it is read, parallel to
+  `vortex_files`; "" for a folder's, which are write-once.
 - `vortex_physical_columns`: the projection, as the files' column names (parallel to the
   step's columns).
 Predicates the optimizer pushed into the scan arrive on `predicates` (ReaderNode), as for
@@ -50,6 +52,7 @@ cdef class VortexReadNode(ReaderNode):
 
     cdef public list vortex_files
     cdef public list vortex_file_sizes
+    cdef public list vortex_file_versions
     cdef public list vortex_physical_columns
     cdef public object vortex_credentialed_filesystem
     cdef public bint vortex_function_scan   # READ_VORTEX('path'), not a manifest-backed Scan
@@ -61,14 +64,17 @@ cdef class VortexReadNode(ReaderNode):
         list vortex_physical_columns,
         list vortex_files,
         list vortex_file_sizes,
+        list vortex_file_versions,
         object vortex_credentialed_filesystem,
         bint vortex_function_scan,
     ) -> None:
         ReaderNode.__init__(self, properties, step)
-        if len(vortex_file_sizes) != len(vortex_files):
-            raise ValueError("VortexReadNode: vortex_file_sizes must be parallel to vortex_files")
+        if not len(vortex_file_sizes) == len(vortex_file_versions) == len(vortex_files):
+            raise ValueError(
+                "VortexReadNode: vortex_file_sizes and vortex_file_versions must be parallel to vortex_files")
         self.vortex_files = vortex_files
         self.vortex_file_sizes = vortex_file_sizes
+        self.vortex_file_versions = vortex_file_versions
         self.vortex_physical_columns = vortex_physical_columns
         self.vortex_credentialed_filesystem = vortex_credentialed_filesystem
         self.vortex_function_scan = vortex_function_scan

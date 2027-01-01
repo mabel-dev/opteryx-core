@@ -14,6 +14,7 @@
  */
 
 #include "http_client.hpp"
+#include "public_address.hpp"
 
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -74,51 +75,13 @@ struct SocketGuard {
     bool refused_private() const { return !refused_address.empty(); }
 };
 
-// True for any address that is not a public unicast peer: loopback, RFC 1918,
-// CGNAT, link-local (cloud metadata 169.254.169.254), unspecified, multicast,
-// reserved, IPv6 ULA/link-local, and IPv4-mapped forms of all of those.
-bool is_non_public_ipv4(uint32_t a) {
-    const uint32_t o1 = a >> 24, o2 = (a >> 16) & 0xFFu;
-    return o1 == 0 || o1 == 10 || o1 == 127 || o1 >= 224 ||
-           (o1 == 100 && (o2 & 0xC0u) == 64) || (o1 == 169 && o2 == 254) ||
-           (o1 == 172 && (o2 & 0xF0u) == 16) || (o1 == 192 && o2 == 168);
-}
-
-bool is_non_public_address(const struct sockaddr* sa, std::string& text) {
-    char buf[INET6_ADDRSTRLEN] = {0};
-    if (sa->sa_family == AF_INET) {
-        const auto* in4 = reinterpret_cast<const struct sockaddr_in*>(sa);
-        ::inet_ntop(AF_INET, &in4->sin_addr, buf, sizeof(buf));
-        text = buf;
-        return is_non_public_ipv4(ntohl(in4->sin_addr.s_addr));
-    }
-    if (sa->sa_family == AF_INET6) {
-        const auto* in6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
-        const uint8_t* b = in6->sin6_addr.s6_addr;
-        ::inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf));
-        text = buf;
-        static const uint8_t mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xFF,0xFF};
-        if (std::memcmp(b, mapped, 12) == 0)
-            return is_non_public_ipv4((uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
-                                      (uint32_t(b[14]) << 8) | uint32_t(b[15]));
-        bool zero_prefix = true;
-        for (int i = 0; i < 15; ++i) zero_prefix = zero_prefix && b[i] == 0;
-        return zero_prefix ||                       // :: and ::1
-               (b[0] & 0xFEu) == 0xFC ||            // fc00::/7 unique local
-               (b[0] == 0xFE && (b[1] & 0xC0u) == 0x80) ||  // fe80::/10 link-local
-               b[0] == 0xFF;                        // ff00::/8 multicast
-    }
-    text = "family " + std::to_string(sa->sa_family);
-    return true;  // not an IP peer at all: never a public HTTP host
-}
-
 // CURLOPT_OPENSOCKETFUNCTION: create the socket as libcurl would, and refuse one
 // libcurl could not wait on. Returning CURL_SOCKET_BAD fails the transfer; the
 // guard is how the caller learns the real reason.
 curl_socket_t open_guarded_socket(void* clientp, curlsocktype, struct curl_sockaddr* addr) {
     auto* guard = static_cast<SocketGuard*>(clientp);
     std::string text;
-    if (guard->deny_private && is_non_public_address(&addr->addr, text)) {
+    if (guard->deny_private && opteryx::is_non_public_address(&addr->addr, text)) {
         guard->refused_address = text;
         return CURL_SOCKET_BAD;
     }
@@ -553,7 +516,47 @@ std::map<std::string, std::string> parse_headers(const std::string& raw) {
     return result;
 }
 
+std::string header(const std::map<std::string, std::string>& headers, const char* name) {
+    const auto it = headers.find(name);
+    return it == headers.end() ? std::string() : it->second;
+}
+
+// The whole object's size, whether the response carries all of it or one range; "" if unstated.
+std::string object_size(const std::map<std::string, std::string>& headers) {
+    const std::string range = header(headers, "content-range");   // "bytes 0-9/100"
+    if (range.empty()) return header(headers, "content-length");
+    const size_t slash = range.find('/');
+    return slash == std::string::npos || range[slash + 1] == '*' ? std::string() : range.substr(slash + 1);
+}
+
+// Fails a read whose response came from another version of the object than `expected`.
+void check_version(const std::string& headers_raw, const std::string& expected, const std::string& url) {
+    if (expected.empty()) return;
+    const auto headers = parse_headers(headers_raw);
+    std::string found = object_version(headers);
+    bool same = found == expected;
+    if (expected.compare(0, 2, "s:") == 0) {
+        found = "s:" + object_size(headers);
+        // "s:0": the HEAD stated no size either, so there is nothing to compare.
+        same = found == expected || expected == "s:0";
+    } else if (expected.compare(0, 2, "m:") == 0 && expected.back() == ':') {
+        same = found.compare(0, expected.size(), expected) == 0;   // the HEAD stated no size
+    }
+    if (!same)
+        throw HttpError(kObjectChangedText + redact_url(url), false, kObjectChanged);
+}
+
 } // namespace
+
+std::string object_version(const std::map<std::string, std::string>& headers) {
+    const std::string generation = header(headers, "x-goog-generation");
+    if (!generation.empty()) return "g:" + generation;
+    const std::string etag = header(headers, "etag");
+    if (!etag.empty()) return "e:" + etag;
+    const std::string modified = header(headers, "last-modified");
+    if (!modified.empty()) return "m:" + modified + ":" + object_size(headers);
+    return "";
+}
 
 // ---------------------------------------------------------------------------
 // CURLSH lock/unlock callbacks
@@ -657,7 +660,8 @@ std::vector<uint8_t> HttpClient::get(
     const std::map<std::string, std::string>& headers,
     const RequestAuth& auth,
     const HttpTuning* tuning_ptr,
-    HttpCallStats* stats)
+    HttpCallStats* stats,
+    const std::string& version)
 {
     HttpTuning tuning = tuning_ptr ? *tuning_ptr : default_tuning();
     bool fresh_connection = false;   // the last attempt failed in transport (connection_suspect)
@@ -678,6 +682,10 @@ std::vector<uint8_t> HttpClient::get(
         apply_deadlines(easy, tuning, tuning.ceiling_ms, &watch);
         curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION,   ResponseBuffer::write_body);
         curl_easy_setopt(easy, CURLOPT_WRITEDATA,       &buf);
+        if (!version.empty()) {
+            curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, ResponseBuffer::write_headers);
+            curl_easy_setopt(easy, CURLOPT_HEADERDATA,     &buf);
+        }
         configure_ssl(easy);
         configure_share(easy);
         configure_socket_guard(easy, &guard, deny_private_);
@@ -699,7 +707,10 @@ std::vector<uint8_t> HttpClient::get(
         if (guard.refused_private()) throw_private_address("get", guard, url);
         if (guard.refused()) throw_socket_fd_limit("get", guard, url);
         bool http_ok = curl_ok && http_status_ok(http_code);
-        if (http_ok) return std::move(buf.body);
+        if (http_ok) {
+            check_version(buf.headers_raw, version, url);
+            return std::move(buf.body);
+        }
 
         bool retryable = curl_ok ? http_status_retryable(http_code)
                                   : curl_result_retryable(res);
@@ -857,9 +868,12 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
     const std::vector<std::pair<std::string, std::map<std::string, std::string>>>& requests,
     const RequestAuth& auth,
     const HttpTuning* tuning_ptr,
-    HttpCallStats* stats)
+    HttpCallStats* stats,
+    const std::vector<std::string>& versions)
 {
     const size_t n = requests.size();
+    if (!versions.empty() && versions.size() != n)
+        throw std::logic_error("get_many: versions must be parallel to requests");
     if (n == 0) return {};
 
     HttpTuning tuning = tuning_ptr ? *tuning_ptr : default_tuning();
@@ -924,7 +938,8 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
 
         for (size_t j = 0; j < idxs.size(); ++j) {
             const size_t i = idxs[j];
-            ctx[i].buf.body.clear();   // fresh body for this (re)attempt
+            ctx[i].buf.body.clear();   // fresh body and headers for this (re)attempt
+            ctx[i].buf.headers_raw.clear();
             const auto& req_url  = requests[i].first;
             const auto& req_hdrs = requests[i].second;
 
@@ -937,6 +952,10 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
             apply_deadlines(easy, tuning, tuning.ceiling_ms, &ctx[i].watch);
             curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION,   ResponseBuffer::write_body);
             curl_easy_setopt(easy, CURLOPT_WRITEDATA,       &ctx[i].buf);
+            if (!versions.empty()) {
+                curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, ResponseBuffer::write_headers);
+                curl_easy_setopt(easy, CURLOPT_HEADERDATA,     &ctx[i].buf);
+            }
             curl_easy_setopt(easy, CURLOPT_PRIVATE,         reinterpret_cast<void*>(i));
             // THE multiplexing enabler: wait for the first connection to reveal
             // whether it can multiplex before opening another. All N handles are
@@ -1009,7 +1028,10 @@ std::vector<std::vector<uint8_t>> HttpClient::get_many(
             if (ctx[i].guard.refused()) throw_socket_fd_limit("get_many", ctx[i].guard, requests[i].first);
             bool curl_ok = (ctx[i].res == CURLE_OK);
             bool http_ok = curl_ok && http_status_ok(ctx[i].http_code);
-            if (http_ok) continue;
+            if (http_ok) {
+                if (!versions.empty()) check_version(ctx[i].buf.headers_raw, versions[i], requests[i].first);
+                continue;
+            }
 
             bool retryable = curl_ok ? http_status_retryable(ctx[i].http_code)
                                      : curl_result_retryable(ctx[i].res);

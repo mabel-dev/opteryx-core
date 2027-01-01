@@ -1049,10 +1049,16 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // Schema evolution: projected columns a file does not hold (a column added after
     // the file was written). The footer gate recorded them per file at plan time; the
     // file's row groups are read without them and each is emitted as an all-NULL
-    // constant of the column's declared type — nothing read, nothing decoded.
+    // constant of the column's declared type — or as the value the table says the file's
+    // rows hold in it (AbsentValues) — nothing read, nothing decoded.
     // Fetch path -> one flag per projected column (1 = the file lacks it). A file
     // absent from the map holds every projected column.
-    std::unordered_map<std::string, std::vector<uint8_t>> absent_;
+    struct AbsentFile {
+        std::vector<uint8_t> flags;
+        size_t index;   // the file's place in `absent_values_`
+    };
+    std::unordered_map<std::string, AbsentFile> absent_;
+    AbsentValues absent_values_;
     // Parallel to column_names: a one-row all-NULL column of the declared type for
     // every column some file lacks (null `own` for the rest). Each emitted fill is a
     // constant view over it (null_constant_column), so its one slot is shared.
@@ -1066,9 +1072,11 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // for every other column.
     std::vector<MorselPtr> array_null_schema_;
 
-    // The all-NULL fill of absent column `i`, `n` rows long: the shared constant view
-    // for a flat type, a gathered typed all-NULL column for an ARRAY.
-    CxxColumn absent_fill(size_t i, uint32_t n, ErrCtx& err) const {
+    // The fill of `path`'s absent column `i`, `n` rows long: its value, else all NULL - the
+    // shared constant view for a flat type, a gathered typed all-NULL column for an ARRAY.
+    CxxColumn absent_fill(const std::string& path, size_t i, uint32_t n, ErrCtx& err) const {
+        if (const CxxColumn* value = absent_values_.at(absent_.at(path).index, i))
+            return constant_column(*value, n);
         if (i >= array_null_schema_.size() || array_null_schema_[i] == nullptr)
             return null_constant_column(null_templates_[i], n);
         std::vector<uint32_t> order(n, kGatherNullRow);
@@ -1131,11 +1139,13 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
     // type — what this Source emits for it from a file that holds it.
     // `element[i]` is column i's ARRAY element subtree (empty for every other column);
     // an ARRAY column some file lacks must have one - its NULL fill is typed by it.
+    // `values` is what those files' rows hold in the columns, where that is not NULL.
     void set_absent_columns(const std::vector<std::string>& files,
                             const std::vector<std::vector<uint8_t>>& absent,
                             const std::vector<DrakenType>& types,
                             const std::vector<const LogicalType*>& logical,
-                            const std::vector<std::vector<EmptyColElem>>& element) {
+                            const std::vector<std::vector<EmptyColElem>>& element,
+                            AbsentValues values) {
         const size_t ncols = column_names->size();
         if (files.size() != absent.size())
             throw std::invalid_argument("set_absent_columns: one flag set per file");
@@ -1160,16 +1170,17 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                 }
                 null_templates_[i] = make_null_template(types[i], logical[i]);
             }
-            if (!absent_.emplace(files[f], absent[f]).second)
+            if (!absent_.emplace(files[f], AbsentFile{absent[f], f}).second)
                 throw std::invalid_argument("set_absent_columns: a file is listed twice: " + files[f]);
         }
+        absent_values_ = std::move(values);
     }
 
     // The projected columns `path` lacks, or nullptr when it holds them all.
     const std::vector<uint8_t>* absent_for(const std::string& path) const {
         if (absent_.empty()) return nullptr;
         auto it = absent_.find(path);
-        return it == absent_.end() ? nullptr : &it->second;
+        return it == absent_.end() ? nullptr : &it->second.flags;
     }
 
     // Append the identity columns for row group `rg` of `path` to `m`: its rows are the
@@ -2017,7 +2028,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                     continue;
                 }
                 if (is_absent(i)) {
-                    CxxColumn fill = absent_fill(i, n, err);
+                    CxxColumn fill = absent_fill(result.path, i, n, err);
                     if (err.code != 0) return ResultBuild::FAILED;
                     m->columns.push_back(std::move(fill));
                     continue;
@@ -2085,7 +2096,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
                     continue;
                 }
                 if (is_absent(i)) {
-                    CxxColumn fill = absent_fill(i, n_survivors, err);
+                    CxxColumn fill = absent_fill(result.path, i, n_survivors, err);
                     if (err.code != 0) return ResultBuild::FAILED;
                     m->columns.push_back(std::move(fill));
                     continue;
@@ -2110,7 +2121,7 @@ struct NativeParquetScanSource : Source, NativeScanColumnBuilder {
             }
             for (size_t i = 0; i < ncols; ++i) {
                 if (!is_absent(i)) continue;
-                m->columns[i] = absent_fill(i, static_cast<uint32_t>(nrows), err);
+                m->columns[i] = absent_fill(result.path, i, static_cast<uint32_t>(nrows), err);
                 if (err.code != 0) return ResultBuild::FAILED;
             }
             // Before the Source's own prefilter, which filters them with the rest.

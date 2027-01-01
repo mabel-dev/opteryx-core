@@ -126,6 +126,14 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         """The schema the relation is read under; None when it has no snapshot."""
         return None if self.snapshot is None else self.snapshot.schema_id
 
+    def absent_column_values(self, names):
+        """An Iceberg file may leave out a column it is partitioned by; its rows then hold
+        the partition value. The Opteryx catalog's tables have no such files."""
+        field_ids = {column.name: column.field_id for column in self.schema.columns}
+        found = {name: self.table.partition_values(field_ids[name], self.snapshot.snapshot_id)
+                 for name in names if name in field_ids}
+        return {name: values for name, values in found.items() if values}
+
     def parquet_field_names(self):
         """An Iceberg column is its field id, whatever a file calls it: a rename changes no
         file. The Opteryx catalog's own files are rewritten with the new name, and it says
@@ -1033,7 +1041,9 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
         snapshot, never rewritten - and the layout it was decoded against. The
         workspace, because an external catalog says where its own manifests are: a
         hit is a read that was never made, so it must not answer for a manifest
-        only another workspace has been allowed to open. The bytes are read
+        only another workspace has been allowed to open. And by who the dataset is
+        read as, where it says (`read_as`): a workspace given a new credential must
+        not be answered with what its old one opened. The bytes are read
         for the RESOLVED snapshot by its own id: asking for "current" again
         could meet a commit that landed since, pairing this snapshot's schema
         with the next one's files."""
@@ -1054,6 +1064,7 @@ class OpteryxTable(BaseTable, Diachronic, PredicatePushable, TopNPushable):
 
         key = (
             self.workspace,
+            getattr(self.table, "read_as", None),
             location,
             names,
             physical,
@@ -2688,6 +2699,16 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             )
         return declarations
 
+    def list_unique_keys(self, relation_name: str) -> List[dict]:
+        """Unique keys declared on this dataset - see Writable.list_unique_keys."""
+        _, relative_id, catalog = self._definitions(relation_name)
+        if not hasattr(catalog, "list_unique_keys"):  # an older catalog, which keeps none
+            return []
+        return [
+            {"constraint_name": key["name"], "column_name": key["column"]}
+            for key in catalog.list_unique_keys(relative_id)
+        ]
+
     def relation_column_types(self, relation_name: str):
         """Return the dataset's current column name -> ColumnType mapping.
 
@@ -2811,6 +2832,22 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         self._alter_columns(
             relation_name, author, rename={old_column_name: new_column_name}
         )
+
+        # The constraints that name the column follow it. After the rename and non-fatal,
+        # for the reasons `drop_column` gives.
+        try:
+            _, relative_id, catalog = self._definitions(relation_name)
+            if hasattr(catalog, "constrained_column_renamed"):
+                catalog.constrained_column_renamed(
+                    relative_id, old_column_name, new_column_name, author=author
+                )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "renamed %s.%s but could not rename it in the constraints that name it",
+                relation_name,
+                old_column_name,
+                exc_info=True,
+            )
 
     def alter_column_type(
         self, relation_name: str, column_name: str, new_type, author: Optional[str] = None
@@ -3563,6 +3600,23 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             author=author,
         )
 
+    def declare_unique_key(
+        self,
+        relation_parts: List[str],
+        column_name: str,
+        constraint_name: str,
+        author: Optional[str] = None,
+    ) -> None:
+        """Record one declared, unenforced unique key - see Writable.declare_unique_key."""
+        _, relative_id, catalog = self._writable_definitions(
+            ".".join(relation_parts), "ADD CONSTRAINT"
+        )
+        if not hasattr(catalog, "declare_unique_key"):
+            raise UnsupportedSyntaxError(
+                "**ADD CONSTRAINT ... UNIQUE** needs a newer opteryx-catalog."
+            )
+        catalog.declare_unique_key(relative_id, constraint_name, column_name, author=author)
+
     def drop_relationship(
         self,
         relation_parts: List[str],
@@ -3570,7 +3624,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         if_exists: bool = False,
         author: Optional[str] = None,
     ) -> bool:
-        """Remove one declared relationship by name, delegating to the catalog.
+        """Remove one declared relationship or unique key by name, delegating to the catalog.
 
         A missing constraint is translated into a clear ValueError unless
         `if_exists`, in which case the catalog returns False and nothing is
@@ -3622,7 +3676,18 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         if lookup is None:
             return []
 
-        rows = []
+        rows = [
+            {
+                "constraint_name": key["constraint_name"],
+                "origin": "asserted",
+                "status": "active",
+                "kind": "unique",
+                "inbound": False,
+                "references": None,
+            }
+            for key in self.list_unique_keys(relation_name)
+            if key["column_name"] == column_name
+        ]
         for row in lookup(relative_id, column_name):
             far = ".".join(
                 part

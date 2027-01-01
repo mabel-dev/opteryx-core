@@ -22,6 +22,8 @@ sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 import pytest
 
 from opteryx.exceptions import UnsupportedSyntaxError
+from opteryx.planner.data_processed import MINIMUM_BILLED_BYTES
+from opteryx.planner.data_processed import measure_data_processed
 from opteryx.planner.logical_planner import LogicalPlanStepType
 from opteryx.planner.logical_planner import do_logical_planning_phase
 from opteryx.third_party import sqloxide
@@ -58,6 +60,23 @@ def test_clone_plans_to_a_clone_node_naming_both_ends():
     assert node.node_type == LogicalPlanStepType.CloneRelation
     assert node.relation_name == FORK
     assert node.source_relation == UPSTREAM
+
+
+@pytest.mark.parametrize(
+    "sql, billed",
+    [
+        (f"CREATE TABLE {FORK} CLONE {UPSTREAM}", 0),
+        ("CREATE COLLECTION personal.justin CLONE samples.tpch_sf1", 0),
+        ("CREATE COLLECTION personal.justin", MINIMUM_BILLED_BYTES),
+    ],
+)
+def test_making_a_clone_is_free(sql, billed):
+    # Only making it: reading the clone afterwards bills like any dataset.
+    from opteryx.planner import parse_statement
+
+    _clean_sql, ast = parse_statement(sql, telemetry=None)
+    plan, _ast, _ctes = do_logical_planning_phase(ast[0], plan_context=PlanContext())
+    assert measure_data_processed(plan, statement_type=next(iter(ast[0]))) == (0, billed)
 
 
 def test_clone_needs_no_production_of_its_own():

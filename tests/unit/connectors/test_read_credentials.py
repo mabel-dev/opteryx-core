@@ -334,7 +334,7 @@ def test_an_s3_refusal_names_the_secret_and_the_cause(status, expected):
     from opteryx.exceptions import DatasetReadError
 
     class _Client:
-        def get(self, url, headers=None, auth=None):
+        def get(self, url, headers=None, auth=None, version=None):
             raise HttpStatusError(f"HTTP {status}", status)
 
         head = get

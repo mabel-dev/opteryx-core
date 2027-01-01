@@ -282,6 +282,42 @@ def _set_operation_leg_columns(leg_plan: LogicalPlan) -> Optional[list]:
     return leg_plan[leg_plan.exit_point()].columns or None
 
 
+def _close_set_operation_leg(plan: LogicalPlan, exit_nid: str, *, plan_context) -> None:
+    """Take a set-operation leg's EXIT off, leaving the leg a projection of its own.
+
+    A bare `SELECT *` builds no Project, and a leg without one states neither its column
+    order (a UNION matches by position) nor a place for the CAST to the union's type: the
+    EXIT becomes that Project.
+    """
+    exit_columns = plan[exit_nid].columns
+    bare_star = (
+        len(exit_columns) == 1
+        and exit_columns[0].node_type == NodeType.WILDCARD
+        and exit_columns[0].value is None
+        and exit_columns[0].except_columns is None
+    )
+    below = plan.ingoing_edges(exit_nid)[0][0]
+    while plan[below].node_type in (
+        LogicalPlanStepType.Order,
+        LogicalPlanStepType.Limit,
+        LogicalPlanStepType.Distinct,
+    ):
+        below = plan.ingoing_edges(below)[0][0]
+    # A nested set operation's EXIT is a bare star too; its own legs already project.
+    if not bare_star or plan[below].node_type in (
+        LogicalPlanStepType.Union,
+        LogicalPlanStepType.Intersect,
+        LogicalPlanStepType.Except,
+    ):
+        plan.remove_node(exit_nid, heal=True)
+        return
+    project_step = ProjectStep()
+    project_step.columns = [Wildcard(arena=plan_context.expressions)]
+    project_step.passthrough_columns = []
+    project_step.hidden_columns = plan[exit_nid].hidden_columns
+    plan[exit_nid] = project_step
+
+
 def _set_operation_leg_arity(leg_plan: LogicalPlan) -> Optional[int]:
     """How many columns one leg of a set operation projects, or None when only the
     binder can say.
@@ -1003,7 +1039,7 @@ def _find_base_scan(plan: LogicalPlan) -> "PlanStep":
     This runs at LOGICAL PLANNING time, before the Relation Resolver expands CTEs and
     views, so it counts a CTE reference as the one Scan it is at this point. A derived
     table is one relation too, however many tables its body joins: the walk from the
-    plan's head stops at the first Scan or Subquery on every path and never looks inside
+    plan's head stops at the first relation on every path and never looks inside
     a Subquery, which is the same boundary `window_to_join._source_relation` draws after
     resolution. Counting every Scan in the plan refused a derived table the identical
     body written as a CTE was allowed.
@@ -1013,7 +1049,11 @@ def _find_base_scan(plan: LogicalPlan) -> "PlanStep":
     while pending:
         nid = pending.pop()
         node = plan[nid]
-        if node.node_type in (LogicalPlanStepType.Scan, LogicalPlanStepType.Subquery):
+        if node.node_type in (
+            LogicalPlanStepType.Scan,
+            LogicalPlanStepType.Subquery,
+            LogicalPlanStepType.FunctionDataset,  # VALUES, GENERATE_SERIES, ...
+        ):
             scans.append(node)
             continue
         pending.extend(producer for producer, _, _ in plan.ingoing_edges(nid))
@@ -1777,11 +1817,15 @@ def _hoist_windows(
 
     Returns the rewritten item.
     """
-    _windows = [
-        _node
-        for _node in get_all_nodes_of_type(item, select_nodes=(NodeType.AGGREGATOR,))
-        if _node.over is not None or _node.value in _RANKING_FUNCTIONS
-    ]
+    # One entry per node OBJECT: a lowering may share a child (NULLIF's IIF(a = b, NULL, a)),
+    # and `_replace_node` rewrites every occurrence at once.
+    _windows = list(
+        {
+            id(_node): _node
+            for _node in get_all_nodes_of_type(item, select_nodes=(NodeType.AGGREGATOR,))
+            if _node.over is not None or _node.value in _RANKING_FUNCTIONS
+        }.values()
+    )
     if not _windows:
         return item
 
@@ -1852,7 +1896,9 @@ def _hoist_windows(
             # — while `_win_display` is what the caller sees. Collapsing them put the
             # minted `$win_...` in the result (and it is random per execution, so callers
             # could not even rely on it).
-            _win_alias = _user_alias or f"$win_{random_string(6)}"
+            # Never the user's alias: `SUM(id) OVER () AS s` over a relation with a
+            # column `s` would make the two indistinguishable.
+            _win_alias = f"$win_{random_string(6)}"
             _win_display = _user_alias or _canonical
             if _is_ranking:
                 # `parameters` is empty for the ranking three; LAG/LEAD carry
@@ -2172,6 +2218,21 @@ def _refuse_ungrouped_select_expression(
         _walk(_column, "SELECT")
     for _column in order_by:
         _walk(_column, "ORDER BY")
+
+
+def _bare_names_read(trees) -> set:
+    """The unqualified column names written anywhere in `trees`, lambda parameters aside."""
+    names = set()
+    for tree in trees:
+        if tree is None:
+            continue
+        lambda_parameters = lambda_parameter_references(tree)
+        names.update(
+            node.source_column
+            for node in get_all_nodes_of_type(tree, select_nodes=(NodeType.IDENTIFIER,))
+            if node.source is None and id(node) not in lambda_parameters
+        )
+    return names
 
 
 def _group_by_all_keys(projection: list, window_outputs: set) -> list:
@@ -2654,7 +2715,19 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
             for _node in get_all_nodes_of_type(_qualify, select_nodes=(NodeType.AGGREGATOR,))
             if _node.over is not None
         ]
-        if not _qualify_windows:
+        # ... or on one the SELECT list named: `SUM(x) OVER () AS total ... QUALIFY total > 1`.
+        _window_aliases = {
+            _column.alias.lower()
+            for _column in _projection
+            if _column.alias
+            and any(
+                _node.over is not None
+                for _node in get_all_nodes_of_type(_column, select_nodes=(NodeType.AGGREGATOR,))
+            )
+        }
+        if not _qualify_windows and not (
+            _window_aliases & {_name.lower() for _name in _bare_names_read([_qualify])}
+        ):
             raise UnsupportedSyntaxError(
                 "**QUALIFY** filters on a window function, but this one contains none. "
                 "Use **WHERE** to filter on plain columns, or **HAVING** to filter a grouped "
@@ -2821,6 +2894,8 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         # that walk cannot tell a window from a plain aggregate, and appending one to
         # `_aggregates` is what silently threw its OVER spec away.
         _refuse_window_in_having(_having, plan_context=plan_context)
+    # Taken now: a bare `k` here is later swapped for the group key it spells.
+    _having_names = _bare_names_read([_having])
 
     _groups = logical_planner_builders.build(ast_branch["Select"].get("group_by"), plan_context=plan_context)[0]
 
@@ -2869,7 +2944,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
     # only writers — so the window outputs are known, which the GROUP BY resolution
     # immediately below needs (a key may resolve to one) as well as the HAVING
     # resolution and the windowed-grouping branch further down.
-    _window_output_aliases = {_alias for _alias, _display in _minted.values()}
+    _window_output_aliases = {_name for _pair in _minted.values() for _name in _pair}
 
     if isinstance(_groups, list) and _groups:
         _rewritten_groups = []
@@ -3119,6 +3194,36 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
     # Everything above the grouping is then re-pointed at that relation's columns
     # (`_rebase_over_aggregate`), because past the boundary the source columns are gone
     # and only the group keys and the aggregates have names.
+    # Grouping drops every column that is not a key, so `k` over `GROUP BY a.k` would
+    # bind to the survivor although `b` has a `k` too. The binder checks these names
+    # while both are still in scope. SELECT items read the source; the later clauses
+    # may name a SELECT alias instead.
+    _aliases = {_column.alias.lower() for _column in _projection if _column.alias}
+    _output_names = {
+        (_column.alias or _source_column(_column) or "").lower() for _column in _projection
+    }
+    _later = [_qualify]
+    for _agg_node, _partition_by, _wob, _frame in _window_specs:
+        _later.extend(_agg_node.parameters or [])
+        _later.extend(_partition_by)
+        _later.extend(_column for _column, _ascending, _nulls_first in _wob or [])
+    for _kind, _partition_by, _window_order_by, _win_alias, _params in _ranking_specs:
+        _later.extend(_partition_by)
+        _later.extend(_column for _column, _ascending, _nulls_first in _window_order_by)
+        _later.extend(_params or [])
+    _read_names = _bare_names_read(_projection)
+    _read_names.update(
+        _name
+        for _name in _having_names | _bare_names_read(_later)
+        if _name.lower() not in _aliases
+    )
+    _read_names.update(
+        _name
+        for _name in _bare_names_read(_order_by_columns)
+        if _name.lower() not in _output_names
+    )
+    _read_names = sorted(_read_names)
+
     if (_window_specs or _ranking_specs) and (
         (_groups is not None and _groups != []) or _aggregates
     ):
@@ -3185,8 +3290,21 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         ] + _grouped_aggregates
         _grouped_names = _BySpelling(plan_context)
         _grouped_taken: set = set()
+        # What the Project below the boundary emits, and the names the boundary publishes.
+        # A computed column crosses under a plain name: its rendering here drops the
+        # qualifiers the bound column's name keeps (`MIN(id)` / `MIN(t.id)`), and the
+        # boundary reads a dot in a name as a qualifier. The references above keep the
+        # caller's spelling (`query_column`).
+        _grouped_outputs: list = []
+        _boundary_names: list = []
         for _column in _grouped_columns:
             _output_name = _grouped_output_name(_column)
+            if _column.node_type != NodeType.IDENTIFIER:
+                _output_name = f"$grouped_{random_string(8)}"
+                _grouped_outputs.append(_column.replace(alias=_output_name))
+            else:
+                _grouped_outputs.append(_column)
+            _boundary_names.append(_output_name)
             if _output_name in _grouped_taken:
                 raise UnsupportedSyntaxError(
                     compose(
@@ -3279,14 +3397,19 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                 [_rebase(_parameter, _IN_WINDOW_ARGUMENT) for _parameter in (_params or [])],
             )
 
+        # The grouping computes the very objects the Project emits: a copy bound apart
+        # from its original can become a second column nothing computes.
+        _grouped_aggregates = _grouped_outputs[len(_grouped_outputs) - len(_grouped_aggregates):]
+
         if _grouped_keys:
             _grouped_step = AggregateAndGroupStep()
             _grouped_step.groups = _grouped_keys
             _grouped_step.aggregates = _grouped_aggregates
-            _grouped_step.projection = list(_grouped_columns)
+            _grouped_step.projection = list(_grouped_outputs)
             # None = one set over every key (a plain GROUP BY) — see the note on the
             # ungrouped-window-free path below.
             _grouped_step.grouping_sets = _grouping_sets
+            _grouped_step.read_names = _read_names
         else:
             # No GROUP BY: one group holding every row, and the UNGROUPED node is the one
             # that promises exactly one row out for any input. `AggregateAndGroup` over an
@@ -3304,7 +3427,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         # in the boundary's schema at all (the same requirement `window_to_join` has when
         # it builds its own aggregate CTE).
         _grouped_project = ProjectStep()
-        _grouped_project.columns = list(_grouped_columns)
+        _grouped_project.columns = _grouped_outputs
         _grouped_project.passthrough_columns = []
         _grouped_project.except_columns = None
         previous_step_id, step_id = step_id, inner_plan.add_node(_grouped_project)
@@ -3330,7 +3453,16 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
 
         _grouped_relation = SubqueryStep()
         _grouped_relation.alias = f"{GROUPED_AGGREGATE_ALIAS_PREFIX}{random_string(6)}"
-        _grouped_relation.columns = [Wildcard(arena=plan_context.expressions)]
+        # Named one by one: a wildcard would publish each computed column under its
+        # bound rendering instead.
+        _grouped_relation.columns = [
+            LogicalColumn(
+                node_type=NodeType.IDENTIFIER,
+                source_column=_name,
+                arena=plan_context.expressions,
+            )
+            for _name in _boundary_names
+        ]
         previous_step_id, step_id = step_id, inner_plan.add_node(_grouped_relation)
         inner_plan.add_edge(previous_step_id, step_id)
 
@@ -3500,6 +3632,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
 
         qualify_step = FilterStep()
         qualify_step.condition = _qualify
+        qualify_step.select_items = [_column for _column in _projection if _column.alias]
         previous_step_id, step_id = step_id, inner_plan.add_node(qualify_step)
         inner_plan.add_edge(previous_step_id, step_id)
 
@@ -3537,6 +3670,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
 
         group_step = AggregateAndGroupStep()
         group_step.groups = _groups
+        group_step.read_names = _read_names
         group_step.aggregates = _aggregates
         group_step.projection = _projection
         # None = one set over every key (a plain GROUP BY). Otherwise the explicit set
@@ -3629,8 +3763,16 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
                 if not (ord_col.node_type == NodeType.LITERAL and ord_col.is_wildcard_order_position)
                 and (
                     _qualified_name(ord_col) not in projection_qualified_names
-                    and (_source_column(ord_col) or "").lower() not in projection_aliases_lower
-                    and _source_column(ord_col) not in projection_source_columns
+                    # A bare column name stands for a SELECT item only when written
+                    # bare: `a2.flag` is not `a1.flag`. The binder drops a carried
+                    # column that turns out to be projected.
+                    and (
+                        (ord_col.node_type == NodeType.IDENTIFIER and ord_col.source)
+                        or (
+                            (_source_column(ord_col) or "").lower() not in projection_aliases_lower
+                            and _source_column(ord_col) not in projection_source_columns
+                        )
+                    )
                     and format_expression(ord_col) not in projection_expressions
                 )
             ]
@@ -4282,8 +4424,7 @@ def plan_query(statement: dict, *, plan_context) -> LogicalPlan:
         # INTERSECT are not symmetric, and a UNION's output columns are its LEFT
         # leg's. The heal below carries the label onto the leg's real input.
         plan.add_edge(subquery_entry_id, step_id, EdgeRole.LEFT)
-        # remove the exit node
-        plan.remove_node(subquery_entry_id, heal=True)
+        _close_set_operation_leg(plan, subquery_entry_id, plan_context=plan_context)
 
         right_plan = inner_query_planner(set_operation["right"], plan_context=plan_context)
 
@@ -4313,8 +4454,7 @@ def plan_query(statement: dict, *, plan_context) -> LogicalPlan:
         plan.absorb(right_plan)
         subquery_entry_id = right_plan.exit_point()
         plan.add_edge(subquery_entry_id, step_id, EdgeRole.RIGHT)
-        # remove the exit node
-        plan.remove_node(subquery_entry_id, heal=True)
+        _close_set_operation_leg(plan, subquery_entry_id, plan_context=plan_context)
 
         # UNION ALL
         if set_op_node.modifier != "All":
@@ -4984,7 +5124,7 @@ def plan_alter_table(statement, *, plan_context, **kwargs):
     ALTER TABLE [IF EXISTS] table_name DROP TAG name
     ALTER TABLE [IF EXISTS] table_name ROLLBACK TO VERSION id|tag|PREVIOUS
     ALTER TABLE [IF EXISTS] table_name ADD CONSTRAINT name
-        FOREIGN KEY (column) REFERENCES table (column) NOT ENFORCED
+        {FOREIGN KEY (column) REFERENCES table (column) | UNIQUE (column)} NOT ENFORCED
     ALTER TABLE [IF EXISTS] table_name DROP CONSTRAINT [IF EXISTS] name
     """
     root_node = "AlterTable"
@@ -5237,7 +5377,7 @@ def plan_alter_table(statement, *, plan_context, **kwargs):
         if drop_behavior is not None:
             raise UnsupportedSyntaxError(
                 f"**ALTER TABLE ... DROP CONSTRAINT ... {drop_behavior.upper()}** is not "
-                "supported. A declared relationship is referenced by nothing, so there is "
+                "supported. A declared constraint is referenced by nothing, so there is "
                 "nothing for CASCADE or RESTRICT to decide."
             )
 
@@ -5266,7 +5406,8 @@ def plan_alter_table(statement, *, plan_context, **kwargs):
         "'**ALTER TABLE** ... ALTER COLUMN ... TYPE ...', "
         "'**ALTER TABLE** ... CREATE TAG ...', '**ALTER TABLE** ... DROP TAG ...', "
         "'**ALTER TABLE** ... ROLLBACK TO VERSION ...', "
-        "'**ALTER TABLE** ... ADD CONSTRAINT ... FOREIGN KEY ... REFERENCES ... NOT ENFORCED' "
+        "'**ALTER TABLE** ... ADD CONSTRAINT ... FOREIGN KEY ... REFERENCES ... NOT ENFORCED', "
+        "'**ALTER TABLE** ... ADD CONSTRAINT ... UNIQUE (...) NOT ENFORCED' "
         "and '**ALTER TABLE** ... DROP CONSTRAINT ...'."
     )
 
@@ -5285,20 +5426,24 @@ def _identifier_parts(clause) -> list:
     return [token["Identifier"]["value"] for token in clause]
 
 
-# Constraint kinds sqlparser can hand us. Only the informational foreign key is
-# admitted; the rest are named here so the refusal can say what was written
+# The other constraint kinds sqlparser can hand us. Only the informational foreign key
+# and unique key are admitted; the rest are named here so the refusal can say what was written
 # rather than "unsupported constraint".
 _CONSTRAINT_SPELLINGS = {
     "PrimaryKey": "PRIMARY KEY",
-    "Unique": "UNIQUE",
     "Check": "CHECK",
     "Index": "INDEX",
     "FulltextOrSpatial": "FULLTEXT/SPATIAL",
 }
+_ACCEPTED_CONSTRAINTS = (
+    "Opteryx enforces no constraints, so it accepts only informational ones, which are "
+    "recorded and never checked: '**FOREIGN KEY** (column) **REFERENCES** table (column) "
+    "**NOT ENFORCED**' and '**UNIQUE** (column) **NOT ENFORCED**'."
+)
 
 
 # Column-definition options sqlparser can hand us. `CREATE TABLE` declares a
-# name, a type, nullability and informational foreign keys - nothing else - so
+# name, a type, nullability and informational constraints - nothing else - so
 # every other option is refused by name here. They used to be dropped on the
 # floor: the column loop scanned for NotNull and discarded the rest, so an
 # inline REFERENCES, a PRIMARY KEY or a DEFAULT was accepted and recorded
@@ -5309,10 +5454,6 @@ _CONSTRAINT_SPELLINGS = {
 _UNSUPPORTED_COLUMN_OPTIONS = {
     "PrimaryKey": (
         "**PRIMARY KEY**",
-        "Opteryx enforces no constraints, so it would promise uniqueness the engine never checks.",
-    ),
-    "Unique": (
-        "**UNIQUE**",
         "Opteryx enforces no constraints, so it would promise uniqueness the engine never checks.",
     ),
     "Check": (
@@ -5339,7 +5480,8 @@ def _read_column_options(column_name: str, options, relation_name: str, relation
     """Return `(nullable, declarations)` for one column definition.
 
     NOT NULL is honoured, NULL is the default said out loud, a named REFERENCES
-    is an informational foreign key, and everything else is refused by name -
+    is an informational foreign key, a named UNIQUE an informational unique key,
+    and everything else is refused by name -
     recording state nothing reads is what this exists to stop.
     """
     nullable = True
@@ -5368,6 +5510,17 @@ def _read_column_options(column_name: str, options, relation_name: str, relation
                 )
             )
             continue
+        if key == "Unique":
+            declarations.append(
+                _validate_unique_key(
+                    option["option"]["Unique"],
+                    stem="CREATE TABLE ... CONSTRAINT",
+                    relation_parts=relation_parts,
+                    constraint_name=option.get("name"),
+                    near_column=column_name,
+                )
+            )
+            continue
         spelling, reason = _UNSUPPORTED_COLUMN_OPTIONS.get(key, (f"**{key}**", ""))
         raise UnsupportedSyntaxError(
             f"**CREATE TABLE** does not support {spelling} on column '{column_name}'. "
@@ -5376,7 +5529,7 @@ def _read_column_options(column_name: str, options, relation_name: str, relation
     return nullable, declarations
 
 
-def _reject_duplicate_constraint_names(relationships) -> None:
+def _reject_duplicate_constraint_names(declarations) -> None:
     """Refuse two constraints of the same name in one CREATE TABLE.
 
     The store rejects a repeated name, but only when it is written - and these
@@ -5385,13 +5538,13 @@ def _reject_duplicate_constraint_names(relationships) -> None:
     Caught here, nothing has happened yet.
     """
     seen = set()
-    for declaration in relationships:
+    for declaration in declarations:
         name = declaration["constraint_name"]
         if name in seen:
             raise UnsupportedSyntaxError(
                 f"**CREATE TABLE** declares more than one constraint named '{name}'. A "
                 "constraint name is the handle **DROP CONSTRAINT** removes it by, so it has "
-                "to name one relationship."
+                "to name one of them."
             )
         seen.add(name)
 
@@ -5400,20 +5553,26 @@ def _read_table_constraints(create_stmt, relation_name: str, relation_parts):
     """Read the table-level constraint clause of a CREATE TABLE.
 
     Both forms parse one and neither ever read it, so a declared FOREIGN KEY was
-    accepted and stored nowhere. The informational foreign key is now recorded
-    by the statement that declares it; every other constraint kind stays refused
+    accepted and stored nowhere. Informational foreign and unique keys are recorded
+    by the statement that declares them; every other constraint kind stays refused
     for the reason ADD CONSTRAINT refuses it - the engine enforces nothing.
     """
     declarations = []
     for constraint in create_stmt.get("constraints") or []:
         kind = next(iter(constraint), None) if isinstance(constraint, dict) else constraint
+        if kind == "Unique":
+            declarations.append(
+                _validate_unique_key(
+                    constraint["Unique"],
+                    stem="CREATE TABLE ... CONSTRAINT",
+                    relation_parts=relation_parts,
+                )
+            )
+            continue
         if kind != "ForeignKey":
             spelling = _CONSTRAINT_SPELLINGS.get(kind, kind)
             raise UnsupportedSyntaxError(
-                f"**CREATE TABLE ... {spelling}** is not supported. Opteryx enforces no "
-                "constraints, so the only one it accepts is an informational "
-                "'**FOREIGN KEY** (column) **REFERENCES** table (column) **NOT ENFORCED**', "
-                "which records that two columns hold corresponding values and is never checked."
+                f"**CREATE TABLE ... {spelling}** is not supported. {_ACCEPTED_CONSTRAINTS}"
             )
         declarations.append(
             _validate_foreign_key(
@@ -5424,6 +5583,106 @@ def _read_table_constraints(create_stmt, relation_name: str, relation_parts):
             )
         )
     return declarations
+
+
+def _require_informational(constraint, *, stem: str, form: str, reason: str, not_valid) -> None:
+    """Refuse a FOREIGN KEY or UNIQUE that does not say, and only say, NOT ENFORCED."""
+    # `enforced` is False only for an explicit NOT ENFORCED. It is None when the
+    # clause was omitted entirely (a plain, enforcing constraint) and True for
+    # an explicit ENFORCED - both of which promise validation that never happens.
+    characteristics = constraint.get("characteristics") or {}
+    if characteristics.get("enforced") is not False:
+        raise UnsupportedSyntaxError(
+            f"**{stem} ... {form}** must say **NOT ENFORCED**. "
+            f"Opteryx never validates a {reason}, so "
+            "an enforcing constraint would promise behaviour the engine does not have. "
+            "NOT ENFORCED is not a default; it has to be written."
+        )
+
+    for spelling, key in (("DEFERRABLE", "deferrable"), ("INITIALLY", "initially")):
+        if characteristics.get(key) is not None:
+            raise UnsupportedSyntaxError(
+                f"**{stem} ... {spelling}** is not supported. It says "
+                "when a constraint is checked, and this one is never checked."
+            )
+
+    if not_valid:
+        raise UnsupportedSyntaxError(
+            f"**{stem} ... NOT VALID** is not supported. It means "
+            "'do not check the rows already here, but check the ones to come', and nothing "
+            "is ever checked."
+        )
+
+
+def _require_constraint_name(name, *, stem: str) -> str:
+    if name is None:
+        raise UnsupportedSyntaxError(
+            f"**{stem}** requires a constraint name - it is the only "
+            "handle **DROP CONSTRAINT** has on it afterwards."
+        )
+    return name["value"] if isinstance(name, dict) else name
+
+
+def _validate_unique_key(
+    unique,
+    *,
+    stem: str,
+    relation_parts,
+    not_valid=None,
+    constraint_name=None,
+    near_column: Optional[str] = None,
+):
+    """Validate an informational unique key, for whichever statement declared it.
+
+    Returns the same declaration a foreign key does, with no far end. Arguments as
+    `_validate_foreign_key`.
+    """
+    _require_informational(
+        unique,
+        stem=stem,
+        form="UNIQUE",
+        reason="unique key - a write that repeats a value succeeds",
+        not_valid=not_valid,
+    )
+    # How nulls compare, and how an index is built and what it carries: there is no
+    # comparison and no index.
+    for spelling, written in (
+        ("NULLS [NOT] DISTINCT", unique.get("nulls_distinct") not in (None, "None")),
+        ("INCLUDE", unique.get("include")),
+        (
+            "index options",
+            unique.get("index_name") or unique.get("index_type") or unique.get("index_options"),
+        ),
+    ):
+        if written:
+            raise UnsupportedSyntaxError(
+                f"**{stem} ... UNIQUE** does not support {spelling}. Opteryx records that "
+                "the column holds no value twice, and builds and compares nothing."
+            )
+
+    name = _require_constraint_name(constraint_name or unique.get("name"), stem=stem)
+
+    column_name = near_column
+    if near_column is None and len(unique.get("columns") or []) == 1:
+        entry = unique["columns"][0]
+        ordered = any(value is not None for value in entry["column"]["options"].values())
+        if not ordered and entry.get("operator_class") is None:
+            column_name = entry["column"]["expr"].get("Identifier", {}).get("value")
+    if column_name is None:
+        raise UnsupportedSyntaxError(
+            f"**{stem} ... UNIQUE** takes the name of one column. A composite key, an "
+            "expression and a sort order are not supported."
+        )
+
+    return {
+        "constraint_name": name,
+        "column_name": column_name,
+        "relation_parts": relation_parts,
+        "references_relation_name": None,
+        "references_relation_parts": None,
+        "references_column_name": None,
+        "cardinality": None,
+    }
 
 
 def _validate_foreign_key(
@@ -5446,24 +5705,13 @@ def _validate_foreign_key(
     `near_column` is for the column-level spelling, where the near end is the
     column being defined rather than a parenthesised list.
     """
-    # `enforced` is False only for an explicit NOT ENFORCED. It is None when the
-    # clause was omitted entirely (a plain, enforcing foreign key) and True for
-    # an explicit ENFORCED - both of which promise validation that never happens.
-    characteristics = foreign_key.get("characteristics") or {}
-    if characteristics.get("enforced") is not False:
-        raise UnsupportedSyntaxError(
-            f"**{stem} ... FOREIGN KEY** must say **NOT ENFORCED**. "
-            "Opteryx never validates a foreign key - a write that breaks one succeeds - so "
-            "an enforcing constraint would promise behaviour the engine does not have. "
-            "NOT ENFORCED is not a default; it has to be written."
-        )
-
-    for spelling, key in (("DEFERRABLE", "deferrable"), ("INITIALLY", "initially")):
-        if characteristics.get(key) is not None:
-            raise UnsupportedSyntaxError(
-                f"**{stem} ... {spelling}** is not supported. It says "
-                "when a constraint is checked, and this one is never checked."
-            )
+    _require_informational(
+        foreign_key,
+        stem=stem,
+        form="FOREIGN KEY",
+        reason="foreign key - a write that breaks one succeeds",
+        not_valid=not_valid,
+    )
 
     for spelling, key in (
         ("ON DELETE", "on_delete"),
@@ -5477,25 +5725,13 @@ def _validate_foreign_key(
                 "is no referential action to take and no matching to do."
             )
 
-    if not_valid:
-        raise UnsupportedSyntaxError(
-            f"**{stem} ... NOT VALID** is not supported. It means "
-            "'do not check the rows already here, but check the ones to come', and nothing "
-            "is ever checked."
-        )
-
     if foreign_key.get("index_name") is not None:
         raise UnsupportedSyntaxError(
             f"**{stem} ... FOREIGN KEY** does not support an index "
             "name. Opteryx builds no index for a declared relationship."
         )
 
-    name = constraint_name if constraint_name is not None else foreign_key.get("name")
-    if name is None:
-        raise UnsupportedSyntaxError(
-            f"**{stem}** requires a constraint name - it is the only "
-            "handle **DROP CONSTRAINT** has on the relationship afterwards."
-        )
+    name = _require_constraint_name(constraint_name or foreign_key.get("name"), stem=stem)
 
     columns = foreign_key.get("columns") or []
     referred_columns = foreign_key.get("referred_columns") or []
@@ -5537,7 +5773,7 @@ def _validate_foreign_key(
         )
 
     return {
-        "constraint_name": name["value"] if isinstance(name, dict) else name,
+        "constraint_name": name,
         "column_name": column_name,
         "relation_parts": relation_parts,
         # The dotted spelling exists only for the interfaces that take one - the
@@ -5546,46 +5782,53 @@ def _validate_foreign_key(
         "references_relation_name": ".".join(foreign_table_parts),
         "references_relation_parts": foreign_table_parts,
         "references_column_name": referred_columns[0]["value"],
-        # Declared, not derived: the FK form means many_to_one, and the engine
-        # never looks at the data to find out whether that is true.
+        # What the FK form says by itself. The store makes it one_to_one where the near
+        # column has a unique key (Writable.declare_unique_key); nothing looks at the data.
         "cardinality": "many_to_one",
     }
 
 
 def _plan_add_constraint(add_op, relation_name: str, relation_name_parts, if_exists: bool, *, plan_context):
-    """`ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ... NOT ENFORCED`.
+    """`ALTER TABLE ... ADD CONSTRAINT ... {FOREIGN KEY ... | UNIQUE ...} NOT ENFORCED`.
 
     Opteryx enforces no constraints, and for that reason ADD CONSTRAINT was
     refused outright: accepting one would imply behaviour the engine does not
     have. Exactly one form escapes that argument, and it is the one the SQL
     standard added for it. `NOT ENFORCED` says on its face that nothing is
     checked, so accepting it promises nothing - it records a declaration that
-    two columns hold corresponding values, for tooling and discovery. A write
-    that breaks the relationship still succeeds.
+    two columns hold corresponding values, or that one holds no value twice, for
+    tooling and discovery. A write that breaks it still succeeds.
+
+    A unique key is the same step with no `references_*`.
 
     Everything else stays refused, and `NOT ENFORCED` is never defaulted: a
-    bare FOREIGN KEY is an enforcing one, and silently reading it as
+    bare FOREIGN KEY or UNIQUE is an enforcing one, and silently reading it as
     informational is exactly the implied behaviour this refuses to imply.
     """
     constraint = add_op.get("constraint")
     kind = next(iter(constraint), None) if isinstance(constraint, dict) else constraint
 
-    if kind != "ForeignKey":
+    if kind == "Unique":
+        declaration = _validate_unique_key(
+            constraint["Unique"],
+            stem="ALTER TABLE ... ADD CONSTRAINT",
+            relation_parts=_identifier_parts(relation_name_parts),
+            not_valid=add_op.get("not_valid"),
+        )
+    elif kind == "ForeignKey":
+        declaration = _validate_foreign_key(
+            constraint["ForeignKey"],
+            stem="ALTER TABLE ... ADD CONSTRAINT",
+            relation_name=relation_name,
+            relation_parts=_identifier_parts(relation_name_parts),
+            not_valid=add_op.get("not_valid"),
+        )
+    else:
         spelling = _CONSTRAINT_SPELLINGS.get(kind, kind)
         raise UnsupportedSyntaxError(
-            f"**ALTER TABLE ... ADD CONSTRAINT ... {spelling}** is not supported. Opteryx "
-            "enforces no constraints, so the only one it accepts is an informational "
-            "'**FOREIGN KEY** (column) **REFERENCES** table (column) **NOT ENFORCED**', which "
-            "records that two columns hold corresponding values and is never checked."
+            f"**ALTER TABLE ... ADD CONSTRAINT ... {spelling}** is not supported. "
+            f"{_ACCEPTED_CONSTRAINTS}"
         )
-
-    declaration = _validate_foreign_key(
-        constraint["ForeignKey"],
-        stem="ALTER TABLE ... ADD CONSTRAINT",
-        relation_name=relation_name,
-        relation_parts=_identifier_parts(relation_name_parts),
-        not_valid=add_op.get("not_valid"),
-    )
     relation_parts = declaration["relation_parts"]
 
     add_relationship_node = AddRelationshipStep()
@@ -6834,8 +7077,7 @@ def plan_create_table(statement, *, plan_context, **kwargs):
             raise UnsupportedSyntaxError(
                 "**CREATE TABLE** AS **SELECT** cannot declare a **CONSTRAINT** - the columns "
                 "come from the **SELECT** and are not known until it is bound. Declare it "
-                "afterwards with '**ALTER TABLE** ... ADD CONSTRAINT ... **FOREIGN KEY** "
-                "(column) **REFERENCES** table (column) **NOT ENFORCED**'."
+                "afterwards with '**ALTER TABLE** ... ADD CONSTRAINT ... **NOT ENFORCED**'."
             )
         return _plan_ctas(
             relation_name=create_table_node.relation_name,

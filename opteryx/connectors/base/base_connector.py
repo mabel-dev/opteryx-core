@@ -177,6 +177,11 @@ class BaseTable:
         FieldNames, which goes by field id, or None, which goes by name."""
         return None
 
+    def absent_column_values(self, names):
+        """{column name: {data file: value}}: what a data file's rows hold in a column of
+        `names` when the file leaves the column out. A column or file not listed is NULL."""
+        return {}
+
     def declared_nested_fields(self):
         """{field id: NestedField}: the shape this source declares for each nested column, which a scan
         verifies each data file against. None declared = {} (the file is the schema)."""

@@ -112,15 +112,10 @@ _CASE_BLEND_FAMILIES = (
     frozenset((LogicalCategory.BOOLEAN,)),
     frozenset((LogicalCategory.VARCHAR, LogicalCategory.NVARCHAR, LogicalCategory.VARBINARY)),
     frozenset((LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)),
-    # Each temporal category blends only with itself. As ONE family, a DATE branch
-    # beside a TIMESTAMP one resolved to a string result type and the literal
-    # branches were stringified from their native values — `'20770'` (days) and
-    # `'2209248000000000'` (microseconds) for a date and a timestamp. IIF and
-    # COALESCE already refuse the mix; TIMESTAMPs at different units still blend,
-    # through the rescale cast below.
-    frozenset((LogicalCategory.DATE,)),
+    # A DATE beside a TIMESTAMP is cast to it (find_compatible_type); TIME blends only
+    # with itself. TIMESTAMPs at different units blend through the rescale cast below.
+    frozenset((LogicalCategory.DATE, LogicalCategory.TIMESTAMP)),
     frozenset((LogicalCategory.TIME,)),
-    frozenset((LogicalCategory.TIMESTAMP,)),
     # UUID blends only with UUID: 16 fixed bytes (draken_type_fixed_itemsize), so
     # draken_if_then_else carries it like any fixed-width scalar.
     frozenset((LogicalCategory.UUID,)),
@@ -187,7 +182,7 @@ def _check_case_branches_compatible(typed_branches, case_column) -> None:
                     f"CASE: {_describe_case_branch(node0)} is {ct0} but "
                     f"{_describe_case_branch(node_i)} is {ct_i} — CASE branches must "
                     "share a compatible type (all BOOLEAN, all string, all "
-                    "numeric/DECIMAL, all DATE, all TIME, or all TIMESTAMP). Use CAST to align "
+                    "numeric/DECIMAL, all DATE or TIMESTAMP, or all TIME). Use CAST to align "
                     f"the branches. (column '{case_column}')"
                 )
             )
@@ -200,6 +195,15 @@ def _check_case_branches_compatible(typed_branches, case_column) -> None:
 # BOTH args (see draken_ifnotnull in function_null_conditional.cpp); leaving arg 0
 # unaligned would trip the kernel's own branch-type check.
 _NULL_CONDITIONAL_VALUE_ARG = {"COALESCE": 0, "IFNULL": 0, "IFNOTNULL": 0, "IIF": 1}
+
+
+def _date_as_timestamp(source, target) -> bool:
+    """A DATE read as TIMESTAMP: days are not microseconds, so only a CAST converts it."""
+    return (
+        source is not None
+        and source.category == LogicalCategory.DATE
+        and target.category == LogicalCategory.TIMESTAMP
+    )
 
 
 def _descriptor_carries_meaning(target) -> bool:
@@ -300,6 +304,24 @@ def _aggregate_operand_type(node: Expression) -> Optional[_ColumnType]:
     if param_type is None or param_type.category in (None, LogicalCategory.NULL):
         return None
     return param_type
+
+
+def _retype_literal(literal, column_type, context) -> None:
+    """Settle a bound LITERAL to `column_type`, as a constant of its own.
+
+    Two identical literals share one constant column (binder_core's reuse), so a
+    retype under that identity would hand the other occurrence this type."""
+    old = literal.schema_column
+    literal.type = column_type
+    if old.column_type == column_type:
+        return
+    literal.schema_column = context.plan_context.columns.constant(
+        old.name,
+        column_type=column_type,
+        aliases=list(old.aliases or []),
+        value=literal.value,
+        nullable=False,
+    )
 
 
 def _aggregate_return_type(node: Expression) -> Optional[_ColumnType]:
@@ -832,6 +854,8 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
                         and param.value != set()
                     ):
                         continue
+                    if _date_as_timestamp(param.type, result_type):
+                        continue  # cast below, as a DATE column is
                     _new_value = native_literal_value(
                         parse_value(_result_type_lc, param.value), result_type
                     )
@@ -920,6 +944,11 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
                             _arg, result_type, plan_context=context.plan_context
                         )
                         continue
+                    if _date_as_timestamp(_arg_ct, result_type):
+                        _params[_i] = _bound_cast_node(
+                            _arg, result_type, plan_context=context.plan_context
+                        )
+                        continue
                     if _arg_ct.physical != result_type.physical:
                         continue
                     if not _descriptor_carries_meaning(result_type):
@@ -950,11 +979,10 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
             cond_ct = cond_sc.column_type if cond_sc is not None else None
             if cond_ct is None or cond_ct == _CT_NULL:
                 if cond.node_type == NodeType.LITERAL and cond.value is None:
-                    cond.type = _lt.BOOLEAN
-                    if cond_sc is not None:
-                        cond.schema_column = context.plan_context.columns.retype(
-                            cond_sc, _lt.BOOLEAN
-                        )
+                    if cond_sc is None:
+                        cond.type = _lt.BOOLEAN
+                    else:
+                        _retype_literal(cond, _lt.BOOLEAN, context)
                 continue
             if cond_ct.category != LogicalCategory.BOOLEAN:
                 raise IncorrectTypeError(
@@ -1028,14 +1056,15 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
                 sc = branch.schema_column
                 if sc is None or sc.column_type is None or sc.column_type == _CT_NULL:
                     return branch
-                if branch.node_type == NodeType.LITERAL and branch.value is not None:
+                if (
+                    branch.node_type == NodeType.LITERAL
+                    and branch.value is not None
+                    and not _date_as_timestamp(sc.column_type, result_ct)
+                ):
                     branch.value = native_literal_value(
                         parse_value(_result_cat, branch.value), result_ct
                     )
-                    branch.type = result_ct  # ColumnType
-                    branch.schema_column = context.plan_context.columns.retype(
-                        sc, result_ct
-                    )
+                    _retype_literal(branch, result_ct, context)
                     return branch
                 if sc.column_type == result_ct:
                     return branch
