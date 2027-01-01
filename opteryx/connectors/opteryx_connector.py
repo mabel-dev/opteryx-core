@@ -2117,7 +2117,10 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             return
         definitions.refuse_rename_of_external_table(relative_id, new_relative_id)
         catalog.rename_dataset(relative_id, new_relative_id, author=author)
-        definitions.external_table_renamed(relative_id)
+        if hasattr(definitions, "external_table_described"):
+            definitions.external_table_renamed(relative_id, new_relative_id, author=author)
+        else:  # a catalog that keeps no relationships of tables it does not hold
+            definitions.external_table_renamed(relative_id)
 
     def set_workspace_property(
         self, workspace_name: str, property_name: str, value, author: Optional[str] = None
@@ -2663,8 +2666,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         Broken rows are skipped: one whose column was dropped is a record of
         what went wrong, not a declaration to re-issue.
         """
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        workspace, relative_id, catalog = self._definitions(relation_name)
         declarations = []
         for relationship in catalog.list_relationships(relative_id):
             if relationship.get("status") == "broken":
@@ -3542,9 +3544,15 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog's API takes an identifier. What the catalog then STORES is split
         again, into its own fields; the dotted form never reaches storage.
         """
-        workspace, relative_id = self._parse_identifier(".".join(relation_parts))
+        workspace, relative_id, catalog = self._writable_definitions(
+            ".".join(relation_parts), "ADD CONSTRAINT"
+        )
+        definitions = self._external_definitions(workspace)
+        if definitions is not None and not hasattr(definitions, "external_table_described"):
+            raise UnsupportedSyntaxError(
+                "**ADD CONSTRAINT** on a table in an external catalog needs a newer opteryx-catalog."
+            )
         _, references_relative_id = self._parse_identifier(".".join(references_relation_parts))
-        catalog = self._get_catalog(workspace)
         catalog.declare_relationship(
             relative_id,
             constraint_name,
@@ -3577,8 +3585,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             # when the newer wheel arrives.
             ConstraintNotFound = KeyError
 
-        workspace, relative_id = self._parse_identifier(".".join(relation_parts))
-        catalog = self._get_catalog(workspace)
+        _, relative_id, catalog = self._writable_definitions(
+            ".".join(relation_parts), "DROP CONSTRAINT"
+        )
         try:
             return catalog.drop_relationship(
                 relative_id, constraint_name, author=author, missing_ok=if_exists
@@ -3604,8 +3613,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         stripped: the binder needs to know they exist in order to not act on
         them, and dropping them here would make that decision unmakeable.
         """
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        _, relative_id, catalog = self._definitions(relation_name)
 
         # A catalog wheel that predates §9's verification has no such method.
         # Same skew tolerance as drop_relationship: the drop then proceeds
@@ -3641,8 +3649,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         self, relation_name: str, column_name: str, author: Optional[str] = None
     ) -> List[dict]:
         """Mark broken what the dropped column left pointing at nothing."""
-        workspace, relative_id = self._parse_identifier(relation_name)
-        catalog = self._get_catalog(workspace)
+        _, relative_id, catalog = self._definitions(relation_name)
 
         breaker = getattr(catalog, "break_relationships_through_column", None)
         if breaker is None:
@@ -4050,6 +4057,9 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
             catalog.update_dataset_description(
                 identifier=identifier, description=comment, describer=describer
             )
+            definitions = self._external_definitions(workspace)
+            if definitions is not None and hasattr(definitions, "external_table_described"):
+                definitions.external_table_described(relative_id, comment)
             return
         if object_name_type == TableType.View:
             # Update view comment
