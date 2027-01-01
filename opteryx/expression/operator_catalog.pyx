@@ -827,7 +827,7 @@ OPERATOR_DEFINITIONS = {
             ),
             ExampleDefinition(
                 "SELECT CAST(1 AS DECIMAL(10,2)) / 3;",
-                ("0.33333333",),
+                ("0.3333333333333333",),
             ),
             ExampleDefinition(
                 "SELECT CAST('2026-01-01' AS TIMESTAMP) + INTERVAL '1' MONTH / 2;",

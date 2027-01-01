@@ -1954,6 +1954,15 @@ public:
         }
         it->second->set_seed(std::move(seed));
     }
+    // GROUP BY ROLLUP over no rows: the total rows to emit instead. Plan-time only.
+    void set_groupby_empty_total(size_t p, MorselPtr m) {
+        auto it = groupby_sinks_.find(p);
+        if (it == groupby_sinks_.end() || pipelines[p]->sink.get() != it->second) {
+            throw std::runtime_error(
+                "set_groupby_empty_total: pipeline does not sink into a GROUP BY");
+        }
+        it->second->empty_total = std::move(m);
+    }
     // The planner's manifest bounds for the GROUP BY keys (direct-array GROUP BY):
     // one (lo, hi, known) per key, plus the scans' total rows (-1 = unknown) that
     // size the slot budget. Plan-time only; a layout hint, never trusted for results.

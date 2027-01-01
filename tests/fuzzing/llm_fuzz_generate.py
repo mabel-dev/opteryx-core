@@ -30,6 +30,24 @@ SHAPES = {
     "aggregates": "less common aggregates: COUNT(DISTINCT), MEDIAN, CASE inside aggregates",
 }
 
+# Each request also has to use two of these, so one shape does not settle into one query.
+FEATURES = (
+    "ORDER BY over enough columns to leave no ties, with LIMIT and OFFSET",
+    "GROUP BY ROLLUP",
+    "DISTINCT inside a CTE that is read more than once",
+    "a NULL literal in one UNION leg where another leg has a DECIMAL",
+    "a window function over a GROUP BY result",
+    "arithmetic on DECIMAL columns, including division",
+    "a LEFT JOIN with an aggregate over an expression from the other side",
+    "COALESCE or NULLIF over columns from two tables",
+    "a negative number multiplied into an aggregate argument",
+    "CAST to VARCHAR of a very small or very large number",
+    "a CASE with no ELSE",
+    "BETWEEN with bounds that can be NULL",
+    "an empty result feeding an aggregate",
+    "a derived table nested inside another derived table",
+)
+
 SYSTEM = """You write SQL test queries that look for bugs in a SQL engine by comparing its answers with other engines.
 Tables (all columns nullable):
 t0(id BIGINT, k BIGINT, v DOUBLE, s VARCHAR, d DATE, flag BOOLEAN)  -- 40 rows
@@ -64,15 +82,24 @@ SCHEMA = {
 }
 
 
-def ask(url: str, key: str, model: str, shape: str, seed: int) -> dict:
+def features_for(i: int) -> list:
+    """Two different features for request `i`; every one comes round before any repeats."""
+    half = len(FEATURES) // 2
+    return [FEATURES[i % half], FEATURES[half + (i + i // half) % half]]
+
+
+def ask(url: str, key: str, model: str, shape: str, features: list, seed: int) -> dict:
     body = {
         "model": model,
         "temperature": 0.8,
         "seed": seed,
-        "max_tokens": 700,
+        "max_tokens": 900,
         "messages": [
             {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"Write a query using {SHAPES[shape]}."},
+            {
+                "role": "user",
+                "content": f"Write a query using {SHAPES[shape]}. It must also use: {features[0]}; and {features[1]}.",
+            },
         ],
         "response_format": {"type": "json_schema", "json_schema": {"name": "case", "strict": True, "schema": SCHEMA}},
     }
@@ -87,6 +114,7 @@ def ask(url: str, key: str, model: str, shape: str, seed: int) -> dict:
     case = {
         "model": model,
         "shape": shape,
+        "features": features,
         "seed": seed,
         "seconds": round(time.time() - start, 2),
         "raw": reply["choices"][0]["message"]["content"],
@@ -107,7 +135,7 @@ def main() -> None:
     with open(path, "a") as out:
         for i in range(count):
             shape = list(SHAPES)[i % len(SHAPES)]
-            out.write(json.dumps(ask(url, key, model, shape, first_seed + i)) + "\n")
+            out.write(json.dumps(ask(url, key, model, shape, features_for(i), first_seed + i)) + "\n")
             out.flush()
             if i % 10 == 9:
                 print(f"{i + 1}/{count}", flush=True)

@@ -220,3 +220,18 @@ def test_constant_operand_embeds_once():
     rows, drift, ratio = out.split()
     assert rows == "256" and float(drift) < 1e-3, out
     assert float(ratio) < 20, out
+
+
+def test_a_repeated_query_comes_from_the_cache_and_the_oldest_is_dropped():
+    out = _run(
+        "first = embed(['brown dog'], True)\n"
+        "assert qwen3_native.query_cache_hits() == 0\n"
+        "assert embed(['brown dog'], True) == first and qwen3_native.query_cache_hits() == 1\n"
+        "embed(['brown dog'], False)\n"
+        "assert qwen3_native.query_cache_hits() == 1, 'documents are not cached'\n"
+        "for i in range(128):\n"
+        "    embed([f'prompt {i}'], True)\n"
+        "assert embed(['brown dog'], True) == first and qwen3_native.query_cache_hits() == 1, 'evicted'\n"
+        "print('ok')\n"
+    )
+    assert out.strip() == "ok", out

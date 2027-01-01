@@ -99,9 +99,6 @@ _CANONICAL_BY_CATEGORY = {
 _DECIMAL_MAX_PRECISION = 38  # int128 (DECIMAL128) now available; raise only past 38
 
 
-_DECIMAL_MIN_SCALE = 6       # SQL Server's floor when reducing scale on overflow
-
-
 def _decimal_ps(ct: ColumnType):
     """(precision, scale) for a numeric operand: DECIMAL as-is, INTEGER as (digits, 0)."""
     if ct.category == LogicalCategory.DECIMAL:
@@ -140,7 +137,7 @@ def _decimal_result(left: ColumnType, right: ColumnType, op: str) -> ColumnType:
     MATCHES THE RUNTIME (draken_native.cpp `decimal_*_dispatch`):
       Plus/Minus: scale = max(s1,s2);  precision = max(s1,s2) + max(p1-s1, p2-s2) + 1
       Multiply:   scale = s1+s2;       precision = p1 + p2          (NB: no `+1`)
-      Divide:     scale = max(s1+6,6); precision = p1 + 6           (NB: pa+6 cap)
+      Divide:     not here - DECIMAL `/` is FLOAT64 (operator_map)
 
     The binder MUST agree with what the runtime actually computes. Decision E's
     earlier formulas (mul p1+p2+1, divide scale s1+p2+1) and "reduce-scale-then-raise"
@@ -156,9 +153,6 @@ def _decimal_result(left: ColumnType, right: ColumnType, op: str) -> ColumnType:
     elif op == "Multiply":
         precision = p1 + p2
         scale = s1 + s2
-    elif op == "Divide":
-        scale = max(s1 + _DECIMAL_MIN_SCALE, _DECIMAL_MIN_SCALE)
-        precision = p1 + _DECIMAL_MIN_SCALE
     else:
         raise NotImplementedError(f"no DECIMAL result rule for operator {op!r}")
     return _make_decimal(precision, scale)

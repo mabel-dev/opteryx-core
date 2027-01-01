@@ -64,11 +64,12 @@ computed columns and legs over several relations need nothing special:
 The Project above the join gives the left leg's columns their names back, and is
 published to the steps that restate them (`_publish_outputs`).
 
-A wildcard leg is left for a later stage: its column count is not known until it is
-bound, so it cannot be named by position here.
+A wildcard leg is refused: its column count is not known until it is bound, so it
+cannot be named by position here.
 """
 
 from opteryx.compiled.structures.expressions import Expression
+from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
 from opteryx.expression import format_expression
 from opteryx.models import LogicalColumn
@@ -240,7 +241,6 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
         return any(
             node.node_type in (LogicalPlanStepType.Intersect, LogicalPlanStepType.Except)
             and node.modifier == "All"
-            and not _is_wildcard(node.columns)
             for _, node in plan.nodes(True)
         )
 
@@ -251,7 +251,6 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
         if (
             node.node_type in (LogicalPlanStepType.Intersect, LogicalPlanStepType.Except)
             and node.modifier == "All"
-            and not _is_wildcard(node.columns)
         ):
             context.bag.setdefault("all_nodes", []).append(context.node_id)
 
@@ -266,12 +265,16 @@ class IntersectExceptAllToWindowJoinStrategy(PlanRewriteStrategy):
             left_leg, right_leg = plan.legs(nid)
 
             left_node, right_node = _projection_node(plan, left_leg), _projection_node(plan, right_leg)
-            if (
-                left_node is None
-                or right_node is None
-                or _is_wildcard(left_node.columns)
-                or _is_wildcard(right_node.columns)
+            if any(
+                leg is not None and _is_wildcard(leg.columns)
+                for leg in (setop, left_node, right_node)
             ):
+                operator = "EXCEPT" if is_except else "INTERSECT"
+                raise UnsupportedSyntaxError(
+                    f"{operator} ALL does not support SELECT *; name the columns on both sides."
+                )
+
+            if left_node is None or right_node is None:
                 # Not rewritable: the set op stays, and fails loud where nothing can
                 # execute it. The planner has already refused unequal column counts.
                 continue

@@ -165,6 +165,7 @@ VecResult draken__bm25_term(void* ctx, const DrakenVector* const* args, uint32_t
 VecResult draken_array_contains_any(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_array_contains_all(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_greatest(void* ctx, const DrakenVector* const* args, uint32_t nargs);
+VecResult draken_concat_ws_array(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_least(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_split(void* ctx, const DrakenVector* const* args, uint32_t nargs);
 VecResult draken_generate_series(void* ctx, const DrakenVector* const* args, uint32_t nargs);
@@ -670,6 +671,10 @@ static std::map<std::string, kernel_fn_t> _kernel_registry = {
     {"draken_array_contains_all", (kernel_fn_t)&draken_array_contains_all},
     {"draken_array_compare", (kernel_fn_t)&draken_array_compare},
     {"draken_greatest", (kernel_fn_t)&draken_greatest},
+    // CONCAT_WS(separator, array), one name per overload; the string forms have no kernel.
+    {"draken_concat_ws_array_varchar", (kernel_fn_t)&draken_concat_ws_array},
+    {"draken_concat_ws_array_nvarchar", (kernel_fn_t)&draken_concat_ws_array},
+    {"draken_concat_ws_array_varbinary", (kernel_fn_t)&draken_concat_ws_array},
     {"draken_least", (kernel_fn_t)&draken_least},
     {"draken_split", (kernel_fn_t)&draken_split},
     {"draken_generate_series", (kernel_fn_t)&draken_generate_series},

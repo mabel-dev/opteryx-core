@@ -1476,7 +1476,7 @@ def _bind_new_column(node, node_type, column_name, context, schemas):
         if (
             _result_cat == LogicalCategory.DECIMAL
             and node_type == NodeType.BINARY_OPERATOR
-            and node.value in ("Plus", "Minus", "Multiply", "Divide")
+            and node.value in ("Plus", "Minus", "Multiply")
             and node.left is not None
             and node.right is not None
         ):

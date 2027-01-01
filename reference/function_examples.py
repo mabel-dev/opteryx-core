@@ -65,6 +65,8 @@ FUNCTION_EXAMPLES: dict[str, tuple[Example, ...]] = {
         # NULL values are skipped together with their separator - the reason to
         # reach for CONCAT_WS over `||`.
         Example(sql="SELECT CONCAT_WS('-', 'a', NULL, 'c');", result=("a-c",)),
+        # An array is joined the same way - with ARRAY_AGG, one string per group.
+        Example(sql="SELECT CONCAT_WS('/', SPLIT('a.b.c', '.'));", result=("a/b/c",)),
         Example(
             sql=(
                 "SELECT\n"

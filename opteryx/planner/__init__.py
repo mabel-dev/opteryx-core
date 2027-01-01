@@ -37,6 +37,7 @@
 """
 
 import os
+import re
 from importlib.machinery import EXTENSION_SUFFIXES
 
 
@@ -76,6 +77,9 @@ import time
 from typing import Any, Dict, Generator, Iterable, Optional, Union
 
 from opteryx.compiled.structures.expressions import Expression
+from opteryx.exceptions import ColumnNotFoundError
+from opteryx.exceptions import compose
+from opteryx.exceptions import md_column
 from opteryx.exceptions import SqlError
 from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.expression import NodeType
@@ -274,6 +278,38 @@ def attach_source_position(error, statement) -> None:
         # editor draws a caret there. Better a narrow truth than a wrong underline.
         end = start
     error.position = SourcePosition(start[0], start[1], end[0], end[1], start[2], end[2])
+
+
+def _explain_missing_column(error, clean_sql) -> None:
+    """Say why a "column cannot be found" happened, where the statement shows it.
+
+    Two habits from other databases end here: a string in double quotes, which is
+    a column name in this dialect, and a SELECT alias used in WHERE. Needs the
+    submitted text, which only the planner boundary holds.
+    """
+    if error.position is None or error.column is None:
+        return
+    sql = str(getattr(clean_sql, "source", clean_sql))
+    written = sql[error.position.start_offset : error.position.end_offset]
+    before = sql[: error.position.start_offset]
+    headline = f"Column {md_column(error.column)} cannot be found"
+    if written.startswith('"') or before.endswith('"'):
+        advice = (
+            f"Double quotes name a column here. To write a string, use single quotes: "
+            f"`'{error.column}'`"
+        )
+    elif re.search(r"\bWHERE\b", before, re.IGNORECASE) and re.search(
+        rf"\bAS\s+{re.escape(error.column)}\b", sql, re.IGNORECASE
+    ):
+        advice = (
+            f"`{error.column}` is a name given in **SELECT**, which **WHERE** cannot "
+            f"see. Repeat the expression in **WHERE**, or select it in a subquery and "
+            f"filter outside"
+        )
+    else:
+        return
+    error.suggestion = None
+    error.args = (compose(headline, advice),)
 
 
 def parse_statement(
@@ -515,6 +551,8 @@ def bind_logical_plan(
         )
     except SqlError as error:
         attach_source_position(error, clean_sql)
+        if isinstance(error, ColumnNotFoundError):
+            _explain_missing_column(error, clean_sql)
         raise
     finally:
         telemetry.time_planning_binder += time.monotonic_ns() - start

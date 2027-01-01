@@ -168,8 +168,10 @@ def visit_aggregate_and_group(
                     f"**GROUPING**({format_expression(_operand)}) — "
                     f"{format_expression(_operand)} is not a **GROUP BY** key of this query."
                 )
-    # remove literals in the GROUP BY clause, they form one group
-    node.groups = [g for g in node.groups if g.node_type != NodeType.LITERAL]
+    # remove literals in the GROUP BY clause, they form one group - except under grouping
+    # sets, where a constant key is NULL in the sets that roll it up
+    if not (node.node_type in steps_with("grouping_sets") and node.grouping_sets is not None):
+        node.groups = [g for g in node.groups if g.node_type != NodeType.LITERAL]
     # 2) the columns referenced in the SELECT
     identifier_columns = get_all_nodes_of_type(
         node.aggregates + node.groups, select_nodes=(NodeType.IDENTIFIER,)

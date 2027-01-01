@@ -4,7 +4,7 @@ It used to return 0 — a silent wrong answer — because CASE/IIF evaluated eve
 branch, so a guarded `CASE WHEN d = 0 THEN 0 ELSE n DIV d END` would have crashed.
 Lazy branch evaluation removed that reason. Scope: integer DIV and % (INT8..INT64,
 UINT8..UINT64, and the DECIMAL128 promotion of UINT64 x INT64). NOT in scope:
-`/` (true division, IEEE: x / 0 is +-inf or NaN) and DECIMAL true division (a NULL row).
+`/` (true division, IEEE: x / 0 is +-inf or NaN), DECIMAL operands included.
 A NULL row's divisor is never inspected.
 """
 

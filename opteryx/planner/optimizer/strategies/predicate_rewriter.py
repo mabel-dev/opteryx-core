@@ -2450,7 +2450,12 @@ def _rewrite_function(function, telemetry: QueryTelemetry, *, plan_context):
     # draken_concat_ws kernel. NOTE: CONCAT/CONCAT_WS correctness depending on
     # this optimizer pass at all is a known smell — under DISABLE_OPTIMIZER=1
     # every arity fails (the architect's choice, rather than a kernel).
-    if function.value == "CONCAT_WS" and len(function.parameters) >= 2:
+    # CONCAT_WS(sep, array) is a kernel of its own, and is left as it is.
+    if (
+        function.value == "CONCAT_WS"
+        and len(function.parameters) >= 2
+        and not function.function_ref.selected_overload.id.startswith("CONCAT_WS_array_")
+    ):
         telemetry.optimization_predicate_rewriter_concatws_to_double_pipe += 1
         _chain_ct = _concat_chain_type(function)
         left_node = _desugar_concat_ws(function, _chain_ct, plan_context=plan_context)

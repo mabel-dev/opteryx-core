@@ -98,7 +98,7 @@ def _oracle(op_name, lval, rval, result_scale):
     elif op_name == "Multiply":
         v = a * b
     else:  # Divide
-        v = a / b
+        return float(a) / float(b)
     return v.quantize(Decimal(1).scaleb(-result_scale), rounding=ROUND_HALF_EVEN)
 
 
@@ -126,8 +126,9 @@ def test_decimal_binop_promotion_differential():
         lsrc = _src_for("left", ls)
         rsrc = _src_for("right", rs)
         for op_name, (sql_op, op_code) in OPS.items():
-            result_ct = _decimal_result(lct, rct, op_name)
-            result_scale = result_ct.logical.scale
+            # `/` is FLOAT64 (ruled 2027-01-01); the other three keep DECIMAL.
+            result_ct = L.FLOAT64 if op_name == "Divide" else _decimal_result(lct, rct, op_name)
+            result_scale = None if op_name == "Divide" else result_ct.logical.scale
             lphys = lct.physical.name
             rphys = rct.physical.name
             resphys = result_ct.physical.name
@@ -157,7 +158,9 @@ def test_decimal_binop_promotion_differential():
                             f"{lphys} {op_name} {rphys} row{idx}: expected NULL got {actual!r}"
                         )
                     continue
-                if actual is None or Decimal(actual) != expected:
+                if actual is None or (
+                    actual if op_name == "Divide" else Decimal(actual)
+                ) != expected:
                     failures.append(
                         f"{lphys}({lval}) {op_name} {rphys}({rval}) -> "
                         f"{resphys} s{result_scale} row{idx}: "

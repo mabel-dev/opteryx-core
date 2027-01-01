@@ -318,6 +318,19 @@ def _close_set_operation_leg(plan: LogicalPlan, exit_nid: str, *, plan_context) 
     plan[exit_nid] = project_step
 
 
+def _name_leg_columns_apart(leg_plan: LogicalPlan) -> None:
+    """A later leg of a set operation lends the result no names, so two of its columns
+    sharing one (`SELECT NULL, NULL`) is not the ambiguity it is in a result."""
+    seen: set = set()
+    for column in _set_operation_leg_columns(leg_plan) or []:
+        if column.node_type == NodeType.WILDCARD:
+            continue
+        name = (column.alias or format_expression(column)).lower()
+        if name in seen:
+            column.alias = f"$leg_{random_string(8)}"
+        seen.add(name)
+
+
 def _set_operation_leg_arity(leg_plan: LogicalPlan) -> Optional[int]:
     """How many columns one leg of a set operation projects, or None when only the
     binder can say.
@@ -815,14 +828,15 @@ def _expand_grouping_elements(elements: list):
     that denotes exactly one set (itself), which is why a GROUP BY with no construct in
     it falls out of the same code as a single set over all its keys.
 
-    De-duplication is by rendered expression, the same identity the binder resolves on,
-    so `ROLLUP(a, a)` collapses to one key column with the sets still distinct by depth.
+    De-duplication is by rendered expression, qualifiers included (`t.k` and `u.k` are
+    two columns), so `ROLLUP(a, a)` collapses to one key column with the sets still
+    distinct by depth. Two spellings of one column (`k`, `t.k`) are collapsed by the binder.
     """
     key_positions: dict = {}
     keys: list = []
 
     def _position(expr):
-        rendered = format_expression(expr).lower()
+        rendered = format_expression(expr, qualify=True).lower()
         if rendered not in key_positions:
             key_positions[rendered] = len(keys)
             keys.append(expr)
@@ -849,6 +863,28 @@ def _expand_grouping_elements(elements: list):
     ]
 
     return keys, grouping_sets
+
+
+def _refuse_aggregates_before_grouping(condition: Expression, clause: str = "**WHERE**") -> None:
+    """Refuse an aggregate or window function written in a WHERE or ON condition.
+
+    Both run before grouping and before windows are computed, so neither has a
+    value there. Left in place they reach the compiler, which fails with an
+    internal error. A subquery's own aggregates are not visited.
+    """
+    for node in get_all_nodes_of_type(condition, select_nodes=(NodeType.AGGREGATOR,)):
+        if node.over is not None:
+            raise UnsupportedSyntaxError(
+                f"`{node.value}` is a window function, which cannot be used in {clause} - "
+                f"rows are filtered before windows are computed. Move the condition to "
+                f"**QUALIFY**, for example `QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1`."
+            )
+        raise UnsupportedSyntaxError(
+            f"`{format_expression(node)}` is an aggregate with no per-row value, so it cannot "
+            f"be used in {clause} - rows are filtered before they are grouped. To filter groups, "
+            f"use **HAVING** after **GROUP BY**; to compare each row with a total, use a "
+            f"subquery, for example `WHERE id = (SELECT MAX(id) FROM ...)`."
+        )
 
 
 def _validate_where_clause_expression(
@@ -2037,6 +2073,17 @@ class _BySpelling:
         return value
 
 
+def _grouped_identity(node) -> str:
+    """`node` with its qualifiers: a rendering drops them, and `SUM(a.id)` is not `SUM(b.id)`."""
+    _identifiers = get_all_nodes_of_type(node, select_nodes=(NodeType.IDENTIFIER,))
+    return " ".join([format_expression(node)] + [_i.qualified_name or "" for _i in _identifiers])
+
+
+def _grouped_name(names, node):
+    """The grouped column a computed expression stands for, its qualified spelling first."""
+    return names.get(_grouped_identity(node)) or names.get(format_expression(node))
+
+
 def _grouped_reference_keys(node) -> tuple:
     """The spellings an expression above the grouping may use to name `node`.
 
@@ -2116,7 +2163,7 @@ def _rebase_over_aggregate(
     if tree.node_type == NodeType.IDENTIFIER and tree.source_column:
         _name = names.get(tree.source_column)
     if _name is None:
-        _name = names.get(format_expression(tree))
+        _name = _grouped_name(names, tree)
 
     if _name is not None:
         _reference = LogicalColumn(
@@ -2126,10 +2173,15 @@ def _rebase_over_aggregate(
             span=tree.span if tree.node_type in _SPANNED_NODE_TYPES else None,
             arena=tree.arena,
         )
-        # The name the CALLER sees is the expression they wrote, not the grouped
-        # relation's internal column name — `SELECT SUM(x)` answers `SUM(x)` whether or
-        # not a window made the grouping a relation.
-        _reference.query_column = tree.query_column or format_expression(tree)
+        # The name the CALLER sees is what they would get without a window, not the
+        # grouped relation's internal column name: `k` for `a.k`, `SUM(a.x)` qualified.
+        _written = tree.query_column or format_expression(
+            tree, tree.node_type != NodeType.IDENTIFIER
+        )
+        # The same strip the Project applies (binder/project.py).
+        if tree.node_type == NodeType.IDENTIFIER and _written == f"{tree.source}.{tree.source_column}":
+            _written = tree.source_column
+        _reference.query_column = _written
         memo[id(tree)] = _reference
         return _reference
 
@@ -2627,6 +2679,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         if len(_relations) == 0:
             raise UnsupportedSyntaxError("Statement has a **WHERE** clause but no **FROM** clause.")
         _validate_where_clause_expression(_selection)
+        _refuse_aggregates_before_grouping(_selection)
         selection_step = FilterStep()
         selection_step.condition = _selection
         previous_step_id, step_id = step_id, inner_plan.add_node(selection_step)
@@ -2993,6 +3046,16 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
             _rewritten_groups.append(_group_expr)
         _groups = _rewritten_groups
 
+    if _grouping_sets is not None:
+        # A constant key is NULL in the sets that roll it up, so a SELECT item writing the
+        # same constant has to BE the key: each written literal binds its own identity.
+        _constants = {
+            format_expression(_column): _column
+            for _column in _projection
+            if not get_all_nodes_of_type(_column, select_nodes=(NodeType.IDENTIFIER, NodeType.AGGREGATOR))
+        }
+        _groups = [_constants.get(format_expression(_key), _key) for _key in _groups]
+
 
     # ---- HAVING, resolved against the group keys ------------------------------------
     #
@@ -3271,22 +3334,26 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
 
         # One aggregate, however many times it is written. `SUM(x) AS revenue` in the
         # SELECT list, a bare `SUM(x)` inside a window's argument and a third in HAVING
-        # are ONE grouped column that all three read. Deduped on the RENDERING, which is
-        # also the name the column crosses the boundary under — the aliases are re-applied
-        # above it, on the references, so which spelling wins here does not name anything.
+        # are ONE grouped column that all three read. The aliases are re-applied above
+        # it, on the references, so which spelling wins here does not name anything.
         _grouped_aggregates: list = []
-        _seen_renderings: set = set()
+        _seen_identities: set = set()
         for _aggregate in _aggregates:
-            _rendering = format_expression(_aggregate)
-            if _rendering not in _seen_renderings:
-                _seen_renderings.add(_rendering)
+            _identity = _grouped_identity(_aggregate)
+            if _identity not in _seen_identities:
+                _seen_identities.add(_identity)
                 _grouped_aggregates.append(_aggregate)
 
         # The columns the grouped relation exposes, and the spellings that reach each.
         # A literal group key is dropped: it forms one group and names no column (the
-        # binder strips it from `groups` for the same reason).
+        # binder strips it from `groups` for the same reason). Under grouping sets it is a
+        # column, NULL where rolled up.
+        # shortcut: there every equal literal above the grouping reads that column; match
+        # by node if a query ever writes the constant for another purpose.
         _grouped_columns: list = [
-            _key for _key in _grouped_keys if _key.node_type != NodeType.LITERAL
+            _key
+            for _key in _grouped_keys
+            if _grouping_sets is not None or _key.node_type != NodeType.LITERAL
         ] + _grouped_aggregates
         _grouped_names = _BySpelling(plan_context)
         _grouped_taken: set = set()
@@ -3317,6 +3384,8 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
             _grouped_taken.add(_output_name)
             for _key in _grouped_reference_keys(_column):
                 _grouped_names.add(_key, _output_name)
+            if _column.node_type != NodeType.IDENTIFIER:
+                _grouped_names.add(_grouped_identity(_column), _output_name)
 
         # A SELECT alias standing for a group key or an aggregate reaches the grouped
         # relation too. HAVING is planned BELOW the boundary (see the note where its
@@ -3334,7 +3403,7 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
             if _column.node_type == NodeType.IDENTIFIER and _column.source_column:
                 _target = _grouped_names.get(_column.source_column)
             if _target is None:
-                _target = _grouped_names.get(format_expression(_column))
+                _target = _grouped_name(_grouped_names, _column)
             if _target is not None:
                 _grouped_names.add(_column.alias, _target)
 
@@ -3360,7 +3429,22 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
         _IN_WINDOW_ORDER_BY = "a window's **ORDER BY**"
         _IN_WINDOW_ARGUMENT = "a window function's arguments"
         for _index, _column in enumerate(_projection):
+            # A computed column is named by its text, which has to be read before the
+            # grouped references replace parts of it. One reading a window's output is
+            # left to the binder: that part has no written text.
+            _written = None
+            if (
+                not _column.alias
+                and _column.node_type not in (NodeType.IDENTIFIER, NodeType.WILDCARD)
+                and not any(
+                    _i.source_column in _window_output_aliases
+                    for _i in get_all_nodes_of_type(_column, select_nodes=(NodeType.IDENTIFIER,))
+                )
+            ):
+                _written = format_expression(_column, True)
             _projection[_index] = _rebase(_column, "the **SELECT** clause")
+            if _written and _projection[_index].node_type != NodeType.IDENTIFIER:
+                _projection[_index].alias = _written
         _having = _rebase(_having, "the **HAVING** clause")
         _qualify = _rebase(_qualify, "the **QUALIFY** clause")
         if isinstance(_order_by, list):
@@ -3403,7 +3487,11 @@ def inner_query_planner(ast_branch: dict, *, plan_context) -> LogicalPlan:
 
         if _grouped_keys:
             _grouped_step = AggregateAndGroupStep()
-            _grouped_step.groups = _grouped_keys
+            # Under grouping sets no key was dropped above, so the outputs lead with them;
+            # a constant key must be the very object the Project emits, like an aggregate.
+            _grouped_step.groups = (
+                _grouped_keys if _grouping_sets is None else _grouped_outputs[: len(_grouped_keys)]
+            )
             _grouped_step.aggregates = _grouped_aggregates
             _grouped_step.projection = list(_grouped_outputs)
             # None = one set over every key (a plain GROUP BY) — see the note on the
@@ -3956,6 +4044,7 @@ def process_join_tree(join: dict, *, plan_context) -> PlanStep:
             _validate_where_clause_expression(
                 join_on, clause_label="JOIN condition", example_prefix="ON "
             )
+            _refuse_aggregates_before_grouping(join_on, "a **JOIN** condition")
         if join_condition == "Using":
             join_using = [
                 logical_planner_builders.build(identifier[0], plan_context=plan_context)
@@ -4450,6 +4539,7 @@ def plan_query(statement: dict, *, plan_context) -> LogicalPlan:
                 f"{op_type.upper()}: column count mismatch — left has {left_arity}, right has {right_arity}"
             )
 
+        _name_leg_columns_apart(right_plan)
         right_plan = rename_relations(right_plan, prefix=UNION_ALIAS_PREFIX, plan_context=plan_context)
         plan.absorb(right_plan)
         subquery_entry_id = right_plan.exit_point()

@@ -5861,6 +5861,11 @@ struct GroupBySinkBase : Sink {
     // treat those groups exactly as sunk ones. groups == 0: none.
     GroupSeed seed;
 
+    // GROUP BY ROLLUP's total rows when the input has no rows at all: a grouping set
+    // naming no key still has its one row. Built at plan time; nullptr = no such set.
+    MorselPtr empty_total;
+    std::atomic<bool> saw_rows{false};
+
     // The planner's manifest bounds per key (direct-array layout hint) and the
     // scans' total rows (slot budget). Empty = none given.
     std::vector<int64_t> da_lo, da_hi;
@@ -7722,6 +7727,8 @@ struct GroupBySink : GroupBySinkBase {
 
     SinkResult sink(const MorselPtr& in, GlobalSinkState& gs, LocalSinkState& ls,
                     ErrCtx& err) override {
+        if (empty_total && in->num_rows() != 0 && !saw_rows.load(std::memory_order_relaxed))
+            saw_rows.store(true, std::memory_order_relaxed);
         auto& l = static_cast<GroupByLocal&>(ls);
         if (in->num_rows() == 0) return SinkResult::CONTINUE;
         if (!l.init) {
@@ -10393,6 +10400,13 @@ struct GroupBySink : GroupBySinkBase {
 
     void finalize(GlobalSinkState& gs, ErrCtx& err) override {
         auto& g = static_cast<GroupByGlobal&>(gs);
+        if (empty_total && !saw_rows.load(std::memory_order_relaxed)) {
+            if (!out->append(empty_total)) {
+                err.code = 1;
+                err.msg = out->error().c_str();
+            }
+            return;
+        }
         if (seed.groups > 0 && !queue_seed(g, err)) return;
         // Spilled groups: each claim is one partition's row group of some unit.
         const bool spilled = g.spill.spilled();

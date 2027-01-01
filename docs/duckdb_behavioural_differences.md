@@ -98,9 +98,9 @@ arithmetic (`int` with `float`) promotes the integer operand to float.
 
 ### Decimal arithmetic stays decimal
 
-`DECIMAL / DECIMAL` returns `DECIMAL`; `DECIMAL` mixed with an integer keeps decimal
-semantics rather than promoting to float. (Note: very precise decimal results may still
-differ from DuckDB in trailing digits depending on scale handling.)
+`+`, `-`, `*` and `%` over `DECIMAL`, or `DECIMAL` and an integer, return `DECIMAL`
+rather than promoting to float. `/` is the exception: as in DuckDB it returns a
+floating-point result, so `x / 0` is `inf` and `0 / 0` is `nan`.
 
 ### Floating-point aggregates are not bit-identical
 

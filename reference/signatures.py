@@ -34,6 +34,10 @@ _TYPE_LABELS = {
     "varchar": "varchar",
     "nvarchar": "nvarchar",
     "varbinary": "varbinary",
+    # CONCAT_WS(separator, array): an array of one string type.
+    "array<varchar>": "array<varchar>",
+    "array<nvarchar>": "array<nvarchar>",
+    "array<varbinary>": "array<varbinary>",
     # A `LAMBDA x : body` argument (TRANSFORM, FILTER, ANY_MATCH, ALL_MATCH).
     "lambda": "lambda",
 }

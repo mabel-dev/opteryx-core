@@ -51,6 +51,7 @@ from opteryx.operators.aggregate.helpers import ORDERED_SET_AGGREGATES
 from opteryx.operators.window.helpers import GATHERED_FUNCTIONS
 from opteryx.operators.window.helpers import NAVIGATION_FUNCTIONS
 from opteryx.operators.window.helpers import WINDOW_FUNCTIONS
+from opteryx.third_party.mbleven import compare
 from opteryx.types.logical_type import (
     ARRAY as _CT_ARRAY,
 )
@@ -202,12 +203,53 @@ def _span_of(first: dict, last: Optional[dict] = None):
 _EPOCH_DATE = datetime.date(1970, 1, 1)
 _EPOCH_DT = datetime.datetime(1970, 1, 1)
 
-# Misspellings the edit-distance detector will not reach - LENGTH is three edits from
-# LEN, past the cap, and widening the cap to catch it would let the detector start
-# guessing at names that are not near-misses at all.
-_COMMON_FUNCTION_ERRORS = {
+# Names people bring from other databases (and one abbreviation), each with what to
+# write here instead. Checked before the typo match, which is not an intent guesser:
+# it answers `NVL` with `AVG`. Add a name when it turns up in rejected queries; every
+# form offered is run by tests/unit/test_foreign_function_advice.py.
+_TIMESTAMP_ADD = "Add an interval instead, for example `CURRENT_TIMESTAMP + INTERVAL '1' DAY`"
+_DATE_PARTS = "Use `EXTRACT(YEAR FROM value)`"
+_FORMAT = "Use `FORMAT_TIMESTAMP(pattern, value)`, for example `FORMAT_TIMESTAMP('%Y', CURRENT_TIMESTAMP)`"
+_FIND = "Use `POSITION('a' IN value)`"
+_NO_JOINING = (
+    "Use `CONCAT_WS(separator, ARRAY_AGG(value))` with a **GROUP BY**, for example "
+    "`SELECT CONCAT_WS(', ', ARRAY_AGG(name)) FROM $planets GROUP BY gravity`"
+)
+# Same arguments under another name. These are answered "Did you mean `X`?", the one
+# wording an editor turns into a replace-this-word action, so nothing belongs here
+# whose arguments differ.
+_RENAMED_FUNCTIONS = {
+    "CURRENT_USER": "USER",
+    "GETDATE": "NOW",
+    "ISNULL": "IFNULL",
     "LEN": "LENGTH",
+    "NVL": "IFNULL",
+    "SYSDATE": "NOW",
 }
+_FOREIGN_FUNCTIONS = {
+    "CHARINDEX": _FIND,
+    "DATEADD": _TIMESTAMP_ADD,
+    "DATE_ADD": _TIMESTAMP_ADD,
+    "DATEPART": _DATE_PARTS,
+    "DATE_PART": _DATE_PARTS,
+    "DATE_FORMAT": _FORMAT,
+    "GROUP_CONCAT": _NO_JOINING,
+    "INSTR": _FIND,
+    "JSON_EXTRACT": "Use `value->'key'` for JSON, or `value->>'key'` for text",
+    "JSON_VALUE": "Use `value->>'key'`",
+    "LISTAGG": _NO_JOINING,
+    "NVL2": "Use `IIF(value IS NOT NULL, if_present, if_null)`",
+    "REGEXP_LIKE": "Use `value RLIKE pattern`",
+    "STARTS_WITH": "Use `value LIKE 'abc%'`",
+    "STRFTIME": _FORMAT,
+    "STRING_AGG": _NO_JOINING,
+    "STRPOS": _FIND,
+    "TO_DATE": "Use `CAST(value AS DATE)`",
+    "ZEROIFNULL": "Use `IFNULL(value, 0)`",
+}
+
+# At or below this length two edits rewrite most of the name, so only one is a typo.
+_SHORT_FUNCTION_NAME = 4
 
 
 def _is_string_literal(node) -> bool:
@@ -240,9 +282,19 @@ def _unknown_function(func: str, span=None) -> FunctionNotFoundError:
     under it - see `SqlError`. Pass it whenever it is to hand; a misspelled function
     is exactly the case a reader wants pointed at.
     """
-    likely = _COMMON_FUNCTION_ERRORS.get(func) or suggest_alternative(
-        func, aggregator_names() + _list_functions()
-    )
+    renamed = _RENAMED_FUNCTIONS.get(func.upper())
+    if renamed:
+        return FunctionNotFoundError(function=func, suggestion=renamed, span=span)
+    advice = _FOREIGN_FUNCTIONS.get(func.upper())
+    if advice:
+        return FunctionNotFoundError(
+            message=compose(f"Function {md_syntax(func)} cannot be found", advice),
+            function=func,
+            span=span,
+        )
+    likely = suggest_alternative(func, aggregator_names() + _list_functions())
+    if likely and len(func) <= _SHORT_FUNCTION_NAME and compare(likely.lower(), func.lower()) > 1:
+        likely = None
     return FunctionNotFoundError(function=func, suggestion=likely, span=span)
 
 
@@ -3720,8 +3772,13 @@ def wildcard_filter(branch, alias: Optional[List[str]] = None, key=None, *, plan
 # ----------
 
 
-def unsupported(branch, alias: Optional[List[str]] = None, key=None):
+def unsupported(branch, alias: Optional[List[str]] = None, key=None, *, plan_context=None):
     """raise an error"""
+    if key == "Convert":
+        raise UnsupportedSyntaxError(
+            "**CONVERT** is not supported. Use `CAST(value AS type)` or `value::type`, "
+            "for example `CAST(id AS VARCHAR)`."
+        )
     raise SqlError(f"Unhandled token in Syntax Tree `{key}`")
 
 

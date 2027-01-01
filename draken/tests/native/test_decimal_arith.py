@@ -323,116 +323,41 @@ class TestDecimalMul:
 # ===========================================================================
 
 class TestDecimalDiv:
-    def test_same_scale_base_case(self):
-        # DECIMAL(10,2) / DECIMAL(10,2) → result_scale = max(2+6,6) = 8
-        a = dec([Decimal('10.00')])
-        b = dec([Decimal('4.00')])
-        r = a.div(b)
-        # 10.00 / 4.00 = 2.5 → at scale 8: 2.50000000
-        actual = pylist(r)[0]
-        assert actual == Decimal('2.5'), f"expected 2.5, got {actual}"
-        assert result_scale(r) == 8
+    """DECIMAL `/` returns FLOAT64 (ruled 2027-01-01)."""
 
-    def test_different_scales(self):
-        a = dec([Decimal('3.0')], precision=10, scale=1)
-        b = dec([Decimal('2.00')], precision=10, scale=2)
+    def test_mixed_scales_divide_as_float(self):
+        a = dec([Decimal('10.00'), Decimal('-7.00')], precision=8, scale=2)
+        b = dec([Decimal('3.0000'), Decimal('2.0000')], precision=12, scale=4)
         r = a.div(b)
-        # 3.0 / 2.00 = 1.5
-        actual = pylist(r)[0]
-        assert actual == Decimal('1.5')
+        assert r.type == dn.DrakenType.FLOAT64
+        assert pylist(r) == [10.0 / 3.0, -3.5]
 
-    def test_mixed_precision(self):
-        a = dec([Decimal('10.00')], precision=8, scale=2)
-        b = dec([Decimal('3.0000')], precision=12, scale=4)
-        r = a.div(b)
-        # 10.00 / 3.0000 ≈ 3.333... with half-even rounding
-        actual = pylist(r)[0]
-        # result at scale = max(2+6,6)=8 → 8 decimal places
-        assert abs(float(str(actual)) - 10.0/3.0) < 1e-7
+    def test_small_quotient_is_not_zero(self):
+        a = dec([Decimal('0.940')], precision=12, scale=3)
+        b = dec([Decimal('10000000000.000')], precision=18, scale=3)
+        assert pylist(a.div(b)) == [9.4e-11]
 
-    def test_constant_dense(self):
+    def test_decimal128_operands(self):
+        a = dn.vector_decimal128_from_sequence([Decimal('7.00')], precision=38, scale=2)
+        b = dn.vector_decimal128_from_sequence([Decimal('2.00')], precision=38, scale=2)
+        assert pylist(a.div(b)) == [3.5]
+
+    def test_constant_and_dict_shapes(self):
         a = dec_const(Decimal('6.00'), 3)
-        b = dec([Decimal('2.00'), Decimal('3.00'), Decimal('6.00')])
-        r = a.div(b)
-        vals = pylist(r)
-        assert vals[0] == Decimal('3')
-        assert vals[1] == Decimal('2')
-        assert vals[2] == Decimal('1')
+        b = dec_dict([Decimal('2.00'), Decimal('3.00')], [0, 1, 0])
+        assert pylist(a.div(b)) == [3.0, 2.0, 3.0]
 
-    def test_dict_dense(self):
-        values = [Decimal('10.00'), Decimal('20.00')]
-        codes  = [0, 1, 0]
-        a = dec_dict(values, codes)
-        b = dec([Decimal('2.00'), Decimal('4.00'), Decimal('5.00')])
-        r = a.div(b)
-        vals = pylist(r)
-        assert vals[0] == Decimal('5')
-        assert vals[1] == Decimal('5')
-        assert vals[2] == Decimal('2')
+    def test_null_propagation(self):
+        a = dec([None, Decimal('6.00'), Decimal('9.00')])
+        b = dec([Decimal('2.00'), Decimal('3.00'), None])
+        assert pylist(a.div(b)) == [None, 2.0, None]
 
-    def test_null_propagation_left(self):
-        a = dec([None, Decimal('6.00')])
-        b = dec([Decimal('2.00'), Decimal('3.00')])
-        r = a.div(b)
-        assert pylist(r)[0] is None
-        assert pylist(r)[1] == Decimal('2')
-
-    def test_null_propagation_right(self):
-        a = dec([Decimal('6.00'), Decimal('9.00')])
-        b = dec([Decimal('3.00'), None])
-        r = a.div(b)
-        assert pylist(r)[0] == Decimal('2')
-        assert pylist(r)[1] is None
-
-    def test_all_null(self):
-        a = dec([None, None])
-        b = dec([None, None])
-        r = a.div(b)
-        assert pylist(r) == [None, None]
-
-    def test_division_by_zero_is_null(self):
-        # Zero divisor yields NULL, not a raise (decimal_arith.h header ruling,
-        # 2026-08-17): CASE/IIF evaluate every branch, so a SQL-level zero guard
-        # cannot stop the division running on the zero row.
-        a = dec([Decimal('5.00'), Decimal('6.00')])
-        b = dec([Decimal('0.00'), Decimal('3.00')])
-        r = a.div(b)
-        assert pylist(r) == [None, Decimal('2')]
-
-    def test_half_even_rounding(self):
-        # 1.00 / 8.00 = 0.125 — the "half" case at 2 decimal places
-        # at result_scale=8: 0.12500000 (exact); no rounding needed here
-        # test a true half-even: 5 / 10000 at scale=4 → 0.0005 → half-even rounds to 0.0000 or 0.0010?
-        # Actually let's test: 3 / 2 = 1.5 → half-even → 2 (rounds up since 1 is odd)
-        a = dec([Decimal('3.00')], precision=10, scale=2)
-        b = dec([Decimal('2.00')], precision=10, scale=2)
-        r = a.div(b)
-        # result at scale 8: 1.50000000 — exact
-        assert pylist(r)[0] == Decimal('1.5')
-
-    def test_result_type_is_decimal(self):
-        a = dec([Decimal('6.00')])
-        b = dec([Decimal('2.00')])
-        assert a.div(b).type == dn.DrakenType.DECIMAL
-
-    def test_decimal128_numerator_fits_128_bits(self):
-        # |a| * 10^8 < 2^128: the native 128/128 divide in udivmod_256_by_128.
-        # Rows 3-4 are half-even ties at scale 8 (0.5e-8 -> 0, 1.5e-8 -> 2e-8).
-        a = dn.vector_decimal128_from_sequence(
-            [Decimal('7.00'), Decimal('-7.00'), Decimal('1.00'), Decimal('3.00')], precision=38, scale=2)
-        b = dn.vector_decimal128_from_sequence(
-            [Decimal('3.00'), Decimal('3.00'), Decimal('200000000.00'), Decimal('200000000.00')],
-            precision=38, scale=2)
-        r = a.div(b)
-        assert r.type == dn.DrakenType.DECIMAL128
-        assert pylist(r) == [Decimal('2.33333333'), Decimal('-2.33333333'), Decimal(0), Decimal('2E-8')]
-
-    def test_decimal128_numerator_wider_than_128_bits(self):
-        # |a| * 10^6 = 10^43 > 2^128: the 256-bit long-division path.
-        a = dn.vector_decimal128_from_sequence([Decimal(10**37), Decimal(-10**37)], precision=38, scale=0)
-        b = dn.vector_decimal128_from_sequence([Decimal(3 * 10**10), Decimal(10**10)], precision=38, scale=0)
-        assert pylist(a.div(b)) == [
-            Decimal('333333333333333333333333333.333333'), Decimal(-10**27)]
+    def test_division_by_zero_is_ieee(self):
+        a = dec([Decimal('5.00'), Decimal('-5.00'), Decimal('0.00')])
+        b = dec([Decimal('0.00'), Decimal('0.00'), Decimal('0.00')])
+        vals = pylist(a.div(b))
+        assert vals[:2] == [float('inf'), float('-inf')]
+        assert vals[2] != vals[2]
 
 
 # ===========================================================================
@@ -616,12 +541,6 @@ class TestDecimalArithGuards:
         b = dec([Decimal('2.50')], precision=6, scale=2)
         r = a.mul(b)
         assert r.logical_type_scale == 4  # sa+sb = 2+2
-
-    def test_result_descriptor_propagated_div(self):
-        a = dec([Decimal('6.00')], precision=8, scale=2)
-        b = dec([Decimal('2.00')], precision=8, scale=2)
-        r = a.div(b)
-        assert r.logical_type_scale == 8  # max(2+6, 6) = 8
 
     def test_result_descriptor_propagated_mod(self):
         a = dec([Decimal('7.00')], precision=8, scale=2)

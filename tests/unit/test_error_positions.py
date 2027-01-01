@@ -27,6 +27,7 @@ import opteryx
 from opteryx.exceptions import ColumnNotFoundError
 from opteryx.exceptions import FunctionNotFoundError
 from opteryx.exceptions import QueryParseError
+from opteryx.exceptions import UnsupportedSyntaxError
 from opteryx.utils.sql import split_sql_statements
 
 
@@ -63,6 +64,78 @@ def test_parse_error_reports_the_line_the_reader_wrote():
         _run(sql)
     assert raised.value.line == 5, raised.value.line
     assert _marked(sql, raised.value) == "WEHRE"
+
+
+def test_cast_without_brackets_offers_both_cast_forms():
+    with pytest.raises(QueryParseError) as raised:
+        _run("SELECT 1\nWHERE d >= CAST '2026-01-01 00:00:00'")
+    message = str(raised.value)
+    for offered in (
+        "CAST('2026-01-01 00:00:00' AS TIMESTAMP)",
+        "'2026-01-01 00:00:00'::TIMESTAMP",
+    ):
+        assert offered in message
+        # The advice has to be something the engine will actually run.
+        _run(f"SELECT {offered}")
+
+
+def test_cast_without_brackets_does_not_guess_a_type_for_other_text():
+    with pytest.raises(QueryParseError) as raised:
+        _run("SELECT 1 WHERE d = CAST '42'")
+    assert "CAST('42' AS INTEGER)" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "sql, offered",
+    [
+        ("SELECT id FROM $planets WHERE COUNT(*) > 1", "HAVING"),
+        ("SELECT id FROM $planets WHERE id = MAX(id)", "subquery"),
+        (
+            "SELECT a.id FROM $planets a JOIN $planets b ON a.id = b.id AND COUNT(*) > 1",
+            "HAVING",
+        ),
+        ("SELECT id FROM $planets WHERE ROW_NUMBER() OVER () = 1", "QUALIFY"),
+        ("SELECT CONVERT(id, VARCHAR) FROM $planets", "CAST(value AS type)"),
+    ],
+)
+def test_statements_that_used_to_crash_say_what_to_write(sql, offered):
+    with pytest.raises(UnsupportedSyntaxError) as raised:
+        _run(sql)
+    assert offered in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM $planets WHERE id = (SELECT MAX(id) FROM $planets)",
+        "SELECT id FROM $planets QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1",
+        "SELECT id FROM $planets GROUP BY id HAVING COUNT(*) > 0",
+    ],
+)
+def test_the_forms_those_messages_offer_run(sql):
+    _run(sql)
+
+
+@pytest.mark.parametrize(
+    "sql, offered",
+    [
+        ("SELECT id FROM $planets GROUP BY id WHERE id > 1", "`WHERE` is out of place"),
+        ("SELECT * FROM $planets LIMIT 5 ORDER BY id", "`ORDER` is out of place"),
+        ("SELECT * FROM $planets WHERE id > 1 WHERE id < 5", "`AND`"),
+        ('SELECT * FROM $planets WHERE name = "Earth"', "`'Earth'`"),
+        ("SELECT id * 2 AS d FROM $planets WHERE d > 2", "cannot see"),
+    ],
+)
+def test_common_habits_are_explained(sql, offered):
+    with pytest.raises((QueryParseError, ColumnNotFoundError)) as raised:
+        _run(sql)
+    assert offered in str(raised.value)
+
+
+def test_a_plain_misspelled_column_is_still_suggested():
+    with pytest.raises(ColumnNotFoundError) as raised:
+        _run("SELECT id AS d FROM $planets WHERE nmae = 'x'")
+    assert "Did you mean `name`?" in str(raised.value)
 
 
 def test_parse_error_in_the_second_statement_of_a_batch():

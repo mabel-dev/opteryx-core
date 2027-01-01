@@ -1111,7 +1111,7 @@
                 "id": "CONCAT_WS_varchar",
                 "label": "CONCAT_WS(separator, str1, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL.",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of strings the same way, skipping NULL elements; a NULL or empty array gives an empty string. Numbers and other types must be cast to a string first.",
                 "related_functions": [
                     "CONCAT",
                     "TRIM",
@@ -1187,7 +1187,7 @@
                 "id": "CONCAT_WS_nvarchar",
                 "label": "CONCAT_WS(separator, str1, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL.",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of strings the same way, skipping NULL elements; a NULL or empty array gives an empty string. Numbers and other types must be cast to a string first.",
                 "related_functions": [
                     "CONCAT",
                     "TRIM",
@@ -1263,7 +1263,7 @@
                 "id": "CONCAT_WS_varbinary",
                 "label": "CONCAT_WS(separator, str1, [strs...])",
                 "category": "String Functions",
-                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL.",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of strings the same way, skipping NULL elements; a NULL or empty array gives an empty string. Numbers and other types must be cast to a string first.",
                 "related_functions": [
                     "CONCAT",
                     "TRIM",
@@ -1334,6 +1334,189 @@
                         "excludes": []
                     }
                 ]
+            },
+            {
+                "id": "CONCAT_WS_array_varchar",
+                "label": "CONCAT_WS(separator, array)",
+                "category": "String Functions",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of strings the same way, skipping NULL elements; a NULL or empty array gives an empty string. Numbers and other types must be cast to a string first.",
+                "related_functions": [
+                    "CONCAT",
+                    "TRIM",
+                    "SUBSTRING",
+                    "LENGTH",
+                    "UPPER"
+                ],
+                "return_type": "VARCHAR",
+                "returns": {
+                    "type": "VARCHAR",
+                    "documentation": "Returns the computed result as `VARCHAR`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array",
+                    "engine": "draken",
+                    "cost_us_per_million": 587.0
+                },
+                "parameters": [
+                    {
+                        "label": "separator",
+                        "type": "varchar",
+                        "documentation": "String input value.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "array",
+                        "type": "array<varchar>",
+                        "documentation": "Input value of type `array<varchar>`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            },
+            {
+                "id": "CONCAT_WS_array_nvarchar",
+                "label": "CONCAT_WS(separator, array)",
+                "category": "String Functions",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of strings the same way, skipping NULL elements; a NULL or empty array gives an empty string. Numbers and other types must be cast to a string first.",
+                "related_functions": [
+                    "CONCAT",
+                    "TRIM",
+                    "SUBSTRING",
+                    "LENGTH",
+                    "UPPER"
+                ],
+                "return_type": "NVARCHAR",
+                "returns": {
+                    "type": "NVARCHAR",
+                    "documentation": "Returns the computed result as `NVARCHAR`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array",
+                    "engine": "draken",
+                    "cost_us_per_million": 587.0
+                },
+                "parameters": [
+                    {
+                        "label": "separator",
+                        "type": "nvarchar",
+                        "documentation": "Input value of type `nvarchar`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "array",
+                        "type": "array<nvarchar>",
+                        "documentation": "Input value of type `array<nvarchar>`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
+            },
+            {
+                "id": "CONCAT_WS_array_varbinary",
+                "label": "CONCAT_WS(separator, array)",
+                "category": "String Functions",
+                "documentation": "Concatenates strings, putting the separator between each pair. NULL values are skipped, along with the separator they would have brought; if every value is NULL the result is an empty string. A NULL separator makes the result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of strings the same way, skipping NULL elements; a NULL or empty array gives an empty string. Numbers and other types must be cast to a string first.",
+                "related_functions": [
+                    "CONCAT",
+                    "TRIM",
+                    "SUBSTRING",
+                    "LENGTH",
+                    "UPPER"
+                ],
+                "return_type": "VARBINARY",
+                "returns": {
+                    "type": "VARBINARY",
+                    "documentation": "Returns the computed result as `VARBINARY`."
+                },
+                "arity": {
+                    "minimum": 2,
+                    "maximum": 2,
+                    "variadic": false
+                },
+                "homogeneous": false,
+                "execution": {
+                    "kernel_id": "array",
+                    "engine": "draken",
+                    "cost_us_per_million": 587.0
+                },
+                "parameters": [
+                    {
+                        "label": "separator",
+                        "type": "varbinary",
+                        "documentation": "Input value of type `varbinary`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    },
+                    {
+                        "label": "array",
+                        "type": "array<varbinary>",
+                        "documentation": "Input value of type `array<varbinary>`.",
+                        "optional": false,
+                        "variadic": false,
+                        "constant_only": false,
+                        "null_handling": "strict",
+                        "domain": [],
+                        "minimum": null,
+                        "maximum": null,
+                        "value_format": null,
+                        "element_of": null,
+                        "excludes": []
+                    }
+                ]
             }
         ],
         "examples": [
@@ -1355,6 +1538,12 @@
                 "sql": "SELECT CONCAT_WS('-', 'a', NULL, 'c');",
                 "result": [
                     "a-c"
+                ]
+            },
+            {
+                "sql": "SELECT CONCAT_WS('/', SPLIT('a.b.c', '.'));",
+                "result": [
+                    "a/b/c"
                 ]
             },
             {

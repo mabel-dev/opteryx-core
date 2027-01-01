@@ -10,9 +10,12 @@ Perform some plan rewriting at the logical planning stage.
   replace them with a single calculation.
 """
 
+from math import isfinite
+
 from opteryx.expression import NodeType
 from opteryx.compiled.structures.expressions import BinaryOperator
 from opteryx.compiled.structures.expressions import Aggregator
+from opteryx.types.logical_type import LogicalCategory
 
 
 def _dedup_key(aggregate):
@@ -74,6 +77,19 @@ def _substitute_in_place(projection, aggregate, calculation_node):
     return [calculation_node if p is aggregate else p for p in projection]
 
 
+def _preserves_order(operator, literal):
+    """Whether `MIN(col op literal)` equals `MIN(col) op literal` (and likewise MAX).
+
+    A negative factor reverses the order, zero turns `/` into inf/nan per row, a
+    NULL or INTERVAL literal has no such guarantee; those are computed as written.
+    """
+    value = literal.value
+    numeric = (LogicalCategory.INTEGER, LogicalCategory.FLOAT, LogicalCategory.DECIMAL)
+    if value is None or literal.type.category not in numeric or not isfinite(value):
+        return False
+    return operator in ("Plus", "Minus") or (operator in ("Multiply", "Divide") and value > 0)
+
+
 def decompose_aggregates(aggregates, projection):
     """
     decompose aggregates into parts:
@@ -112,7 +128,7 @@ def decompose_aggregates(aggregates, projection):
             if (
                 identifier.node_type != NodeType.IDENTIFIER
                 or literal.node_type != NodeType.LITERAL
-                or operator not in ("Plus", "Minus", "Multiply", "Divide")
+                or not _preserves_order(operator, literal)
             ):
                 result_aggregates.append(aggregate)
                 continue

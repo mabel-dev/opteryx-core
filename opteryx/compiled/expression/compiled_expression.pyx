@@ -1110,6 +1110,12 @@ def _c_native_binop(int op_code, left_phys, right_phys, result_phys=None):
     if BOP_PLUS <= op_code <= BOP_MODULO:
         l_dec = left_phys in _BINOP_NATIVE_DECIMAL
         r_dec = right_phys in _BINOP_NATIVE_DECIMAL
+        # DECIMAL `/` (DECIMAL or signed int on the other side) → FLOAT64.
+        if op_code == BOP_DIVIDE and (l_dec or r_dec) \
+                and (l_dec or left_phys in _BINOP_NATIVE_DECIMAL_INT_WIDTHS) \
+                and (r_dec or right_phys in _BINOP_NATIVE_DECIMAL_INT_WIDTHS) \
+                and (result_phys is None or result_phys == "FLOAT64"):
+            return True
         # Same-kind DECIMAL×DECIMAL / DECIMAL128×DECIMAL128. The result is the operand
         # kind when it fits the int64 tier; a DECIMAL pair whose precision exceeds 18
         # promotes to DECIMAL128 (draken_binop widens both operands to int128 and runs
@@ -3556,6 +3562,19 @@ cdef Py_ssize_t _linearize(
                 _reduce_child_eligible = True
             if func_name in ("SORT", "GREATEST", "LEAST") and not _reduce_child_eligible:
                 _fn_skip_lookup = True
+            # CONCAT_WS(separator, array) reads its array's elements the same way; the
+            # array is the last argument, so its load is still bc.instrs[bc.count - 2].
+            if (func_name == "CONCAT_WS" and n == 2 and bc.count >= 3
+                    and getattr(func_ref_meta.selected_overload, "id", "").startswith(
+                        "CONCAT_WS_array_")):
+                _reduce_child_eligible = (
+                    bc.instrs[bc.count - 2].opcode == BC_LOAD_COL
+                    or (bc.instrs[bc.count - 2].opcode == BC_LOAD_LIT_CONST
+                        and node.parameters[1].node_type == _NT_LITERAL
+                        and node.parameters[1].physical_type == <int>DRAKEN_ARRAY)
+                )
+                if not _reduce_child_eligible:
+                    _fn_skip_lookup = True
             # Reducer over ARRAY<TIMESTAMP>: the result (SORT's child, or GREATEST/
             # LEAST's scalar) is itself a TIMESTAMP64 value, and a TIMESTAMP64 with
             # no unit descriptor is a hard error (vector_owner.h). The kernel cannot

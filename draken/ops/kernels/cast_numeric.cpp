@@ -5,7 +5,7 @@
 #include "core/alloc.h"
 #include "core/vector_alloc.h"
 #include "core/string_slot.h"
-#include "ryu.h"          // d2fixed_buffered_n / d2exp_buffered_n (FLOAT64 → ASCII)
+#include "interop/value_format.hpp"  // wr_double / wr_float (FLOAT → text)
 #include <cstring>
 #include <cmath>          // std::isfinite / std::isnan
 #include <vector>         // single-pass format staging (avoid double ryu)
@@ -356,28 +356,20 @@ VecResult draken_cast_float64_to_bool(void* ctx, const DrakenVector* v) {
     });
 }
 
-// Ryu d2fixed formatting (ported from draken_native.cpp make_string_from_float_vector).
-// Trailing zeros trimmed; bare "x." gets a single "0". NaN/Infinity spelled out;
-// very-large magnitudes fall back to %.17g. precision matches the cast default (6).
-static inline size_t ryu_format_double(char* buf, double d, uint32_t precision) {
+// FLOAT → text: the shortest digits that round-trip, laid out as the literal path
+// prints them. FLOAT32 must not be widened first (see wr_float). buf >= 64 bytes.
+static inline size_t format_float_text(char* buf, double d, bool is_float32) {
     if (!std::isfinite(d)) {
         if (std::isnan(d)) { std::memcpy(buf, "NaN", 3u); return 3u; }
         if (d > 0.0) { std::memcpy(buf, "Infinity", 8u); return 8u; }
         std::memcpy(buf, "-Infinity", 9u); return 9u;
     }
-    // Very large magnitudes: d2fixed would emit a 25+ digit integer part (buffer
-    // overflow + absurd string). Use Ryu's exponential formatter (same d2fixed.c
-    // translation unit) — still Ryu, never libc snprintf.
-    if (d >= 9.9e24 || d <= -9.9e24) {
-        return static_cast<size_t>(d2exp_buffered_n(d, precision, buf));
-    }
-    int len = d2fixed_buffered_n(d, precision, buf);
-    while (len > 0 && buf[len - 1] == '0') --len;
-    if (len > 0 && buf[len - 1] == '.') buf[len++] = '0';
-    return static_cast<size_t>(len);
+    char* end = is_float32 ? rugo_text::wr_float(buf, static_cast<float>(d))
+                           : rugo_text::wr_double(buf, d);
+    return static_cast<size_t>(end - buf);
 }
 
-// FLOAT64/FLOAT32 → VARCHAR via Ryu (d2fixed for |d| < 9.9e24, d2exp above).
+// FLOAT64/FLOAT32 → VARCHAR (dragonbox, shortest round-trip).
 // Compression-aware: format the data_length PHYSICAL values once into staging,
 // build a K-slot value block, then preserve the input's selection + validity.
 // A constant float formats one value; a dict formats K.
@@ -389,20 +381,19 @@ VecResult draken_cast_float64_to_string(void* ctx, const DrakenVector* v) {
 
         const uint32_t k = v->data_length;
         const bool is64 = (v->type == DRAKEN_FLOAT64);
-        const uint32_t precision = 6u;
 
-        // Pass 1: format each unique value ONCE (Ryu is the costly step) into a
+        // Pass 1: format each unique value ONCE (formatting is the costly step) into a
         // staging buffer; record per-value length (null rows handled by validity,
         // so we format every physical value unconditionally).
         std::vector<char> stage;
         stage.reserve(static_cast<size_t>(k) * 16u);
         std::vector<uint32_t> rlen(k > 0u ? k : 1u, 0u);
-        char tmp[40];
+        char tmp[64];
         size_t total_extern = 0u;
         for (uint32_t j = 0u; j < k; ++j) {
             const double d = is64 ? static_cast<const double*>(v->data)[j]
                                   : static_cast<double>(static_cast<const float*>(v->data)[j]);
-            const size_t len = ryu_format_double(tmp, d, precision);
+            const size_t len = format_float_text(tmp, d, !is64);
             rlen[j] = static_cast<uint32_t>(len);
             stage.insert(stage.end(), tmp, tmp + len);
             if (len > STR_INLINE_MAX) total_extern += len;
@@ -2118,7 +2109,7 @@ static void array_elem_append(std::vector<char>& out, const DrakenVector* child,
             const double d = (child->type == DRAKEN_FLOAT64)
                 ? static_cast<const double*>(child->data)[phys]
                 : static_cast<double>(static_cast<const float*>(child->data)[phys]);
-            const size_t len = ryu_format_double(tmp, d, 6u);
+            const size_t len = format_float_text(tmp, d, child->type == DRAKEN_FLOAT32);
             out.insert(out.end(), tmp, tmp + len);
             return;
         }
@@ -2151,7 +2142,7 @@ static VecResult array_to_varchar_core(const DrakenVector* parent,
     std::vector<char> stage;
     stage.reserve(static_cast<size_t>(k) * 24u);
     std::vector<uint32_t> rlen(k > 0u ? k : 1u, 0u);
-    char tmp[40];
+    char tmp[64];
     size_t total_extern = 0u;
     for (uint32_t j = 0u; j < k; ++j) {
         const size_t before = stage.size();

@@ -25,6 +25,7 @@
 #include "core/fp16.h"
 #include "core/string_slot.h"
 #include "core/vector_alloc.h"
+#include "ops/key_id128.h"           // Gryponyx, the query cache key
 #include "ops/kernels/kernel_context.h"
 #include "ops/kernels/result_helpers.h"   // kernel_preserve_shape
 #include "ops/vec_result.h"
@@ -32,12 +33,16 @@
 #include "qwen3_tokenizer.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <list>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -167,6 +172,8 @@ class Qwen3Embedder {
     // Rows per forward pass, in token-length order, each batch padded only to its own longest
     // row (§3.1; the gate's batch). Bounds activations whatever one call hands in.
     static constexpr std::size_t kBatch = 16;
+    // Search prompts whose rows are kept, least recently used dropped first.
+    static constexpr std::size_t kQueryCache = 128;
 
     Qwen3Embedder(const std::string& model_path, const std::string& tokenizer_path,
                   std::size_t max_tokens, Accelerator accelerator, int threads,
@@ -211,7 +218,39 @@ class Qwen3Embedder {
 
     // Embeds `texts` (as the instruction-prefixed query when `query`) into `out`, row-major,
     // texts.size() x kDimensions fp16. Thread-safe: OrtSession::Run and Tokenizer::encode are.
+    // A single query (a search prompt) is answered from the cache when it has been seen:
+    // the key is the 128-bit Gryponyx id of the text, the instruction being fixed here.
     void embed(const std::vector<std::string_view>& texts, bool query, uint16_t* out) const {
+        if (!query || texts.size() != 1) {
+            infer(texts, query, out);
+            return;
+        }
+        static const draken::ops::KeyId128Ctx ids;
+        const draken::ops::KeyId128 key = ids.bytes_id(
+            reinterpret_cast<const uint8_t*>(texts[0].data()), static_cast<uint32_t>(texts[0].size()));
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            for (auto it = cache_.begin(); it != cache_.end(); ++it) {
+                if (it->first != key) continue;
+                cache_.splice(cache_.begin(), cache_, it);
+                std::copy(it->second.begin(), it->second.end(), out);
+                ++cache_hits_;
+                return;
+            }
+        }
+        // Not under the lock: two first askers of one prompt both infer, and both keep it.
+        infer(texts, query, out);
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        cache_.emplace_front();
+        cache_.front().first = key;
+        std::copy(out, out + kDimensions, cache_.front().second.begin());
+        if (cache_.size() > kQueryCache) cache_.pop_back();
+    }
+
+    std::size_t query_cache_hits() const { return cache_hits_.load(); }
+
+  private:
+    void infer(const std::vector<std::string_view>& texts, bool query, uint16_t* out) const {
         if (texts.empty()) return;
         std::vector<std::vector<int32_t>> encoded(texts.size());
         std::string prompt;
@@ -235,7 +274,6 @@ class Qwen3Embedder {
         }
     }
 
-  private:
     // One pass over `count` rows (indices into `encoded`), right-padded to `width`. Causal
     // attention: a real position never sees the padding after it, so each row's last real
     // position (its <|endoftext|>) is its embedding (§3.1).
@@ -337,6 +375,9 @@ class Qwen3Embedder {
     EnvPtr env_;
     SessPtr session_;
     MemPtr memory_info_;
+    mutable std::mutex cache_mutex_;
+    mutable std::list<std::pair<draken::ops::KeyId128, std::array<uint16_t, kDimensions>>> cache_;
+    mutable std::atomic<std::size_t> cache_hits_{0};
 };
 
 // Process-lifetime and deliberately never destroyed: the kernel pointers are process-lifetime,
@@ -453,6 +494,12 @@ NB_MODULE(qwen3_native, m) {
             return nb::bytes(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(uint16_t));
         },
         nb::arg("texts"), nb::arg("query"));
+
+    // Dev / test surface: queries answered from the cache since load.
+    m.def("query_cache_hits", []() {
+        if (g_embedder == nullptr) throw std::runtime_error("the qwen3 capability is not loaded");
+        return g_embedder->query_cache_hits();
+    });
 
     // Dev / test surface: the token-equality gate (tests/embeddings) compares these ids with the
     // reference tokenizer's.

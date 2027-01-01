@@ -7,7 +7,7 @@
 // Scale rules (PostgreSQL, per E.32 architect call §2.1):
 //   add / sub:  result_scale = max(sa, sb)
 //   mul:        result_scale = sa + sb  (raises OverflowError if sa+sb > 18)
-//   div:        result_scale passed in by caller = max(sa+6, 6), capped at 18
+//   (`/` has no kernel here: it returns FLOAT64, see kernels/binop_dispatch.cpp)
 //   mod:        result_scale = sa
 //   neg:        result_scale = sa  (implicit — caller propagates descriptor)
 //
@@ -15,21 +15,9 @@
 //   All overflow raises std::overflow_error — never silent wrap.
 //   neg(INT64_MIN) raises std::overflow_error.
 //
-// div/mod by zero (revised 2026-08-17, supersedes E.32 §2.3 "raises
-// std::domain_error" for this one case): the row's result is NULL, not a
-// raise. E.32's raise-on-zero was uniform across every numeric kind, but it
-// was the ONE case where DECIMAL didn't already match its siblings —
-// INT64/FLOAT64 true division never raises on a zero divisor (int div-by-zero
-// is 0, float div-by-zero is IEEE inf/nan), and CASE/IIF evaluate every
-// branch unconditionally before blending by the guard condition, so a
-// SQL-level guard like `CASE WHEN d = 0 THEN NULL ELSE n / d END` does not
-// stop the ELSE branch from running on the d = 0 row. DECIMAL raising there
-// crashed queries whose SQL correctly guards against a zero denominator
-// (TPC-DS Q90 at SF0.01, where an hourly bucket genuinely has zero rows).
-// NULL is the right substitute for "no representable result" here since
-// DECIMAL has no inf/NaN encoding to fall back on the way FLOAT64 does.
-//
-// Division rounding: half-even (banker's rounding) per draken-boost-math memory.
+// mod by zero: the row's result is NULL, not a raise (2026-08-17). CASE/IIF
+// evaluate every branch, so a SQL-level zero guard cannot stop the zero row, and
+// DECIMAL has no inf/NaN encoding.
 //
 // Null propagation: any null input → null output row (binary ops);
 //   neg: result_valid[i] = a_valid[i].
@@ -151,7 +139,7 @@ static inline VecResult make_decimal_shaped_result(
 // cannot diverge from it — a live overflow raises there too, with the same
 // message.
 //
-// div/mod are deliberately NOT wired to this helper: both can NULL an individual
+// mod is deliberately NOT wired to this helper: it can NULL an individual
 // LOGICAL row (zero divisor), and a K-slot physical block cannot express a
 // per-logical-row null. They stay on the uniform path.
 template <typename Op>
@@ -267,7 +255,7 @@ static inline VecResult make_decimal128_shaped_result(
 // Constant-operand fast path for a binary DECIMAL128 op — the int128 twin of
 // dec_const_fold; same gate, same overflow-is-a-bail-out rule (a dead dict entry
 // must not raise where the uniform per-row loop never reads it), same exclusion
-// of div/mod (both can NULL an individual logical row).
+// of mod (it can NULL an individual logical row).
 template <typename Op>
 static inline bool dec128_const_fold(const DrakenVector& a, const DrakenVector& b,
                                      Op op, VecResult& out)
@@ -395,28 +383,6 @@ static inline bool i128_scale(__int128 v, int e, __int128& out) {
 // True if v fits in a signed int64.
 static inline bool i128_fits_i64(__int128 v) {
     return v >= (__int128)INT64_MIN && v <= (__int128)INT64_MAX;
-}
-
-// Half-even (banker's) rounding of num / den. Sign-robust: either operand may
-// be negative. Rounds the *magnitude* |num|/|den| half-to-even, then reapplies
-// the result sign = sign(num) XOR sign(den). This equals half-even on the real
-// value because evenness is preserved under negation. Mirrors dec128_div, which
-// is correct precisely because it works on unsigned magnitudes.
-static inline __int128 half_even_div(__int128 num, __int128 den) {
-    const bool neg = (num < 0) ^ (den < 0);
-    // Negation is safe: num fits int128 per the i128_scale overflow guard (and
-    // is never INT128_MIN — see dec_div), and |den| ≤ INT64_MAX by construction.
-    const __int128 unum = (num < 0) ? -num : num;
-    const __int128 uden = (den < 0) ? -den : den;
-
-    __int128 q = unum / uden;   // q ≥ 0
-    const __int128 r = unum % uden;   // 0 ≤ r < uden
-    if (r != 0) {
-        const __int128 two_r = r * 2;  // safe: r < uden ≤ INT64_MAX, no overflow
-        if (two_r > uden || (two_r == uden && (q & 1) != 0))
-            q += 1;            // round away from zero (in magnitude)
-    }
-    return neg ? -q : q;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +711,7 @@ static inline VecResult dec_mul(
 }
 
 // Lazily null out logical row `i` of a validity bitmap that may still be the
-// nullptr "everything valid" sentinel. Used by the DECIMAL/DECIMAL128 div/mod
+// nullptr "everything valid" sentinel. Used by the DECIMAL/DECIMAL128 mod
 // kernels to NULL a zero-divisor row without raising (see file header) while
 // keeping the common all-valid, no-zero-divisor case allocation-free.
 static inline void dec_null_out_row(uint8_t*& validity, uint32_t n, uint32_t i) {
@@ -756,57 +722,6 @@ static inline void dec_null_out_row(uint8_t*& validity, uint32_t n, uint32_t i) 
         memset(validity, 0xFF, nb);
     }
     validity[i >> 3] &= static_cast<uint8_t>(~(1u << (i & 7)));
-}
-
-// ---------------------------------------------------------------------------
-// DIV: result_scale = max(sa+6, 6) capped at 18 — computed and passed in by caller.
-//
-// Scaling formula: result_unscaled = round(a_unscaled * 10^e / b_unscaled)
-//   where e = sb - sa + result_scale.
-//   Proof: a_real/b_real = (a_u/10^sa) / (b_u/10^sb) = a_u * 10^(sb-sa) / b_u.
-//   result_unscaled (at result_scale) = a_real/b_real * 10^result_scale
-//                                     = a_u * 10^(sb-sa+result_scale) / b_u.
-//   e = sb - sa + result_scale ≥ sb - sa + sa + 6 = sb + 6 ≥ 6 > 0 always
-//   (for uncapped result_scale; with cap at 18 the guarantee still holds since
-//   result_scale ≥ 6 ≥ 0 and any valid pair sa,sb yields e ≥ 0).
-//
-// Rounding: half-even.
-// Zero divisor: result row is NULL (does not raise — see file header).
-// Raises on int128 overflow or int64 result overflow.
-// ---------------------------------------------------------------------------
-static inline VecResult dec_div(
-    const DrakenVector& a, uint8_t sa,
-    const DrakenVector& b, uint8_t sb,
-    uint8_t result_scale)
-{
-    if (a.length != b.length)
-        throw std::invalid_argument("dec_div: length mismatch");
-    const uint32_t n = a.length;
-    const int64_t* ad = static_cast<const int64_t*>(a.data);
-    const int64_t* bd = static_cast<const int64_t*>(b.data);
-    int64_t* dst = alloc_i64(n);
-    uint8_t* validity = combine_validity(a.validity, b.validity, n);
-
-    const int e = (int)sb - (int)sa + (int)result_scale;
-    // e ≥ 0 by design (see header); e ≤ 18+18 = 36.
-
-    for (uint32_t i = 0; i < n; ++i) {
-        // Skip computation for null rows — combine_validity marks output null.
-        const bool a_null = a.validity && !((a.validity[i >> 3] >> (i & 7)) & 1u);
-        const bool b_null = b.validity && !((b.validity[i >> 3] >> (i & 7)) & 1u);
-        if (a_null || b_null) { dst[i] = 0; continue; }
-
-        const int64_t bv = bd[b.selection[i]];
-        if (bv == 0) { dst[i] = 0; dec_null_out_row(validity, n, i); continue; }
-        __int128 num;
-        if (!i128_scale((__int128)ad[a.selection[i]], e, num))
-            throw std::overflow_error("dec_div: numerator overflows int128 during scaling");
-        const __int128 rv = half_even_div(num, (__int128)bv);
-        if (!i128_fits_i64(rv))
-            throw std::overflow_error("dec_div: result overflows int64 storage");
-        dst[i] = static_cast<int64_t>(rv);
-    }
-    return make_decimal_result(dst, validity, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -934,105 +849,9 @@ static inline __int128 dec_pow10_i128(int e) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// DECIMAL128 DIV / MOD — int128-backed operands and result (DRAKEN_DECIMAL128).
+// DECIMAL128 MOD — int128-backed operands and result (DRAKEN_DECIMAL128).
 // These live below dec_pow10_i128 because they use it (and umul128_256 above).
 // ---------------------------------------------------------------------------
-
-// Unsigned 256-bit (hi:lo) divided by 128-bit divisor d. A numerator that fits
-// 128 bits (hi == 0 — e.g. |a| < 10^17 scaled by 10^8) takes the native 128/128
-// divide; wider ones take restoring binary long division (256 iterations — the
-// "correct-but-scalar" tier; there is no native 256/128 divide). Writes the quotient's low 128 bits to quo and the
-// remainder (< d) to rem. Returns false if the true quotient needs more than
-// 128 bits (overflow). REQUIRES d != 0 and d < 2^127 — guaranteed for DECIMAL128
-// unscaled values (|v| < 10^38 < 2^127), which keeps the running remainder below
-// 2^128 after each `(rem << 1) | bit` step.
-static inline bool udivmod_256_by_128(
-    unsigned __int128 hi, unsigned __int128 lo, unsigned __int128 d,
-    unsigned __int128& quo, unsigned __int128& rem) {
-    if (hi == 0) {                   // numerator fits 128 bits: one native divide, same answer
-        quo = lo / d;
-        rem = lo % d;
-        return true;
-    }
-    unsigned __int128 q = 0;
-    unsigned __int128 r = 0;
-    bool overflow = false;
-    for (int i = 255; i >= 0; --i) {
-        const unsigned bit = (i >= 128)
-            ? (unsigned)((hi >> (i - 128)) & 1)
-            : (unsigned)((lo >> i) & 1);
-        r = (r << 1) | bit;          // r < d < 2^127 ⟹ (r<<1)|bit < 2^128, fits u128
-        if (r >= d) {
-            r -= d;
-            if (i >= 128) overflow = true;                 // quotient bit ≥ 128
-            else q |= ((unsigned __int128)1 << i);
-        }
-    }
-    quo = q;
-    rem = r;
-    return !overflow;
-}
-
-// DIV: result_scale passed in by caller (max(sa+6,6) capped at 38).
-//   result_unscaled = round(|a| * 10^e / |b|), e = sb - sa + result_scale.
-// The numerator |a|·10^e can need up to 256 bits, carried via umul128_256, then
-// reduced by the 256/128 divide above. Half-even rounding. Zero divisor: result
-// row is NULL (does not raise — see file header). Raises on e outside [0,38]
-// (numerator scaling would need >38 extra digits — beyond the 256-bit
-// intermediate; an honest scalar-tier limit, not a silent truncation), and on
-// int128 result overflow.
-static inline VecResult dec128_div(
-    const DrakenVector& a, uint8_t sa,
-    const DrakenVector& b, uint8_t sb,
-    uint8_t result_scale)
-{
-    if (a.length != b.length)
-        throw std::invalid_argument("dec128_div: length mismatch");
-    const uint32_t n = a.length;
-    const __int128* ad = static_cast<const __int128*>(a.data);
-    const __int128* bd = static_cast<const __int128*>(b.data);
-    __int128* dst = alloc_i128(n);
-    uint8_t* validity = combine_validity(a.validity, b.validity, n);
-
-    const int e = (int)sb - (int)sa + (int)result_scale;
-    if (e < 0 || e > 38)
-        throw std::overflow_error(
-            "dec128_div: numerator scale exponent out of range (>38 digits); "
-            "operand scales too extreme for the int128 divide");
-    const unsigned __int128 pe = (unsigned __int128)dec_pow10_i128(e);  // fits int128 (e≤38)
-
-    for (uint32_t i = 0; i < n; ++i) {
-        const bool a_null = a.validity && !((a.validity[i >> 3] >> (i & 7)) & 1u);
-        const bool b_null = b.validity && !((b.validity[i >> 3] >> (i & 7)) & 1u);
-        if (a_null || b_null) { dst[i] = 0; continue; }
-
-        const __int128 av = ad[a.selection[i]];
-        const __int128 bv = bd[b.selection[i]];
-        if (bv == 0) { dst[i] = 0; dec_null_out_row(validity, n, i); continue; }
-
-        const bool neg = (av < 0) ^ (bv < 0);
-        // |operand| < 10^38 < 2^127, so negation never hits INT128_MIN.
-        const unsigned __int128 ua = (av < 0) ? (unsigned __int128)(-av) : (unsigned __int128)av;
-        const unsigned __int128 ub = (bv < 0) ? (unsigned __int128)(-bv) : (unsigned __int128)bv;
-
-        unsigned __int128 hi, lo;
-        umul128_256(ua, pe, hi, lo);                 // numerator = |a| * 10^e (256-bit)
-
-        unsigned __int128 q, r;
-        if (!udivmod_256_by_128(hi, lo, ub, q, r))
-            throw std::overflow_error("dec128_div: result overflows int128 (DECIMAL128) storage");
-
-        // half-even rounding: r < |b| < 2^127 ⟹ 2*r < 2^128 fits u128.
-        const unsigned __int128 two_r = r << 1;
-        if (two_r > ub || (two_r == ub && (q & 1) != 0))
-            q += 1;
-
-        if ((q >> 127) != 0)                         // must fit signed int128
-            throw std::overflow_error("dec128_div: result overflows int128 (DECIMAL128) storage");
-        dst[i] = neg ? -static_cast<__int128>(q) : static_cast<__int128>(q);
-    }
-    return make_decimal128_result(dst, validity, n);
-}
 
 // MOD: result_scale = sa. b aligned to scale sa (C truncation semantics), then
 // `a % b_aligned`. Native int128 modulo — the result fits int128 (|r| < |b_aligned|),
@@ -1077,11 +896,9 @@ static inline VecResult dec128_mod(
 // ONLY (see binop_dispatch.cpp's int_arith_op UINT64/INT64 branch): both
 // operands there are always freshly-widened int64/uint64 values at scale 0,
 // never a real DECIMAL column, so no scale alignment is needed or attempted.
-// Deliberately NOT general DECIMAL128 INT_DIVIDE — dec128_div computes true,
-// scale-expanding decimal division (wrong semantics for a truncating integer
-// op). Follows the integer convention (i64_div, fixed_int_ops.h): C truncation
-// toward zero, and a zero divisor on a LIVE row RAISES (ruling 2026-09-29) — not
-// dec128_div's NULL-row convention, which is the true-decimal division's own.
+// Deliberately NOT general DECIMAL128 INT_DIVIDE: no scale alignment. Follows the
+// integer convention (i64_div, fixed_int_ops.h): C truncation toward zero, and a
+// zero divisor on a LIVE row RAISES (ruling 2026-09-29).
 static inline VecResult dec128_int_divide(
     const DrakenVector& a, const DrakenVector& b)
 {

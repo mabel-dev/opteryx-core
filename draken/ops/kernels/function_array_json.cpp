@@ -1694,6 +1694,112 @@ VecResult draken_sort(void* ctx, const DrakenVector* const* args, uint32_t nargs
     }
 }
 
+// CONCAT_WS(separator, array) -> string: the row's elements with the separator between
+// them. NULL elements are skipped with their separator; a NULL array, like an empty one,
+// is '' — what CONCAT_WS(separator, x) gives when no value is left. A NULL separator
+// gives NULL. args[0]=separator, args[1]=parent (offsets), args[2]=child (elements) —
+// the synthetic BC_C_NATIVE_CHILD arg the VM appends. The elements are strings of the
+// separator's own type: CONCAT_WS concatenates one string type at a time.
+VecResult draken_concat_ws_array(void* ctx, const DrakenVector* const* args, uint32_t nargs) {
+    try {
+        if (!args || nargs != 3u || !args[0] || !args[1] || !args[2])
+            return draken_error_sentinel(
+                "draken_concat_ws_array: expects (separator, parent, child) — 3 arguments");
+
+        const DrakenVector* separator = args[0];
+        const DrakenVector* parent    = args[1];
+        const DrakenVector* child     = args[2];
+        if (parent->type != DRAKEN_ARRAY)
+            return draken_error_sentinel("draken_concat_ws_array: operand must be ARRAY");
+
+        const auto is_string = [](DrakenType t) {
+            return t == DRAKEN_VARCHAR || t == DRAKEN_NVARCHAR || t == DRAKEN_VARBINARY;
+        };
+        const bool null_separator = separator->type == DRAKEN_NULL;
+        // An array holding only NULLs (`[NULL, NULL]`) has nothing to join, whatever
+        // type its child was materialized as.
+        bool no_elements = true;
+        for (uint32_t j = 0; no_elements && child->type != DRAKEN_NULL && j < child->length; ++j)
+            no_elements = !aj_row_valid(child, j);
+        if (!null_separator && !is_string(separator->type))
+            return draken_error_sentinel("draken_concat_ws_array: separator must be a string");
+        if (!no_elements && (!is_string(child->type)
+                             || (!null_separator && child->type != separator->type)))
+            return draken_error_sentinel_fmt(
+                "CONCAT_WS: array elements are type %d, which is not the separator's string "
+                "type — cast the values as they are collected", (int)child->type);
+
+        const uint32_t n = parent->length;
+        const int32_t* offsets = static_cast<const int32_t*>(parent->data);
+        const auto* sep_arena = null_separator
+            ? nullptr : static_cast<const DrakenStringArena*>(separator->data);
+        const auto* elements = no_elements
+            ? nullptr : static_cast<const DrakenStringArena*>(child->data);
+
+        StringRows rows;
+        rows.length = n;
+        rows.type   = !null_separator ? separator->type
+                      : (is_string(child->type) ? child->type : DRAKEN_VARCHAR);
+        rows.slots  = sr_alloc_slots(n);
+        struct RowsGuard {
+            StringRows* r; bool released = false;
+            ~RowsGuard() { if (!released && r) sr_free(*r); }
+        } rg{&rows};
+
+        std::vector<uint8_t> arena_buf;
+        std::vector<uint8_t> joined;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (null_separator || !aj_row_valid(separator, i)) {
+                sr_mark_null(rows, i);
+                continue;
+            }
+            joined.clear();
+            if (!no_elements && aj_row_valid(parent, i)) {
+                const DrakenStringSlot* sep_slot = &sep_arena->slots[separator->selection[i]];
+                const uint8_t* sep_bytes = str_data(sep_slot, sep_arena->arena);
+                const uint32_t sep_len   = str_length(sep_slot);
+                const int32_t start = offsets[parent->selection[i]];
+                const int32_t end   = offsets[parent->selection[i] + 1u];
+                bool first = true;
+                for (int32_t j = start; j < end; ++j) {
+                    const uint32_t jj = static_cast<uint32_t>(j);
+                    if (!aj_row_valid(child, jj)) continue;
+                    const DrakenStringSlot* slot = &elements->slots[child->selection[jj]];
+                    const uint8_t* bytes = str_data(slot, elements->arena);
+                    if (!first) joined.insert(joined.end(), sep_bytes, sep_bytes + sep_len);
+                    joined.insert(joined.end(), bytes, bytes + str_length(slot));
+                    first = false;
+                }
+            }
+            if (arena_buf.size() + joined.size() > UINT32_MAX)
+                return draken_error_sentinel(
+                    "CONCAT_WS: the joined strings are larger than one batch can hold (4 GiB)");
+            const uint32_t len = static_cast<uint32_t>(joined.size());
+            if (len <= STR_INLINE_MAX) {
+                str_init_inline(&rows.slots[i], joined.data(), len);
+            } else {
+                const uint32_t off = static_cast<uint32_t>(arena_buf.size());
+                arena_buf.insert(arena_buf.end(), joined.begin(), joined.end());
+                draken_build_string_slot(&rows.slots[i], arena_buf.data() + off, len, off);
+            }
+        }
+
+        rows.arena_len = arena_buf.size();
+        if (rows.arena_len > 0u) {
+            rows.arena = static_cast<uint8_t*>(draken_malloc(rows.arena_len));
+            if (!rows.arena) throw std::bad_alloc();
+            std::memcpy(rows.arena, arena_buf.data(), rows.arena_len);
+        }
+        rg.released = true;   // vecresult_from_string_buffers consumes the buffers
+        return vecresult_from_string_buffers(
+            rows.slots, rows.arena, rows.arena_len, rows.validity, rows.length, rows.type);
+    } catch (const std::exception& e) {
+        return draken_error_sentinel(e.what());
+    } catch (...) {
+        return draken_error_sentinel("Unknown error in draken_concat_ws_array");
+    }
+}
+
 // _BM25_TERM(words, term, rows_with_term, rows, total_words) -> FLOAT64: one term's part of
 // a row's BM25 score (Lucene's formula, k1 = 1.2, b = 0.75). args[5] is the words' elements.
 // A term ending in `*`, which no stored word does, is every word starting with what precedes it.

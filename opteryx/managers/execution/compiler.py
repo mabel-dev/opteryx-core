@@ -663,6 +663,31 @@ def _absent_values(connector, files, columns):
     return Morsel.from_vectors([str(i) for i in range(len(vectors))], vectors), value_of
 
 
+def _empty_total(step, emitted, ordinals):
+    """The rows GROUP BY ROLLUP answers over no input: one per grouping set that names no
+    key (`ordinals`), with NULL keys, zero counts and every other aggregate NULL.
+    `emitted` is the sink's output identities, in order."""
+    from draken.interop.vector_sequence import vector_from_sequence
+    from draken.morsels.morsel import Morsel
+
+    types = {c.schema_column.identity: c.schema_column.column_type for c in step.groups}
+    counts = set()
+    for agg in step.aggregates:
+        types[agg.schema_column.identity] = agg.schema_column.column_type
+        if agg.value in ("COUNT", "APPROX_COUNT_DISTINCT"):
+            counts.add(agg.schema_column.identity)
+    vectors = []
+    for identity in emitted:
+        if identity == _GROUPING_ID_IDENTITY:
+            vectors.append(vector_from_sequence(ordinals, DrakenType.INT64))
+            continue
+        column_type = types[identity]
+        value = 0 if identity in counts else None
+        vectors.append(vector_from_sequence(
+            [value] * len(ordinals), column_type.physical, column_type.logical))
+    return Morsel.from_vectors(list(emitted), vectors)
+
+
 def _element_chain(ct):
     """An ARRAY ColumnType's element subtree, flattened for the native wire.
 
@@ -1790,6 +1815,10 @@ class _Compiler:
                 if params[0].node_type == NodeType.LITERAL:
                     return None
                 return params[0]
+            if (node.value or "").upper() == "CONCAT_WS" and len(params) == 2:
+                # CONCAT_WS(separator, array). The two-string form lands here too and
+                # is dropped by the caller, which hoists only ARRAY operands.
+                return None if params[1].node_type == NodeType.LITERAL else params[1]
             if (node.value or "").upper() in self._ARRAY_CONSUMING_FNS and len(params) == 1:
                 # A LITERAL array binds straight to the kernel (the reducer reads its
                 # child off the literal); projecting it would make a constant-shaped
@@ -3019,6 +3048,15 @@ class _Compiler:
                 _estimate_to_int64(ndv_estimate, "group-count estimate for GROUP BY"),
                 self._key_id_wide([layout[i] for i in key_idx]),
                 self._key_pack_types([layout[i] for i in key_idx]))
+            if set_masks:
+                # A set naming no key has its row even over no input at all.
+                every_key = (1 << (len(group_cols) - 1)) - 1
+                totals = [ordinal for ordinal, mask in enumerate(set_masks) if mask == every_key]
+                if totals:
+                    emitted = [i for i, emit in zip(group_cols, key_emit) if emit]
+                    emitted += [spec[0] for spec in specs]
+                    self.nplan.set_groupby_empty_total(
+                        p, _empty_total(step, emitted, totals))
             if node.group_key_ranges is not None and not set_masks:
                 # Manifest bounds per key: the sink's direct-array layout hint (it
                 # range-checks every morsel, so a bound is never trusted for results).

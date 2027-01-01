@@ -35,6 +35,7 @@ Nothing here changes query behaviour; it only reads what the engine records.
 from __future__ import annotations
 
 import os
+import platform
 import sys
 from typing import Dict
 from typing import List
@@ -213,7 +214,6 @@ HAND_SET: Dict[str, str] = {
     # for: an INT96 timestamp. (Its other live trigger, an ARRAY column absent from one
     # file, closed when the Source began filling it with typed NULLs built from the
     # schema's element chain - see test_array_column_missing_from_some_files.)
-    "footer_gate": "SELECT ts FROM '%s'" % _int96_fixture(),
     # (R5b (A1) `unsigned_predicate_input` is RETIRED — no longer reachable, so it has
     # no hand-set entry. An unsigned predicate input used to fail closed because the
     # relocated ExprFilter's compare requires both operands to share a DrakenType and
@@ -221,6 +221,9 @@ HAND_SET: Dict[str, str] = {
     # the literal is coerced to match, and draken_compare_dv dispatches the unsigned
     # compare kernels. See test_unsigned_predicate_input_now_native.)
 }
+# The INT96 fixture is written with pyarrow, which has no riscv64 wheel.
+if platform.machine() != "riscv64":
+    HAND_SET["footer_gate"] = "SELECT ts FROM '%s'" % _int96_fixture()
 
 
 #: Scan Source classes that run with NO Python on the execution path.

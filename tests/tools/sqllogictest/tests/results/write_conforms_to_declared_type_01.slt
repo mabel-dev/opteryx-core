@@ -58,7 +58,7 @@ INSERT INTO cat.wt.d SELECT id, gravity * 100 AS gravity FROM $planets WHERE id 
 
 # More decimal places than the declared scale is refused, never rounded.
 statement error (?s).*more decimal places than the declared scale.*
-INSERT INTO cat.wt.d SELECT id, gravity / 3 AS gravity FROM $planets WHERE id = 4
+INSERT INTO cat.wt.d SELECT id, gravity * CAST(0.25 AS DECIMAL(3,2)) AS gravity FROM $planets WHERE id = 4
 
 statement ok
 OPTIMIZE TABLE cat.wt.d

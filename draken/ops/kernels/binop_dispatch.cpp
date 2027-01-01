@@ -160,7 +160,7 @@ inline double bd_read_f64_scaled(const DrakenVector& v, uint32_t i, unsigned cha
 
 // DECIMAL/DECIMAL128 × FLOAT → FLOAT64 (operator_map: {DECIMAL,FLOAT} → FLOAT64).
 // The decimal operand is converted to double via its scale (= closure to_float64),
-// the float/int operand read plain; then double arithmetic. Covers + - * % / .
+// the float/int operand read plain; then double arithmetic. Covers + - * % (`/` is above).
 VecResult binop_float64_scaled(int op, const DrakenVector& a, unsigned char sa,
                                const DrakenVector& b, unsigned char sb) {
     const uint32_t n = a.length;
@@ -497,12 +497,19 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
             (is_int(lt) || is_uint(lt) || is_float(lt)) &&
             (is_int(rt) || is_uint(rt) || is_float(rt));
 
+        // DECIMAL `/` → FLOAT64 (ruled 2027-01-01): decimal against decimal, integer or
+        // float. x/0 → ±inf, 0/0 → nan, as for every other `/`.
+        if (op == BOP_DIVIDE && (is_decimalish(lt) || is_decimalish(rt)) &&
+            (is_decimalish(lt) || is_int(lt) || is_float(lt)) &&
+            (is_decimalish(rt) || is_int(rt) || is_float(rt))) {
+            const auto* c = static_cast<const binary_op_ctx*>(ctx);
+            return binop_float64_scaled(op, *left, c->left_scale, *right, c->right_scale);
+        }
+
         // DECIMAL × DECIMAL (both int64-backed) → DECIMAL (P9.1b-1). Scale-aware via
         // the existing dec_* kernels (PostgreSQL scale rules, architect E.32 — the
         // same kernels the live closure uses, so byte-identical). Scales come from
-        // ctx (the binder fills them; DrakenVector carries no scale). DECIMAL `/`
-        // stays DECIMAL (dec_div with result_scale), NOT float — handled here before
-        // the float true-divide clause. When the bound result precision exceeds the
+        // ctx (the binder fills them; DrakenVector carries no scale). When the bound result precision exceeds the
         // int64 tier (>18) the result is DECIMAL128: skip this int64 path and fall to
         // the promotion block below (which widens both operands to int128).
         if (lt == DRAKEN_DECIMAL && rt == DRAKEN_DECIMAL &&
@@ -510,13 +517,11 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
             const auto* c = static_cast<const binary_op_ctx*>(ctx);
             const unsigned char sa = c->left_scale;
             const unsigned char sb = c->right_scale;
-            const unsigned char rs = c->result_scale;
-            VecResult r;
+                        VecResult r;
             switch (op) {
                 case BOP_PLUS:     r = draken::ops::dec_add(*left, sa, *right, sb); break;
                 case BOP_MINUS:    r = draken::ops::dec_sub(*left, sa, *right, sb); break;
                 case BOP_MULTIPLY: r = draken::ops::dec_mul(*left, sa, *right, sb); break;
-                case BOP_DIVIDE:   r = draken::ops::dec_div(*left, sa, *right, sb, rs); break;
                 case BOP_MODULO:   r = draken::ops::dec_mod(*left, sa, *right, sb); break;
                 default:
                     return draken_error_sentinel_fmt(
@@ -536,13 +541,11 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
             const auto* c = static_cast<const binary_op_ctx*>(ctx);
             const unsigned char sa = c->left_scale;
             const unsigned char sb = c->right_scale;
-            const unsigned char rs = c->result_scale;
-            VecResult r;
+                        VecResult r;
             switch (op) {
                 case BOP_PLUS:     r = draken::ops::dec128_add(*left, sa, *right, sb); break;
                 case BOP_MINUS:    r = draken::ops::dec128_sub(*left, sa, *right, sb); break;
                 case BOP_MULTIPLY: r = draken::ops::dec128_mul(*left, sa, *right, sb); break;
-                case BOP_DIVIDE:   r = draken::ops::dec128_div(*left, sa, *right, sb, rs); break;
                 case BOP_MODULO:   r = draken::ops::dec128_mod(*left, sa, *right, sb); break;
                 default:
                     return draken_error_sentinel_fmt(
@@ -568,13 +571,11 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
             const auto* c = static_cast<const binary_op_ctx*>(ctx);
             const unsigned char sa = c->left_scale;   // 0 on the INT64 side
             const unsigned char sb = c->right_scale;
-            const unsigned char rs = c->result_scale;
-            VecResult r;
+                        VecResult r;
             switch (op) {
                 case BOP_PLUS:     r = draken::ops::dec_add(*left, sa, *right, sb); break;
                 case BOP_MINUS:    r = draken::ops::dec_sub(*left, sa, *right, sb); break;
                 case BOP_MULTIPLY: r = draken::ops::dec_mul(*left, sa, *right, sb); break;
-                case BOP_DIVIDE:   r = draken::ops::dec_div(*left, sa, *right, sb, rs); break;
                 case BOP_MODULO:   r = draken::ops::dec_mod(*left, sa, *right, sb); break;
                 default:
                     return draken_error_sentinel_fmt(
@@ -616,8 +617,7 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
                 const auto* c = static_cast<const binary_op_ctx*>(ctx);
                 const unsigned char sa = c->left_scale;
                 const unsigned char sb = c->right_scale;
-                const unsigned char rs = c->result_scale;
-                // Widen the int64-backed side(s) to int128; the DECIMAL128 side is used in
+                                // Widen the int64-backed side(s) to int128; the DECIMAL128 side is used in
                 // place. Exactly one side widens (the other is already DECIMAL128). Temp
                 // buffers are freed after the kernel, including on the throw path.
                 VecResult lw{};
@@ -646,7 +646,6 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
                         case BOP_PLUS:     r = draken::ops::dec128_add(lv, sa, rv, sb); break;
                         case BOP_MINUS:    r = draken::ops::dec128_sub(lv, sa, rv, sb); break;
                         case BOP_MULTIPLY: r = draken::ops::dec128_mul(lv, sa, rv, sb); break;
-                        case BOP_DIVIDE:   r = draken::ops::dec128_div(lv, sa, rv, sb, rs); break;
                         case BOP_MODULO:   r = draken::ops::dec128_mod(lv, sa, rv, sb); break;
                         default:
                             free_temps();
@@ -746,14 +745,14 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
         }
 
         // DECIMAL/DECIMAL128 × FLOAT → FLOAT64 (operator_map: {DECIMAL,FLOAT}→FLOAT64;
-        // the closure promotes the decimal side via to_float64). Covers + - * % / .
+        // the closure promotes the decimal side via to_float64). Covers + - * % (`/` is above).
         {
             auto is_decimal = [](DrakenType t) { return t == DRAKEN_DECIMAL || t == DRAKEN_DECIMAL128; };
             const bool dec_float_mix =
                 (is_decimal(lt) && is_float(rt)) || (is_float(lt) && is_decimal(rt));
             const bool real_op =
                 (op == BOP_PLUS || op == BOP_MINUS || op == BOP_MULTIPLY ||
-                 op == BOP_MODULO || op == BOP_DIVIDE);
+                 op == BOP_MODULO);
             if (dec_float_mix && real_op) {
                 const unsigned char sa = static_cast<const binary_op_ctx*>(ctx)->left_scale;
                 const unsigned char sb = static_cast<const binary_op_ctx*>(ctx)->right_scale;
@@ -820,8 +819,8 @@ static VecResult binop_rows(void* ctx, const DrakenVector* left, const DrakenVec
                 // INT_DIVIDE/MODULO route through dec128_int_divide/dec128_int_mod
                 // (decimal_arith.h) — scale-0-only truncating integer div/mod with
                 // the established div-by-zero->0 convention (i64_div/i64_mod),
-                // NOT dec128_div/dec128_mod's true-decimal-division / raise-on-zero
-                // semantics (those are the wrong operation for a truncating op).
+                // NOT dec128_mod's decimal-scale semantics (the wrong operation for a
+                // truncating op).
                 // BOP_DIVIDE (true `/`) never reaches here — the TRUE DIVIDE
                 // branch above (both_numeric -> FLOAT64) always intercepts it
                 // first, same as for every other integer pairing.

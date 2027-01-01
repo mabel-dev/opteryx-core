@@ -261,3 +261,121 @@ query TTT
 SELECT CONCAT('[', TRIM(BOTH FROM '  a  '), ']'), CONCAT('[', TRIM(LEADING FROM '  a  '), ']'), CONCAT('[', TRIM(TRAILING FROM '  a  '), ']')
 ----
 [a]	[a  ]	[  a]
+
+# a DECIMAL quotient below the 6-extra-digit result scale came back as zero; `/` is DOUBLE
+query III
+SELECT CAST(0.94 AS DECIMAL(12,3)) / CAST(10000000000 AS DECIMAL(18,3)) = 9.4e-11, CAST(1 AS DECIMAL(10,2)) / 0 > 1e308, CAST(3 AS DECIMAL(10,2)) / 2 = 1.5
+----
+1	1	1
+
+# MIN/MAX(x op literal) was rewritten to MIN/MAX(x) op literal, wrong for a negative factor
+query IIRR
+SELECT MIN(x * -1), MAX(x * -1), MIN(x / -2), MAX(x / -2) FROM (VALUES (1),(5)) AS v(x)
+----
+-5	-1	-2.500	-0.500
+
+# and for division by zero, where each row's sign picks inf, -inf or nan
+query II
+SELECT MIN(x / 0) < -1e308, MAX(x / 0) > 1e308 FROM (VALUES (-3),(5)) AS v(x)
+----
+1	1
+
+# a FLOAT column cast to VARCHAR kept 6 decimals, so small values printed as 0.0
+query TTT
+SELECT CAST(x AS VARCHAR), CONCAT(CAST(x AS VARCHAR), '|'), CAST(CAST(x AS FLOAT32) AS VARCHAR) FROM (VALUES (9.4e-11), (1e-7), (0.5), (1e25)) AS v(x) ORDER BY x
+----
+9.4e-11	9.4e-11|	9.4e-11
+1e-07	1e-07|	1e-07
+0.5	0.5|	0.5
+1e+25	1e+25|	1e+25
+
+# a scalar subquery inside an aggregate inside a CTE crashed with an AttributeError
+query II rowsort
+WITH g AS (SELECT id, SUM(CASE WHEN mass > (SELECT MIN(mass) FROM $planets) THEN 1 ELSE 0 END) AS x FROM $planets WHERE id < 4 GROUP BY id) SELECT id, x FROM g
+----
+1	1
+2	1
+3	1
+
+# two NULLs in a later UNION leg were refused as duplicate columns
+query II rowsort
+SELECT id, number_of_moons FROM $planets WHERE id < 3 UNION ALL SELECT NULL, NULL ORDER BY 1, 2
+----
+1	0
+2	0
+NULL	NULL
+
+# ROLLUP over two qualified columns of one name collapsed them into one key
+query III rowsort
+SELECT a.id, b.id AS bid, COUNT(*) FROM $planets AS a JOIN $planets AS b ON a.id = b.id WHERE a.id < 3 GROUP BY ROLLUP (a.id, b.id)
+----
+1	1	1
+1	NULL	1
+2	2	1
+2	NULL	1
+NULL	NULL	2
+
+# ROLLUP over no rows lost its total row
+query IIII rowsort
+SELECT id, COUNT(*), SUM(mass), GROUPING(id) FROM $planets WHERE id < 0 GROUP BY ROLLUP (id)
+----
+NULL	0	NULL	1
+
+# ROLLUP's total row read the rolled-up NULL in aggregates over the grouping key
+query IIIII rowsort
+SELECT k, COUNT(DISTINCT k), COUNT(k), SUM(k), MIN(k) FROM (VALUES (1), (2), (2)) AS v(k) GROUP BY ROLLUP(k)
+----
+1	1	1	1	1
+2	1	2	4	2
+NULL	2	3	5	1
+
+# EXCEPT ALL with a SELECT * leg: internal error instead of a refusal
+statement error UnsupportedSyntaxError.*EXCEPT ALL
+SELECT x FROM (VALUES (1),(1),(2),(NULL),(NULL)) AS a(x) EXCEPT ALL SELECT * FROM (VALUES (1),(NULL)) AS b(x)
+
+statement error UnsupportedSyntaxError.*INTERSECT ALL
+SELECT * FROM (VALUES (1),(1),(2),(NULL),(NULL)) AS a(x) INTERSECT ALL SELECT x FROM (VALUES (1),(NULL)) AS b(x)
+
+query I rowsort
+SELECT x FROM (VALUES (1),(1),(2),(NULL),(NULL)) AS a(x) EXCEPT ALL SELECT x FROM (VALUES (1),(NULL)) AS b(x)
+----
+1
+2
+NULL
+
+# a window beside a join's aggregates: SUM(b.x) read SUM(a.x), the rendering dropping the qualifier
+query IIII rowsort
+SELECT a.k, SUM(a.x), SUM(b.x), COUNT(*) OVER () FROM (VALUES (1, 10), (2, 20)) AS a(k, x) JOIN (VALUES (1, 100), (1, 101), (2, 200)) AS b(k, x) ON a.k = b.k GROUP BY a.k
+----
+1	20	201	2
+2	20	200	2
+
+query III rowsort
+SELECT SUM(a.x), SUM(b.x), COUNT(*) OVER () FROM (VALUES (1, 10), (2, 20)) AS a(k, x) JOIN (VALUES (1, 100), (1, 101), (2, 200)) AS b(k, x) ON a.k = b.k
+----
+40	401	1
+
+# a constant ROLLUP key is NULL in the rows that roll it up
+query ITI rowsort
+SELECT k, 'x' AS c, COUNT(*) FROM (VALUES (1), (2), (2)) AS v(k) GROUP BY ROLLUP (k, 'x')
+----
+1	NULL	1
+1	x	1
+2	NULL	2
+2	x	2
+NULL	NULL	3
+
+query ITII rowsort
+SELECT k, CAST(1 AS VARCHAR) AS c, COUNT(*), SUM(COUNT(*)) OVER () FROM (VALUES (1), (2), (2)) AS v(k) GROUP BY ROLLUP (k, CAST(1 AS VARCHAR))
+----
+1	1	1	9
+1	NULL	1	9
+2	1	2	9
+2	NULL	2	9
+NULL	NULL	3	9
+
+query TI rowsort
+SELECT 'lit' AS g, COUNT(*) FROM (VALUES (1), (2)) AS v(k) GROUP BY ROLLUP ('lit')
+----
+NULL	2
+lit	2

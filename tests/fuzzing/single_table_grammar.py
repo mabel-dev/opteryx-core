@@ -140,6 +140,11 @@ _PARAM_TO_TYPES: Dict[str, Tuple[Ty, ...]] = {
     "boolean": (Ty.BOOLEAN,),
     "temporal": TEMPORAL,
     "array": (Ty.ARRAY,),
+    # CONCAT_WS(separator, array). Ty.ARRAY carries no element type, so an array of
+    # strings cannot be asked for and these overloads are skipped.
+    "array<varchar>": (),
+    "array<nvarchar>": (),
+    "array<varbinary>": (),
     "any": SCALAR,
     # `vector` has no satisfying value: no relation carries a VECTOR column and
     # the only vector-producing function (EMBED) needs a model. Functions with a

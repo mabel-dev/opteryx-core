@@ -31,6 +31,8 @@ sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from decimal import Decimal, ROUND_HALF_EVEN, getcontext
 
+import pytest
+
 import opteryx
 from opteryx.compiled.expression.compiled_expression import _c_native_binop
 
@@ -90,20 +92,16 @@ def test_cnative_decimal_int8_add_sub_mul_both_orders():
 
 
 def test_cnative_decimal_int8_divide():
-    # divide result scale = max(2+6, 6) = 8.
-    got, _ = _run("SELECT CAST(gravity AS DECIMAL(10,2)) / id AS r FROM $planets")
-    _assert_matches(got, [_quant(a / Decimal(i), 8) if i != 0 else None for a, i in zip(_GRAV2, _ID8)])
+    # `/` over a DECIMAL is FLOAT64 (ruled 2027-01-01).
+    got, phys = _run("SELECT CAST(gravity AS DECIMAL(10,2)) / id AS r FROM $planets")
+    assert "FLOAT64" in phys, phys
+    assert got == pytest.approx([float(a) / i for a, i in zip(_GRAV2, _ID8)])
 
 
 def test_cnative_decimal_int8_divide_by_zero():
-    # (id - 1) is a genuine zero for Mercury (id=1) — dec_div must NULL that row
-    # rather than raise (decimal_arith.h div-by-zero convention, revised
-    # 2026-08-17 to match INT64/FLOAT64's non-raising division; see TPC-DS Q90).
-    # Every other row must still compute normally.
     got, _ = _run("SELECT CAST(gravity AS DECIMAL(10,2)) / (id - 1) AS r FROM $planets")
-    divisors = [i - 1 for i in _ID8]
-    assert 0 in divisors, divisors  # sanity: the fixture actually exercises the zero row
-    _assert_matches(got, [_quant(a / Decimal(d), 8) if d != 0 else None for a, d in zip(_GRAV2, divisors)])
+    assert got[0] == float("inf"), got
+    assert got[1:] == pytest.approx([float(a) / (i - 1) for a, i in zip(_GRAV2[1:], _ID8[1:])])
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +121,7 @@ def test_cnative_routes_decimal128_cases():
     # and so does every signed int width paired with DECIMAL, at either result tier
     # (narrow ints widen to INT64 inside draken_binop before the dec_*/dec128_*
     # kernel runs — one native path per operation, not per operand width).
-    for op in (1, 2, 3, 4, 5):
+    for op in (1, 2, 3, 5):  # `/` (4) is FLOAT64, not a DECIMAL result
         assert _c_native_binop(op, "DECIMAL128", "INT64", "DECIMAL128")
         assert _c_native_binop(op, "INT64", "DECIMAL128", "DECIMAL128")
         assert _c_native_binop(op, "DECIMAL", "DECIMAL128", "DECIMAL128")
@@ -160,21 +158,9 @@ def test_cnative_decimal128_int64_add_sub_mul_both_orders():
 
 
 def test_cnative_decimal128_int64_divide():
-    # divide result scale = max(3+6, 6) = 9.
     got, phys = _run("SELECT CAST(gravity AS DECIMAL(20,3)) / CAST(id AS INTEGER) AS r FROM $planets")
-    assert "DECIMAL128" in phys, phys
-    _assert_matches(got, [_quant(a / Decimal(i), 9) if i != 0 else None for a, i in zip(_GRAV3, _ID64)])
-
-
-def test_cnative_decimal128_int64_divide_by_zero():
-    # int128 tier of the same convention as test_cnative_decimal_int8_divide_by_zero
-    # — this is the exact kernel (dec128_div) TPC-DS Q90 crashed in at SF0.01,
-    # where an hourly bucket's row count genuinely denominates to zero.
-    got, phys = _run("SELECT CAST(gravity AS DECIMAL(20,3)) / (CAST(id AS INTEGER) - 1) AS r FROM $planets")
-    assert "DECIMAL128" in phys, phys
-    divisors = [i - 1 for i in _ID64]
-    assert 0 in divisors, divisors  # sanity: the fixture actually exercises the zero row
-    _assert_matches(got, [_quant(a / Decimal(d), 9) if d != 0 else None for a, d in zip(_GRAV3, divisors)])
+    assert "FLOAT64" in phys, phys
+    assert got == pytest.approx([float(a) / i for a, i in zip(_GRAV3, _ID64)])
 
 
 # ---------------------------------------------------------------------------

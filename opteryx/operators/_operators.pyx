@@ -858,6 +858,7 @@ cdef extern from "engine/engine.hpp" namespace "opteryx::engine" nogil:
                                 cppvector[int] const_col_idx,
                                 cppvector[void*] const_scalar_dv) except +
         void set_groupby_seed(size_t p, GroupSeed seed) except +
+        void set_groupby_empty_total(size_t p, shared_ptr[CxxMorsel] m) except +
         void set_groupby_key_ranges(size_t p, cppvector[int64_t] lo, cppvector[int64_t] hi,
                                     cppvector[uint8_t] known, int64_t rows) except +
         void set_distinct_sink(size_t p, cppvector[size_t] on_idx, size_t buf,
@@ -3311,6 +3312,11 @@ cdef class NativePlan:
             kemit.push_back(<uint8_t>(1 if e else 0))
         self._e.set_groupby_sink(p, keys, knames, kemit, _agg_spec_from_list(specs), buf,
                                  ndv_estimate, wide, _pack_types(pack_types))
+
+    def set_groupby_empty_total(self, size_t p, Morsel m):
+        """GROUP BY ROLLUP's total rows, emitted by the sink on pipeline ``p`` when its
+        input has no rows."""
+        self._e.set_groupby_empty_total(p, morsel_to_cxx(m))
 
     def set_groupby_seed(self, size_t p, list key_types, list groups, list operand_types):
         """The planner's GROUP BY statistics seed (P4, docs/MANIFEST_SUM_STATISTIC_DESIGN.md

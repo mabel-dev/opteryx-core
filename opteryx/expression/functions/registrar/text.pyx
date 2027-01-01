@@ -441,7 +441,9 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                 "Concatenates strings, putting the separator between each pair. NULL values "
                 "are skipped, along with the separator they would have brought; if every "
                 "value is NULL the result is an empty string. A NULL separator makes the "
-                "result NULL."
+                "result NULL. `CONCAT_WS(separator, array)` joins the elements of an array of "
+                "strings the same way, skipping NULL elements; a NULL or empty array gives "
+                "an empty string. Numbers and other types must be cast to a string first."
             ),
             # One overload per string type, as CONCAT — and the SEPARATOR is bound
             # by the same rule, because it is concatenated into the result like any
@@ -491,6 +493,45 @@ def get_builtin_text_extended_functions() -> List[FunctionDefinition]:
                     kernel=KernelSpec(
                         engine="draken",
                         id="default",
+                        cost_us_per_million=587.0,
+                    ),
+                ),
+                FunctionOverload(
+                    id="CONCAT_WS_array_varchar",
+                    parameters=(
+                        ParameterSpec(name="separator", type_family="varchar"),
+                        ParameterSpec(name="array", type_family="array<varchar>"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARCHAR),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="array",
+                        cost_us_per_million=587.0,
+                    ),
+                ),
+                FunctionOverload(
+                    id="CONCAT_WS_array_nvarchar",
+                    parameters=(
+                        ParameterSpec(name="separator", type_family="nvarchar"),
+                        ParameterSpec(name="array", type_family="array<nvarchar>"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_NVARCHAR),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="array",
+                        cost_us_per_million=587.0,
+                    ),
+                ),
+                FunctionOverload(
+                    id="CONCAT_WS_array_varbinary",
+                    parameters=(
+                        ParameterSpec(name="separator", type_family="varbinary"),
+                        ParameterSpec(name="array", type_family="array<varbinary>"),
+                    ),
+                    return_spec=ReturnSpec(mode="fixed", fixed_type=_CT_VARBINARY),
+                    kernel=KernelSpec(
+                        engine="draken",
+                        id="array",
                         cost_us_per_million=587.0,
                     ),
                 ),

@@ -267,8 +267,12 @@ SELECT P0.id, P1.ID FROM $planets AS P0 INNER JOIN (SELECT name, id AS ID FROM $
 query shape 9 2
 SELECT P0.id, P1.ID FROM $planets AS P0 LEFT JOIN (SELECT id, name AS N FROM $planets) AS P1 ON P0.name = P1.N
 
+# CONCAT_WS joins an array of strings; numbers have to be cast to strings first
 query error IncompatibleTypesError
 SELECT P0.id, P1.ID, P2.ID FROM $planets AS P0 JOIN (SELECT CONCAT_WS(' ', ARRAY_AGG(id)) AS ID, MAX(name) AS n FROM $planets AS Q1 GROUP BY gravity) AS P1 ON P0.name = P1.n JOIN (SELECT CONCAT_WS(' ', ARRAY_AGG(id)) AS ID, MAX(name) AS n FROM $planets AS Q2 GROUP BY gravity) AS P2 ON P0.name = P2.n
+
+query shape 8 3
+SELECT P0.id, P1.ID, P2.ID FROM $planets AS P0 JOIN (SELECT CONCAT_WS(' ', ARRAY_AGG(CAST(id AS VARCHAR))) AS ID, MAX(name) AS n FROM $planets AS Q1 GROUP BY gravity) AS P1 ON P0.name = P1.n JOIN (SELECT CONCAT_WS(' ', ARRAY_AGG(CAST(id AS VARCHAR))) AS ID, MAX(name) AS n FROM $planets AS Q2 GROUP BY gravity) AS P2 ON P0.name = P2.n
 
 query shape 1 1
 SELECT NOT NULL

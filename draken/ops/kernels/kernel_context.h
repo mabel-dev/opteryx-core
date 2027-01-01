@@ -49,7 +49,7 @@ struct binary_op_ctx {
     // descriptor at bind time). Zero for non-decimal ops (aggregate init `{op}`).
     unsigned char left_scale;
     unsigned char right_scale;
-    unsigned char result_scale;  // dec_div result scale = max(sa+6,6) capped 18
+    unsigned char result_scale;  // DECIMAL result scale (descriptor)
     unsigned char result_precision;  // DECIMAL/DECIMAL128 result precision (descriptor)
     // TIMESTAMP/TIME only (S-A.2): TimestampUnit (0=s,1=ms,2=us,3=ns) of each
     // temporal operand, supplied by the binder (the unit is a LogicalType detail,

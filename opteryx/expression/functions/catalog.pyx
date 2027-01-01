@@ -12,6 +12,22 @@ from opteryx.exceptions import compose, did_you_mean, md_code, md_syntax
 from opteryx.types.logical_type import ColumnType, LogicalCategory, _NUMERIC_TYPES, _TEMPORAL_TYPES
 
 
+#: Parameter families for an array of one string type, and that type.
+_STRING_ARRAY_FAMILIES = {
+    "array<varchar>": LogicalCategory.VARCHAR,
+    "array<nvarchar>": LogicalCategory.NVARCHAR,
+    "array<varbinary>": LogicalCategory.VARBINARY,
+}
+
+
+def _element_category(node) -> Optional[LogicalCategory]:
+    """The category of an ARRAY node's elements, None when the schema does not say."""
+    schema_column = node.schema_column
+    column_type = schema_column.column_type if schema_column is not None else None
+    element = column_type.element if column_type is not None else None
+    return element.category if element is not None else None
+
+
 def resolve_node_type(node) -> Tuple[Optional[LogicalCategory], Optional[LogicalCategory]]:
     """Return the logical category carried by a node (and no element category)."""
     schema_column = node.schema_column
@@ -349,6 +365,16 @@ class FunctionCatalog:
 
             if type_family == "array":
                 return 0.0 if node_type == LogicalCategory.ARRAY else _INF
+            # An array of ONE string type (CONCAT_WS(separator, array)). An element
+            # type the schema does not give is taken as VARCHAR first; the kernel
+            # checks the elements it is handed.
+            if type_family in _STRING_ARRAY_FAMILIES:
+                if node_type != LogicalCategory.ARRAY:
+                    return _INF
+                element = _element_category(node)
+                if element is None or element == LogicalCategory.NULL:
+                    return 0.0 if type_family == "array<varchar>" else 0.5
+                return 0.0 if element == _STRING_ARRAY_FAMILIES[type_family] else _INF
             if type_family == "numeric":
                 return 0.0 if _is_numeric_type(node_type) else _INF
             if type_family == "integer":
@@ -489,6 +515,33 @@ class FunctionCatalog:
                 if _score_parameter(node, current_param.type_family) == _INF:
                     node_type, _ = resolve_node_type(node)
                     cast_type = _FAMILY_TO_CAST.get(current_param.type_family)
+
+                    # An array where the overload takes strings, on a function that
+                    # also takes a whole array: casting the array is not the remedy.
+                    if node_type == LogicalCategory.ARRAY and any(
+                        p.type_family in _STRING_ARRAY_FAMILIES
+                        for o in func_def.overloads
+                        for p in o.parameters
+                    ):
+                        element = _element_category(node)
+                        held = "" if element is None else f"<{element.value}>"
+                        if argc > 2:
+                            remedy = (
+                                "an array is joined on its own, as "
+                                f"`{canonical}(separator, array)`, not with other values."
+                            )
+                        else:
+                            remedy = (
+                                f"`{canonical}(separator, array)` needs elements that are "
+                                "strings of the separator's type - cast the values as they are "
+                                "collected, for example `ARRAY_AGG(CAST(value AS VARCHAR))`."
+                            )
+                        mismatches.append(
+                            f"arg{i + 1} ('{_render_arg(node, i)}'): got ARRAY{held}; {remedy}"
+                        )
+                        if not current_param.variadic:
+                            current_param = next(param_iter, None)
+                        continue
 
                     # A bare NULL has no name and no value to quote - rendering
                     # it through the column-name path gives "use `None::VARCHAR`".

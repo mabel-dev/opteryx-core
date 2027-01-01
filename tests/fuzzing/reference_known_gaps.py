@@ -137,8 +137,8 @@ REGISTER: List[Gap] = [
         detail=(
             "DIALECT, RULED. Division by zero does not raise: true division `/` is IEEE "
             "(Infinity, NaN for 0/0 — draken float ruling 2026-05-22, kept when integer "
-            "DIV/% was made to raise 2026-09-29) and DECIMAL `x / 0` is NULL (ruled "
-            "2026-08-17, TPC-DS Q90). The standard and PostgreSQL raise; the reference text "
+            "DIV/% was made to raise 2026-09-29), DECIMAL operands included (ruled "
+            "2027-01-01). The standard and PostgreSQL raise; the reference text "
             "raises via `error('division by zero')`. `%` by zero DOES raise in Opteryx, so "
             "it agrees."
         ),

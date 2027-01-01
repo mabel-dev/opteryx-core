@@ -814,7 +814,7 @@
             {
                 "sql": "SELECT CAST(1 AS DECIMAL(10,2)) / 3;",
                 "result": [
-                    "0.33333333"
+                    "0.3333333333333333"
                 ]
             },
             {
@@ -841,7 +841,6 @@
             "integer"
         ],
         "result_types": [
-            "decimal",
             "float",
             "interval"
         ],
@@ -851,7 +850,7 @@
             {
                 "left_type": "decimal",
                 "right_type": "decimal",
-                "result_type": "decimal",
+                "result_type": "float",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
             },
@@ -865,7 +864,7 @@
             {
                 "left_type": "decimal",
                 "right_type": "integer",
-                "result_type": "decimal",
+                "result_type": "float",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
             },
@@ -893,7 +892,7 @@
             {
                 "left_type": "integer",
                 "right_type": "decimal",
-                "result_type": "decimal",
+                "result_type": "float",
                 "result_type_is_dynamic": false,
                 "cost_estimate": 100.0
             },

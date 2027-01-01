@@ -117,6 +117,7 @@ def copy_sub_plan(plan: LogicalPlan) -> LogicalPlan:
     both copies must be mergeable.
     """
     new_plan, _ = plan.copy(fresh_ids=True)
+    rebuilt: dict = {}
 
     def _rekey_embedded(value):
         if isinstance(value, LogicalPlan):
@@ -126,11 +127,19 @@ def copy_sub_plan(plan: LogicalPlan) -> LogicalPlan:
         if isinstance(value, dict):
             return {k: _rekey_embedded(v) for k, v in value.items()}
         if is_expression(value):
-            # The only plan an expression holds is a SUBQUERY's `value`. Expressions
-            # may be shared with the plan copied from, so a changed one is rebuilt.
-            if value.node_type == NodeType.SUBQUERY:
-                return value.with_fields(value=_rekey_embedded(value.value))
-            return rewrite_children(value, _rekey_embedded)
+            # One rebuild per expression: steps share them (an aggregate's `aggregates`,
+            # `projection` and the Project above), and the binder relies on that.
+            done = rebuilt.get(id(value))
+            if done is None:
+                # The only plan an expression holds is a SUBQUERY's `value`. Expressions
+                # may be shared with the plan copied from, so a changed one is rebuilt.
+                if value.node_type == NodeType.SUBQUERY:
+                    new_value = value.with_fields(value=_rekey_embedded(value.value))
+                else:
+                    new_value = rewrite_children(value, _rekey_embedded)
+                # the original is held so its id cannot be reused
+                done = rebuilt[id(value)] = (value, new_value)
+            return done[1]
         return value
 
     # The only plans a step holds are inside its expressions (a SUBQUERY's value).

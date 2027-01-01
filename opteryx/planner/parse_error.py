@@ -52,6 +52,17 @@ _FOUND = re.compile(r"found:\s*(\S+?)\s*$")
 # when it gave up on the next one.
 _WORD_BEFORE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
+# The quoted literal at the reported position, and the shape of it that reads as a
+# date or timestamp.
+_STRING_AT = re.compile(r"'((?:[^']|'')*)'")
+_DATE_LIKE = re.compile(r"\d{4}-\d{2}-\d{2}([ T][\d:.]+(Z|[+-]\d{2}:?\d{2})?)?$")
+
+_CLAUSE_KEYWORDS = frozenset(
+    spelling
+    for keyword in ("WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT")
+    for spelling in (keyword, keyword.lower(), keyword.title())
+)
+
 # Below this, a "typo" is mostly noise: `id` sits one edit from IN and `xx` two from
 # IN, and neither reader meant a keyword. Every keyword worth misspelling is longer.
 _MIN_TYPO_LENGTH = 3
@@ -222,6 +233,17 @@ def _guess(cause: str, found: Optional[str], at_token: Optional[str] = None) -> 
             "A statement has to start with a keyword such as `SELECT`, `SHOW`, "
             "`INSERT` or `CREATE`"
         )
+    # A clause keyword where the statement should have ended: written out of order,
+    # or a second time.
+    if lowered.startswith("expected: end of statement") and found in _CLAUSE_KEYWORDS:
+        advice = (
+            f"`{found.upper()}` is out of place here. Clauses go in the order `SELECT`, "
+            f"`FROM`, `WHERE`, `GROUP BY`, `HAVING`, `QUALIFY`, `ORDER BY`, `LIMIT`, "
+            f"each written once"
+        )
+        if found.upper() == "WHERE":
+            advice += " - join several conditions with `AND`"
+        return advice
     if found == "EOF":
         return "The statement ends before it is complete"
     if lowered.startswith("expected: )"):
@@ -236,6 +258,31 @@ def _guess(cause: str, found: Optional[str], at_token: Optional[str] = None) -> 
             )
         return "A value or column name was expected here"
     return None
+
+
+def _cast_without_brackets(sql: str, line, column) -> Optional[str]:
+    """The advice for `CAST '...'`, a cast written without its brackets and type.
+
+    sqlparser only says it expected the statement to end, which sends the reader
+    looking for a missing comma. Returns None for any other shape.
+    """
+    preceding = _word_before(sql, line, column)
+    if not preceding or preceding[0].upper() != "CAST":
+        return None
+    offset = offset_of(sql, line, column)
+    literal = _STRING_AT.match(sql, offset) if offset is not None else None
+    if not literal:
+        return None
+    value = literal.group(1)
+    if _DATE_LIKE.match(value):
+        return (
+            f"`CAST` needs brackets and a type - write `CAST('{value}' AS TIMESTAMP)` "
+            f"or `'{value}'::TIMESTAMP`"
+        )
+    return (
+        "`CAST` needs brackets and a type, as in `CAST('42' AS INTEGER)` "
+        "or `'42'::INTEGER`"
+    )
 
 
 def _position(sql: str, line, column, token) -> Optional[SourcePosition]:
@@ -313,6 +360,8 @@ def raise_parse_error(sql, error: BaseException) -> None:
         column=point_at,
         cause=raw or None,
         suggestion=suggestion,
-        hint=None if suggestion else _guess(raw, found, at_token),
+        hint=None
+        if suggestion
+        else _cast_without_brackets(sql, line, column) or _guess(raw, found, at_token),
         position=_position(sql, line, point_at, marked),
     ) from error

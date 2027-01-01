@@ -22,6 +22,7 @@ the ordered close-out plan is `docs/NATIVE_RESIDUAL_PLAN.md`.
 """
 
 import os
+import platform
 import sys
 
 sys.path.insert(1, os.path.join(os.path.dirname(__file__), "../../.."))
@@ -32,6 +33,9 @@ import pytest
 from opteryx.exceptions import NativeScanRefusedError
 
 import native_residual_census as census  # dev/native_residual_census.py
+
+_NEEDS_PYARROW = pytest.mark.skipif(
+    platform.machine() == "riscv64", reason="the INT96 fixture needs pyarrow: no riscv64 wheel")
 
 
 def assert_scan_native(sql):
@@ -53,6 +57,7 @@ def assert_scan_native(sql):
 # REACHABILITY — every residual reason string is reachable and correctly wired.
 # ---------------------------------------------------------------------------
 
+@_NEEDS_PYARROW
 def test_residual_reasons_reachable():
     """Each canonical query forces exactly its guard, is REFUSED (no trampoline
     fallback, ruled 2026-10-03) and tags the matching reason — both as the
@@ -739,6 +744,7 @@ def test_census_frontier_is_empty():
     assert tally["__native__"] == tally["__scans__"], tally
 
 
+@_NEEDS_PYARROW
 def test_census_counts_a_refused_scan(monkeypatch):
     """The gate above can fail: a battery holding one refused scan (HAND_SET's
     trigger: an INT96 timestamp column) tallies one refusal under its reason code, and is not

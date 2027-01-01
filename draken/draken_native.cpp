@@ -66,6 +66,7 @@
 #include "core/frame_arena.h"       // per-frame allocator
 #include "ops/compare_dv.h"         // arena-backed compare entry point
 #include "ops/arithmetic_dv.h"      // arena-backed arithmetic entry point
+#include "ops/kernels/binop_kernels.h"  // draken_binop (decimal `/`)
 #include "ops/kernels/cast_kernels.h" // WP-07: nogil join-key cast (to_float64/to_int64)
 
 namespace nb = nanobind;
@@ -5583,51 +5584,18 @@ static VectorOwner decimal_mul_dispatch(const VectorOwner& a, const VectorOwner&
                                  draken::ops::dec_mul, draken::ops::dec128_mul);
 }
 
-static VectorOwner decimal_div_dispatch(const VectorOwner& a_in, const VectorOwner& b_in) {
+// DECIMAL `/` → FLOAT64: the draken_binop kernel, so the Vector method and the
+// engine cannot differ.
+static VectorOwner decimal_div_dispatch(const VectorOwner& a, const VectorOwner& b) {
     uint8_t sa, pa, sb, pb;
-    decimal_operand_scale_prec(a_in, "dec_div", sa, pa);
-    decimal_operand_scale_prec(b_in, "dec_div", sb, pb);
-    // result_scale = max(sa + 6, 6); result_prec ≈ pa + 6 (both capped at the tier max).
-    // DIV has a 5-arg kernel signature, so it can't go through decimal_binop_promote
-    // (which is typed for 4-arg add/sub/mul/mod) — the int128 promotion is inlined here.
-    const int rs_raw = ((int)sa + 6 >= 6) ? (int)sa + 6 : 6;
-    const int rp_raw = (int)pa + 6;
-    // Widen narrow ints to INT64 (scale/prec already taken from the original widths).
-    std::unique_ptr<VectorOwner> aw_int = maybe_widen_narrow_int_to_i64(a_in);
-    std::unique_ptr<VectorOwner> bw_int = maybe_widen_narrow_int_to_i64(b_in);
-    const VectorOwner& a = aw_int ? *aw_int : a_in;
-    const VectorOwner& b = bw_int ? *bw_int : b_in;
-    const bool a128 = (a.vec.type == DRAKEN_DECIMAL128);
-    const bool b128 = (b.vec.type == DRAKEN_DECIMAL128);
-    // Promote when either operand is int128, OR the result precision/scale exceeds the
-    // int64 cap of 18 (type-driven overflow) — same posture as decimal_binop_promote, so
-    // the runtime tier matches the bound schema for divides whose result is DECIMAL128.
-    const bool need128 = a128 || b128 || rp_raw > 18 || rs_raw > 18;
-
-    if (need128) {
-        const uint8_t rs = (rs_raw <= 38) ? (uint8_t)rs_raw : 38u;
-        const uint8_t rp = (rp_raw <= 38) ? (uint8_t)rp_raw : 38u;
-        std::unique_ptr<VectorOwner> aw, bw;
-        const DrakenVector* av = &a.vec;
-        const DrakenVector* bv = &b.vec;
-        if (!a128) { aw = std::make_unique<VectorOwner>(widen_decimal_to_i128(a, sa, pa)); av = &aw->vec; }
-        if (!b128) { bw = std::make_unique<VectorOwner>(widen_decimal_to_i128(b, sb, pb)); bv = &bw->vec; }
-        VecResult vr = draken::ops::dec128_div(*av, sa, *bv, sb, rs);
-        VectorOwner owner = vecresult_to_owner(vr);
-        owner.vec.type = DRAKEN_DECIMAL128;
-        LogicalType lt{}; lt.kind = LogicalKind::DECIMAL; lt.precision = rp; lt.scale = rs;
-        owner.logical_type = logical_type_intern(lt);
-        return owner;
-    }
-
-    const uint8_t rs = (rs_raw <= 18) ? (uint8_t)rs_raw : 18u;
-    const uint8_t rp = (rp_raw <= 18) ? (uint8_t)rp_raw : 18u;
-    VecResult vr = draken::ops::dec_div(a.vec, sa, b.vec, sb, rs);
-    VectorOwner owner = vecresult_to_owner(vr);
-    owner.vec.type = DRAKEN_DECIMAL;
-    LogicalType lt{}; lt.kind = LogicalKind::DECIMAL; lt.precision = rp; lt.scale = rs;
-    owner.logical_type = logical_type_intern(lt);
-    return owner;
+    decimal_operand_scale_prec(a, "dec_div", sa, pa);
+    decimal_operand_scale_prec(b, "dec_div", sb, pb);
+    binary_op_ctx ctx{};
+    ctx.op_code = 4;  // BOP_DIVIDE
+    ctx.left_scale = sa;
+    ctx.right_scale = sb;
+    VecResult vr = draken_binop(&ctx, &a.vec, &b.vec);
+    return vecresult_to_owner(vr);
 }
 
 static VectorOwner decimal_mod_dispatch(const VectorOwner& a, const VectorOwner& b) {
