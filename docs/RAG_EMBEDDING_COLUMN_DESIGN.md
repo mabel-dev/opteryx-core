@@ -208,6 +208,15 @@ given. This is how a table moves to another workspace, or to Iceberg, without it
 embedded again (2026-12-31). A copy that keeps some of the rows embeds them, because the map
 is read in full before the first row is written.
 
+`CREATE TABLE t AS SELECT ... FROM s` that copies the whole of `s`, in any order, gives `t` the
+same embedding index: the same column name, pinned to the embedder `s` pins, declared in the one
+commit that makes the table, with the vectors carried as above (2027-01-01). Without it the copy
+had the text and no index, and indexing it again meant embedding every row. Where the text of an
+indexed column is copied and the index cannot be (some of the rows, a column of the index's name
+in the `SELECT`, an embedder this process has not loaded), the table is made without one and the
+statement says so. A materialized view does not take its source's index. `CREATE OR REPLACE` over
+a table that has an index keeps that index, and takes the vectors of the table it copies.
+
 `current_facts` changes a handful of rows per refresh, so a refresh embeds a handful of texts, not
 987.
 

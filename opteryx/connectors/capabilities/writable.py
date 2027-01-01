@@ -79,6 +79,7 @@ class Writable:
         commit_message: Optional[str] = None,
         read_sources: Optional[List[dict]] = None,
         produced_by: Optional[str] = None,
+        properties: Optional[Dict[str, str]] = None,
     ) -> None:
         """Create a relation and commit `rows` as its first snapshot in ONE
         atomic publish (CREATE TABLE ... AS): the relation either appears with
@@ -86,7 +87,10 @@ class Writable:
         two commits, and a failure between them leaves an empty, visible
         relation whose name a retry finds taken.
 
-        Arguments are those of `create_relation` and `insert`.
+        Arguments are those of `create_relation` and `insert`, and `properties`: the
+        `embedding_column` and `embedding_identity` of a table whose schema has an
+        embedding column (see `declare_embedding_column`), set in the same publish. Only
+        passed for such a table.
 
         Raises:
             ValueError: If relation already exists

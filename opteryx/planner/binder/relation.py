@@ -2843,6 +2843,13 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
                 )
 
         written_names = [c.name for c in target_columns]
+        texts = {
+            name: src_col.schema_column.identity
+            for name, src_col in zip(written_names, feeder.columns)
+        }
+        pinned = None
+        if not node.is_replace and not is_materialized_view:
+            kept_index_columns, pinned = _index_of_a_copy(self.graph, node, texts, context)
         for index in kept_index_columns:
             if index.purpose["describes"] not in written_names:
                 raise UnsupportedSyntaxError(
@@ -2863,7 +2870,16 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
         node.target_schema = target_schema
         node.column_mapping = list(range(len(target_columns)))
         node.target_column_names = written_names
-        node.embedding_fill = _embedding_fill(node, target_schema, context, carry=True)
+        # A replace by a copy takes the copied table's vectors over its own: they are the
+        # vectors of the text being written.
+        node.embedding_fill = _embedding_fill(
+            node,
+            target_schema,
+            context,
+            carry=node.is_replace,
+            copied=_copied_embedding(self.graph, texts, target_schema, context),
+            pinned=pinned,
+        )
         node.columns = []
         return node, context
 
@@ -3057,15 +3073,76 @@ def visit_insert(self, node: PlanStep, context: BindingContext) -> Tuple[PlanSte
     return node, context
 
 
+def _index_of_a_copy(graph, node: PlanStep, texts: dict, context: BindingContext):
+    """([embedding column], embedder identity) for the table a CREATE TABLE ... AS makes, when
+    the SELECT copies the whole of a table that has an embedding index; else ([], None).
+
+    Without it the new table would have the text and no index, and indexing it means
+    embedding every row again. Where the text of an indexed column is copied and the index
+    cannot be, the statement says so. `texts` is as `_copied_embedding` takes it."""
+    from opteryx.types.schema import VECTOR_INDEX_PURPOSE
+    from opteryx.types.schema import ColumnDescriptor
+    from opteryx.types.vectors.embedding_capability import active_embedding_capability
+    from opteryx.types.vectors.embedding_capability import is_planning_only
+
+    for name, identity in texts.items():
+        index_type, index, table = context.search_indexes.get(identity, (None, None, None))
+        if index_type != "embedding":
+            continue
+        pinned = table.embedding_identity()
+        if _whole_table_scan(graph) is None:
+            reason = (
+                "only a copy of the whole table keeps it. To keep it, copy the whole table and "
+                "then **DELETE** the rows that are not wanted"
+            )
+        elif index.name in texts:
+            reason = f"the **SELECT** has a column `{index.name}` of its own"
+        elif (
+            not (context.schema_only or is_planning_only())
+            and active_embedding_capability().identity != pinned
+        ):
+            reason = f"it was made with `{pinned}`, which this process has not loaded"
+        else:
+            column = ColumnDescriptor(
+                name=index.name,
+                column_type=index.column_type,
+                nullable=True,
+                purpose={"type": VECTOR_INDEX_PURPOSE, "describes": name},
+            )
+            return [column], pinned
+        context.telemetry.add_message(
+            f"the embedding index `{index.name}` was not copied to {node.relation_name}: {reason}"
+        )
+        break
+    return [], None
+
+
+def _whole_table_scan(graph):
+    """The one Scan of a write whose SELECT is every row of one table, in any order. Else None."""
+    from opteryx.planner.logical_planner import LogicalPlanStepType
+
+    copies = {
+        LogicalPlanStepType.Scan,
+        LogicalPlanStepType.Project,
+        LogicalPlanStepType.Order,
+        LogicalPlanStepType.Exit,
+        LogicalPlanStepType.Insert,
+    }
+    steps = [step for _, step in graph.nodes(True)]
+    scans = [step for step in steps if step.node_type == LogicalPlanStepType.Scan]
+    if len(scans) != 1 or any(step.node_type not in copies for step in steps):
+        return None
+    return scans[0]
+
+
 def _copied_embedding(graph, texts: dict, target_schema, context: BindingContext):
-    """(relation, its text column, its embedding column, table) when an INSERT copies the whole of
+    """(relation, its text column, its embedding column, table) when a write copies the whole of
     one table, and the text the target's index describes comes from a column that has an
     embedding index there too. Else None.
 
     `texts` is {target column: the identity of the SELECT's column written to it}. Only a
     whole table, because every vector of it is read before the first row is written: an
     INSERT that keeps a few rows of a large table is quicker to embed them."""
-    from opteryx.planner.logical_planner import LogicalPlanStepType
     from opteryx.types.schema import is_vector_index
 
     described = [c.purpose["describes"] for c in target_schema.columns if is_vector_index(c)]
@@ -3074,23 +3151,16 @@ def _copied_embedding(graph, texts: dict, target_schema, context: BindingContext
     index_type, index, table = context.search_indexes.get(texts[described[0]], (None, None, None))
     if index_type != "embedding":
         return None
-    copies = {
-        LogicalPlanStepType.Scan,
-        LogicalPlanStepType.Project,
-        LogicalPlanStepType.Exit,
-        LogicalPlanStepType.Insert,
-    }
-    steps = [step for _, step in graph.nodes(True)]
-    scans = [step for step in steps if step.node_type == LogicalPlanStepType.Scan]
-    if len(scans) != 1 or any(step.node_type not in copies for step in steps):
+    scan = _whole_table_scan(graph)
+    if scan is None:
         return None
     text, _ = context.plan_context.search_index_columns[index.identity]
-    return scans[0].relation, text, index, table
+    return scan.relation, text, index, table
 
 
 def _embedding_fill(
     node: PlanStep, target_schema, context: BindingContext, carry: bool = False,
-    embeds: bool = True, copied=None,
+    embeds: bool = True, copied=None, pinned=None,
 ):
     """What a write to `target_schema` must fill (RAG_EMBEDDING_COLUMN_DESIGN.md §5.2), or None
     when the table has no embedding column.
@@ -3100,10 +3170,11 @@ def _embedding_fill(
     write is refused here - never NULL vectors, never another embedder's. `carry` says the
     write replaces the relation's files, so their vectors are reused for unchanged text:
     the carry plan is `SELECT <source>, <embedding> FROM <relation>`, planned here with the
-    statement and run natively before the write (serial_engine). `copied` is the table an
-    INSERT copies (`_copied_embedding`), whose vectors are reused the same way if the
-    embedder this one pins made them. None when there is neither: INSERT appends, and a
-    new table has no files.
+    statement and run natively before the write (serial_engine). `copied` is the table the
+    write copies (`_copied_embedding`), whose vectors are reused the same way, before the
+    relation's own, if the embedder this one pins made them. None when there is neither:
+    INSERT appends, and a new table has no files.
+    `pinned` is the identity of a table being created, which has no properties to read yet.
     `embeds` False is compaction: it carries every vector through and never embeds, so it
     needs no embedder - only the pinned identity, for the files it writes.
     """
@@ -3121,7 +3192,8 @@ def _embedding_fill(
             f"{node.relation_name} has {len(embeddings)} embedding columns; a table has one."
         )
     embedding = embeddings[0]
-    pinned = node.connector.relation_properties(node.relation_name).get("embedding_identity")
+    if pinned is None:
+        pinned = node.connector.relation_properties(node.relation_name).get("embedding_identity")
     if pinned is None:
         raise UnsupportedSyntaxError(
             f"{node.relation_name} has the embedding column `{embedding.name}` but no "
@@ -3152,7 +3224,7 @@ def _embedding_fill(
     carries = None
     if carry:
         carries = (node.relation_name, embedding.purpose["describes"], embedding.name)
-    elif copied is not None:
+    if copied is not None:
         relation, text, index, table = copied
         if index.column_type == embedding.column_type and table.embedding_identity() == pinned:
             carries = (relation, text.name, index.name)

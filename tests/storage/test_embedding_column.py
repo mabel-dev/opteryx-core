@@ -617,3 +617,106 @@ def test_a_copied_table_that_has_no_index_embeds(tmp_path, embedder, fills):
     _run(session, "CREATE EMBEDDING INDEX vec ON ws.copy (body)")
     _run(session, "INSERT INTO ws.copy SELECT * FROM ws.docs")
     assert [f.embedded for f in fills] == [1]
+
+
+# ── CREATE TABLE ... AS SELECT that copies a table: its index comes with it ───
+
+
+@pytest.fixture
+def source(tmp_path, embedder):
+    """ws.docs, indexed, with one row from before its index."""
+    session = _session(tmp_path)
+    _seed(session, declare=False)
+    _run(session, "INSERT INTO ws.docs VALUES (1, 'before')")
+    _run(session, _CREATE_INDEX)
+    _run(session, "INSERT INTO ws.docs VALUES (2, 'alpha'), (3, 'beta'), (4, 'alpha'), (5, NULL)")
+    return session
+
+
+def _messages(session, sql):
+    _run(session, sql)
+    return " ".join(session.messages)
+
+
+def _indexes(tmp_path, name):
+    columns = _dataset(tmp_path, name)["schema"]["columns"]
+    return {c["name"]: c["purpose"]["describes"] for c in columns if c.get("purpose")}
+
+
+@pytest.mark.parametrize(
+    "select, text",
+    [
+        ("SELECT * FROM ws.docs", "body"),
+        ("SELECT id, body FROM ws.docs", "body"),
+        ("SELECT id + 0 AS id, body AS words FROM ws.docs AS d", "words"),
+        ("SELECT * FROM ws.docs ORDER BY id DESC", "body"),
+    ],
+)
+def test_a_table_created_as_a_copy_keeps_the_index_and_its_vectors(
+    source, tmp_path, fills, select, text
+):
+    _run(source, f"CREATE TABLE ws.copy AS {select}")
+    # Only the text that had no vector is embedded.
+    assert [(f.carried, f.embedded) for f in fills] == [(3, 1)]
+    assert _indexes(tmp_path, "copy") == {"body_embedding": text}
+    properties = _dataset(tmp_path, "copy")["properties"]
+    assert properties["embedding_column"] == text
+    assert properties["embedding_identity"] == _TEST_IDENTITY
+    ours, theirs = (_by_id(source, "body_embedding", t) for t in ("ws.copy", "ws.docs"))
+    assert theirs.pop(1) is None and ours.pop(1) is not None
+    assert ours == theirs
+    # It is an index like any other: hidden, searched, and filled by the next write.
+    assert set(_rows(source, "SELECT * FROM ws.copy")[0]) == {"id", text}
+    _run(source, "INSERT INTO ws.copy VALUES (6, 'gamma')")
+    found = _rows(source, f"SELECT id FROM ws.copy WHERE MATCH ({text}) AGAINST ('gamma')")
+    assert 6 in [r["id"] for r in found]
+
+
+def test_a_copy_of_an_empty_table_keeps_the_index(tmp_path, embedder):
+    session = _session(tmp_path)
+    _seed(session)
+    _run(session, "CREATE TABLE ws.copy AS SELECT * FROM ws.docs")
+    assert _indexes(tmp_path, "copy") == {"body_embedding": "body"}
+    _run(session, "INSERT INTO ws.copy VALUES (1, 'alpha')")
+    assert _by_id(session, "body_embedding", "ws.copy")[1] is not None
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        "SELECT * FROM ws.docs WHERE id > 1",
+        "SELECT * FROM ws.docs LIMIT 2",
+        "SELECT DISTINCT id, body FROM ws.docs",
+        "SELECT id, body, body_embedding FROM ws.docs",
+    ],
+)
+def test_a_table_created_from_anything_else_says_it_has_no_index(source, tmp_path, fills, select):
+    said = _messages(source, f"CREATE TABLE ws.part AS {select}")
+    assert "body_embedding" in said and "not copied" in said
+    assert _indexes(tmp_path, "part") == {} and fills == []
+
+
+@pytest.mark.parametrize("select", ["SELECT id FROM ws.docs", "SELECT id, UPPER(body) AS b FROM ws.docs"])
+def test_nothing_is_said_when_the_text_is_not_copied(source, tmp_path, select):
+    assert "not copied" not in _messages(source, f"CREATE TABLE ws.part AS {select}")
+    assert _indexes(tmp_path, "part") == {}
+
+
+def test_a_copy_made_without_the_embedder_is_made_and_says_so(source, tmp_path):
+    _install(CORE_EMBEDDING_IDENTITY)
+    said = _messages(source, "CREATE TABLE ws.copy AS SELECT * FROM ws.docs")
+    assert "not copied" in said and _TEST_IDENTITY in said
+    assert _indexes(tmp_path, "copy") == {}
+    assert len(_rows(source, "SELECT * FROM ws.copy")) == 5
+
+
+def test_a_materialized_view_of_an_indexed_table_has_no_index(source, tmp_path):
+    _run(source, "CREATE MATERIALIZED VIEW ws.seen AS SELECT * FROM ws.docs")
+    assert _indexes(tmp_path, "seen") == {}
+
+
+def test_replacing_an_indexed_table_with_a_copy_takes_the_copied_vectors(source, fills):
+    _run(source, "CREATE TABLE ws.copy (id BIGINT, body VARCHAR)")
+    _run(source, "CREATE EMBEDDING INDEX vec ON ws.copy (body)")
+    _run(source, "CREATE OR REPLACE TABLE ws.copy AS SELECT * FROM ws.docs")
+    assert [(f.carried, f.embedded) for f in fills] == [(3, 1)]

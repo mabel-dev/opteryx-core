@@ -391,6 +391,7 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         commit_message: Optional[str] = None,
         read_sources: Optional[list] = None,
         produced_by: Optional[str] = None,
+        properties: Optional[Dict[str, str]] = None,
     ) -> None:
         """Create a relation holding `rows` as its first snapshot, atomically:
         dataset.json is written last, so a failure before it leaves no relation.
@@ -414,7 +415,8 @@ class LocalStoreConnector(Eidetic, Writable, BaseConnector):
         )
         with _commit_lock(relation_dir):
             self._commit_locked(
-                relation_name, _assemble(schema, rows=rows), schema=schema, creating=descriptor
+                relation_name, _assemble(schema, rows=rows), schema=schema, creating=descriptor,
+                properties=properties,
             )
 
     def drop_relation(

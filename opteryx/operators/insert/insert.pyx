@@ -80,11 +80,16 @@ class InsertNode(BasePlanNode):
         # carry-forward map - run by serial_engine before the first row is written.
         self.carry_plan = None
         embedder = None
+        self._embedding_properties = None
         if step.embedding_fill is not None:
             from draken.ops.kernels._kernel_registry import lookup_kernel
             from opteryx.compiled.vector_ops.vector_ops import EmbeddingFill
 
             dimensions = step.embedding_fill[2]
+            self._embedding_properties = {
+                "embedding_column": step.embedding_fill[0],
+                "embedding_identity": step.embedding_fill[3],
+            }
             self.carry_plan = step.embedding_fill[4]
             embed_fn, _ = lookup_kernel("draken_embed")
             embedder = EmbeddingFill(dimensions, embed_fn)
@@ -235,6 +240,10 @@ class InsertNode(BasePlanNode):
                         {} if self._stream.pending_location is None
                         else {"location": self._stream.pending_location}
                     )
+                    # A copy of an indexed table is indexed too: the schema has the
+                    # column, and these properties pin its embedder, in this one publish.
+                    if self._embedding_properties is not None:
+                        located["properties"] = self._embedding_properties
                     self.connector.create_relation_with_rows(
                         self.relation_name, self.target_schema, rows,
                         author=self._author,

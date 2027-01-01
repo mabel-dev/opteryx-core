@@ -1833,6 +1833,7 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         commit_message: Optional[str] = None,
         read_sources: Optional[list] = None,
         produced_by: Optional[str] = None,
+        properties: Optional[Dict[str, str]] = None,
     ) -> None:
         """Create the dataset with `rows` as its first snapshot in one catalog
         transaction (see `create_dataset_with_files`): a CTAS whose commit fails
@@ -1841,6 +1842,8 @@ class OpteryxConnector(Eidetic, Writable, PredicatePushable):
         catalog = self._get_catalog(workspace)
         manifest = self._catalog_manifest_bytes("create table as", rows)
         located = {} if location is None else {"location": location}
+        if properties is not None:
+            located["properties"] = properties
 
         def _commit_create():
             return catalog.create_dataset_with_files(
