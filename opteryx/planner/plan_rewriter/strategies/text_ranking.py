@@ -163,12 +163,14 @@ def _add_counts(plan: LogicalPlan, consumer: int, ranking) -> None:
         aggregates=_counts(column.source_column, terms, plan_context.expressions),
     )
     aliases = [plan[nid].alias for nid in scope if plan[nid].node_type in RELATION_STEP_TYPES]
-    counts_nid, alias = _build_window_cte(
+    counts_nid, alias, key_names = _build_window_cte(
         plan, subplan_rooted_at(plan, relation_nid), window, plan_context=plan_context
     )
     join_nid = plan.insert_node_before(window, consumer)
     [(below, _, _)] = plan.ingoing_edges(join_nid)
-    _replace_window_with_join(plan, join_nid, window, below, counts_nid, alias, relation)
+    _replace_window_with_join(
+        plan, join_nid, window, below, counts_nid, alias, relation, key_names
+    )
     plan[join_nid].left_relation_names = aliases
     plan_context.text_rankings[alias] = TextRanking(needed, terms, cut)
 

@@ -64,7 +64,7 @@ SELECT CAST(d AS VARCHAR) FROM cat.wt.values_dec ORDER BY d
 #
 # The column took the FIRST row's type, so a later row it could not hold was refused
 # (or, across families, read back as a wrong value). Rows unify as CASE branches do:
-# within one family (all numeric/DECIMAL, all string, all DATE, ...), sized to hold each
+# within one family (all numeric/DECIMAL, all string, all DATE or TIMESTAMP, ...), sized to hold each
 # row; across families the statement is refused.
 
 query T
@@ -94,8 +94,12 @@ x
 statement error (?s).*IncompatibleTypesError.*every row of a column must share a compatible type.*
 SELECT * FROM (VALUES ('a'), (1)) AS t(v)
 
-statement error (?s).*IncompatibleTypesError.*every row of a column must share a compatible type.*
-SELECT * FROM (VALUES (CAST('2026-01-02' AS DATE)), (CAST('2026-03-04 05:06:07' AS TIMESTAMP))) AS t(v)
+# a DATE beside a TIMESTAMP is a TIMESTAMP, at midnight
+query T
+SELECT v FROM (VALUES (CAST('2026-01-02' AS DATE)), (CAST('2026-03-04 05:06:07' AS TIMESTAMP))) AS t(v) ORDER BY v
+----
+2026-01-02 00:00:00+00:00
+2026-03-04 05:06:07+00:00
 
 # INSERT ... VALUES type-checks the unified column, and writes every row
 statement ok

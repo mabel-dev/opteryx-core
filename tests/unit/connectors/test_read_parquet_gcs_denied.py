@@ -27,6 +27,7 @@ import pytest
 sys.path.insert(1, os.path.join(sys.path[0], "../../.."))
 
 import opteryx
+from opteryx.compiled.http_client import HttpClient
 from opteryx.compiled.http_client import HttpStatusError
 from opteryx.exceptions import DatasetNotFoundError
 from opteryx.exceptions import DatasetReadError
@@ -102,9 +103,12 @@ def _real_parquet_bytes():
 # live: anonymous_http stubs the Python HttpClient, but the native footer fetch
 # (pool_reader._fetch_footers_many) uses the engine's own curl and reads the real object.
 @pytest.mark.live
-def test_read_parquet_public_gcs_object_is_read_anonymously(anonymous_http):
+def test_read_parquet_public_gcs_object_is_read_anonymously(anonymous_http, monkeypatch):
     url = "https://storage.googleapis.com/opteryx/rugo_examples%2Fspace_missions.parquet"
     anonymous_http.objects[url] = _real_parquet_bytes()
+    # The native read checks the real object against the version the HEAD states.
+    headers = HttpClient().head(url)
+    monkeypatch.setattr(anonymous_http, "head", lambda self, _: headers)
 
     morsels = _run(
         "SELECT * FROM READ_PARQUET('gs://opteryx/rugo_examples/space_missions.parquet') LIMIT 3"
